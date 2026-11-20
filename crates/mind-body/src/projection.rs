@@ -34,7 +34,7 @@ use huginn_mind::HuginnMindResponse;
 use serde_json::{Value, json};
 
 use crate::address::{Addressee, is_for, localpart};
-use crate::chat_client::{Chat, ChatPending, Form};
+use crate::chat_client::{Chat, ChatPending, Form, ReplyLink};
 use crate::heartbeat::HeartbeatView;
 
 pub use narrate::{Answer, Failed, KitModel, Model, Spent, connector_key};
@@ -42,7 +42,7 @@ pub use select::TurnKind;
 pub use tuning::{TUNING_FILE, TUNING_ROOT};
 
 use narrate::{cap_words, distinct_2, field_names, heard_overlap, judge_prompt, judged, offers_options, persona_prompt, projector_prompt, word_budget, words};
-use select::{History, Inputs, Packet, People, Room, RoomLine, select, turn_room};
+use select::{History, Inputs, Packet, People, Replied, Room, RoomLine, select, turn_room};
 
 /// The agent name on the connector's request ids.
 const AGENT: &str = "mind-persona";
@@ -254,6 +254,8 @@ fn read_room(chat: &dyn MouthReader, request: &Request, own: &Addressee) -> (Roo
             at_ms: delivery.at_unix_ms,
             // The heartbeat's rule, the one that woke her: never a second opinion here.
             to_her: is_for(own, delivery),
+            event: delivery.event_id.clone(),
+            reply: replied(&delivery.reply_to),
         })
         .collect();
     let tail: Vec<RoomLine> = pending
@@ -261,7 +263,7 @@ fn read_room(chat: &dyn MouthReader, request: &Request, own: &Addressee) -> (Roo
         .iter()
         .flatten()
         .filter(|line| line.form == Form::Message && wanted(&line.room))
-        .map(|line| RoomLine { room: line.room.clone(), sender: line.sender.clone(), display: String::new(), text: line.body.clone(), at_ms: line.at_unix_ms, to_her: false })
+        .map(|line| RoomLine { room: line.room.clone(), sender: line.sender.clone(), display: String::new(), text: line.body.clone(), at_ms: line.at_unix_ms, to_her: false, event: line.event_id.clone(), reply: replied(&line.reply_to) })
         .collect();
     let mut report = json!({ "read": true, "messages": messages.len(), "tail": tail.len(), "tail_gaps": pending.tail_gaps });
     if let Some(here) = &here
@@ -273,6 +275,11 @@ fn read_room(chat: &dyn MouthReader, request: &Request, own: &Addressee) -> (Roo
     }
     let direct = pending.deliveries.iter().filter(|delivery| delivery.is_direct).map(|delivery| delivery.room_alias.clone()).collect();
     (Room { messages, tail, here, last_heard: request.last_heard.clone(), direct, own: request.own_rooms.clone() }, report)
+}
+
+/// The line a reply answers, as the mouth quoted it within its contract; a dropped link is no reply (`ReplyLink::quote`).
+fn replied(link: &ReplyLink) -> Option<Replied> {
+    link.quote().map(|quote| Replied { sender: quote.sender.clone(), text: quote.excerpt.clone() })
 }
 
 fn packet_json(packet: &Packet) -> Value {

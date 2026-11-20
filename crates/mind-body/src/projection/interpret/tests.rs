@@ -18,7 +18,7 @@ fn now() -> chrono::DateTime<chrono::Utc> {
 }
 
 fn line(room: &str, sender: &str, display: &str, text: &str, to_her: bool) -> RoomLine {
-    RoomLine { room: room.into(), sender: sender.into(), display: display.into(), text: text.into(), at_ms: u64::try_from(now().timestamp_millis()).unwrap() - 60_000, to_her }
+    RoomLine { room: room.into(), sender: sender.into(), display: display.into(), text: text.into(), at_ms: u64::try_from(now().timestamp_millis()).unwrap() - 60_000, to_her, ..RoomLine::default() }
 }
 
 /// Heimdall's packet of a turn of `kind` in `room` over `state`.

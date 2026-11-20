@@ -69,7 +69,7 @@ fn state() -> Value {
 
 fn message(room: &str, sender: &str, display: &str, text: &str, minutes_ago: i64, to_her: bool) -> RoomLine {
     let at = now() - chrono::Duration::minutes(minutes_ago);
-    RoomLine { room: room.into(), sender: sender.into(), display: display.into(), text: text.into(), at_ms: u64::try_from(at.timestamp_millis()).unwrap(), to_her }
+    RoomLine { room: room.into(), sender: sender.into(), display: display.into(), text: text.into(), at_ms: u64::try_from(at.timestamp_millis()).unwrap(), to_her, ..RoomLine::default() }
 }
 
 fn chat_room() -> Room {
@@ -2210,6 +2210,39 @@ fn k19_the_conversation_on_screen_reaches_the_persona_and_the_interpreter_and_ne
     assert!(!narrate::projector_prompt(&packet, &tuning).contains("WALNUT-QUESTION"), "the Projector never sees the words");
     // With no earlier line, what she reads is as it was.
     assert_eq!(packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1).heard, "Libby, in #swarm:gamecult.org: \"Eureka, did you see the door fix?\"\nKiko, in #swarm:gamecult.org: \"She saw it. She hated it.\"");
+}
+
+/// K20: another Mind's packet shows the relation. A line that replies to another renders with the line it answers above it,
+/// by who said it and in the words the mouth quoted, and `{name}, replying to {other}` on her line, wherever she reads it:
+/// under Earlier, under Just now and in the Interpreter's stimulus. The quoted words are words she was shown (`bodies`), and
+/// the Projector sees none of them.
+#[test]
+fn k20_a_reply_shows_the_line_it_answers_above_it_in_another_minds_packet() {
+    const META: &str = "SEALION back at six, the render can wait.";
+    let replied = Some(Replied { sender: OPERATOR.into(), text: Some(META.into()) });
+    let reply = |minutes, new| RoomLine { event: "$r".into(), reply: replied.clone(), ..message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", "This is what she said before she left.", minutes, new) };
+    let quote = format!("> Meta, the operator: {}", serde_json::to_string(META).unwrap());
+    // Just now, and in the Interpreter's stimulus.
+    let room = Room { messages: vec![reply(1, true)], tail: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", META, 40, false)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
+    let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
+    assert!(packet.heard.ends_with(&format!("Just now:
+{quote}
+Libby, replying to Meta, the operator, in #swarm:gamecult.org: \"This is what she said before she left.\"")), "{}", packet.heard);
+    assert!(packet.stimulus.contains(&format!("{quote}
+- Libby, replying to Meta, the operator, in #swarm:gamecult.org: ")), "{}", packet.stimulus);
+    assert!(packet.bodies.iter().any(|body| body == META), "the quoted words are words she was shown: {:?}", packet.bodies);
+    assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("SEALION"), "the Projector never sees the words");
+    // Earlier, from the tail.
+    let room = Room { messages: vec![message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "Eureka?", 1, true)], tail: vec![reply(5, false)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
+    let heard = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1).heard;
+    assert!(heard.starts_with(&format!("Earlier in #swarm:gamecult.org:
+{quote}
+Libby, replying to Meta, the operator, 5 min ago: ")), "{heard}");
+    // A reply whose words the mouth did not quote says so; a line that replies to nothing renders as it did.
+    let unquoted = Room { messages: vec![RoomLine { reply: Some(Replied { sender: OPERATOR.into(), text: None }), ..reply(1, true) }], ..Room::default() };
+    assert!(packet_of(TurnKind::Chat, &state(), &unquoted, &History::default(), 1).heard.starts_with("> Meta, the operator: (no words shown)
+Libby, replying to Meta, the operator, in "));
+    assert!(!packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1).heard.contains("replying"));
 }
 
 /// Q-E unanswered, option A: an earlier line someone else wrote, said verbatim, is an echo, bare or behind a lead-in and

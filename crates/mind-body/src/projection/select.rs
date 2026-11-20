@@ -101,8 +101,9 @@ pub enum TurnKind {
     Reflection,
 }
 
-/// One line of a room: a message or a line of its tail.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One line of a room: a message or a line of its tail. `event` is the mouth's id of it (empty when the mouth gave none);
+/// `reply` is the line it replies to, as the mouth quoted it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RoomLine {
     pub room: String,
     pub sender: String,
@@ -110,6 +111,16 @@ pub(crate) struct RoomLine {
     pub text: String,
     pub at_ms: u64,
     pub to_her: bool,
+    pub event: String,
+    pub reply: Option<Replied>,
+}
+
+/// The line a reply answers (map 16.20.8 (D)): who said it, and its words as the mouth quoted them, none when it quoted
+/// none (redacted, edited, or not text). Every Matrix client shows it above the reply; so does every line rendered here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Replied {
+    pub sender: String,
+    pub text: Option<String>,
 }
 
 /// The room as the mouth showed it: new messages, and the recent tail.
@@ -713,6 +724,36 @@ fn name_of(line: &RoomLine, inputs: &Inputs) -> String {
     }
 }
 
+/// How the sender of a line a reply answers reads: her own name for her, else as `name_of` reads a line of theirs, with the
+/// display name a line of theirs in the room carries.
+fn sender_name(sender: &str, inputs: &Inputs) -> String {
+    let own = text(inputs.state, &["publicName"]);
+    if sender == inputs.people.own_sender && !own.is_empty() {
+        return clip(&one_line(own), NAME_BYTES);
+    }
+    let display = inputs.room.messages.iter().chain(&inputs.room.tail).find(|line| line.sender == sender && !line.display.trim().is_empty()).map(|line| line.display.clone()).unwrap_or_default();
+    name_of(&RoomLine { sender: sender.to_owned(), display, ..RoomLine::default() }, inputs)
+}
+
+/// A reply as every line renders it (map 16.20.8 (D), K20): the line it answers, above it, by who said it and in the words
+/// the mouth quoted (`> {other}: "…"`), and `, replying to {other}` after the speaker's name. Both empty for a line that
+/// replies to nothing.
+fn reply_parts(line: &RoomLine, inputs: &Inputs) -> (String, String) {
+    let Some(replied) = &line.reply else {
+        return (String::new(), String::new());
+    };
+    let other = sender_name(&replied.sender, inputs);
+    let words = replied.text.as_deref().map_or_else(|| "(no words shown)".to_owned(), spoken);
+    (format!("> {other}: {words}\n"), format!(", replying to {other}"))
+}
+
+/// The words of a line she was shown: its own, and the words it quotes of another's line when it is a reply to someone
+/// else's. What an echo is measured against (`Packet::bodies`).
+fn shown_words(line: &RoomLine, own_sender: &str) -> impl Iterator<Item = String> {
+    let quoted = line.reply.as_ref().filter(|replied| replied.sender != own_sender).and_then(|replied| replied.text.clone());
+    std::iter::once(line.text.clone()).chain(quoted)
+}
+
 /// Lines appended under a byte cap: a line that would pass it is refused whole.
 struct Lines {
     out: String,
@@ -846,9 +887,16 @@ fn chat_stimulus(inputs: &Inputs, tuning: &Tuning, present: &[(String, String)],
         return ("Nothing new was said.".into(), String::new(), String::new(), Overflow::default(), Vec::new());
     }
     let (to_her, others): (Vec<&RoomLine>, Vec<&RoomLine>) = messages.into_iter().partition(|line| line.to_her);
-    let typed = |line: &RoomLine, body: &str| format!("- {} in {}: {body}", name_of(line, inputs), line.room);
-    // Heard lines are prose for the Persona: the speaker and the room from the mouth, then the escaped words.
-    let heard = |line: &RoomLine, body: &str| format!("{}, in {}: {body}", name_of(line, inputs), line.room);
+    let typed = |line: &RoomLine, body: &str| {
+        let (above, replying) = reply_parts(line, inputs);
+        format!("{above}- {}{replying} in {}: {body}", name_of(line, inputs), line.room)
+    };
+    // Heard lines are prose for the Persona: the speaker and the room from the mouth, then the escaped words; a reply with
+    // the line it answers above it.
+    let heard = |line: &RoomLine, body: &str| {
+        let (above, replying) = reply_parts(line, inputs);
+        format!("{above}{}{replying}, in {}: {body}", name_of(line, inputs), line.room)
+    };
     let ceiling = tuning.select.addressed_bytes;
     // One selection, rendered twice: the stimulus and the heard lines show the same messages to her and the same count.
     let addressed = said_to_her(&to_her, typed, ceiling);
@@ -905,7 +953,7 @@ fn chat_stimulus(inputs: &Inputs, tuning: &Tuning, present: &[(String, String)],
         if !kept.is_empty() {
             earlier_block = format!("{heading}\n{}", kept.join("\n"));
             heard_text = format!("{earlier_block}\n{just}\n{heard_text}");
-            earlier_bodies = earlier[dropped..].iter().filter(|(_, line)| line.sender != inputs.people.own_sender).map(|(_, line)| line.text.clone()).collect();
+            earlier_bodies = earlier[dropped..].iter().filter(|(_, line)| line.sender != inputs.people.own_sender).flat_map(|(_, line)| shown_words(line, inputs.people.own_sender)).collect();
         }
     }
     // The Persona's (map 16.21): the stream ends on the arrival, so what she reads next opens on it. Each person who
@@ -961,7 +1009,8 @@ fn earlier_lines<'a>(inputs: &'a Inputs) -> Vec<(String, &'a RoomLine)> {
         .filter(|line| !new(line) && line.at_ms <= newest)
         .map(|line| {
             let name = if line.sender == inputs.people.own_sender && !own.is_empty() { clip(&one_line(own), NAME_BYTES) } else { name_of(line, inputs) };
-            (format!("{name}, {} min ago: {}", minutes(inputs.now, line.at_ms), spoken(&line.text)), line)
+            let (above, replying) = reply_parts(line, inputs);
+            (format!("{above}{name}{replying}, {} min ago: {}", minutes(inputs.now, line.at_ms), spoken(&line.text)), line)
         })
         .collect()
 }
@@ -994,7 +1043,13 @@ fn beat_stimulus(inputs: &Inputs, tuning: &Tuning) -> String {
     let cap = tuning.select.stimulus_bytes;
     let mut out = Lines { out: beat_contacts(inputs, tuning), cap };
     let her = forms(inputs.state);
-    let lines: Vec<String> = beat_tail(inputs, tuning).iter().map(|line| format!("- {} in {}, {} h ago: {}", name_of(line, inputs), line.room, hours(inputs.now, line.at_ms), spoken(&clip(&line.text, tuning.select.item_bytes / 2)))).collect();
+    let lines: Vec<String> = beat_tail(inputs, tuning)
+        .iter()
+        .map(|line| {
+            let (above, replying) = reply_parts(line, inputs);
+            format!("{above}- {}{replying} in {}, {} h ago: {}", name_of(line, inputs), line.room, hours(inputs.now, line.at_ms), spoken(&clip(&line.text, tuning.select.item_bytes / 2)))
+        })
+        .collect();
     let section = newest_section(&format!("Lately in {} rooms:", her.poss), &lines, cap.saturating_sub(out.out.len() + 2));
     if !section.is_empty() && out.push("") {
         out.push(&section);
@@ -1038,7 +1093,13 @@ fn beat_contacts(inputs: &Inputs, tuning: &Tuning) -> String {
 /// A beat's recent room lines as the Persona reads them, after the stream: the speaker, the room and when, then the words
 /// verbatim, newest kept within `heard_bytes`.
 fn beat_heard(inputs: &Inputs, tuning: &Tuning) -> String {
-    let lines: Vec<String> = beat_tail(inputs, tuning).iter().map(|line| format!("{}, in {}, {} h ago: {}", name_of(line, inputs), line.room, hours(inputs.now, line.at_ms), spoken(&line.text))).collect();
+    let lines: Vec<String> = beat_tail(inputs, tuning)
+        .iter()
+        .map(|line| {
+            let (above, replying) = reply_parts(line, inputs);
+            format!("{above}{}{replying}, in {}, {} h ago: {}", name_of(line, inputs), line.room, hours(inputs.now, line.at_ms), spoken(&line.text))
+        })
+        .collect();
     newest_that_fit(&lines, tuning.select.heard_bytes).0.join("\n")
 }
 
@@ -1677,8 +1738,8 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let her = forms(inputs.state);
     let mut context = Context::new(guards(tuning, her), her);
     let bodies: Vec<String> = match inputs.kind {
-        TurnKind::Chat => inputs.room.messages.iter().map(|line| line.text.clone()).chain(earlier_bodies).collect(),
-        TurnKind::Beat => beat_tail(inputs, tuning).iter().map(|line| line.text.clone()).collect(),
+        TurnKind::Chat => inputs.room.messages.iter().flat_map(|line| shown_words(line, inputs.people.own_sender)).chain(earlier_bodies).collect(),
+        TurnKind::Beat => beat_tail(inputs, tuning).iter().flat_map(|line| shown_words(line, inputs.people.own_sender)).collect(),
         TurnKind::FollowUp | TurnKind::Reflection => Vec::new(),
     };
     // What came of her last turn, first and under its own guard, so nothing else can crowd it out (map 16.20.5, I16.11).
