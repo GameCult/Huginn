@@ -34,6 +34,15 @@ enum Quote {
     Thought(String),
 }
 
+/// Why the actuator did not change a line she meant to add to (B1's refusals; the simulated room's too).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EditRefusal {
+    NotFound,
+    NotHers,
+    TooLong,
+}
+
 /// One thing that came of her last turn, by its typed reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Part {
@@ -41,6 +50,10 @@ enum Part {
     Refused(Refusal, String),
     Gap { kind: GapKind, room: Option<String>, quote: Quote },
     Unfinished(String),
+    /// Her words were added after a line of hers.
+    Amended { room: String, added: String },
+    /// An addition that changed nothing: refused by code (None) or by the actuator.
+    NotAmended(Option<EditRefusal>, String),
     Failed,
 }
 
@@ -87,7 +100,22 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     for refusal in decision["refused"].as_array().into_iter().flatten() {
         match (serde_json::from_value::<Refusal>(refusal["reason"].clone()), words(&refusal["text"])) {
             (Ok(reason @ (Refusal::Echo | Refusal::OverLines)), Some(text)) => outcome.parts.push(Part::Refused(reason, text)),
+            (Ok(Refusal::NotAmendable), Some(text)) => outcome.parts.push(Part::NotAmended(None, text)),
             _ => outcome.omitted.push(format!("a refusal that is no act of hers: {}", refusal["why"])),
+        }
+    }
+    // An amendment is told by the actuator's receipt (`edited`: `{event, refusal}`), never by the decision alone.
+    for amended in decision["amended"].as_array().into_iter().flatten() {
+        let (Some(room), Some(added)) = (words(&amended["room"]), words(&amended["added"])) else {
+            outcome.omitted.push(format!("an amendment without its room or words: {amended}"));
+            continue;
+        };
+        let receipt = record["edited"].as_array().into_iter().flatten().find(|receipt| receipt["event"] == amended["event"]);
+        match receipt.map(|receipt| (receipt["refusal"].is_null(), serde_json::from_value::<EditRefusal>(receipt["refusal"].clone()))) {
+            Some((true, _)) => outcome.parts.push(Part::Amended { room, added }),
+            Some((false, Ok(refusal))) => outcome.parts.push(Part::NotAmended(Some(refusal), added)),
+            Some((false, Err(_))) => outcome.omitted.push(format!("an amendment refused for a reason no table names: {}", receipt.map_or(Value::Null, |receipt| receipt["refusal"].clone()))),
+            None => outcome.omitted.push(format!("an amendment with no receipt that it was made: {}", amended["added"])),
         }
     }
     for gap in decision["gaps"].as_array().into_iter().flatten() {
@@ -132,6 +160,16 @@ impl Part {
                 format!("- {sentence} {}", shown(quote))
             }
             Self::Unfinished(text) => format!("- The turn ended before {subj} finished writing it; it did not go out. {}", shown(&Quote::Wrote(text.clone()))),
+            Self::Amended { room, added } => format!("- {cap_subj} added to what {subj} said in {room}: {}", quoted(added)),
+            Self::NotAmended(refusal, added) => {
+                let why = match refusal {
+                    None => format!("{cap_subj} meant to add to something {subj} said, and it was not changed."),
+                    Some(EditRefusal::NotFound) => format!("The line {subj} meant to add to could not be changed: it is gone."),
+                    Some(EditRefusal::NotHers) => format!("The line {subj} meant to add to could not be changed: it is not a line of {poss}."),
+                    Some(EditRefusal::TooLong) => format!("The line {subj} meant to add to could not be changed: it would be too long."),
+                };
+                format!("- {why} {}", shown(&Quote::Wrote(added.clone())))
+            }
             Self::Failed => format!("- Nothing came of {poss} last moment: it broke off before anything happened, not by {poss} choice."),
         }
     }

@@ -14,7 +14,9 @@
 //!
 //! What came of each of her turns opens her next packet (map 16.16): the simulator keeps each turn's record as the commit's
 //! trace will (the Interpreter's decision and the lines the room appended for her), and passes it as her next turn's
-//! `last_outcome`; a failed turn's record is a failure.
+//! `last_outcome`; a failed turn's record is a failure. When she adds to a line of hers (map 16.17), the room is the
+//! actuator, as the mouth will be live (B1): it appends `EDIT_MARK` and her draft to that line itself, wakes no one, and
+//! records a receipt in her turn's record.
 //!
 //! Her state does not move during a run: the Interpreter (C3b) and the commit (C3c) are not built. `state_after_turn`
 //! is the seam where they will. An explicit addressee (the Interpreter naming whom she speaks to) cannot be simulated
@@ -40,6 +42,9 @@ use crate::tempo::{Standing, pick};
 
 /// The most personas a simulation holds: the swarm.
 const CAST_MAX: usize = 8;
+/// What the room, as an amendment's actuator, puts between a line and her addition (map 16.17): the mouth's constant
+/// live (B1), the simulated room's here.
+const EDIT_MARK: &str = "\n\nedit: ";
 /// How many transcript lines the report quotes as representative.
 const REPRESENTATIVE_LINES: usize = 18;
 
@@ -439,14 +444,23 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
                 causes.push(Some(cause));
                 spoken.push(says);
             }
+            // The room is the amendment's actuator, as the mouth will be live (B1): it composes the new body from the line as
+            // it stands, so nothing she or the Interpreter sends can rewrite a word of it. An edit appends no line, so it
+            // wakes no one, and every view after it reads the amended text.
+            let mut edited: Vec<Value> = Vec::new();
+            for amended in render["interpreter"]["amended"].as_array().into_iter().flatten().filter(|_| failed.is_none()) {
+                let event = amended["event"].as_str().unwrap_or_default();
+                let refusal = edit(&mut lines, &id, event, amended["added"].as_str().unwrap_or_default());
+                edited.push(json!({ "event": event, "refusal": refusal }));
+            }
             last[at] = Some(match &failed {
                 Some(failed) => json!({ "failed": failed }),
-                None => json!({ "interpreter": render["interpreter"], "posted": posted }),
+                None => json!({ "interpreter": render["interpreter"], "posted": posted, "edited": edited }),
             });
             let line = (!spoken.is_empty()).then(|| spoken.join(" / "));
             let outcome = if failed.is_some() { "failed" } else if line.is_some() { "spoke" } else { "silent" };
             let (how, by) = why.map_or((None, vec![]), |why| (why.how, why.by));
-            let turn = json!({ "round": round, "persona": member.entry.name, "id": id, "woke": cause, "how": how, "addressed_by": by, "kind": kind, "room": here, "outcome": outcome, "failed": failed, "said": line, "report": report });
+            let turn = json!({ "round": round, "persona": member.entry.name, "id": id, "woke": cause, "how": how, "addressed_by": by, "kind": kind, "room": here, "outcome": outcome, "failed": failed, "said": line, "edited": edited, "report": report });
             let member = &mut members[at];
             member.state = state_after_turn(std::mem::take(&mut member.state), &turn);
             turns.push(turn);
@@ -455,6 +469,19 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
     let metrics = metrics(members, &lines, &rounds_of, &causes, opening, &turns, plan.rounds);
     let transcript: Vec<Value> = lines.iter().zip(&rounds_of).zip(&causes).map(|((line, round), cause)| json!({ "round": round, "room": line.room, "from": line.from, "name": line.name, "says": line.says, "mind": cast.contains(&line.from), "woke": cause })).collect();
     Ok(json!({ "repeat": repeat + 1, "seed": seed, "transcript": transcript, "turns": turns, "metrics": metrics }))
+}
+
+/// The simulated room's edit of a line of `her`s, by its event (the line's index): her words after `EDIT_MARK`, the line
+/// as it stands kept whole before them. The refusal, as the mouth's would read (B1), or None when it was made.
+fn edit(lines: &mut [Line], her: &str, event: &str, added: &str) -> Option<&'static str> {
+    match event.parse::<usize>().ok().and_then(|at| lines.get_mut(at)) {
+        None => Some("not_found"),
+        Some(line) if line.from != her => Some("not_hers"),
+        Some(line) => {
+            line.says = format!("{}{EDIT_MARK}{added}", line.says);
+            None
+        }
+    }
 }
 
 /// Words that mark talk about the work. A cheap lexical heuristic for the work-talk share, not a classifier: it counts

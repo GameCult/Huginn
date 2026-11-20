@@ -466,3 +466,60 @@ fn soul_k9_a_failed_turn_is_told_as_a_failure_next_turn() {
         assert_eq!(turn["report"]["last_outcome"]["told"], json!(["- Nothing came of his last moment: it broke off before anything happened, not by his choice."]), "{turn}");
     }
 }
+
+/// Tobiah promises a file, and when Meta asks whether it arrived, writes a correction that the recorded Interpreter adds to
+/// his first line (`amend`) or, with `amends` false, leaves unsent. Libby says nothing.
+fn correcting(amends: bool) -> Scripted {
+    Scripted::new(|prompt| {
+        if !is_tobiah(prompt) {
+            "She lets it be.".into()
+        } else if prompt.contains("did the file arrive") {
+            "I should fix what I said. <typed>Couldn't send it after all; there's no way to yet.</typed>".into()
+        } else {
+            "<typed>I'll send the file.</typed>".into()
+        }
+    })
+    .interpreting(move |prompt| {
+        if !prompt.contains("Who he is:\nTobiah") || !prompt.contains("Couldn't send it after all") {
+            return crate::projection::harness::tests::drafted_lines(prompt);
+        }
+        let amend = if amends && prompt.contains("- a1 \u{2014} \"I'll send the file.\"") { json!([{ "target": "a1", "draft": 1 }]) } else { json!([]) };
+        json!({ "say": [], "gaps": [], "amend": amend }).to_string()
+    })
+}
+
+/// The plan, with Meta asking Tobiah in round 2 and Libby in round 3.
+fn asking(dir: &Path) -> PathBuf {
+    let path = plan(dir, "\"ruled\"", 3, "");
+    let ask = |round: usize, says: &str| format!("[[message]]\nround = {round}\nfrom = \"@meta:gamecult.org\"\nname = \"Meta\"\nroom = \"#minds:gamecult.org\"\nsays = \"{says}\"\n");
+    std::fs::write(&path, format!("{}{}{}", std::fs::read_to_string(&path).unwrap(), ask(2, "Tobiah, did the file arrive?"), ask(3, "Libby, anything new?"))).unwrap();
+    path
+}
+
+#[test]
+fn soul_k10_an_amendment_keeps_the_line_whole_adds_her_words_and_wakes_no_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = asking(dir.path());
+    let (_, run) = run_plan(&path, &correcting(true));
+    let said = |run: &Value| run["transcript"].as_array().unwrap().iter().filter(|line| line["from"] == TOBIAH).map(|line| line["says"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let lines = said(&run);
+    assert_eq!(lines[0], "I'll send the file.\n\nedit: Couldn't send it after all; there's no way to yet.", "the original byte for byte, then the addition: {lines:?}");
+    assert!(!lines.iter().any(|line| line.starts_with("Couldn't send")), "an edit appends no line: {lines:?}");
+    let (_, unsent) = run_plan(&path, &correcting(false));
+    assert_eq!(turns(&run), turns(&unsent), "an edit wakes no one");
+    let third = run["turns"].as_array().unwrap().iter().find(|turn| turn["persona"] == "Tobiah" && turn["round"] == 3).expect("Meta's line wakes him in round 3");
+    assert!(third["report"]["last_outcome"]["told"].as_array().unwrap().contains(&json!("- He added to what he said in #minds:gamecult.org: \"Couldn't send it after all; there's no way to yet.\"")), "{}", third["report"]["last_outcome"]);
+}
+
+#[test]
+fn the_rooms_edit_appends_to_her_own_line_only_and_every_view_reads_it() {
+    let line = |from: &str, says: &str| Line { from: from.into(), name: String::new(), room: "#minds:x".into(), at_ms: 0, says: says.into(), mentions: vec![], dm_to: None, follow_up: false, reply_to: None, new: false };
+    let mut lines = vec![line(TOBIAH, "I'll send it."), line(LIBBY, "Thanks.")];
+    assert_eq!(edit(&mut lines, TOBIAH, "0", "Couldn't."), None);
+    assert_eq!(edit(&mut lines, TOBIAH, "0", "Tomorrow, then."), None);
+    assert_eq!(lines[0].says, "I'll send it.\n\nedit: Couldn't.\n\nedit: Tomorrow, then.", "a second amendment appends after the first");
+    assert_eq!((edit(&mut lines, TOBIAH, "1", "x"), edit(&mut lines, TOBIAH, "9", "x"), edit(&mut lines, TOBIAH, "$ev", "x")), (Some("not_hers"), Some("not_found"), Some("not_found")));
+    assert_eq!(lines[1].says, "Thanks.", "nothing of hers changes another's line");
+    let tail = pending_for(&lines, LIBBY, &[], |_| false).tail.unwrap();
+    assert_eq!(tail[0].body, lines[0].says, "the next view reads the amended text");
+}

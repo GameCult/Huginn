@@ -293,6 +293,18 @@ pub(crate) struct Packet {
     /// What a byte guard cut (map 16.8): the ids of the bonds and items whose words it clipped, and `(identity)` when it
     /// clipped her name or voice. Empty for a seed written to the standard's targets.
     pub clipped: Vec<String>,
+    /// The lines of hers she may add to this turn, for the Interpreter alone (map 16.17).
+    pub amendable: Vec<Amendable>,
+}
+
+/// A line of hers she may add to (map 16.17): one her last turn posted, or a `Said` line this packet shows, in the turn's
+/// room only. The Interpreter cites it by `id` (`a1`, `a2`); `event` is the actuator's handle on it, never shown to a model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Amendable {
+    pub id: String,
+    pub event: String,
+    pub room: String,
+    pub text: String,
 }
 
 /// What the messages to her cost past the caps: bytes over the stimulus and heard caps, the older messages to her the
@@ -1567,11 +1579,21 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     ids.extend(taken.iter().map(|candidate| candidate.id.clone()));
     private.extend(taken.iter().filter_map(|candidate| candidate.private.clone()));
     clipped.extend(taken.iter().filter(|candidate| candidate.clipped).map(|candidate| candidate.id.clone()));
+    // What she may add to: her last turn's lines, then the Said lines this packet shows, in the turn's room only.
+    let here = turn_room(inputs);
+    let last_lines = inputs.history.last.iter().flat_map(|last| &last.posted).map(|posted| (&posted.event, &posted.room, &posted.text));
+    let shown_said = taken.iter().filter(|candidate| candidate.pool == Pool::Said).filter_map(|candidate| inputs.history.said.iter().find(|said| said.id == candidate.id)).map(|said| (&said.id, &said.room, &said.text));
+    let amendable = last_lines
+        .chain(shown_said)
+        .filter(|(_, room, _)| Some(room.as_str()) == here)
+        .enumerate()
+        .map(|(at, (event, room, text))| Amendable { id: format!("a{}", at + 1), event: event.clone(), room: room.clone(), text: text.clone() })
+        .collect();
     let bodies = match inputs.kind {
         TurnKind::Chat => inputs.room.messages.iter().map(|line| line.text.clone()).collect(),
         TurnKind::Beat => beat_tail(inputs, tuning).iter().map(|line| line.text.clone()).collect(),
         TurnKind::FollowUp | TurnKind::Reflection => Vec::new(),
     };
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections: context.sizes(), stimulus, heard, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections: context.sizes(), stimulus, heard, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable }
 }

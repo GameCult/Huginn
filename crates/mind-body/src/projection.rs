@@ -284,6 +284,7 @@ fn packet_json(packet: &Packet) -> Value {
         "name": packet.name,
         "voice": packet.voice,
         "affordances": packet.affordances,
+        "amendable": packet.amendable,
         "context": packet.context,
         "stimulus": packet.stimulus,
         "heard": packet.heard,

@@ -3,7 +3,7 @@ use serde_json::json;
 use super::*;
 use crate::projection::Affordance;
 use crate::projection::harness::tests::{Scripted, control};
-use crate::projection::select::{History, Inputs, People, Room, RoomKind, RoomLine, TurnKind, forms, select};
+use crate::projection::select::{Amendable, History, Inputs, People, Room, RoomKind, RoomLine, TurnKind, forms, select};
 use crate::projection::tuning::Tuning;
 
 const HER: &str = "@heimdall:gamecult.org";
@@ -403,4 +403,46 @@ fn an_unknown_interpreter_key_refuses_the_tuning_and_the_hash_follows_the_guidan
     let mut huge = Tuning::default();
     huge.interpreter.guidance = "g".repeat(40 * 1024);
     assert!(format!("{:#}", huge.validate().unwrap_err()).contains("interpreter.guidance"));
+}
+
+/// Heimdall's packet with two lines of his he may add to (map 16.17).
+pub(crate) fn amendable_packet() -> Packet {
+    let mut packet = packet();
+    packet.amendable = vec![
+        Amendable { id: "a1".into(), event: "$ev-1".into(), room: MINDS.into(), text: "I'll send the file tonight.".into() },
+        Amendable { id: "a2".into(), event: "$ev-2".into(), room: MINDS.into(), text: "Back soon.".into() },
+    ];
+    packet
+}
+
+#[test]
+fn an_amendment_adds_a_whole_draft_after_a_listed_line_of_his_and_rewrites_nothing() {
+    let prose = "I should fix what I told Kiko. <typed>Couldn't send it after all; there's no way to yet.</typed>";
+    let decision = answered(&amendable_packet(), prose, json!({ "say": [], "gaps": [], "amend": [{ "target": "a1", "draft": 1, "text": "MODEL-WORDS the file was sent" }] }));
+    assert_eq!(decision["amended"], json!([{ "target": "a1", "event": "$ev-1", "room": MINDS, "original": "I'll send the file tonight.", "added": "Couldn't send it after all; there's no way to yet.", "draft": 1 }]), "{decision}");
+    assert!(!decision.to_string().contains("MODEL-WORDS"), "the model writes none of his words");
+}
+
+#[test]
+fn an_amendment_off_the_list_a_second_one_or_one_reusing_a_draft_is_refused_and_reported() {
+    let prose = "<typed>Correction one.</typed> <typed>Correction two.</typed>";
+    let amend = |packet: &Packet, say: Value, amend: Value| answered(packet, prose, json!({ "say": say, "gaps": [], "amend": amend }));
+    let reasons = |decision: &Value| decision["refused"].as_array().unwrap().iter().map(|refused| (refused["act"].as_str().unwrap().to_owned(), refused["reason"].as_str().unwrap().to_owned())).collect::<Vec<_>>();
+    let off = amend(&amendable_packet(), json!([]), json!([{ "target": "$ev-1", "draft": 1 }]));
+    assert_eq!((off["amended"].as_array().unwrap().len(), reasons(&off)), (0, vec![("amend".to_owned(), "not_amendable".to_owned())]), "an event id the model invents is no id on the list: {off}");
+    let unlisted = amend(&packet(), json!([]), json!([{ "target": "a1", "draft": 1 }]));
+    assert_eq!(reasons(&unlisted), [("amend".to_owned(), "not_amendable".to_owned())], "a packet that lists nothing has nothing to add to: {unlisted}");
+    let two = amend(&amendable_packet(), json!([]), json!([{ "target": "a1", "draft": 1 }, { "target": "a2", "draft": 2 }]));
+    assert_eq!((two["amended"].as_array().unwrap().len(), reasons(&two)), (1, vec![("amend".to_owned(), "second_amend".to_owned())]), "{two}");
+    let reused = amend(&amendable_packet(), json!([{ "draft": 1 }]), json!([{ "target": "a1", "draft": 1 }]));
+    assert_eq!((texts(&reused), reasons(&reused)), (vec!["Correction one.".to_owned()], vec![("amend".to_owned(), "used".to_owned())]), "one draft goes one place: {reused}");
+}
+
+#[test]
+fn the_interpreter_sees_his_lines_by_id_never_by_event_and_is_told_he_never_takes_a_word_back() {
+    let prompt = speech_prompt(&amendable_packet(), "x", "y", &Tuning::default());
+    assert!(prompt.contains("His own lines in this room that he may add to, as id \u{2014} line:\n- a1 \u{2014} \"I'll send the file tonight.\"\n- a2 \u{2014} \"Back soon.\"\n\nWhat reached him:"), "{prompt}");
+    assert!(!prompt.contains("$ev-"), "the actuator's handle is never shown to a model: {prompt}");
+    assert!(prompt.contains("The line stays as it was and the draft is added after it; he never takes a word back."), "{prompt}");
+    assert!(speech_prompt(&packet(), "x", "y", &Tuning::default()).contains("may add to, as id \u{2014} line:\n- none\n"));
 }

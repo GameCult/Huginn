@@ -1970,6 +1970,21 @@ fn her_last_turns_line_is_the_outcomes_and_not_the_said_pools() {
 }
 
 #[test]
+fn what_she_may_add_to_is_her_last_turns_lines_and_the_said_lines_shown_in_this_room_only() {
+    let record = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [], "refused": [], "gaps": [] }, "posted": [
+        { "event": "ev-here", "room": "#swarm:gamecult.org", "text": "I'll send it." },
+        { "event": "ev-there", "room": "#elsewhere:gamecult.org", "text": "Elsewhere line." },
+    ] });
+    let said = super::select::Said { id: "said-older".into(), room: "#swarm:gamecult.org".into(), text: "SAIDOLDER the pipeline is fine.".into(), at: now() - chrono::Duration::minutes(50) };
+    let history = History { said: vec![said], ..with_last(&record) };
+    let packet = (1..=60).map(|seed| packet_of(TurnKind::Chat, &state(), &chat_room(), &history, seed)).find(|packet| packet.selected.iter().any(|pick| pick.id == "said-older")).expect("the Said line is drawn on some seed");
+    let amendable = |id: &str, event: &str, text: &str| super::select::Amendable { id: id.into(), event: event.into(), room: "#swarm:gamecult.org".into(), text: text.into() };
+    assert_eq!(packet.amendable, [amendable("a1", "ev-here", "I'll send it."), amendable("a2", "said-older", "SAIDOLDER the pipeline is fine.")]);
+    assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("- a1 "), "the Projector never sees the ids");
+    assert_eq!(packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1).amendable, []);
+}
+
+#[test]
 fn the_frame_says_once_what_the_outcome_is_in_her_own_pronouns() {
     for (pronouns, sentence) in [("she/her", "What came of her last turn is what came of what she last meant to do, which she is only now finding out"), ("he/him", "What came of his last turn is what came of what he last meant to do, which he is only now finding out"), ("any", "which they are only now finding out: whenever something they meant did not happen, the stream begins from it, as they notice it, never as a list")] {
         let frame = narrate::projector_frame(select::forms(&json!({ "presentation": { "pronouns": pronouns } })));

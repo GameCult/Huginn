@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use super::*;
-use crate::projection::interpret::tests::{answered, packet};
+use crate::projection::interpret::tests::{amendable_packet, answered, packet};
 
 const MINDS: &str = "#minds:gamecult.org";
 
@@ -106,4 +106,24 @@ fn no_other_source_builds_her_outcome_and_this_one_writes_nothing() {
             assert!(!source.contains(told), "{name} builds outcome text: {told}");
         }
     }
+}
+
+/// Heimdall's record of an amendment of `a1` (or `target`) by his draft, with the actuator's `edited` receipts.
+fn amended(target: &str, edited: Value) -> Value {
+    let decision = answered(&amendable_packet(), "I should fix that. <typed>Couldn't send it after all.</typed>", json!({ "say": [], "gaps": [], "amend": [{ "target": target, "draft": 1 }] }));
+    json!({ "interpreter": decision, "posted": [], "edited": edited })
+}
+
+#[test]
+fn an_amendment_is_told_by_the_actuators_receipt() {
+    let made = told(&amended("a1", json!([{ "event": "$ev-1", "refusal": null }])));
+    assert_eq!(made.0, ["- He added to what he said in #minds:gamecult.org: \"Couldn't send it after all.\""]);
+    for (refusal, why) in [("not_found", "it is gone."), ("not_hers", "it is not a line of his."), ("too_long", "it would be too long.")] {
+        let (lines, _) = told(&amended("a1", json!([{ "event": "$ev-1", "refusal": refusal }])));
+        assert_eq!(lines, [format!("- The line he meant to add to could not be changed: {why} He wrote: \"Couldn't send it after all.\"")]);
+    }
+    let (lines, omitted) = told(&amended("a1", json!([])));
+    assert!(lines.is_empty() && omitted[0].contains("no receipt"), "an amendment nothing says was made is not told as made: {lines:?} {omitted:?}");
+    let (off, _) = told(&amended("zz", json!([])));
+    assert_eq!(off, ["- He meant to add to something he said, and it was not changed. He wrote: \"Couldn't send it after all.\""]);
 }

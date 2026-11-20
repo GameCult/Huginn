@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::narrate::{Model, heard_overlap, lived_stream, words};
-use super::select::{Forms, Packet, capitalized, turn_words, voiced};
+use super::select::{Forms, Packet, capitalized, spoken, turn_words, voiced};
 use super::tuning::Tuning;
 
 /// The most lines she says in one turn.
@@ -48,7 +48,7 @@ pub(crate) const SPEECH_OPENING: &str = "You decide what one person says aloud i
 
 /// The speech contract, sent as the schema turn's output schema (`--json-schema`): the drafts she sends now by number,
 /// and the gaps. The model writes no words of hers.
-pub(crate) const SPEECH_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["say","gaps"],"properties":{"say":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","mentions","reply_to"],"properties":{"draft":{"type":"integer","minimum":1},"mentions":{"type":"array","items":{"type":"string"}},"reply_to":{"type":["string","null"]}}}},"gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","quote","detail"],"properties":{"kind":{"type":"string","enum":["conditional","addressee","elsewhere","missing_affordance","unwritten"]},"draft":{"type":["integer","null"]},"quote":{"type":["string","null"]},"detail":{"type":"string"}}}}}}"#;
+pub(crate) const SPEECH_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["say","gaps","amend"],"properties":{"amend":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["target","draft"],"properties":{"target":{"type":"string"},"draft":{"type":"integer","minimum":1}}}},"say":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","mentions","reply_to"],"properties":{"draft":{"type":"integer","minimum":1},"mentions":{"type":"array","items":{"type":"string"}},"reply_to":{"type":["string","null"]}}}},"gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","quote","detail"],"properties":{"kind":{"type":"string","enum":["conditional","addressee","elsewhere","missing_affordance","unwritten"]},"draft":{"type":["integer","null"]},"quote":{"type":["string","null"]},"detail":{"type":"string"}}}}}}"#;
 
 /// The speech frame before the guidance: what to decide, from what, and the attribution rule. Code, not tuning (map
 /// 16.7), in her own pronouns (16.19.7). The tuning's `interpreter.guidance` (what counts as her choosing to send it
@@ -64,11 +64,11 @@ Below are who {subj} {be}, what {subj} can do here, the room and who is in it, w
 
 /// The speech frame after the guidance: the room and the private rules, the contract and the gap kinds.
 fn speech_frame_tail(her: Forms) -> String {
-    let Forms { subj, cap_subj, poss, has, s, .. } = her;
+    let Forms { subj, cap_subj, obj, poss, has, s, .. } = her;
     format!(
         "{cap_subj} speak{s} only in this room. What {subj} know{s} privately is listed below as private: {subj} say{s} none of it here, and nothing that gives it away. A private matter may be said plainly only to the person it concerns, in a direct message with exactly that person; nothing listed is that here. Whether a draft fits who is listening is yours to judge.
 
-Answer with the speech contract's object. `say` lists the drafts {subj} send{s} now, each by its number, with the Matrix ids of anyone listed whom {subj} address{es} directly (`mentions`) and the Matrix id of the person whose message {subj} answer{s} (`reply_to`, or null). `gaps` records what {subj} meant and did not send.
+Answer with the speech contract's object. `say` lists the drafts {subj} send{s} now, each by its number, with the Matrix ids of anyone listed whom {subj} address{es} directly (`mentions`) and the Matrix id of the person whose message {subj} answer{s} (`reply_to`, or null). `gaps` records what {subj} meant and did not send. `amend` adds to one of {poss} own lines listed below, at most one a turn, only when {poss} thought shows {obj} choosing to correct or add to that line: name the line by its id, and the draft that is {poss} addition. The line stays as it was and the draft is added after it; {subj} never take{s} a word back.
 
 A draft is said whole or not at all, and only once. At most two drafts a turn. Record a gap instead of guessing: conditional when {subj} {has} drafted something {subj} might say but {has} not chosen to, addressee when {subj} mean{s} to send a draft but whom to is unclear, elsewhere when {subj} mean{s} a draft for another room or another time; for these three, name the draft by number. missing_affordance when {poss} thought reaches for something {poss} body cannot do this turn (what {subj} can do here is listed below), unwritten when {subj} mean{s} to say something and wrote no draft of it; for these two, quote the words of {poss} thought that show it, at least four words, copied exactly.",
         es = if s.is_empty() { "" } else { "es" },
@@ -156,6 +156,10 @@ pub(crate) enum Refusal {
     Echo,
     /// Past the lines one turn may say.
     OverLines,
+    /// An amendment whose target is no line of hers listed as one she may add to (map 16.17).
+    NotAmendable,
+    /// A second amendment in one turn.
+    SecondAmend,
 }
 
 impl Refusal {
@@ -166,13 +170,23 @@ impl Refusal {
             Self::Used => "one draft goes one place: it was already used",
             Self::Echo => "mostly words she heard: an echo, not her speech",
             Self::OverLines => "past the lines one turn may say",
+            Self::NotAmendable => "it names no line of hers she may add to here",
+            Self::SecondAmend => "one amendment a turn",
         }
     }
 }
 
-/// A refused act in the report: the draft, its words when it names one, and the typed reason with its words.
-fn refused(draft: Option<&Draft>, cited: Option<i64>, reason: Refusal) -> Value {
-    json!({ "draft": draft.map_or_else(|| json!(cited), |draft| json!(draft.n)), "text": draft.map(|draft| draft.text.as_str()), "reason": reason, "why": reason.why() })
+/// What she does with a draft: says it, adds it to a line of hers, or leaves it for Self.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Act {
+    Say,
+    Amend,
+}
+
+/// A refused act in the report: what it was, the draft, its words when it names one, and the typed reason with its words.
+fn refused(act: Act, draft: Option<&Draft>, cited: Option<i64>, reason: Refusal) -> Value {
+    json!({ "act": act, "draft": draft.map_or_else(|| json!(cited), |draft| json!(draft.n)), "text": draft.map(|draft| draft.text.as_str()), "reason": reason, "why": reason.why() })
 }
 
 /// What a gap is (map 16.16, 16.19): words she meant and did not send now, and why. Typed by code from the model's
@@ -251,6 +265,17 @@ struct Answer {
     say: Vec<Proposed>,
     #[serde(default)]
     gaps: Vec<Value>,
+    #[serde(default)]
+    amend: Vec<ProposedAmend>,
+}
+
+/// An amendment as the model proposes it: the id of a line she may add to, and the draft that is her addition.
+#[derive(Debug, Deserialize)]
+struct ProposedAmend {
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    draft: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -276,6 +301,10 @@ pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tunin
     if private.is_empty() {
         private.push_str("- none\n");
     }
+    let mut amendable: String = packet.amendable.iter().map(|line| format!("- {} \u{2014} {}\n", line.id, spoken(&line.text))).collect();
+    if amendable.is_empty() {
+        amendable.push_str("- none\n");
+    }
     let found = drafts(prose);
     let mut numbered: String = found.drafts.iter().map(|draft| format!("{}. {}\n", draft.n, draft.text)).collect();
     if numbered.is_empty() {
@@ -288,7 +317,7 @@ pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tunin
     let guidance = voiced(tuning.interpreter.guidance.trim(), her);
     let guidance = if guidance.is_empty() { String::new() } else { format!("{guidance}\n\n") };
     format!(
-        "{}\n\n{guidance}{}\n\nWho {} {}:\n{}\n\nWhat {} can do here:\n{}.\n\nThe room: {} ({}).\nWho is in it, as label \u{2014} Matrix id:\n{people}\nWhat {} know{} privately, none of it to be said here:\n{private}\nWhat reached {}:\n{}\n\n{poss} lived moment:\n{}\n\n{poss} prose:\n{prose}\n\n{poss} drafts, by number:\n{numbered}",
+        "{}\n\n{guidance}{}\n\nWho {} {}:\n{}\n\nWhat {} can do here:\n{}.\n\nThe room: {} ({}).\nWho is in it, as label \u{2014} Matrix id:\n{people}\nWhat {} know{} privately, none of it to be said here:\n{private}\n{poss} own lines in this room that {} may add to, as id \u{2014} line:\n{amendable}\nWhat reached {}:\n{}\n\n{poss} lived moment:\n{}\n\n{poss} prose:\n{prose}\n\n{poss} drafts, by number:\n{numbered}",
         speech_frame_head(her),
         speech_frame_tail(her),
         her.subj,
@@ -300,6 +329,7 @@ pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tunin
         packet.room_kind.words(),
         her.subj,
         her.s,
+        her.subj,
         her.obj,
         packet.stimulus,
         lived_stream(narration, &packet.heard),
@@ -341,7 +371,7 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
     let mut used: Vec<usize> = Vec::new();
     for line in parsed.say {
         let Some(draft) = line.draft.and_then(|n| found.numbered(n)) else {
-            refusals.push(refused(None, line.draft, Refusal::NoDraft));
+            refusals.push(refused(Act::Say, None, line.draft, Refusal::NoDraft));
             continue;
         };
         let reason = if used.contains(&draft.n) {
@@ -355,7 +385,7 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
         };
         used.push(draft.n);
         if let Some(reason) = reason {
-            refusals.push(refused(Some(draft), None, reason));
+            refusals.push(refused(Act::Say, Some(draft), None, reason));
             continue;
         }
         let (mentions, unknown): (Vec<String>, Vec<String>) = line.mentions.into_iter().partition(|id| shown(id));
@@ -366,6 +396,29 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
         };
         said.push(json!({ "room": room, "text": draft.text, "mentions": mentions, "reply_to": reply_to, "rests_on": { "draft": draft.n, "start_byte": draft.start, "end_byte": draft.end }, "dropped": { "mentions": unknown, "reply_to": unknown_reply } }));
     }
+    // An amendment adds a whole draft after a line of hers listed as one she may add to; the actuator composes it, so
+    // nothing here can rewrite the line (map 16.17).
+    let mut amended: Vec<Value> = Vec::new();
+    for proposed in parsed.amend {
+        let Some(draft) = proposed.draft.and_then(|n| found.numbered(n)) else {
+            refusals.push(refused(Act::Amend, None, proposed.draft, Refusal::NoDraft));
+            continue;
+        };
+        let target = proposed.target.as_deref().and_then(|id| packet.amendable.iter().find(|line| line.id == id.trim()));
+        let reason = if used.contains(&draft.n) {
+            Some(Refusal::Used)
+        } else if !amended.is_empty() {
+            Some(Refusal::SecondAmend)
+        } else {
+            None
+        };
+        used.push(draft.n);
+        match (reason, target) {
+            (None, Some(line)) => amended.push(json!({ "target": line.id, "event": line.event, "room": line.room, "original": line.text, "added": draft.text, "draft": draft.n })),
+            (reason, _) => refusals.push(refused(Act::Amend, Some(draft), None, reason.unwrap_or(Refusal::NotAmendable))),
+        }
+    }
+    decision["amended"] = json!(amended);
     decision["room"] = json!(room);
     decision["room_kind"] = json!(packet.room_kind);
     decision["said"] = json!(said);
