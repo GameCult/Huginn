@@ -484,9 +484,10 @@ fn k24_a_failed_later_call_keeps_what_was_already_decided() {
 }
 
 /// Soul at F.1 r9: the reply after a read gets her whole word budget, so a read is performed only when that fits the
-/// wake's cap; and a draft the budget cuts off after a read is code's cut, not an unfinished line of hers.
+/// wake's cap. A draft that runs past even the ceiling, or never closes, is cut before it opens (Soul's R5): the reply
+/// after the read starts outside it, and she is told it was cut unfinished.
 #[test]
-fn k24_the_reply_after_a_read_gets_her_whole_budget_and_a_cut_draft_is_not_hers() {
+fn k24_the_reply_after_a_read_gets_her_whole_budget_and_a_runaway_draft_is_cut_before_it_opens() {
     let fixture = reading_room("quiet-beat.toml");
     let words = crate::projection::tuning::Tuning::default().persona.words;
     let model = Scripted::new(|prompt| {
@@ -504,10 +505,11 @@ fn k24_the_reply_after_a_read_gets_her_whole_budget_and_a_cut_draft_is_not_hers(
     let persona = &report["renders"][0]["persona"];
     let decision = &report["renders"][0]["interpreter"];
     assert_eq!(decision["reads"][0]["ok"], true, "a first segment at her whole budget still leaves the reply its own: {decision}");
-    assert_eq!(persona["words"].as_u64(), Some(2 * words as u64), "her first segment and the whole reply after the read: {persona}");
-    assert!(decision.get("unfinished").is_none() && decision["unfinished_cut_by_cap"].as_str().is_some_and(|text| text.starts_with("Deru, I opened it")), "{decision}");
+    assert_eq!(persona["words"].as_u64(), Some(words as u64), "her first segment whole; the runaway draft is not in her stream: {persona}");
+    assert!(!persona["prose"].as_str().unwrap().contains("<typed>"), "no unclosed draft in her stream: {persona}");
+    assert!(decision["unfinished"].as_str().is_some_and(|text| text.starts_with("Deru, I opened it")) && decision["cut_by_cap"].is_array(), "{decision}");
     let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] })).unwrap().lines(crate::projection::select::forms(&control()));
-    assert!(!told.iter().any(|line| line.contains("finished writing")), "{told:?}");
+    assert!(told.iter().any(|line| line.contains("finished writing")), "she is told: {told:?}");
 }
 
 /// Soul at F.1 (72 calls reported, 76 made): every call of a reading wake is in the usage totals, the continuations and
@@ -544,4 +546,25 @@ reads_per_wake = 1
     let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] })).unwrap().lines(crate::projection::select::forms(&control()));
     assert!(told.contains(&"- He reached for GameCult/Lodur#12 on the forge and it was not read: he has read as much as one turn reads.".to_owned()), "{told:?}");
     assert!(told.contains(&"- He reached for something to read and it was not read: the address was not in front of him.".to_owned()) && !told.join("\n").contains("made.up"), "a model's target is never told: {told:?}");
+}
+
+/// Soul's R5, Nibu r1: a list answer of about 180 words is posted whole: the cap runs on to the draft's closing mark,
+/// within twice her budget; past that ceiling the draft is dropped cleanly and told as cut unfinished.
+#[test]
+fn r5_the_cap_never_cuts_inside_a_draft() {
+    let words = crate::projection::tuning::Tuning::default().persona.words;
+    let list: String = (1..=60).map(|n| format!("item{n} is fine; ")).collect();
+    let answer = format!("Meta asked for the list, so here it is. {}<typed>Meta, the list: {list}that is all.</typed> Done.", "thinking ".repeat(20));
+    let capped = crate::projection::narrate::cap_prose(&answer, words);
+    assert!(capped.text.ends_with("that is all.</typed>") && capped.cut_draft.is_none(), "the draft whole: {}", capped.text);
+    let runaway = format!("Lead-in words here. <typed>Meta, {}", "word ".repeat(2 * words + 10));
+    let cut = crate::projection::narrate::cap_prose(&format!("{runaway}</typed>"), words);
+    assert_eq!((cut.text.as_str(), cut.cut_draft.as_deref().is_some_and(|draft| draft.starts_with("Meta, word"))), ("Lead-in words here.", true), "{cut:?}");
+    // Through the turn: the list is said whole.
+    let fixture = room("operator-warm.toml");
+    let reply = answer.clone();
+    let model = Scripted::new(move |_| reply.clone());
+    let report = wake_of(&fixture, &model);
+    let said = report["renders"][0]["interpreter"]["said"][0]["text"].as_str().unwrap_or_default().to_owned();
+    assert!(said.starts_with("Meta, the list:") && said.ends_with("that is all."), "{}", report["renders"][0]["interpreter"]);
 }

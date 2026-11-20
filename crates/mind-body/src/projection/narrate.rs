@@ -386,6 +386,33 @@ pub(crate) fn cap_words(text: &str, max: usize) -> String {
     }
 }
 
+/// Her prose held to her word budget without ever ending inside a draft (map 16.19.1; Soul's R5): a cut never leaves an
+/// unclosed `<typed>` in her stream, so a continuation never runs on inside one. When the budget falls inside a draft,
+/// the prose runs on to that draft's closing mark, up to a hard ceiling of twice the budget; past the ceiling, or with no
+/// closing mark, it is cut before the draft opens, and the draft's words so far are `cut_draft`: unfinished, cut by the
+/// cap, which she is told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Capped {
+    pub text: String,
+    /// Whether the budget cut anything.
+    pub cut: bool,
+    pub cut_draft: Option<String>,
+}
+
+pub(crate) fn cap_prose(text: &str, max: usize) -> Capped {
+    let text = text.trim();
+    let capped = cap_words(text, max);
+    let cut = capped.len() < text.len();
+    let open = capped.rfind(DRAFT_OPEN).filter(|open| !capped[*open..].contains(DRAFT_CLOSE));
+    let Some(open) = open else { return Capped { text: capped, cut, cut_draft: None } };
+    let close = text[open..].find(DRAFT_CLOSE).map(|at| open + at + DRAFT_CLOSE.len());
+    if let Some(close) = close.filter(|close| words(&text[..*close]) <= max.saturating_mul(2)) {
+        return Capped { text: text[..close].to_owned(), cut: close < text.len(), cut_draft: None };
+    }
+    let partial = capped[open + DRAFT_OPEN.len()..].trim();
+    Capped { text: text[..open].trim_end().to_owned(), cut: true, cut_draft: (!partial.is_empty()).then(|| partial.to_owned()) }
+}
+
 /// The byte just past the last sentence end in `text`: a `.`, `!`, `?` or `…` with any closing quotes or brackets after
 /// it, followed by whitespace or the end of the text; or a `。`, `！` or `？`, which ends a sentence where it stands.
 fn last_sentence_end(text: &str) -> Option<usize> {

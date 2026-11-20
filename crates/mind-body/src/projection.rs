@@ -48,7 +48,7 @@ pub use read::{LiveReads, ReadFailure, ReadFixture, ReadRequest, ReadSource};
 pub use select::TurnKind;
 pub use tuning::{TUNING_FILE, TUNING_ROOT};
 
-use narrate::{cap_words, distinct_2, field_names, heard_overlap, judge_prompt, judged, offers_options, persona_prompt, projector_prompt, word_budget, words};
+use narrate::{cap_prose, cap_words, distinct_2, field_names, heard_overlap, judge_prompt, judged, offers_options, persona_prompt, projector_prompt, word_budget, words};
 use select::{History, Inputs, Packet, People, Replied, Room, RoomLine, select, turn_room};
 
 /// The agent name on the connector's request ids.
@@ -414,10 +414,13 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
             return render;
         }
     };
-    let mut prose = cap_words(&first.answer.text, tuning.persona.words);
+    // Never cut inside a draft (Soul's R5): a draft the cap cut off is told to her as unfinished, cut by the cap.
+    let capped = cap_prose(&first.answer.text, tuning.persona.words);
+    let mut prose = capped.text;
+    let mut cut_drafts: Vec<String> = capped.cut_draft.into_iter().collect();
     // Each continuation's call, its usage under `usage` so the report's totals count it (Soul: 72 of 76 calls counted).
     let mut continuations: Vec<Value> = Vec::new();
-    render["persona"] = json!({ "words": words(&prose), "cut_at_budget": words(&first.answer.text) > tuning.persona.words, "usage": first.answer.usage, "prose": prose });
+    render["persona"] = json!({ "words": words(&prose), "cut_at_budget": capped.cut, "usage": first.answer.usage, "prose": prose });
     if through != Through::Interpreter {
         return render;
     }
@@ -427,8 +430,6 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
     let mut decision = interpret::decide(model, &request_id(instance, "interpreter", tag, packet.seed), packet, &narration, &prose, tuning);
     let mut reads: Vec<Value> = Vec::new();
     let mut ended = None;
-    // Whether the newest segment was cut at her word budget: then a draft it left unfinished is code's cut, not hers.
-    let mut cut = false;
     while let (Some(reading), Some(read)) = (reading, decision.get("read").filter(|read| !read.is_null()).cloned()) {
         // Caps (map 16.22.3): reads a wake, bytes a wake, and her prose across segments at most twice her word budget. A
         // read is performed only when the reply after it can have her whole word budget inside that, so the overall cap
@@ -471,9 +472,10 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
                 break;
             }
         };
-        let segment = cap_words(&continued.answer.text, tuning.persona.words);
-        cut = words(&continued.answer.text) > tuning.persona.words;
-        continuations.push(json!({ "usage": continued.answer.usage, "words": words(&segment), "cut_at_budget": cut }));
+        let capped = cap_prose(&continued.answer.text, tuning.persona.words);
+        let segment = capped.text;
+        cut_drafts.extend(capped.cut_draft);
+        continuations.push(json!({ "usage": continued.answer.usage, "words": words(&segment), "cut_at_budget": capped.cut }));
         turns.push(Turn::Assistant { text: segment.clone(), states: continued.states });
         before = format!("{before}{}\n\n{bridge}\n\n", &prose[from..]);
         prose = format!("{prose}\n\n{segment}");
@@ -485,21 +487,14 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
         // applies (Soul p5); the failure, with what it cost, is recorded beside it.
         if next.get("failed").is_some() {
             decision["later_failed"] = json!({ "segment": reads.len() + 1, "failed": next["failed"], "raw": next.get("raw"), "usage": next["usage"] });
-            cut = false;
             break;
         }
         decision = next;
     }
-    // A draft the word budget cut off after a read is code's cut, not a promise of hers that failed: it is reported, and
-    // she is not told of it as unfinished, nor of an unwritten gap in that segment.
-    if cut && !reads.is_empty() && decision.get("unfinished").is_some() {
-        decision["unfinished_cut_by_cap"] = decision["unfinished"].take();
-        decision.as_object_mut().map(|map| map.remove("unfinished"));
-        for gap in decision["gaps"].as_array_mut().into_iter().flatten() {
-            if gap["kind"] == "unwritten" && gap["start_byte"].as_u64().is_some_and(|at| at as usize >= from) {
-                gap["from"] = json!("cut_by_cap");
-            }
-        }
+    // A draft the cap cut off before it closed: never in her stream, and told to her as unfinished, cut by the cap.
+    if let Some(last) = cut_drafts.last().filter(|_| decision.get("failed").is_none()) {
+        decision["unfinished"] = json!(last);
+        decision["cut_by_cap"] = json!(cut_drafts);
     }
     if let Some(cap) = ended {
         decision["read_ended"] = json!(cap);
