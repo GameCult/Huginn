@@ -175,7 +175,7 @@ impl Refusal {
         match self {
             Self::NoRoom => "the turn has no room to speak in",
             Self::NoDraft => "it names no draft she set down",
-            Self::Used => "one draft goes one place: it was already used",
+            Self::Used => "one draft goes one place: its words were already used this turn",
             Self::Echo => "mostly words she heard: an echo, not her speech",
             Self::OverLines => "past the lines one turn may say",
             Self::NotAmendable => "it names no line of hers she may add to here",
@@ -247,6 +247,12 @@ impl GapKind {
 ///   intent: whether it is her reach or her report of someone else's words was the Interpreter's reading;
 /// - `unlocated`: neither; the model's quote is kept for the trace and never shown to her.
 ///
+/// - `acted`: it names, or quotes from, a draft that went somewhere this turn (said, added to a line, left for Self), so it
+///   contradicts what happened and is not shown to her (`decide` sets it).
+///
+/// Only the draft kinds (conditional, addressee, elsewhere) name a draft: a reach or an unwritten line is about words she
+/// did not set down, so it is always a passage of her thought, whatever draft the model names.
+///
 /// The model's `detail` is kept for the trace and is never what she is told.
 fn gap(prose: &str, found: &Drafts, raw: &Value) -> Value {
     let kind = GapKind::of(raw.get("kind").and_then(Value::as_str).unwrap_or_default());
@@ -254,7 +260,8 @@ fn gap(prose: &str, found: &Drafts, raw: &Value) -> Value {
     if kind == GapKind::Unresolved {
         gap["declared"] = raw.get("kind").cloned().unwrap_or_else(|| raw.clone());
     }
-    if let Some(draft) = raw.get("draft").and_then(Value::as_i64).and_then(|n| found.numbered(n)) {
+    let names_a_draft = !matches!(kind, GapKind::MissingAffordance | GapKind::Unwritten);
+    if let Some(draft) = raw.get("draft").and_then(Value::as_i64).and_then(|n| found.numbered(n)).filter(|_| names_a_draft) {
         gap["from"] = json!("draft");
         gap["draft"] = json!(draft.n);
         gap["words"] = json!(draft.text);
@@ -277,12 +284,12 @@ fn gap(prose: &str, found: &Drafts, raw: &Value) -> Value {
     gap
 }
 
-/// The answer's shape, decoded whole from the schema turn's structured output.
+/// The answer's shape, decoded whole from the schema turn's structured output. `say` and `gaps` are required: an answer
+/// without them is not the contract, a failure and never a silence. `amend` and `suggest` read as none when
+/// left out: an answer without them proposes no such act.
 #[derive(Debug, Deserialize)]
 struct Answer {
-    #[serde(default)]
     say: Vec<Proposed>,
-    #[serde(default)]
     gaps: Vec<Value>,
     #[serde(default)]
     amend: Vec<ProposedAmend>,
@@ -400,7 +407,10 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
     let shown = |id: &str| packet.people.iter().any(|(_, person)| person == id);
     let mut said: Vec<Value> = Vec::new();
     let mut refusals = Vec::new();
-    let mut used: Vec<usize> = Vec::new();
+    // One draft goes one place, and the same words go out once: a draft is used by its words, so two identical drafts
+    // are one. `went` holds the drafts that went somewhere.
+    let mut used: Vec<&str> = Vec::new();
+    let mut went: Vec<&Draft> = Vec::new();
     for line in parsed.say {
         let Some(draft) = line.draft.and_then(|n| found.numbered(n)) else {
             refusals.push(refused(Act::Say, None, line.draft, Refusal::NoDraft));
@@ -408,7 +418,7 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
         };
         let reason = if room.is_none() {
             Some(Refusal::NoRoom)
-        } else if used.contains(&draft.n) {
+        } else if used.contains(&draft.text.as_str()) {
             Some(Refusal::Used)
         } else if echo(&draft.text, &packet.bodies) {
             Some(Refusal::Echo)
@@ -417,7 +427,7 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
         } else {
             None
         };
-        used.push(draft.n);
+        used.push(&draft.text);
         if let Some(reason) = reason {
             refusals.push(refused(Act::Say, Some(draft), None, reason));
             continue;
@@ -428,6 +438,7 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
             Some(id) => (None, Some(id)),
             None => (None, None),
         };
+        went.push(draft);
         said.push(json!({ "room": room, "text": draft.text, "mentions": mentions, "reply_to": reply_to, "rests_on": { "draft": draft.n, "start_byte": draft.start, "end_byte": draft.end }, "dropped": { "mentions": unknown, "reply_to": unknown_reply } }));
     }
     // An amendment adds a whole draft after a line of hers listed as one she may add to; the actuator composes it, so
@@ -439,16 +450,21 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
             continue;
         };
         let target = proposed.target.as_deref().and_then(|id| packet.amendable.iter().find(|line| line.id == id.trim()));
-        let reason = if used.contains(&draft.n) {
+        let reason = if used.contains(&draft.text.as_str()) {
             Some(Refusal::Used)
+        } else if echo(&draft.text, &packet.bodies) {
+            Some(Refusal::Echo)
         } else if !amended.is_empty() {
             Some(Refusal::SecondAmend)
         } else {
             None
         };
-        used.push(draft.n);
+        used.push(&draft.text);
         match (reason, target) {
-            (None, Some(line)) => amended.push(json!({ "target": line.id, "event": line.event, "room": line.room, "original": line.text, "added": draft.text, "draft": draft.n })),
+            (None, Some(line)) => {
+                went.push(draft);
+                amended.push(json!({ "target": line.id, "event": line.event, "room": line.room, "original": line.text, "added": draft.text, "draft": draft.n }));
+            }
             (reason, _) => refusals.push(refused(Act::Amend, Some(draft), None, reason.unwrap_or(Refusal::NotAmendable))),
         }
     }
@@ -460,7 +476,7 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
             refusals.push(refused(Act::Suggest, None, proposed.draft, Refusal::NoDraft));
             continue;
         };
-        let reason = if used.contains(&draft.n) {
+        let reason = if used.contains(&draft.text.as_str()) {
             Some(Refusal::Used)
         } else if !suggestions.is_empty() {
             Some(Refusal::SecondNote)
@@ -469,7 +485,7 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
         } else {
             None
         };
-        used.push(draft.n);
+        used.push(&draft.text);
         if let Some(reason) = reason {
             refusals.push(refused(Act::Suggest, Some(draft), None, reason));
             continue;
@@ -479,7 +495,17 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
             Some(id) => (None, Some(id)),
             None => (None, None),
         };
+        went.push(draft);
         suggestions.push(json!({ "kind": proposed.kind, "about": about, "room": room, "text": draft.text, "draft": draft.n, "dropped": { "about": dropped } }));
+    }
+    // A gap about a draft that went somewhere, or quoting from one, contradicts what happened: it is kept for the trace as
+    // `acted` and never shown to her.
+    for gap in decision["gaps"].as_array_mut().into_iter().flatten() {
+        let named = gap["draft"].as_u64().is_some_and(|n| went.iter().any(|draft| draft.n as u64 == n)) && gap["from"] == "draft";
+        let quoted = gap["from"] == "unlocated" && gap["quote"].as_str().is_some_and(|quote| !quote.is_empty() && went.iter().any(|draft| draft.text.contains(quote)));
+        if named || quoted {
+            gap["from"] = json!("acted");
+        }
     }
     decision["amended"] = json!(amended);
     decision["suggestions"] = json!(suggestions);

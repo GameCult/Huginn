@@ -499,3 +499,37 @@ fn the_frame_offers_one_note_and_no_path_from_a_note_reaches_a_write() {
     let projection = include_str!("../../projection.rs");
     assert!(!projection.contains("persona_put") && !projection.contains(".admit("), "project holds the persona door read-only");
 }
+
+#[test]
+fn soul_an_answer_without_say_or_gaps_is_a_failure_not_a_silence() {
+    for text in ["{}", "{\"gaps\": []}", "{\"say\": []}"] {
+        let model = Scripted::new(|_| String::new()).interpreting(move |_| text.into());
+        let decision = decide(&model, "test", &packet(), "x", "<typed>Hi.</typed>", &Tuning::default());
+        assert!(decision["failed"].as_str().is_some_and(|failed| failed.contains("not the speech contract")), "{text}: {decision}");
+    }
+}
+
+#[test]
+fn soul_the_same_words_go_out_once_whatever_their_draft_numbers() {
+    let twice = decided("<typed>On it.</typed> I mean it. <typed>On it.</typed>", json!([{ "draft": 1 }, { "draft": 2 }]));
+    assert_eq!(texts(&twice), ["On it."], "{twice}");
+    assert!(refused_why(&twice).contains("one draft goes one place"), "{twice}");
+}
+
+#[test]
+fn soul_an_amendment_that_echoes_what_he_heard_is_refused() {
+    let decision = answered(&amendable_packet(), "<typed>The economy is still the least-built part!</typed>", json!({ "say": [], "gaps": [], "amend": [{ "target": "a1", "draft": 1 }] }));
+    assert_eq!((decision["amended"].as_array().unwrap().len(), decision["refused"][0]["reason"].as_str()), (0, Some("echo")), "{decision}");
+}
+
+#[test]
+fn soul_a_gap_never_contradicts_what_went_out() {
+    let prose = "<typed>I'm fine, more or less.</typed> And I'll tell her the rest tomorrow, honestly.";
+    let decision = answered(&packet(), prose, json!({ "say": [{ "draft": 1 }], "gaps": [
+        { "kind": "conditional", "draft": 1, "quote": null, "detail": "" },
+        { "kind": "unwritten", "draft": 1, "quote": "I'm fine, more or less.", "detail": "" },
+        { "kind": "unwritten", "draft": 1, "quote": "I'll tell her the rest tomorrow, honestly.", "detail": "" },
+    ] }));
+    let from: Vec<&str> = decision["gaps"].as_array().unwrap().iter().map(|gap| gap["from"].as_str().unwrap()).collect();
+    assert_eq!(from, ["acted", "acted", "thought"], "a gap on the sent draft, an unwritten quote from it, and an unwritten line of his thought whatever draft it names: {decision}");
+}

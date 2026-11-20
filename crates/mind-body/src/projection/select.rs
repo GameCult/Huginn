@@ -1382,11 +1382,18 @@ impl Section {
 /// and the trust and friction words.
 const BOND_HEAD_BYTES: usize = 80;
 
-/// The guard of each section, in `Section` order (map 16.19.4, I16.8): the tuning's, and the people's derived from the
-/// bonds a packet shows in full. No section's guard is another's, so no section's content can displace another's.
-fn guards(tuning: &Tuning) -> [usize; SECTIONS] {
+/// The guard of each section, in `Section` order (map 16.19.4, I16.8): the tuning's, and the people's derived (`people_guard`).
+/// No section's guard is another's, so no section's content can displace another's.
+fn guards(tuning: &Tuning, her: Forms) -> [usize; SECTIONS] {
     let select = &tuning.select;
-    [select.outcome_bytes, select.here_bytes, select.body_bytes, select.people_full.saturating_mul(select.bond_summary_bytes.saturating_add(BOND_HEAD_BYTES)), select.notes_bytes]
+    [select.outcome_bytes, select.here_bytes, select.body_bytes, people_guard(tuning, her), select.notes_bytes]
+}
+
+/// The people's guard: its heading and the bonds a packet shows in full, each a summary and its head with its newline.
+pub(crate) fn people_guard(tuning: &Tuning, her: Forms) -> usize {
+    let select = &tuning.select;
+    let bond = select.bond_summary_bytes.saturating_add(BOND_HEAD_BYTES).saturating_add(1);
+    Section::People.heading(her).len().saturating_add(select.people_full.saturating_mul(bond))
 }
 
 const SECTIONS: usize = 5;
@@ -1478,7 +1485,7 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     // and the names of the people present without a bond line; the body; a bond line per person present while they fit;
     // the notes.
     let her = forms(inputs.state);
-    let mut context = Context::new(guards(tuning), her);
+    let mut context = Context::new(guards(tuning, her), her);
     // What came of her last turn, first and under its own guard, so nothing else can crowd it out. A line past the guard
     // keeps its sentence and has its quote clipped, leaving each later line room for its sentence and the least quote:
     // she is told every part, shortened when it must be.

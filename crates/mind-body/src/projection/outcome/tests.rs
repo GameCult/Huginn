@@ -139,3 +139,18 @@ fn a_note_to_self_is_told_as_left_and_never_as_read() {
     assert!(second.contains(&"- He had already left Self a note that turn. He wrote: \"And the door.\"".to_owned()) && second.len() == 2, "{second:?}");
     assert!(left.iter().chain(&private).chain(&second).all(|line| !line.contains(" read it") || line.contains("next reads it")), "read is never claimed");
 }
+
+#[test]
+fn soul_someone_elses_words_in_his_thought_are_shown_as_his_thought_never_as_his_words() {
+    let prose = "Meta said, \"Nobody touches the release branch tonight.\" I keep turning that over.";
+    let (lines, _) = told(&record(prose, json!({ "say": [], "gaps": [{ "kind": "unwritten", "draft": null, "quote": "Nobody touches the release branch tonight.", "detail": "" }] }), &[]));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].ends_with("In his thought: \"Nobody touches the release branch tonight.\"") && !lines[0].contains("He wrote"), "{lines:?}");
+}
+
+#[test]
+fn soul_a_gap_that_contradicts_what_went_out_is_not_told() {
+    let (lines, omitted) = told(&record("<typed>Hi Nibu.</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [{ "kind": "conditional", "draft": 1, "quote": null, "detail": "" }] }), &["Hi Nibu."]));
+    assert_eq!(lines, ["- He said in #minds:gamecult.org: \"Hi Nibu.\""]);
+    assert!(omitted.iter().any(|why| why.contains("acted")), "{omitted:?}");
+}

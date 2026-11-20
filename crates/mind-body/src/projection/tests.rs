@@ -119,7 +119,7 @@ fn within_guards(packet: &Packet, tuning: &Tuning) {
     let select = &tuning.select;
     let sections = &packet.sections;
     assert!(packet.identity().len() <= select.identity_bytes, "identity {}", packet.identity().len());
-    for (name, bytes, guard) in [("outcome", sections.outcome, select.outcome_bytes), ("here", sections.here, select.here_bytes), ("body", sections.body, select.body_bytes), ("people", sections.people, select.people_full * (select.bond_summary_bytes + 80)), ("notes", sections.notes, select.notes_bytes)] {
+    for (name, bytes, guard) in [("outcome", sections.outcome, select.outcome_bytes), ("here", sections.here, select.here_bytes), ("body", sections.body, select.body_bytes), ("people", sections.people, select::people_guard(tuning, packet.forms)), ("notes", sections.notes, select.notes_bytes)] {
         assert!(bytes <= guard, "{name}: {bytes} bytes over its guard of {guard}:\n{}", packet.context);
     }
     let shown: Vec<usize> = [sections.outcome, sections.here, sections.body, sections.people, sections.notes].into_iter().filter(|bytes| *bytes > 0).collect();
@@ -1339,12 +1339,16 @@ fn no_section_crowds_another() {
     for seed in 1..=20 {
         let packet = packet_of(TurnKind::Chat, &rich, &chat_room(), &History::default(), seed);
         assert!(packet.context.contains("- pronouns: Libby \u{2014} she/her; Kiko \u{2014} she/her"), "seed {seed}: {}", packet.context);
+        assert!(packet.context.contains("- bond [bond-libby]") && packet.context.contains("- bond [bond-kiko]") && !packet.sections.bound.contains(&"people"), "two bonds at the summary guard fit the people's guard, heading and all (Soul): {}", packet.context);
         within_guards(&packet, &Tuning::default());
     }
     // A bond line that does not fit the people's guard names the person under here and now instead.
+    // Libby's bond carries a kind at its full 80 bytes, so her line's head passes what the guard allows a head.
     let mut tuning = Tuning::default();
     tuning.select.bond_summary_bytes = 20;
-    let packet = packet_tuned(TurnKind::Chat, &rich, &chat_room(), &History::default(), 1, &tuning);
+    let mut wide = rich.clone();
+    wide["affect"]["socialBonds"][0]["customRelationshipKind"] = json!("k".repeat(80));
+    let packet = packet_tuned(TurnKind::Chat, &wide, &chat_room(), &History::default(), 1, &tuning);
     assert!(packet.context.contains("- bond [bond-kiko]") && !packet.context.contains("- bond [bond-libby]") && packet.context.contains("- also here: Libby"), "{}", packet.context);
     assert_eq!(packet.sections.bound, ["people"], "the people's guard bound, and only it");
     within_guards(&packet, &tuning);
