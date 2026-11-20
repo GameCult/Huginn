@@ -129,11 +129,12 @@ fn worked_on() -> TestMind {
 }
 
 #[test]
-fn the_window_opens_at_her_last_wake_at_most_a_week_back() {
+fn the_window_opens_at_her_last_wake_at_least_a_day_and_at_most_a_week_back() {
     let now = now();
     assert_eq!(super::since(None, now), now - Duration::days(7), "never woken: a week");
     assert_eq!(super::since(Some(now - Duration::days(30)), now), now - Duration::days(7));
-    assert_eq!(super::since(Some(now - Duration::minutes(10)), now), now - Duration::minutes(10), "her last wake, however recent");
+    assert_eq!(super::since(Some(now - Duration::days(2)), now), now - Duration::days(2), "her last wake");
+    assert_eq!(super::since(Some(now - Duration::minutes(5)), now), now - Duration::hours(24), "a wake five minutes ago still shows a day (Soul p6)");
 }
 
 #[test]
