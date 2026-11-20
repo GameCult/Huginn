@@ -171,11 +171,15 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
             Some(Quote::Wrote(text)) if kind == GapKind::MissingAffordance => (0..receipts.len()).find(|at| receipts[*at].text == *text && !promised.contains(at)),
             _ => None,
         };
+        // A promise in a line the decision said and no receipt shows went out: whether it reached the room is unknown, so
+        // she is told neither that nothing happened nor that it did (I16.10), as the line itself is not told.
+        let unreceipted = |text: &str| decision["said"].as_array().into_iter().flatten().any(|line| line["text"].as_str() == Some(text));
         match (quote, sent) {
             (_, Some(at)) => {
                 promised.push(at);
                 outcome.parts.push(Part::Promise { room: receipts[at].room.clone(), text: receipts[at].text.clone() });
             }
+            (Some(Quote::Wrote(text)), None) if kind == GapKind::MissingAffordance && unreceipted(&text) => outcome.omitted.push(format!("a promise in a line said with no receipt that it went out: {}", gap["words"])),
             (Some(quote), None) if kind != GapKind::Unresolved => outcome.parts.push(Part::Gap { kind, room: room.clone(), quote }),
             _ => outcome.omitted.push(format!("a gap she cannot be shown truly (kind {}, from {}): {}", gap["kind"], gap["from"], gap["quote"])),
         }
