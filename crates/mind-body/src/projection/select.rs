@@ -296,8 +296,8 @@ pub(crate) struct Packet {
     /// The one room she may speak in this turn, and its kind.
     pub room: Option<String>,
     pub room_kind: RoomKind,
-    /// The bodies of the lines the stimulus quoted to her this turn, without speakers or rooms: a chat turn's messages,
-    /// a beat's tail lines. What an echo is measured against.
+    /// The bodies of the lines she was shown this turn, without speakers or rooms: a chat turn's messages and the earlier
+    /// lines from others its `heard` shows her (map 16.20.3), a beat's tail lines. What an echo is measured against.
     pub bodies: Vec<String>,
     /// The words of each private item this packet shows her as known privately: none of them may be said in this room.
     pub private: Vec<String>,
@@ -818,10 +818,11 @@ fn said_to_her<'a>(to_her: &[&'a RoomLine], render: impl Fn(&RoomLine, &str) -> 
     Addressed { shown, left_out, clipped }
 }
 
-fn chat_stimulus(inputs: &Inputs, tuning: &Tuning) -> (String, String, Overflow) {
+/// A chat turn's stimulus, what she heard, the overflow, and the bodies of the earlier lines from others it shows her.
+fn chat_stimulus(inputs: &Inputs, tuning: &Tuning) -> (String, String, Overflow, Vec<String>) {
     let messages: Vec<&RoomLine> = inputs.room.messages.iter().filter(|line| line.sender != inputs.people.own_sender).collect();
     if messages.is_empty() {
-        return ("Nothing new was said.".into(), String::new(), Overflow::default());
+        return ("Nothing new was said.".into(), String::new(), Overflow::default(), Vec::new());
     }
     let (to_her, others): (Vec<&RoomLine>, Vec<&RoomLine>) = messages.into_iter().partition(|line| line.to_her);
     let typed = |line: &RoomLine, body: &str| format!("- {} in {}: {body}", name_of(line, inputs), line.room);
@@ -869,24 +870,28 @@ fn chat_stimulus(inputs: &Inputs, tuning: &Tuning) -> (String, String, Overflow)
     }
     // The conversation as it is on screen (map 16.20.3): the room's lines before the new ones, verbatim, newest kept in
     // what `heard_bytes` leaves, then the new ones as above. The Persona's and the Interpreter's, never the Projector's
-    // (I16.7); the echo check's bodies stay the new messages.
+    // (I16.7). The earlier lines from others it shows her are words she heard: the echo check reads them beside the new
+    // messages (`Packet::bodies`).
     let earlier = earlier_lines(inputs);
+    let mut earlier_bodies = Vec::new();
     if !earlier.is_empty() {
         let (room, just) = (turn_room(inputs).unwrap_or_default(), "Just now:");
         let heading = format!("Earlier in {room}:");
         let left = tuning.select.heard_bytes.saturating_sub(heard_text.len() + just.len() + heading.len() + 3);
-        let (kept, _) = newest_that_fit(&earlier, left);
+        let rendered: Vec<String> = earlier.iter().map(|(line, _)| line.clone()).collect();
+        let (kept, dropped) = newest_that_fit(&rendered, left);
         if !kept.is_empty() {
             heard_text = format!("{heading}\n{}\n{just}\n{heard_text}", kept.join("\n"));
+            earlier_bodies = earlier[dropped..].iter().filter(|(_, line)| line.sender != inputs.people.own_sender).map(|(_, line)| line.text.clone()).collect();
         }
     }
     let overflow = Overflow { stimulus: stimulus.len().saturating_sub(tuning.select.stimulus_bytes), heard: heard_text.len().saturating_sub(tuning.select.heard_bytes), said_to_her_not_shown: left_out, clipped_bytes: clipped };
-    (stimulus, heard_text, overflow)
+    (stimulus, heard_text, overflow, earlier_bodies)
 }
 
 /// The turn room's lines before this turn's new messages, oldest first, as the Persona reads them: who (her own lines by
-/// her name), how long ago, and the words verbatim.
-fn earlier_lines(inputs: &Inputs) -> Vec<String> {
+/// her name), how long ago, and the words verbatim; each with the line it renders.
+fn earlier_lines<'a>(inputs: &'a Inputs) -> Vec<(String, &'a RoomLine)> {
     let messages = &inputs.room.messages;
     let Some(newest) = messages.iter().map(|line| line.at_ms).max() else {
         return Vec::new();
@@ -898,7 +903,7 @@ fn earlier_lines(inputs: &Inputs) -> Vec<String> {
         .filter(|line| !new(line) && line.at_ms <= newest)
         .map(|line| {
             let name = if line.sender == inputs.people.own_sender && !own.is_empty() { clip(&one_line(own), NAME_BYTES) } else { name_of(line, inputs) };
-            format!("{name}, {} min ago: {}", minutes(inputs.now, line.at_ms), spoken(&line.text))
+            (format!("{name}, {} min ago: {}", minutes(inputs.now, line.at_ms), spoken(&line.text)), line)
         })
         .collect()
 }
@@ -1566,11 +1571,11 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let mut draw = Draw(inputs.seed);
     let (name, voice, identity_clipped) = identity_of(inputs.state, tuning);
     let mut clipped: Vec<String> = if identity_clipped { vec!["(identity)".to_owned()] } else { Vec::new() };
-    let (stimulus, heard, overflow) = match inputs.kind {
+    let (stimulus, heard, overflow, earlier_bodies) = match inputs.kind {
         TurnKind::Chat => chat_stimulus(inputs, tuning),
-        TurnKind::Beat => (beat_stimulus(inputs, tuning), beat_heard(inputs, tuning), Overflow::default()),
-        TurnKind::FollowUp => (clip(&format!("{} just found: {}", forms(inputs.state).cap_subj, inputs.observation.unwrap_or("nothing")), tuning.select.stimulus_bytes), String::new(), Overflow::default()),
-        TurnKind::Reflection => (reflection_stimulus(inputs, tuning), String::new(), Overflow::default()),
+        TurnKind::Beat => (beat_stimulus(inputs, tuning), beat_heard(inputs, tuning), Overflow::default(), Vec::new()),
+        TurnKind::FollowUp => (clip(&format!("{} just found: {}", forms(inputs.state).cap_subj, inputs.observation.unwrap_or("nothing")), tuning.select.stimulus_bytes), String::new(), Overflow::default(), Vec::new()),
+        TurnKind::Reflection => (reflection_stimulus(inputs, tuning), String::new(), Overflow::default(), Vec::new()),
     };
     // What reaches her on a turn no one spoke to her, as the Projector is shown it: never the words said to her (I16.7).
     // A follow-up's finding and a reflection's stock-take are no one's speech, and stay. A chat turn's is room state.
@@ -1586,7 +1591,7 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let her = forms(inputs.state);
     let mut context = Context::new(guards(tuning, her), her);
     let bodies: Vec<String> = match inputs.kind {
-        TurnKind::Chat => inputs.room.messages.iter().map(|line| line.text.clone()).collect(),
+        TurnKind::Chat => inputs.room.messages.iter().map(|line| line.text.clone()).chain(earlier_bodies).collect(),
         TurnKind::Beat => beat_tail(inputs, tuning).iter().map(|line| line.text.clone()).collect(),
         TurnKind::FollowUp | TurnKind::Reflection => Vec::new(),
     };

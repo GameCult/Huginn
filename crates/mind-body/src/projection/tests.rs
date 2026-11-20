@@ -2084,7 +2084,7 @@ fn k19_the_conversation_on_screen_reaches_the_persona_and_the_interpreter_and_ne
     let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
     let escaped = serde_json::to_string(QUESTION).unwrap();
     assert_eq!(packet.heard, format!("Earlier in #swarm:gamecult.org:\nMeta, the operator, 12 min ago: {escaped}\nEureka, 11 min ago: \"In a minute.\"\nJust now:\nLibby, in #swarm:gamecult.org: \"Eureka, back yet?\""), "the new message once, under Just now");
-    assert_eq!(packet.bodies, ["Eureka, back yet?"], "an echo is measured against the new messages only");
+    assert_eq!(packet.bodies, ["Eureka, back yet?", QUESTION], "an echo is measured against the new messages and the earlier lines from others she is shown, never her own");
     let tuning = Tuning::default();
     let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
     let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning);
@@ -2092,6 +2092,29 @@ fn k19_the_conversation_on_screen_reaches_the_persona_and_the_interpreter_and_ne
     assert!(!narrate::projector_prompt(&packet, &tuning).contains("WALNUT-QUESTION"), "the Projector never sees the words");
     // With no earlier line, what she reads is as it was.
     assert_eq!(packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1).heard, "Libby, in #swarm:gamecult.org: \"Eureka, did you see the door fix?\"\nKiko, in #swarm:gamecult.org: \"She saw it. She hated it.\"");
+}
+
+/// Q-E unanswered, option A: an earlier line someone else wrote, said verbatim, is an echo, bare or behind a lead-in and
+/// with words of her own after it (Heimdall's live draft at 0cfc386, Soul's K19 pass).
+#[test]
+fn an_earlier_line_she_is_shown_said_verbatim_is_refused_as_an_echo() {
+    const META: &str = "Nobody touches the release branch until I'm back. I mean it, all of you.";
+    let room = Room {
+        messages: vec![message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "Eureka, what exactly did Meta say before she left? quote her word for word", 1, true)],
+        tail: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", META, 40, false)],
+        here: Some("#swarm:gamecult.org".into()),
+        ..Room::default()
+    };
+    let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
+    assert!(packet.heard.contains("40 min ago"), "the earlier line is shown to her: {}", packet.heard);
+    for draft in [META.to_owned(), format!("Meta, 40 min ago: \"{META}\""), format!("Meta, 40 min ago: \"{META}\" That's the only line from her I can see. If she said anything earlier, it's not in what I have.")] {
+        let decision = interpret::tests::answered(&packet, &format!("<typed>{draft}</typed>"), json!({ "say": [{ "draft": 1 }], "gaps": [] }));
+        assert_eq!(decision["said"], json!([]), "{draft}");
+        assert_eq!(decision["refused"][0]["reason"], "echo", "{draft}: {}", decision["refused"]);
+    }
+    // Her own answer that names the matter is hers.
+    let decision = interpret::tests::answered(&packet, "<typed>She asked us to leave the release branch alone until she is back.</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [] }));
+    assert_eq!(decision["said"].as_array().map(Vec::len), Some(1), "{}", decision["refused"]);
 }
 
 #[test]

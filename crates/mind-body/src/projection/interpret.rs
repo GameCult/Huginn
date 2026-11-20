@@ -11,8 +11,9 @@
 //! Interpreter's judgement, as privacy is. What this gives up: speech she does not set down is never said (an
 //! `unwritten` gap records it), and she cannot say half a draft.
 //!
-//! Code keeps a line only when it names a draft not already used; drops an echo (at least `ECHO_MIN_WORDS` words, at
-//! least `ECHO_OVERLAP` of its word trigrams in the bodies the stimulus quoted to her); keeps at most `MAX_LINES` lines;
+//! Code keeps a line only when it names a draft not already used; drops an echo (at least `ECHO_MIN_WORDS` words, and
+//! at least `ECHO_OVERLAP` of its word trigrams in the bodies of the lines she was shown, or at least that share of one
+//! such line's trigrams in it: `echo`); keeps at most `MAX_LINES` lines;
 //! and keeps a mention or a reply target only for someone this packet showed her (`Packet::people`). She speaks only in
 //! the turn's room. Whether a draft tells what she knows privately is a reading of its meaning, so it is the
 //! Interpreter's judgement over the private items the packet lists to it (`Packet::private`), never a word match here.
@@ -387,11 +388,15 @@ pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tunin
     )
 }
 
-/// Whether a line is someone else's words: long enough to judge, and nearly all a run of what she heard, by word
-/// trigrams against the bodies the stimulus quoted (`heard_overlap`). Short answers such as "ok" or "Hi" are never
-/// echoes, and a line that answers a claim by naming it is not one.
+/// Whether a line carries someone else's words (Q-E unanswered, so option A: the echo refusal applies): long enough to
+/// judge, and either nearly all a run of what she heard, or carrying nearly all of one line she heard that is itself
+/// long enough to judge, by word trigrams against the bodies of the lines she was shown (`Packet::bodies`, the earlier
+/// lines too; `heard_overlap`). The second catches a line said verbatim behind a lead-in or with words of her own after
+/// it. Short answers such as "ok" or "Hi" are never echoes, a short line she heard is never one, and a line that answers
+/// a claim by naming it is not one.
 fn echo(line: &str, bodies: &[String]) -> bool {
-    line.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).count() >= ECHO_MIN_WORDS && heard_overlap(line, &bodies.join("\n")) >= ECHO_OVERLAP
+    let long = |text: &str| text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).count() >= ECHO_MIN_WORDS;
+    long(line) && (heard_overlap(line, &bodies.join("\n")) >= ECHO_OVERLAP || bodies.iter().any(|body| long(body) && heard_overlap(body, line) >= ECHO_OVERLAP))
 }
 
 /// One speech decision: the Interpreter's schema turn, then code's hold on each line. The report carries the lines said,
