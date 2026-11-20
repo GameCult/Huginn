@@ -453,7 +453,8 @@ fn budgets_hold_under_adversarial_sizes() {
         for seed in 1..=10 {
             let packet = packet_of(kind, &big, &room, &History::default(), seed);
             assert!(packet.identity().len() <= tuning.select.identity_bytes, "identity {}", packet.identity().len());
-            assert!(packet.identity().len() + packet.context.len() <= 2500, "{kind:?}: packet {} bytes", packet.identity().len() + packet.context.len());
+            assert!(packet.identity().len() + packet.context.len() <= tuning.select.context_bytes, "{kind:?}: packet {} bytes", packet.identity().len() + packet.context.len());
+            assert!(packet.clipped.first().is_some_and(|first| first == "(identity)") && packet.selected.iter().filter(|pick| pick.id[1..].parse::<u32>().is_ok()).all(|pick| packet.clipped.contains(&pick.id)), "every clip is reported: {:?}", packet.clipped);
             assert!(packet.stimulus.len() <= 1500 && packet.heard.len() <= 1500, "{kind:?}: stimulus {} heard {}", packet.stimulus.len(), packet.heard.len());
         }
     }
@@ -478,13 +479,13 @@ fn a_crowd_or_a_huge_label_never_squeezes_out_the_mood() {
     let messages: Vec<RoomLine> = (0..300).map(|at| message("#swarm:gamecult.org", &format!("@stranger{at}:gamecult.org"), &format!("Stranger {at}"), "hi", 300 - at, false)).collect();
     let packet = packet_of(TurnKind::Chat, &state(), &Room { messages, ..Room::default() }, &History::default(), 1);
     assert!(packet.context.contains("- mood") && packet.context.contains("- also here: \"Stranger 299\" (@stranger299:gamecult.org)") && packet.context.contains(" more"), "{}", packet.context);
-    assert!(packet.identity().len() + packet.context.len() <= 2500);
+    assert!(packet.identity().len() + packet.context.len() <= Tuning::default().select.context_bytes);
     let mut huge = state();
     huge["affect"]["socialBonds"] = json!([{ "id": "bond-libby", "object": { "id": "libby", "kind": "person", "label": "L".repeat(3000) }, "relationshipKind": "k".repeat(3000), "status": "active", "summary": "s" }]);
     let room = Room { messages: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", "hi", 1, true)], ..Room::default() };
     let packet = packet_of(TurnKind::Chat, &huge, &room, &History::default(), 1);
     assert!(packet.context.contains("- mood") && packet.context.contains("- bond [bond-libby]"), "{}", packet.context);
-    assert!(packet.identity().len() + packet.context.len() <= 2500 && packet.heard.len() < 3000);
+    assert!(packet.identity().len() + packet.context.len() <= Tuning::default().select.context_bytes && packet.heard.len() < 3000);
 }
 
 #[test]
@@ -498,21 +499,55 @@ fn the_identity_cap_holds_on_its_own() {
 }
 
 #[test]
-fn a_candidate_that_does_not_fit_is_skipped_and_a_shorter_one_still_fits() {
+fn the_fill_stops_at_the_first_candidate_that_does_not_fit_and_never_takes_a_shorter_one_in_its_place() {
+    // A long value with a high score and a short one with a low score, under a budget the short one alone would fit.
     let state = json!({ "publicName": "Eureka", "values": [
         { "id": "long", "label": "Long", "priority": 0.9, "summary": "y".repeat(380) },
-        { "id": "short", "label": "Short", "priority": 0.9, "summary": "fits" },
+        { "id": "short", "label": "Short", "priority": 0.05, "summary": "fits" },
     ] });
     let mut tuning = Tuning::default();
     tuning.select.caps.value = 2;
     tuning.select.inclusion_score = 1e-9;
+    // Ordered by score alone: the long one is always drawn first.
+    tuning.select.temperature = 0.01;
     let fixed = packet_tuned(TurnKind::Beat, &json!({ "publicName": "Eureka" }), &Room::default(), &History::default(), 1, &tuning);
     tuning.select.context_bytes = fixed.identity().len() + fixed.context.len() + 1 + "Notes about them, set down at another time:\n".len() + 60;
-    for seed in 1..=10 {
+    let mut neither = 0;
+    for seed in 1..=40 {
         let packet = packet_tuned(TurnKind::Beat, &state, &Room::default(), &History::default(), seed, &tuning);
-        assert_eq!(ids(&packet), ["short"], "seed {seed}: {}", packet.context);
+        let taken = ids(&packet);
+        assert!(taken != ["short"], "seed {seed}: the short one took the long one's place: {}", packet.context);
+        neither += usize::from(taken.is_empty());
         assert!(packet.identity().len() + packet.context.len() <= tuning.select.context_bytes);
     }
+    assert_eq!(neither, 40, "the long one, drawn first, stops the fill");
+    // Under the guard, both are taken.
+    tuning.select.context_bytes = Tuning::default().select.context_bytes;
+    let packet = packet_tuned(TurnKind::Beat, &state, &Room::default(), &History::default(), 1, &tuning);
+    assert_eq!(ids(&packet).len(), 2, "{}", packet.context);
+}
+
+#[test]
+fn the_guards_are_generous_and_a_seed_within_them_reports_no_clip() {
+    let guards = Tuning::default().select;
+    assert_eq!((guards.identity_bytes, guards.bond_summary_bytes, guards.item_bytes, guards.context_bytes), (700, 600, 700, 4500));
+    // A rich seed at the standard's upper targets: a 500-byte voice, 450-byte bonds and thoughts.
+    let mut rich = state();
+    rich["presentation"]["voiceSummary"] = json!("v".repeat(500));
+    for bond in rich["affect"]["socialBonds"].as_array_mut().unwrap() {
+        bond["summary"] = json!("b".repeat(450));
+    }
+    rich["thoughtMemory"]["memories"] = Value::Array((0..6).map(|at| json!({ "id": format!("m{at}"), "summary": "m".repeat(400), "tension": "t".repeat(49), "createdAt": hours_ago(1), "status": "crystallized" })).collect());
+    for seed in 1..=20 {
+        let packet = packet_of(TurnKind::Chat, &rich, &chat_room(), &History::default(), seed);
+        assert!(packet.clipped.is_empty() && !packet.context.contains('\u{2026}'), "seed {seed}: {:?}", packet.clipped);
+        assert!(packet.identity().len() + packet.context.len() <= guards.context_bytes);
+    }
+    let mut long = rich.clone();
+    long["affect"]["socialBonds"][0]["summary"] = json!("b".repeat(601));
+    long["presentation"]["voiceSummary"] = json!("v".repeat(700));
+    let packet = packet_of(TurnKind::Chat, &long, &chat_room(), &History::default(), 1);
+    assert_eq!(packet.clipped[..2], ["(identity)".to_owned(), "bond-libby".to_owned()], "{:?}", packet.clipped);
 }
 
 #[test]
@@ -522,7 +557,7 @@ fn clipping_never_splits_a_grapheme() {
     let packet = packet_of(TurnKind::Beat, &family, &Room::default(), &History::default(), 1);
     let identity = packet.identity();
     let body = identity.trim_end_matches('…');
-    assert!(identity.len() <= 300 && !body.ends_with('\u{200d}') && body.ends_with('👦'), "{identity:?}");
+    assert!(identity.len() <= Tuning::default().select.identity_bytes && body.len() < identity.len() && !body.ends_with('\u{200d}') && body.ends_with('👦'), "{identity:?}");
 }
 
 #[test]
@@ -573,7 +608,7 @@ fn tuning_absent_is_the_defaults_and_a_file_overrides_and_an_unknown_key_refuses
     std::fs::write(&path, "[select]\ntemperature = 0.3\n\n[select.caps]\nvalue = 3\n\n[projector]\nwords = 120\n").unwrap();
     let file = tuning::load(&path).unwrap();
     assert_eq!((file.tuning.select.temperature, file.tuning.select.caps.value, file.tuning.projector.words, file.source), (0.3, 3, 120, "file"));
-    assert_eq!(file.tuning.select.context_bytes, 2500, "an unnamed key keeps its default");
+    assert_eq!(file.tuning.select.context_bytes, 4500, "an unnamed key keeps its default");
     assert_ne!(file.sha256, absent.sha256);
     std::fs::write(&path, "[select]\ntemprature = 0.3\n").unwrap();
     assert!(format!("{:#}", tuning::load(&path).unwrap_err()).contains("temprature"), "a mistyped knob refuses the file");
@@ -584,7 +619,7 @@ fn the_hash_is_of_the_effective_tuning() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(TUNING_FILE);
     let absent = tuning::load(&path).unwrap();
-    std::fs::write(&path, "[select]\ntemperature = 0.7\ncontext_bytes = 2500\n\n[projector]\nwords = 150\n").unwrap();
+    std::fs::write(&path, "[select]\ntemperature = 0.7\ncontext_bytes = 4500\n\n[projector]\nwords = 150\n").unwrap();
     let spelled = tuning::load(&path).unwrap();
     assert_eq!((absent.source, spelled.source), ("defaults", "file"));
     assert_eq!(absent.sha256, spelled.sha256, "a file that spells out the defaults is the defaults");

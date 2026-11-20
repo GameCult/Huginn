@@ -232,6 +232,7 @@ fn packet_json(packet: &Packet) -> Value {
         "selected": packet.selected,
         "bytes": { "identity": packet.identity().len(), "context": packet.context.len(), "identity_and_context": packet.identity().len() + packet.context.len(), "stimulus": packet.stimulus.len(), "heard": packet.heard.len() },
         "overflow": packet.overflow,
+        "clipped": packet.clipped,
         "name": packet.name,
         "voice": packet.voice,
         "context": packet.context,

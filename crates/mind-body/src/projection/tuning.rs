@@ -104,6 +104,10 @@ pub struct PersonaTuning {
 }
 
 /// The selection: its temperature and inclusion, its budgets, its half-life, the freshness decay and the pool caps.
+///
+/// The `*_bytes` of the identity, a bond, an item and the context are guards, not focus controls (map 16.8): a seed
+/// written to the Persona State Standard's targets never meets them. Focus is the pool caps', the word budgets' and the
+/// Projector frame's.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SelectTuning {
@@ -111,7 +115,7 @@ pub struct SelectTuning {
     pub temperature: f64,
     /// The score at which a candidate is included 63% of the time: inclusion is `1 - exp(-score / inclusion_score)`.
     pub inclusion_score: f64,
-    /// Identity plus typed context, in bytes.
+    /// Identity plus typed context, in bytes. The fill stops at the first candidate that would pass it.
     pub context_bytes: usize,
     pub stimulus_bytes: usize,
     /// What was said to her, verbatim, for the Persona stage.
@@ -198,13 +202,13 @@ impl Default for SelectTuning {
         Self {
             temperature: 0.7,
             inclusion_score: 0.5,
-            context_bytes: 2500,
+            context_bytes: 4500,
             stimulus_bytes: 1500,
             heard_bytes: 1500,
             addressed_bytes: 8 * 1024,
-            identity_bytes: 300,
-            bond_summary_bytes: 300,
-            item_bytes: 400,
+            identity_bytes: 700,
+            bond_summary_bytes: 600,
+            item_bytes: 700,
             memory_tau_h: 24.0,
             freshness_base: 0.5,
             freshness_window: 5,

@@ -264,6 +264,9 @@ pub(crate) struct Packet {
     pub bodies: Vec<String>,
     /// The words of each private item this packet shows her as known privately: none of them may be said in this room.
     pub private: Vec<String>,
+    /// What a byte guard cut (map 16.8): the ids of the bonds and items whose words it clipped, and `(identity)` when it
+    /// clipped her name or voice. Empty for a seed written to the standard's targets.
+    pub clipped: Vec<String>,
 }
 
 /// What the messages to her cost past the caps: bytes over the stimulus and heard caps, the older messages to her the
@@ -283,6 +286,8 @@ struct Candidate {
     log_score: f64,
     /// The item's words, when the line shows them as known privately.
     private: Option<String>,
+    /// Whether `item_bytes` cut its words.
+    clipped: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -524,7 +529,7 @@ fn candidates(inputs: &Inputs, tuning: &Tuning, present: &BTreeSet<String>, touc
             Scope::Plain => (words.to_owned(), None),
         };
         let log_score = salience.ln() + recency + touch.ln() + unresolved.ln() + freshness_log(id, inputs.history, tuning);
-        out.push(Candidate { id: id.to_owned(), pool, line: line(&clip(&shown, item_bytes)), log_score, private });
+        out.push(Candidate { id: id.to_owned(), pool, line: line(&clip(&shown, item_bytes)), log_score, private, clipped: shown.trim().len() > item_bytes });
     };
     let scoped = |item: &Value| scope(inputs, concerns(&inputs.people, item).as_ref(), present);
 
@@ -947,8 +952,9 @@ fn joined(name: &str, voice: &str) -> String {
     if voice.is_empty() { name.to_owned() } else { format!("{name}. {voice}") }
 }
 
-/// Her name with her pronouns, and her voice, together within `identity_bytes`: the name first, the voice in what is left.
-fn identity_of(state: &Value, tuning: &Tuning) -> (String, String) {
+/// Her name with her pronouns, and her voice, together within `identity_bytes`: the name first, the voice in what is left;
+/// and whether the guard cut either.
+fn identity_of(state: &Value, tuning: &Tuning) -> (String, String, bool) {
     let name = text(state, &["publicName"]);
     let pronouns = text(state, &["presentation", "pronouns"]);
     let whole = if pronouns.is_empty() { name.to_owned() } else { format!("{name} ({pronouns})") };
@@ -956,8 +962,9 @@ fn identity_of(state: &Value, tuning: &Tuning) -> (String, String) {
     let voice = one_line(text(state, &["presentation", "voiceSummary"]));
     // A name the guard clipped took all the room: no voice after it.
     let room = if head.len() < whole.trim().len() { 0 } else { tuning.select.identity_bytes.saturating_sub(head.len() + ". ".len()) };
-    let voice = if voice.is_empty() || room <= '…'.len_utf8() { String::new() } else { clip(&voice, room) };
-    (head, voice)
+    let shown = if voice.is_empty() || room <= '…'.len_utf8() { String::new() } else { clip(&voice, room) };
+    let clipped = head.len() < whole.trim().len() || shown != voice;
+    (head, shown, clipped)
 }
 
 /// The names of unbonded people present, as many as fit `ALSO_HERE_BYTES`, then how many more.
@@ -1301,7 +1308,8 @@ impl Context {
 
 pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let mut draw = Draw(inputs.seed);
-    let (name, voice) = identity_of(inputs.state, tuning);
+    let (name, voice, identity_clipped) = identity_of(inputs.state, tuning);
+    let mut clipped: Vec<String> = if identity_clipped { vec!["(identity)".to_owned()] } else { Vec::new() };
     let (stimulus, heard, overflow) = match inputs.kind {
         TurnKind::Chat => chat_stimulus(inputs, tuning),
         TurnKind::Beat => (beat_stimulus(inputs, tuning), String::new(), Overflow::default()),
@@ -1332,6 +1340,9 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
                 if context.push(Section::People, bond_line(bond, name, tuning, scope, her)) {
                     full += 1;
                     ids.push(text(bond, &["id"]).to_owned());
+                    if scope != Scope::Omitted && one_line(text(bond, &["summary"])).len() > tuning.select.bond_summary_bytes {
+                        clipped.push(text(bond, &["id"]).to_owned());
+                    }
                     if scope == Scope::Framed && !text(bond, &["summary"]).is_empty() {
                         private.push(one_line(text(bond, &["summary"])));
                     }
@@ -1368,8 +1379,10 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         if !include || taken.iter().filter(|kept| kept.pool == candidate.pool).count() >= cap_of(candidate.pool, tuning) {
             continue;
         }
+        // Length-neutral (I16.5): the fill stops at the first candidate that would pass the budget, so a shorter item with
+        // a lower score never takes a longer one's place.
         if !context.push(Section::Notes, candidate.line.clone()) {
-            continue;
+            break;
         }
         taken.push(candidate);
     }
@@ -1381,11 +1394,12 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let lens = draw_lens(&tuning.lens, &present_names, &taken, &mut draw);
     ids.extend(taken.iter().map(|candidate| candidate.id.clone()));
     private.extend(taken.iter().filter_map(|candidate| candidate.private.clone()));
+    clipped.extend(taken.iter().filter(|candidate| candidate.clipped).map(|candidate| candidate.id.clone()));
     let bodies = match inputs.kind {
         TurnKind::Chat => inputs.room.messages.iter().map(|line| line.text.clone()).collect(),
         TurnKind::Beat => beat_tail(inputs, tuning).iter().map(|line| line.text.clone()).collect(),
         TurnKind::FollowUp | TurnKind::Reflection => Vec::new(),
     };
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), stimulus, heard, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), stimulus, heard, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped }
 }
