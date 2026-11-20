@@ -56,6 +56,9 @@
     "affect": {
       "$ref": "#/definitions/personaAffect"
     },
+    "embodiment": {
+      "$ref": "#/definitions/embodiment"
+    },
     "updatedAt": {
       "type": "string",
       "format": "date-time"
@@ -1018,6 +1021,65 @@
         "moodDimensions",
         "socialBiases",
         "doctrineStances"
+      ]
+    },
+    "embodiment": {
+      "type": "object",
+      "description": "What she is: her senses and actuators, each one she has, as she has it now. Written by Self and Life puts, never by her turn's commit: it is a fact about what exists, not a feeling. An absence records nothing about her.",
+      "additionalProperties": false,
+      "properties": {
+        "senses": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/embodimentEntry"
+          }
+        },
+        "actuators": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/embodimentEntry"
+          }
+        }
+      }
+    },
+    "embodimentEntry": {
+      "type": "object",
+      "description": "One sense or actuator. summary: how it works and what it is like, in close third person. lacks: what it is not, in her terms. builtOn: when she made it.",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/thoughtStatus"
+        },
+        "label": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "lacks": {
+          "type": "string"
+        },
+        "builtOn": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "extensions": {
+          "$ref": "#/definitions/extensions"
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "label",
+        "summary",
+        "updatedAt"
       ]
     }
   }
