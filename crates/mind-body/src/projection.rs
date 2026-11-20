@@ -41,7 +41,7 @@ pub use select::TurnKind;
 pub use tuning::{TUNING_FILE, TUNING_ROOT};
 
 use narrate::{cap_words, distinct_2, field_names, heard_overlap, judge_prompt, judged, offers_options, persona_prompt, projector_prompt, word_budget, words};
-use select::{History, Inputs, Packet, People, Room, RoomLine, select};
+use select::{History, Inputs, Packet, People, Room, RoomLine, select, turn_room};
 
 /// The agent name on the connector's request ids.
 const AGENT: &str = "mind-persona";
@@ -110,6 +110,36 @@ pub struct Organs<'a> {
     pub addressing: Option<&'a dyn HeartbeatView>,
     /// The Projector and the judge; required for renders.
     pub model: Option<&'a dyn Model>,
+}
+
+/// One thing she can do this turn, typed by what it does (map 16.6, 16.18). Derived by `affordances` from what the turn
+/// runs with, never written in state or in guidance. C3b adds `Read` from the Interpreter's tool list and K12 adds
+/// `Suggest`; neither is listed before the organ that backs it exists, so she is never told she can do what this turn
+/// cannot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Affordance {
+    /// The room reaches her as typed lines: the mouth's `RoomLine` carries text only, and Select renders no images.
+    Perceive,
+    /// She says whole lines of her prose in the turn's room (`interpret`).
+    Speak,
+}
+
+impl Affordance {
+    /// Whether it builds, changes or ships anything in the world. None does yet: the match is exhaustive, so the day a
+    /// write affordance is added it must answer here, and the body line's "nothing she does here builds…" goes with it.
+    pub(crate) fn writes(self) -> bool {
+        match self {
+            Self::Perceive | Self::Speak => false,
+        }
+    }
+}
+
+/// What this turn can do, from the organs it runs with and the turn's room (`select::turn_room`): the room's lines reach
+/// her when there is a mouth to read them, and she can speak when the turn has a room, the only one the Interpreter lets
+/// her speak in.
+pub(crate) fn affordances(organs: &Organs, room: Option<&str>) -> Vec<Affordance> {
+    [(organs.chat.is_some(), Affordance::Perceive), (room.is_some(), Affordance::Speak)].into_iter().filter_map(|(can, affordance)| can.then_some(affordance)).collect()
 }
 
 /// How far a render runs: the Projector's narration, or on through the Persona stage to her prose.
@@ -235,6 +265,7 @@ fn packet_json(packet: &Packet) -> Value {
         "clipped": packet.clipped,
         "name": packet.name,
         "voice": packet.voice,
+        "affordances": packet.affordances,
         "context": packet.context,
         "stimulus": packet.stimulus,
         "heard": packet.heard,
@@ -327,7 +358,9 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
     // caller carried from earlier turns of its own.
     let history = History { recent: request.recent.clone(), ..History::default() };
     let people = People { operators: &request.operators, minds: &request.minds, own_sender: &request.own_sender };
-    let inputs = Inputs { kind: request.kind, state: &state, room: &room, history: &history, observation: None, people, now, seed: request.seed };
+    let inputs = Inputs { kind: request.kind, state: &state, room: &room, history: &history, observation: None, people, now, seed: request.seed, affordances: &[] };
+    let can = affordances(organs, turn_room(&inputs));
+    let inputs = Inputs { affordances: &can, ..inputs };
 
     let mut report = json!({
         "instance": request.instance,

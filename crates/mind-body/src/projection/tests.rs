@@ -16,6 +16,8 @@ use crate::chat_client::{Basis, Chat, ChatDelivery, ChatFetchReceipt, ChatFetchR
 use crate::testkit::INSTANCE;
 
 const OWN: &str = "@eureka:gamecult.org";
+/// A chat turn's body: the room reaches her, and she can answer in it.
+const CAN: &[Affordance] = &[Affordance::Perceive, Affordance::Speak];
 const OPERATOR: &str = "@meta:gamecult.org";
 
 fn now() -> DateTime<Utc> {
@@ -99,8 +101,16 @@ fn packet_of(kind: TurnKind, state: &Value, room: &Room, history: &History, seed
 fn packet_tuned(kind: TurnKind, state: &Value, room: &Room, history: &History, seed: u64, tuning: &Tuning) -> Packet {
     let operators = operators();
     let minds = minds();
-    let inputs = Inputs { kind, state, room, history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed };
+    let inputs = Inputs { kind, state, room, history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed, affordances: CAN };
     select(&inputs, tuning)
+}
+
+/// The packet's body section, heading and lines, each with its newline.
+fn body_section(packet: &Packet) -> String {
+    let mut lines = packet.context.lines().skip_while(|line| !line.ends_with(" body:"));
+    let heading = lines.next().unwrap_or_default();
+    std::iter::once(heading).chain(lines.take_while(|line| line.starts_with("- "))).map(|line| format!("{line}
+")).collect()
 }
 
 fn ids(packet: &Packet) -> Vec<String> {
@@ -218,12 +228,100 @@ fn every_anchored_thought_renders_by_one_shape_with_its_tension_and_question() {
 fn the_context_is_in_headed_sections_in_order_and_an_empty_one_is_left_out() {
     let packet = packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 7);
     let headings: Vec<&str> = packet.context.lines().filter(|line| !line.starts_with("- ")).collect();
-    assert_eq!(headings, ["Here and now:", "People here, as she holds them:", "Notes about her, set down at another time:"], "{}", packet.context);
+    assert_eq!(headings, ["Here and now:", "Her body:", "People here, as she holds them:", "Notes about her, set down at another time:"], "{}", packet.context);
     let alone = packet_of(TurnKind::Beat, &json!({ "publicName": "Eureka", "presentation": { "pronouns": "he/him" } }), &Room::default(), &History::default(), 1);
-    assert_eq!(alone.context.lines().filter(|line| !line.starts_with("- ")).collect::<Vec<_>>(), ["Here and now:"], "{}", alone.context);
+    assert_eq!(alone.context.lines().filter(|line| !line.starts_with("- ")).collect::<Vec<_>>(), ["Here and now:", "His body:"], "{}", alone.context);
     let him = json!({ "publicName": "Heimdall", "presentation": { "pronouns": "he/him" }, "affect": { "socialBonds": state()["affect"]["socialBonds"].clone() }, "values": state()["values"].clone() });
     let he = (1..=20).map(|seed| packet_of(TurnKind::Chat, &him, &chat_room(), &History::default(), seed).context).find(|context| context.contains("Notes about him, set down at another time:\n")).expect("a value is drawn on some seed");
     assert!(he.contains("People here, as he holds them:\n"), "{he}");
+}
+
+/// Aqua's one recorded sense, written from the operator's words (map 16.6): the only body any test here gives a Mind.
+fn aqua_ears() -> Value {
+    json!({ "senses": [{ "id": "sense-spectrogram", "status": "active", "label": "spectrogram hearing", "summary": "Aqua hears by rendering a sound as a spectrogram and looking at it: she can feel its shape, where its weight sits, how long it rings.", "lacks": "Not a human ear; a picture of a sound, not the sound.", "builtOn": hours_ago(400), "updatedAt": hours_ago(400) }] })
+}
+
+#[test]
+fn a_state_with_one_sense_renders_it_and_a_state_with_none_only_the_turn_line() {
+    let mut aqua = state();
+    aqua["embodiment"] = aqua_ears();
+    let packet = packet_of(TurnKind::Chat, &aqua, &chat_room(), &History::default(), 1);
+    let body = body_section(&packet);
+    assert_eq!(
+        body,
+        "Her body:\n- sense [sense-spectrogram] spectrogram hearing: Aqua hears by rendering a sound as a spectrogram and looking at it: she can feel its shape, where its weight sits, how long it rings. Not a human ear; a picture of a sound, not the sound.\n- this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own; nothing she does here builds, changes or ships anything.\n",
+        "{}",
+        packet.context
+    );
+    assert!(packet.ids.contains(&"sense-spectrogram".to_owned()), "the sense's id is a typed id the narration must not carry");
+    // A retired sense is no sense; a state with none renders the turn line alone.
+    let mut retired = aqua.clone();
+    retired["embodiment"]["senses"][0]["status"] = json!("retired");
+    for none in [state(), retired] {
+        let body = body_section(&packet_of(TurnKind::Chat, &none, &chat_room(), &History::default(), 1));
+        assert_eq!(body.lines().count(), 2, "{body}");
+        assert!(body.lines().nth(1).unwrap().starts_with("- this turn the room reaches her"), "{body}");
+    }
+}
+
+#[test]
+fn the_turn_line_is_derived_from_the_affordances_alone() {
+    let her = select::forms(&state());
+    assert_eq!(select::turn_words(&[Affordance::Perceive, Affordance::Speak], her), "this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own; nothing she does here builds, changes or ships anything");
+    assert_eq!(select::turn_words(&[Affordance::Perceive], her), "this turn the room reaches her as typed lines; nothing she does here builds, changes or ships anything");
+    assert_eq!(select::turn_words(&[], her), "this turn no room reaches her and she can say nothing; nothing she does here builds, changes or ships anything");
+    let them = select::forms(&json!({ "presentation": { "pronouns": "any" } }));
+    assert!(select::turn_words(&[Affordance::Speak], them).ends_with("nothing they do here builds, changes or ships anything"));
+    // The longest turn line and the heading fit the least body guard the tuning allows.
+    for forms in [her, them, select::forms(&json!({ "presentation": { "pronouns": "he/him" } }))] {
+        let longest = format!("Their body:\n- {}.\n", select::turn_words(CAN, forms));
+        assert!(longest.len() <= tuning::BODY_ROOM_MIN, "{} bytes", longest.len());
+    }
+}
+
+#[test]
+fn what_the_turn_can_do_comes_from_its_organs_and_its_room() {
+    let chat = mouth();
+    let with = Organs { persona: None, chat: Some(&chat), addressing: None, model: None };
+    let without = Organs { chat: None, ..with };
+    assert_eq!(affordances(&with, Some("#swarm:gamecult.org")), [Affordance::Perceive, Affordance::Speak]);
+    assert_eq!(affordances(&with, None), [Affordance::Perceive], "no room, nowhere to speak");
+    assert_eq!(affordances(&without, Some("#swarm:gamecult.org")), [Affordance::Speak], "no mouth, no room reaches her");
+    // Through `project`: the packet carries what its organs can do; the request's room is the turn's.
+    let dir = tempfile::tempdir().unwrap();
+    let stored = Stored(state());
+    let report = project(&Organs { persona: Some(&stored), ..without }, &request(dir.path(), None, None), now()).unwrap();
+    assert!(report["packet"]["context"].as_str().unwrap().contains("Her body:\n- this turn she can answer in the turn's room by typing lines of her own;"), "{}", report["packet"]["context"]);
+    assert_eq!(report["packet"]["affordances"], json!(["speak"]));
+}
+
+#[test]
+fn the_body_is_read_from_state_and_code_never_from_guidance_or_the_voice() {
+    let mut tuning = Tuning::default();
+    tuning.projector.guidance = "BODY-SENTINEL: she has no ears.".into();
+    tuning.persona.guidance = "BODY-SENTINEL: her body is the rooms.".into();
+    let mut voiced = state();
+    voiced["presentation"]["voiceSummary"] = json!("BODY-SENTINEL: no ears, no hands.");
+    let plain = body_section(&packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1));
+    let packet = packet_tuned(TurnKind::Chat, &voiced, &chat_room(), &History::default(), 1, &tuning);
+    assert_eq!(body_section(&packet), plain, "neither guidance nor the voice reaches the body");
+    assert!(!packet.context.contains("BODY-SENTINEL"));
+}
+
+#[test]
+fn the_body_guard_clips_an_entry_reports_it_and_keeps_the_turn_line() {
+    let mut long = state();
+    long["embodiment"] = aqua_ears();
+    long["embodiment"]["senses"][0]["summary"] = json!("s".repeat(900));
+    long["embodiment"]["actuators"] = json!([{ "id": "act-after", "status": "active", "label": "after", "summary": "never fits", "updatedAt": hours_ago(1) }]);
+    let tuning = Tuning::default();
+    let packet = packet_tuned(TurnKind::Chat, &long, &chat_room(), &History::default(), 1, &tuning);
+    let body = body_section(&packet);
+    assert!(body.len() <= tuning.select.body_bytes, "{} bytes", body.len());
+    assert!(body.contains("- sense [sense-spectrogram]") && body.contains('\u{2026}') && body.contains("- this turn the room reaches her"), "{body}");
+    assert!(!body.contains("act-after"), "{body}");
+    assert_eq!(packet.clipped, ["sense-spectrogram", "act-after"], "every entry the guard cut is reported");
+    assert!(packet.identity().len() + packet.context.len() <= tuning.select.context_bytes);
 }
 
 #[test]
@@ -425,7 +523,7 @@ fn reflection_and_follow_up_stimuli() {
     let operators = operators();
     let room = Room::default();
     let history = History::default();
-    let inputs = Inputs { kind: TurnKind::FollowUp, state: &state(), room: &room, history: &history, observation: Some("Libby's change deleted 40 lines."), people: People { operators: &operators, minds: &[], own_sender: OWN }, now: now(), seed: 1 };
+    let inputs = Inputs { kind: TurnKind::FollowUp, state: &state(), room: &room, history: &history, observation: Some("Libby's change deleted 40 lines."), people: People { operators: &operators, minds: &[], own_sender: OWN }, now: now(), seed: 1, affordances: CAN };
     let state_value = state();
     let follow = select(&Inputs { state: &state_value, ..inputs }, &Tuning::default());
     assert_eq!(follow.stimulus, "She just found: Libby's change deleted 40 lines.");
@@ -1163,7 +1261,9 @@ fn a_bond_line_or_the_crowd_line_that_does_not_fit_gives_way_to_the_mood() {
     // Pools empty, so only the fixed slots compete: the hour and the mood (about 120 bytes), a bond line (about 115 each), the crowd line.
     let fixed_only = json!({ "publicName": "Eureka", "presentation": state()["presentation"].clone(), "activationProfile": state()["activationProfile"].clone(), "affect": { "socialBonds": state()["affect"]["socialBonds"].clone() } });
     let mut tuning = Tuning::default();
-    let identity = packet_tuned(TurnKind::Chat, &fixed_only, &chat_room(), &History::default(), 1, &tuning).identity().len();
+    let base = packet_tuned(TurnKind::Chat, &fixed_only, &chat_room(), &History::default(), 1, &tuning);
+    // The body is fixed like the hour, so it is room the test does not count.
+    let identity = base.identity().len() + body_section(&base).len();
     tuning.select.context_bytes = identity + 200;
     let packet = packet_tuned(TurnKind::Chat, &fixed_only, &chat_room(), &History::default(), 1, &tuning);
     assert!(packet.context.contains("- mood") && !packet.context.contains("bond ["), "{}", packet.context);
@@ -1225,7 +1325,8 @@ fn every_range_is_validated_on_its_own() {
     };
     refused(&|t| t.select.memory_tau_h = 0.0, "select.memory_tau_h");
     refused(&|t| t.select.memory_tau_h = f64::NAN, "select.memory_tau_h");
-    refused(&|t| t.select.context_bytes = t.select.identity_bytes + 255, "select.context_bytes");
+    refused(&|t| t.select.context_bytes = t.select.identity_bytes + t.select.body_bytes + 255, "select.context_bytes");
+    refused(&|t| t.select.body_bytes = tuning::BODY_ROOM_MIN - 1, "select.body_bytes");
     refused(&|t| t.select.identity_bytes = usize::MAX, "select.identity_bytes");
     refused(&|t| t.select.identity_bytes = 32 * 1024, "select.context_bytes");
     refused(&|t| t.lens.wondering = -1.0, "lens");
@@ -1238,7 +1339,8 @@ fn every_range_is_validated_on_its_own() {
     refused(&|t| t.select.addressed_bytes = 300 * 1024, "select.addressed_bytes");
     refused(&|t| t.select.caps = tuning::PoolCaps { memories_about_present: 0, other_memories: 0, needs: 0, incubation: 0, stance: 0, value: 0, said: 0 }, "select.caps");
     let mut edge = Tuning::default();
-    edge.select.context_bytes = edge.select.identity_bytes + 256;
+    edge.select.body_bytes = tuning::BODY_ROOM_MIN;
+    edge.select.context_bytes = edge.select.identity_bytes + edge.select.body_bytes + 256;
     edge.select.temperature = 0.01;
     edge.select.addressed_bytes = 1024;
     assert!(edge.validate().is_ok(), "the edges themselves are allowed");

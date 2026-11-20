@@ -4,7 +4,8 @@
 //! The Projector shows her self and her room: her persona state and what the mouth showed. Her Mind is not read
 //! here; reaching into it is the Interpreter's, through its read tools, when wondering leads to reading.
 //!
-//! Every packet carries its fixed slots: identity, the hour, her mood when it leans, a bond line for each person
+//! Every packet carries its fixed slots: identity, the hour, her mood when it leans, her body (`body_lines`: her senses
+//! and actuators from `embodiment`, and what this turn can do from `Affordance`), a bond line for each person
 //! present, the group state (who has been talking to whom, `group_line`), and the stimulus. The rest comes from her
 //! state's pools. The context is rendered in headed sections (`Section`), each saying what kind of text its lines are,
 //! and every anchored thought by one renderer (`thought_line`). Each candidate is ordered by
@@ -31,6 +32,7 @@ use serde::Serialize;
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::Affordance;
 use super::tuning::{LensWeights, Tuning};
 use crate::address::localpart;
 
@@ -48,6 +50,8 @@ const INCUBATION_UNRESOLVED_MAX: f64 = 2.0;
 const NAME_BYTES: usize = 80;
 /// The most bytes the line naming the unbonded people present takes.
 const ALSO_HERE_BYTES: usize = 300;
+/// A body entry the guard would cut to this many bytes or fewer says nothing, and is left out.
+const BODY_ENTRY_MIN: usize = 40;
 
 /// Her pronouns as the packet speaks of her (from `presentation.pronouns`: he, she, or they for anything else, "any"
 /// included), with the verb forms that agree with them.
@@ -183,6 +187,8 @@ pub(crate) struct Inputs<'a> {
     pub people: People<'a>,
     pub now: DateTime<Utc>,
     pub seed: u64,
+    /// What this turn can do (`super::affordances`).
+    pub affordances: &'a [Affordance],
 }
 
 /// Where a turn begins.
@@ -256,6 +262,9 @@ pub(crate) struct Packet {
     pub forms: Forms,
     /// Whom she may mention or reply to: the people this packet showed her from the room, (label, Matrix id).
     pub people: Vec<(String, String)>,
+    /// What this turn can do: the body section's turn line and the Interpreter's "What she can do here" are both
+    /// rendered from it (`turn_words`).
+    pub affordances: Vec<Affordance>,
     /// The one room she may speak in this turn, and its kind.
     pub room: Option<String>,
     pub room_kind: RoomKind,
@@ -1240,6 +1249,73 @@ fn minutes(now: DateTime<Utc>, at_ms: u64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Her body.
+
+/// `word` with its first letter upper-cased.
+fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map_or_else(String::new, |first| format!("{}{}", first.to_uppercase(), chars.as_str()))
+}
+
+/// What this turn can do, in words, from the affordances alone (map 16.6, 16.18): the body section's turn line and the
+/// Interpreter's "What she can do here" are this text. It ends with "nothing she does here builds, changes or ships
+/// anything" exactly when no affordance writes (`Affordance::writes`): a derived sentence, never a constant.
+pub(crate) fn turn_words(can: &[Affordance], her: Forms) -> String {
+    let clauses: Vec<String> = can
+        .iter()
+        .map(|affordance| match affordance {
+            Affordance::Perceive => format!("the room reaches {} as typed lines", her.obj),
+            Affordance::Speak => format!("{} can answer in the turn's room by typing lines of {} own", her.subj, her.poss),
+        })
+        .collect();
+    let mut words = if clauses.is_empty() { format!("this turn no room reaches {} and {} can say nothing", her.obj, her.subj) } else { format!("this turn {}", clauses.join(", and ")) };
+    if !can.iter().any(|affordance| affordance.writes()) {
+        let does = if her.s.is_empty() { "do" } else { "does" };
+        let _ = write!(words, "; nothing {} {does} here builds, changes or ships anything", her.subj);
+    }
+    words
+}
+
+/// The body section's lines, the ids they name, and the ids of the entries the guard cut.
+struct Body {
+    lines: Vec<String>,
+    ids: Vec<String>,
+    clipped: Vec<String>,
+}
+
+/// Her body as the packet carries it: a line per live sense and actuator of `embodiment` (`- sense [id] label: summary
+/// lacks`), then the turn line (`turn_words`). The turn line is always there; the entries share what `body_bytes` leaves
+/// beside it and the heading, in the state's order, and an entry that does not fit is clipped to the room left, or left
+/// out when no useful room is left; either way its id is reported as clipped. Nothing here reads guidance or the voice:
+/// the body is state and code (I16.3).
+fn body_lines(state: &Value, can: &[Affordance], her: Forms, body_bytes: usize) -> Body {
+    let turn = format!("- {}.", turn_words(can, her));
+    let heading = Section::Body.heading(her);
+    let mut room = body_bytes.saturating_sub(heading.len() + 1 + turn.len() + 1);
+    let mut body = Body { lines: Vec::new(), ids: Vec::new(), clipped: Vec::new() };
+    let entries = items(state, &["embodiment", "senses"]).iter().map(|entry| ("sense", entry)).chain(items(state, &["embodiment", "actuators"]).iter().map(|entry| ("actuator", entry)));
+    for (kind, entry) in entries.filter(|(_, entry)| live(entry)) {
+        let id = text(entry, &["id"]).to_owned();
+        let said = [text(entry, &["summary"]), text(entry, &["lacks"])].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+        let whole = one_line(&format!("- {kind} [{id}] {}: {said}", clip(text(entry, &["label"]), NAME_BYTES)));
+        // Each line costs its newline too.
+        let fits = whole.len() < room;
+        let line = if fits { whole } else { clip(&whole, room.saturating_sub(1)) };
+        if !fits {
+            body.clipped.push(id.clone());
+            if line.len() <= BODY_ENTRY_MIN {
+                continue;
+            }
+        }
+        room -= line.len() + 1;
+        body.lines.push(line);
+        body.ids.push(id);
+    }
+    body.lines.push(turn);
+    body
+}
+
+// ---------------------------------------------------------------------------------------------
 // The packet.
 
 /// The sections of a packet's context, in the order they are rendered (map 16.5, I16.4). Each heading says what kind of
@@ -1248,6 +1324,8 @@ fn minutes(now: DateTime<Utc>, at_ms: u64) -> i64 {
 enum Section {
     /// The hour, her mood, the room as it stands.
     Here,
+    /// Her senses and actuators, and what this turn can do: how the moment reaches her and how she can answer.
+    Body,
     /// The bonds of the people present.
     People,
     /// Her state's notes about her: anchored thoughts, values, what she said.
@@ -1258,6 +1336,7 @@ impl Section {
     fn heading(self, her: Forms) -> String {
         match self {
             Self::Here => "Here and now:".into(),
+            Self::Body => format!("{} body:", capitalized(her.poss)),
             Self::People => format!("People here, as {} hold{} them:", her.subj, her.s),
             Self::Notes => format!("Notes about {}, set down at another time:", her.obj),
         }
@@ -1269,12 +1348,12 @@ struct Context {
     budget: usize,
     /// The rendered bytes plus one: each heading and each line counts its newline.
     used: usize,
-    sections: [(String, Vec<String>); 3],
+    sections: [(String, Vec<String>); 4],
 }
 
 impl Context {
     fn new(budget: usize, her: Forms) -> Self {
-        Self { budget, used: 0, sections: [Section::Here, Section::People, Section::Notes].map(|section| (section.heading(her), Vec::new())) }
+        Self { budget, used: 0, sections: [Section::Here, Section::Body, Section::People, Section::Notes].map(|section| (section.heading(her), Vec::new())) }
     }
 
     fn cost(&self, section: Section, line: &str) -> usize {
@@ -1286,7 +1365,8 @@ impl Context {
         self.used + self.cost(section, line) <= self.budget + 1
     }
 
-    /// Adds a line whether or not it fits: only the hour and the mood, which the tuning's validation leaves room for.
+    /// Adds a line whether or not it fits: only the hour, the mood and the body, which the tuning's validation leaves room
+    /// for (`FIXED_ROOM` and `body_bytes`).
     fn force(&mut self, section: Section, line: String) {
         self.used += self.cost(section, &line);
         self.sections[section as usize].1.push(line);
@@ -1330,6 +1410,13 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         context.force(Section::Here, mood);
     }
     let mut ids = Vec::new();
+    // Her body is fixed like the hour, within its own guard: the moment is perceived through it.
+    let body = body_lines(inputs.state, inputs.affordances, her, tuning.select.body_bytes);
+    for line in body.lines {
+        context.force(Section::Body, line);
+    }
+    ids.extend(body.ids);
+    clipped.extend(body.clipped);
     let mut named = Vec::new();
     let mut private = Vec::new();
     let mut full = 0;
@@ -1401,5 +1488,5 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         TurnKind::FollowUp | TurnKind::Reflection => Vec::new(),
     };
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), stimulus, heard, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), stimulus, heard, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped }
 }

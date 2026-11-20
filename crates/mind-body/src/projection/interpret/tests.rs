@@ -1,6 +1,7 @@
 use serde_json::json;
 
 use super::*;
+use crate::projection::Affordance;
 use crate::projection::harness::tests::{Scripted, control};
 use crate::projection::select::{History, Inputs, People, Room, RoomKind, RoomLine, TurnKind, select};
 use crate::projection::tuning::Tuning;
@@ -25,7 +26,7 @@ fn packet_in(kind: TurnKind, state: &Value, room: &Room, seed: u64) -> Packet {
     let minds = vec![HER.to_owned(), NIBU.to_owned(), VOID.to_owned(), LIBBY.to_owned(), KIKO.to_owned()];
     let operators = vec!["@meta:gamecult.org".to_owned()];
     let history = History::default();
-    select(&Inputs { kind, state, room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: HER }, now: now(), seed }, &Tuning::default())
+    select(&Inputs { kind, state, room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: HER }, now: now(), seed, affordances: &[Affordance::Perceive, Affordance::Speak] }, &Tuning::default())
 }
 
 fn heimdall() -> Value {

@@ -26,8 +26,10 @@ const PERSONA_GUIDANCE: &str = "Continue her inner stream where the paragraph le
 const GUIDANCE: &str = "This person is a Mind of the GameCult swarm. She lives in its chat rooms among the operator, the other Minds and whoever drops by. Render the moment as she lives it: who is here and how they sit with her, what she carries, what she wants. What was said reaches her word for word after this stream, so never retell or summarise it: render what it stirs in her and what she makes of the people who said it. Render the conversation as it stands. Leave out whatever the context does not carry: an absence is not part of her moment. Use each person's pronouns as given.";
 
 
-/// The context room the fixed slots need beside the identity: the hour and the mood lines always fit.
+/// The context room the fixed slots need beside the identity and the body: the hour and the mood lines always fit.
 const FIXED_ROOM: usize = 256;
+/// The least `body_bytes` may be: the body heading and the longest turn line always fit (`select::turn_words`).
+pub(crate) const BODY_ROOM_MIN: usize = 256;
 /// The temperatures a selection may run at: colder is deterministic in all but name, hotter is noise.
 const TEMPERATURE_RANGE: std::ops::RangeInclusive<f64> = 0.01..=10.0;
 /// The ceiling of the messages to her: at least a long message whole, and far under the connector's 256 KiB frame, which
@@ -128,6 +130,9 @@ pub struct SelectTuning {
     pub bond_summary_bytes: usize,
     /// One selected item's text, in bytes.
     pub item_bytes: usize,
+    /// Her body section (map 16.6): its heading, her senses and actuators and the turn line. Taken after the hour and the
+    /// mood and before the people, inside the context budget; the turn line always fits.
+    pub body_bytes: usize,
     /// The recency time constant of her memories and short-term items, in hours.
     pub memory_tau_h: f64,
     /// freshness = base ^ (times shown in the last `freshness_window` projections); 0 never repeats an item in the window.
@@ -209,6 +214,7 @@ impl Default for SelectTuning {
             identity_bytes: 700,
             bond_summary_bytes: 600,
             item_bytes: 700,
+            body_bytes: 600,
             memory_tau_h: 24.0,
             freshness_base: 0.5,
             freshness_window: 5,
@@ -270,6 +276,7 @@ impl Tuning {
             ("select.identity_bytes", select.identity_bytes),
             ("select.bond_summary_bytes", select.bond_summary_bytes),
             ("select.item_bytes", select.item_bytes),
+            ("select.body_bytes", select.body_bytes),
             ("select.group_lines", select.group_lines),
             ("select.group_bytes", select.group_bytes),
             ("projector.words", self.projector.words),
@@ -287,6 +294,7 @@ impl Tuning {
             ("select.identity_bytes", select.identity_bytes),
             ("select.bond_summary_bytes", select.bond_summary_bytes),
             ("select.item_bytes", select.item_bytes),
+            ("select.body_bytes", select.body_bytes),
             ("select.group_bytes", select.group_bytes),
             ("projector.guidance", self.projector.guidance.len()),
             ("persona.guidance", self.persona.guidance.len()),
@@ -303,8 +311,11 @@ impl Tuning {
                 bail!("{name} must be at most {WORDS_MAX}, not {words}");
             }
         }
-        if select.identity_bytes.checked_add(FIXED_ROOM).is_none_or(|needed| select.context_bytes < needed) {
-            bail!("select.context_bytes must leave {FIXED_ROOM} bytes beside select.identity_bytes for the hour and the mood");
+        if select.body_bytes < BODY_ROOM_MIN {
+            bail!("select.body_bytes must be at least {BODY_ROOM_MIN}, not {}: the turn line always fits", select.body_bytes);
+        }
+        if select.identity_bytes.checked_add(FIXED_ROOM).and_then(|needed| needed.checked_add(select.body_bytes)).is_none_or(|needed| select.context_bytes < needed) {
+            bail!("select.context_bytes must leave {FIXED_ROOM} bytes beside select.identity_bytes and select.body_bytes for the hour and the mood");
         }
         let lens = &self.lens;
         let weights = [lens.body_and_hour, lens.person_present, lens.unresolved_want, lens.memory_surfacing, lens.wondering];
