@@ -680,10 +680,40 @@ fn transcript_line(line: &Value) -> String {
     format!("- r{} {} **{who}**{woke}: {}", line["round"], line["room"].as_str().unwrap_or_default(), one_line(line["says"].as_str().unwrap_or_default()))
 }
 
+/// What a turn did to her promises, as the report shows it (B4): the open-promises section her packet showed her, the
+/// state changes the Interpreter proposed, and what the commit opened and refused.
+fn promises_markdown(out: &mut String, turn: &Value) {
+    let context = turn["report"]["packet"]["context"].as_str().unwrap_or_default();
+    let section: Vec<&str> = context.lines().skip_while(|line| !line.ends_with(" open promises:")).take_while(|line| line.ends_with(" open promises:") || line.starts_with("- ")).collect();
+    if !section.is_empty() {
+        let _ = writeln!(out, "Open promises, as her packet showed them:\n\n````text\n{}\n````\n", section.join("\n"));
+    }
+    let proposed = turn["report"]["renders"][0]["interpreter"]["state"].as_array().cloned().unwrap_or_default();
+    if !proposed.is_empty() {
+        let _ = writeln!(out, "State proposed:\n");
+        for proposal in &proposed {
+            let _ = writeln!(out, "- `{proposal}`");
+        }
+        out.push('\n');
+    }
+    let committed = &turn["committed"];
+    let opened = committed["opened"].as_array().cloned().unwrap_or_default();
+    let refused = committed["refused"].as_array().cloned().unwrap_or_default();
+    if !opened.is_empty() || !refused.is_empty() {
+        let _ = writeln!(out, "Committed:\n");
+        for entry in &opened {
+            let _ = writeln!(out, "- opened `{}` ({}, to {}): {}", entry["id"].as_str().unwrap_or_default(), entry["status"].as_str().unwrap_or_default(), entry["to"].as_str().unwrap_or("the room"), entry["words"].as_str().unwrap_or_default());
+        }
+        for one in &refused {
+            let _ = writeln!(out, "- refused ({}): `{}`", one["reason"].as_str().unwrap_or_default(), one["proposal"]);
+        }
+        out.push('\n');
+    }
+}
+
 fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: Option<bool>, runs: &[Value]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# Swarm simulation\n");
-    let _ = writeln!(out, "> **State does not evolve during a run.** The Interpreter (C3b) and the commit (C3c) are not built, so every persona starts each turn from the state the plan gave her. `state_after_turn` in `projection/simulate.rs` is the seam where they will move it between rounds. Freshness carries over: each persona's earlier packets in the run count against repeating an item.\n");
     let _ = writeln!(out, "> **What came of her last turn opens her next packet.** Each persona's turn record (the Interpreter's decision and the lines the room appended for her) is carried to her next turn, as the commit's trace will carry it live; a turn's details show what she was told of it.\n");
     let _ = writeln!(out, "> **Speech is the Interpreter's.** What she says is decided from her prose by the Interpreter's speech step (C3b, one tool-less structured call), which chooses among the drafts she set down between `<typed>` marks: each line is one whole draft of hers, exactly as she typed it, in the one room she may speak in; whose words a draft carries is the Interpreter's judgement. Its structured mentions and reply target are the only explicit addressees; an `@` in the text tags no one.\n");
     let _ = writeln!(out, "- plan: `{}`", plan_path.display());
@@ -771,6 +801,7 @@ fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: O
                 }
                 let _ = writeln!(out, "Stimulus:\n\n````text\n{}\n````\n", report["packet"]["stimulus"].as_str().unwrap_or_default());
                 turn_markdown(&mut out, &report["renders"][0]);
+                promises_markdown(&mut out, turn);
             }
             let _ = writeln!(out, "</details>\n");
         }

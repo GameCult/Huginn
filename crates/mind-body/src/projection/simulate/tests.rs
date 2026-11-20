@@ -313,7 +313,7 @@ fn the_report_names_its_gaps_and_carries_representative_lines_and_usage() {
     let model = chatty();
     let harness = Harness { instance: "eureka".into(), persona: None, model: Some(&model), tuning: dir.path().join("persona-tuning.toml") };
     let report = simulate(&harness, &plan(dir.path(), "\"ruled\"", 3, "")).unwrap();
-    for part in ["# Swarm simulation", "State does not evolve during a run", "Speech is the Interpreter's", "group state in the Projector's packet: on", "### Representative lines", "**Meta (human)**: good afternoon, everyone", "**Tobiah** _(woke: human)_: what a day", "### Wakes by round", "| 1 | 0 | 2 | 0 | 0 | 0 |", "## Total usage", "| claude-sonnet-5-5 | 6 |"] {
+    for part in ["# Swarm simulation", "Speech is the Interpreter's", "group state in the Projector's packet: on", "### Representative lines", "**Meta (human)**: good afternoon, everyone", "**Tobiah** _(woke: human)_: what a day", "### Wakes by round", "| 1 | 0 | 2 | 0 | 0 | 0 |", "## Total usage", "| claude-sonnet-5-5 | 6 |"] {
         assert!(report.contains(part), "{part}\n{report}");
     }
 }
@@ -687,4 +687,32 @@ says = "good afternoon, everyone"
     let with: Vec<&String> = projector.iter().filter(|prompt| prompt.contains("GameCult/Lodur: 1 pull request merged")).collect();
     assert!(!with.is_empty() && with.len() < projector.len(), "{} of {}", with.len(), projector.len());
     assert!(with.iter().all(|prompt| !prompt.contains("Libby Test")), "only his packets carry his domain");
+}
+
+/// B4: the report shows what is verified: her open promises as her packet showed them, the state proposed, and what the
+/// commit opened and refused. The stale banner that said state does not evolve is gone.
+#[test]
+fn b4_a_turns_details_show_her_promises_the_proposals_and_the_commit() {
+    let turn = json!({
+        "report": {
+            "packet": { "context": "What came of his last turn:\n- x.\nHis open promises:\n- to Meta, 2 h ago, in #minds:gamecult.org, his promise: \"I'll send the render tonight.\". He has no way to do it yet.\nHere and now:\n- now: Friday" },
+            "renders": [{ "interpreter": { "state": [{ "kind": "promise_close", "promise": "c1", "how": "withdrawn", "evidence": { "draft": 1 } }] } }]
+        },
+        "committed": {
+            "opened": [{ "id": "c-r1-t2-1", "status": "blocked", "to": "@meta:gamecult.org", "words": "send the render tonight" }],
+            "refused": [{ "proposal": { "kind": "promise_close", "promise": "c1", "how": "kept" }, "reason": "blocked_not_keepable" }]
+        }
+    });
+    let mut out = String::new();
+    promises_markdown(&mut out, &turn);
+    for part in [
+        "Open promises, as her packet showed them:\n\n````text\nHis open promises:\n- to Meta, 2 h ago, in #minds:gamecult.org, his promise: \"I'll send the render tonight.\". He has no way to do it yet.\n````",
+        "State proposed:\n\n- `{",
+        "\"how\":\"withdrawn\"",
+        "- opened `c-r1-t2-1` (blocked, to @meta:gamecult.org): send the render tonight",
+        "- refused (blocked_not_keepable):",
+    ] {
+        assert!(out.contains(part), "{part}\n---\n{out}");
+    }
+    assert!(!include_str!("../simulate.rs").contains(concat!("State does not ", "evolve")), "the stale banner is gone");
 }
