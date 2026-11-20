@@ -301,7 +301,7 @@ fn soul_q5d_what_she_knows_privately_about_kiko_is_listed_to_the_interpreter_in_
     let packet = showing(&room);
     assert_eq!(packet.room_kind, RoomKind::Direct);
     assert_eq!(packet.private, ["Kiko confided she is leaving the swarm."], "{packet:?}");
-    let prompt = speech_prompt(&packet, "x", "y");
+    let prompt = speech_prompt(&packet, "x", "y", &Tuning::default());
     assert!(prompt.contains("What she knows privately, none of it to be said here:\n- private: Kiko confided she is leaving the swarm."), "{prompt}");
     assert!(prompt.contains("only to the person it concerns, in a direct message with exactly that person"), "{prompt}");
     // Whether a line tells it is the Interpreter's reading of its meaning: code matches no words, so a line sharing the
@@ -316,7 +316,7 @@ fn in_a_direct_message_with_exactly_kiko_it_is_hers_to_say() {
     let room = Room { messages: vec![line(dm, KIKO, "Kiko", "did you tell anyone?", true)], here: Some(dm.into()), direct: vec![dm.into()], ..Room::default() };
     let packet = showing(&room);
     assert!(packet.private.is_empty() && packet.context.contains("- memory [kiko-secret]: Kiko confided"), "{packet:?}");
-    assert!(speech_prompt(&packet, "x", "y").contains("none of it to be said here:\n- none\n"));
+    assert!(speech_prompt(&packet, "x", "y", &Tuning::default()).contains("none of it to be said here:\n- none\n"));
     let decision = decided_in(&packet, "Kiko, you're leaving the swarm and I've told no one. Not a soul.", json!([{ "spans": ["Kiko, you're leaving the swarm and I've told no one."] }]));
     assert_eq!(texts(&decision).len(), 1, "{decision}");
 }
@@ -334,7 +334,7 @@ fn an_answer_that_is_not_the_contract_is_a_failure_not_a_silence() {
 fn the_prompt_is_hugins_chat_prompt_with_the_room_its_kind_and_who_is_in_it() {
     let packet = packet();
     assert_eq!((packet.room.as_deref(), packet.room_kind), (Some(MINDS), RoomKind::Public));
-    let prompt = speech_prompt(&packet, "The room is warm.", "I say nothing.");
+    let prompt = speech_prompt(&packet, "The room is warm.", "I say nothing.", &Tuning::default());
     assert!(!prompt.contains("membrane") && prompt.ends_with("I say nothing."), "Huginn's own prompt, her prose last");
     assert!(prompt.contains("The room: #minds:gamecult.org (a public room).") && prompt.contains(NIBU), "{prompt}");
     for rule in ["You never write her words", "is not speech", "never her speech", "in a direct message with exactly that person", "She never says half a sentence", "consecutive sentences", "conditional | addressee | elsewhere", "At most two lines"] {
@@ -382,10 +382,66 @@ fn an_unknown_gap_kind_is_kept_as_unresolved_and_an_unlocated_quote_is_marked() 
 #[test]
 fn the_interpreter_is_told_what_she_can_do_here_from_the_packets_affordances() {
     // Heimdall's packet: the turn line is in his pronouns.
-    let prompt = speech_prompt(&packet(), "x", "y");
+    let prompt = speech_prompt(&packet(), "x", "y", &Tuning::default());
     assert!(prompt.contains("What she can do here:\nThis turn the room reaches him as typed lines, and he can answer in the turn's room by typing lines of his own; nothing he does here builds, changes or ships anything.\n\nThe room:"), "{prompt}");
     assert!(prompt.contains("missing_affordance when she reaches for something her body cannot do this turn"), "{prompt}");
     let mut listening = packet();
     listening.affordances = vec![Affordance::Perceive];
-    assert!(speech_prompt(&listening, "x", "y").contains("What she can do here:\nThis turn the room reaches him as typed lines; nothing"), "derived from the affordances, not a constant");
+    assert!(speech_prompt(&listening, "x", "y", &Tuning::default()).contains("What she can do here:\nThis turn the room reaches him as typed lines; nothing"), "derived from the affordances, not a constant");
+}
+
+/// The speech prompt as K6 left it, before the guidance knob (map 16.12 K8). Every sentence of it is still in the default
+/// prompt. K8 moves the guidance's sentences into one paragraph after the decision, so the default is the same sentences,
+/// not the same bytes: one contiguous knob cannot sit where two of its sentences used to.
+const K6_SPEECH_PROMPT: &str = "You decide what one person says aloud in a chat room this turn, from her own prose. You never write her words: you cite them.
+
+Below are who she is, what she can do here, the room and who is in it, what reached her, her lived moment, and her prose. Decide which words of her prose she chooses to say aloud now, in this room. A line is speech only when her prose shows her choosing to say it now. Wondering whether to speak, deciding to wait or stay quiet, or saying that she says nothing, is not speech. Words she recalls or quotes from someone else are never her speech.
+
+She speaks only in this room. What she knows privately is listed below as private: she says none of it here, and nothing that gives it away. A private matter may be said plainly only to the person it concerns, in a direct message with exactly that person; nothing listed is that here. Whether a line fits who is listening is yours to judge.
+
+Answer with one JSON object and nothing else:
+{\"say\": [{\"spans\": [\"<whole sentences of her prose, copied character for character>\"], \"mentions\": [\"<Matrix id of someone listed whom she addresses directly>\"], \"reply_to\": \"<Matrix id of the person whose message she answers, or null>\"}], \"gaps\": [{\"kind\": \"conditional | addressee | elsewhere | missing_affordance\", \"quote\": \"<exact words of her prose>\", \"detail\": \"<why>\"}]}
+
+A line is whole sentences of her prose, the words she would type and nothing she only describes: each span is one sentence or several, from its first character to its last, and the spans of one line are consecutive sentences. A quotation that stands as sentences of its own may be cited sentence by sentence; words quoted inside a sentence of narration are cited only with that whole sentence, and then only if that sentence is what she says. She never says half a sentence; if only part of a sentence is speech, she says nothing of it. At most two lines. Record a gap instead of guessing: conditional when she might say something but has not chosen to, addressee when she means to say it but whom to is unclear, elsewhere when she means it for another room or another time, missing_affordance when she reaches for something her body cannot do this turn (what she can do here is listed below). An empty say list is the usual answer in a busy room.";
+
+#[test]
+fn the_default_speech_prompt_keeps_every_sentence_of_k6s_and_adds_attribution() {
+    let prompt = speech_prompt(&packet(), "x", "y", &Tuning::default());
+    for sentence in K6_SPEECH_PROMPT.unicode_sentences().map(str::trim).filter(|sentence| !sentence.is_empty()) {
+        assert_eq!(prompt.matches(sentence).count(), 1, "{sentence:?} in\n{prompt}");
+    }
+    assert!(prompt.contains("That holds for a quotation that stands as sentences of its own too: its marks do not go out with her line, so another person's words cited from it would reach the room as her own assertion."), "{prompt}");
+    assert!(prompt.starts_with("You decide what one person says aloud"), "the prefix the test doubles route on");
+}
+
+#[test]
+fn the_guidance_knob_changes_only_the_guidance_and_the_frame_still_binds() {
+    let mut tuning = Tuning::default();
+    tuning.interpreter.guidance = "GUIDANCE-SENTINEL: a drafted line to someone addressed counts as said.".into();
+    let prompt = speech_prompt(&packet(), "x", "y", &tuning);
+    assert_eq!(prompt.matches("GUIDANCE-SENTINEL").count(), 1, "{prompt}");
+    for gone in ["Wondering whether to speak", "An empty say list is the usual answer"] {
+        assert!(!prompt.contains(gone), "{gone} is guidance, and the knob replaced it");
+    }
+    for rule in ["You never write her words: you cite them.", "never her speech", "her own assertion", "She speaks only in this room.", "in a direct message with exactly that person", "Answer with one JSON object and nothing else", "She never says half a sentence", "At most two lines.", "conditional | addressee | elsewhere | missing_affordance"] {
+        assert!(prompt.contains(rule), "{rule} is the frame's and no knob removes it");
+    }
+    tuning.interpreter.guidance = "  ".into();
+    let bare = speech_prompt(&packet(), "x", "y", &tuning);
+    assert!(bare.contains("own assertion.\n\nShe speaks only in this room."), "an empty guidance leaves no hole: {bare}");
+}
+
+#[test]
+fn an_unknown_interpreter_key_refuses_the_tuning_and_the_hash_follows_the_guidance() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("persona-tuning.toml");
+    std::fs::write(&path, "[interpreter]\nfame = \"loud\"\n").unwrap();
+    assert!(format!("{:#}", crate::projection::tuning::load(&path).unwrap_err()).contains("unknown field"));
+    std::fs::write(&path, "[interpreter]\nguidance = \"She says what she drafted to whoever addressed her.\"\n").unwrap();
+    let loaded = crate::projection::tuning::load(&path).unwrap();
+    assert_eq!(loaded.tuning.interpreter.guidance, "She says what she drafted to whoever addressed her.");
+    assert_ne!(loaded.sha256, Tuning::default().sha256(), "the tuning hash changes when the guidance does");
+    let mut huge = Tuning::default();
+    huge.interpreter.guidance = "g".repeat(40 * 1024);
+    assert!(format!("{:#}", huge.validate().unwrap_err()).contains("interpreter.guidance"));
 }

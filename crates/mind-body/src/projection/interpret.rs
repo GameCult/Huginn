@@ -42,17 +42,22 @@ pub(crate) const MAX_LINES: usize = 2;
 const ECHO_MIN_WORDS: usize = 8;
 const ECHO_OVERLAP: f64 = 0.8;
 
-/// What to say, where, to whom, and the gaps: Huginn's chat Interpreter, beside nothing of Ghostlight's but its span rule.
-const SPEECH_PROMPT: &str = "You decide what one person says aloud in a chat room this turn, from her own prose. You never write her words: you cite them.
+/// The speech frame: what to say, where, to whom, and the gaps. Huginn's chat Interpreter, beside nothing of Ghostlight's
+/// but its span rule. Code, not tuning (map 16.7): her words cited and never written, whole sentences, the
+/// room and the private rules, attribution, the JSON contract, at most two lines and the gap kinds. The tuning's
+/// `interpreter.guidance` (what counts as her choosing to say it now) is set between its second paragraph and its third,
+/// so it reads as part of the decision and every rule after it still binds.
+const SPEECH_FRAME_HEAD: &str = "You decide what one person says aloud in a chat room this turn, from her own prose. You never write her words: you cite them.
 
-Below are who she is, what she can do here, the room and who is in it, what reached her, her lived moment, and her prose. Decide which words of her prose she chooses to say aloud now, in this room. A line is speech only when her prose shows her choosing to say it now. Wondering whether to speak, deciding to wait or stay quiet, or saying that she says nothing, is not speech. Words she recalls or quotes from someone else are never her speech.
+Below are who she is, what she can do here, the room and who is in it, what reached her, her lived moment, and her prose. Decide which words of her prose she chooses to say aloud now, in this room. Words she recalls or quotes from someone else are never her speech. That holds for a quotation that stands as sentences of its own too: its marks do not go out with her line, so another person's words cited from it would reach the room as her own assertion.";
 
-She speaks only in this room. What she knows privately is listed below as private: she says none of it here, and nothing that gives it away. A private matter may be said plainly only to the person it concerns, in a direct message with exactly that person; nothing listed is that here. Whether a line fits who is listening is yours to judge.
+/// The speech frame after the guidance.
+const SPEECH_FRAME_TAIL: &str = "She speaks only in this room. What she knows privately is listed below as private: she says none of it here, and nothing that gives it away. A private matter may be said plainly only to the person it concerns, in a direct message with exactly that person; nothing listed is that here. Whether a line fits who is listening is yours to judge.
 
 Answer with one JSON object and nothing else:
 {\"say\": [{\"spans\": [\"<whole sentences of her prose, copied character for character>\"], \"mentions\": [\"<Matrix id of someone listed whom she addresses directly>\"], \"reply_to\": \"<Matrix id of the person whose message she answers, or null>\"}], \"gaps\": [{\"kind\": \"conditional | addressee | elsewhere | missing_affordance\", \"quote\": \"<exact words of her prose>\", \"detail\": \"<why>\"}]}
 
-A line is whole sentences of her prose, the words she would type and nothing she only describes: each span is one sentence or several, from its first character to its last, and the spans of one line are consecutive sentences. A quotation that stands as sentences of its own may be cited sentence by sentence; words quoted inside a sentence of narration are cited only with that whole sentence, and then only if that sentence is what she says. She never says half a sentence; if only part of a sentence is speech, she says nothing of it. At most two lines. Record a gap instead of guessing: conditional when she might say something but has not chosen to, addressee when she means to say it but whom to is unclear, elsewhere when she means it for another room or another time, missing_affordance when she reaches for something her body cannot do this turn (what she can do here is listed below). An empty say list is the usual answer in a busy room.";
+A line is whole sentences of her prose, the words she would type and nothing she only describes: each span is one sentence or several, from its first character to its last, and the spans of one line are consecutive sentences. A quotation that stands as sentences of its own may be cited sentence by sentence; words quoted inside a sentence of narration are cited only with that whole sentence, and then only if that sentence is what she says. She never says half a sentence; if only part of a sentence is speech, she says nothing of it. At most two lines. Record a gap instead of guessing: conditional when she might say something but has not chosen to, addressee when she means to say it but whom to is unclear, elsewhere when she means it for another room or another time, missing_affordance when she reaches for something her body cannot do this turn (what she can do here is listed below).";
 
 /// What a gap is (map 16.16): words she meant and did not say now, and why. Typed by code from the model's `kind`; a kind
 /// the contract does not name is kept as `Unresolved` and reported, never dropped.
@@ -126,7 +131,7 @@ struct Proposed {
     reply_to: Option<String>,
 }
 
-pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str) -> String {
+pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tuning: &Tuning) -> String {
     let mut people = String::new();
     for (label, id) in &packet.people {
         people.push_str(&format!("- {label} \u{2014} {id}\n"));
@@ -138,8 +143,12 @@ pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str) -> St
     if private.is_empty() {
         private.push_str("- none\n");
     }
+    // The tuning's guidance, as a paragraph of its own; an empty one leaves no gap in the frame.
+    let guidance = tuning.interpreter.guidance.trim();
+    let guidance = if guidance.is_empty() { String::new() } else { format!("{guidance}\n\n") };
     format!(
-        "{SPEECH_PROMPT}\n\nWho she is:\n{}\n\nWhat she can do here:\n{}.\n\nThe room: {} ({}).\nWho is in it, as label \u{2014} Matrix id:\n{people}\nWhat she knows privately, none of it to be said here:\n{private}\nWhat reached her:\n{}\n\nHer lived moment:\n{}\n\nHer prose:\n{prose}",
+        "{SPEECH_FRAME_HEAD}\n\n{}{SPEECH_FRAME_TAIL}\n\nWho she is:\n{}\n\nWhat she can do here:\n{}.\n\nThe room: {} ({}).\nWho is in it, as label \u{2014} Matrix id:\n{people}\nWhat she knows privately, none of it to be said here:\n{private}\nWhat reached her:\n{}\n\nHer lived moment:\n{}\n\nHer prose:\n{prose}",
+        guidance,
         packet.name,
         capitalized(&turn_words(&packet.affordances, packet.forms)),
         packet.room.as_deref().unwrap_or("none"),
@@ -316,7 +325,7 @@ fn echo(line: &str, bodies: &[String]) -> bool {
 /// lines refused with why, the mentions dropped, the gaps and the call's usage. A failed call or an answer that is not
 /// the contract is a failure, never a silence.
 pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narration: &str, prose: &str, tuning: &Tuning) -> Value {
-    let answer = match model.ask(request_id, &tuning.interpreter.model, &speech_prompt(packet, narration, prose)) {
+    let answer = match model.ask(request_id, &tuning.interpreter.model, &speech_prompt(packet, narration, prose, tuning)) {
         Ok(answer) => answer,
         Err(failed) => return json!({ "failed": failed.reason, "usage": failed.usage }),
     };

@@ -1587,7 +1587,7 @@ fn her_voice_reaches_the_projector_and_no_other_stage() {
     let projector = narrate::projector_prompt(&packet, &tuning);
     assert!(projector.contains("Who they are:\nEureka (she/her). Speaks in quartz-sentinel cadences.\n"), "{projector}");
     let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
-    let speech = interpret::speech_prompt(&packet, "The room is warm.", "I say hi.");
+    let speech = interpret::speech_prompt(&packet, "The room is warm.", "I say hi.", &Tuning::default());
     assert!(persona.contains("Who you are:\nEureka (she/her)\n"), "her name and pronouns: {persona}");
     assert!(speech.contains("Who she is:\nEureka (she/her)\n"), "her name and pronouns: {speech}");
     for (stage, prompt) in [("Persona", &persona), ("Interpreter", &speech)] {

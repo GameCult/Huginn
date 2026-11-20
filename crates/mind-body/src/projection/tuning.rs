@@ -1,4 +1,5 @@
-//! `persona-tuning.toml`: every knob of the Select stage, the Projector and the Persona stage, read at each wake.
+//! `persona-tuning.toml`: every knob of the Select stage, the Projector, the Persona stage and the Interpreter, read at
+//! each wake.
 //!
 //! The file is optional. Absent, the code's defaults hold and the source reads `defaults`; present, every key it
 //! names overrides one default and any key the code does not know refuses the file, so a mistyped experiment fails
@@ -183,16 +184,22 @@ impl Default for ProjectorTuning {
     }
 }
 
-/// The Interpreter's speech call: its model. Its prompt is code (`interpret`): what it may decide is not a knob.
+/// What counts as her choosing to say it now (map 16.7): the experiment's lever over when a drafted line is said.
+const INTERPRETER_GUIDANCE: &str = "A line is speech only when her prose shows her choosing to say it now. Wondering whether to speak, deciding to wait or stay quiet, or saying that she says nothing, is not speech. An empty say list is the usual answer in a busy room.";
+
+/// The Interpreter's speech call: its model and its guidance. The speech frame is code (`interpret`): the room and private
+/// rules, attribution, citing and never writing her words, the contract and the gap kinds are not knobs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InterpreterTuning {
     pub model: String,
+    /// What counts as her choosing to say it now, set inside the speech frame.
+    pub guidance: String,
 }
 
 impl Default for InterpreterTuning {
     fn default() -> Self {
-        Self { model: "claude-sonnet-5-5".into() }
+        Self { model: "claude-sonnet-5-5".into(), guidance: INTERPRETER_GUIDANCE.into() }
     }
 }
 
@@ -298,6 +305,7 @@ impl Tuning {
             ("select.group_bytes", select.group_bytes),
             ("projector.guidance", self.projector.guidance.len()),
             ("persona.guidance", self.persona.guidance.len()),
+            ("interpreter.guidance", self.interpreter.guidance.len()),
         ] {
             if bytes > PART_BYTES_MAX {
                 bail!("{name} must be at most {PART_BYTES_MAX} bytes, not {bytes}: the prompt must fit the connector's frame");
