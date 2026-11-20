@@ -61,8 +61,9 @@ enum Part {
     Refused { reason: Refusal, room: Option<String>, text: String },
     Gap { kind: GapKind, room: Option<String>, quote: Quote },
     Unfinished { room: Option<String>, text: String },
-    /// An edited receipt with no refusal: her words were added after a line of hers.
-    Amended { room: String, added: String },
+    /// An edited receipt with no refusal: her words were added after a line of hers; `promise` when a
+    /// `missing_affordance` gap names the addition's draft (map 16.21).
+    Amended { room: String, added: String, promise: bool },
     /// An addition that changed nothing: refused by code (None) or by the actuator.
     NotAmended { refusal: Option<EditRefusal>, room: Option<String>, added: String },
     /// A note to Self, recorded in her turn's record: never claimed read.
@@ -121,6 +122,8 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     outcome.heard = decision["heard"].as_array().map(|heard| heard.iter().filter_map(|body| body.as_str().map(str::to_owned)).collect());
     // A draft refused as an echo is shown by no row: the echo's line quotes none of it, and a gap naming it quotes nothing.
     let echoes: Vec<&Value> = decision["refused"].as_array().into_iter().flatten().filter(|refusal| refusal["reason"] == "echo").map(|refusal| &refusal["draft"]).collect();
+    // Each addition's draft, and the part that tells it when the actuator made it.
+    let mut additions: Vec<(&Value, Option<usize>)> = Vec::new();
     let mut receipts: Vec<Posted> = Vec::new();
     for receipt in record["posted"].as_array().into_iter().flatten() {
         let (Some(event), Some(room), Some(text)) = (words(&receipt["event"]), words(&receipt["room"]), words(&receipt["text"])) else {
@@ -150,8 +153,10 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
             continue;
         };
         let receipt = record["edited"].as_array().into_iter().flatten().find(|receipt| receipt["event"] == amended["event"]);
+        let made = receipt.is_some_and(|receipt| receipt["refusal"].is_null());
+        additions.push((&amended["draft"], made.then_some(outcome.parts.len())));
         match receipt.map(|receipt| (receipt["refusal"].is_null(), serde_json::from_value::<EditRefusal>(receipt["refusal"].clone()))) {
-            Some((true, _)) => outcome.parts.push(Part::Amended { room: at, added }),
+            Some((true, _)) => outcome.parts.push(Part::Amended { room: at, added, promise: false }),
             Some((false, Ok(refusal))) => outcome.parts.push(Part::NotAmended { refusal: Some(refusal), room: Some(at), added }),
             Some((false, Err(_))) => outcome.omitted.push(format!("an amendment refused for a reason no table names: {}", receipt.map_or(Value::Null, |receipt| receipt["refusal"].clone()))),
             None => outcome.omitted.push(format!("an amendment with no receipt that it was made: {}", amended["added"])),
@@ -162,6 +167,19 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     let mut promised: Vec<usize> = Vec::new();
     for gap in decision["gaps"].as_array().into_iter().flatten() {
         let kind = serde_json::from_value::<GapKind>(gap["kind"].clone()).unwrap_or(GapKind::Unresolved);
+        // A reach naming an addition's draft is a promise in that addition: told on the addition's row when the actuator
+        // made it; when it did not, the row that says nothing changed tells it, and the promise is reported.
+        if let Some((_, made)) = additions.iter().find(|(draft, _)| kind == GapKind::MissingAffordance && gap["from"] == "draft" && **draft == gap["draft"]) {
+            match made {
+                Some(at) => {
+                    if let Part::Amended { promise, .. } = &mut outcome.parts[*at] {
+                        *promise = true;
+                    }
+                }
+                None => outcome.omitted.push(format!("a promise in an addition that was not made: {}", gap["words"])),
+            }
+            continue;
+        }
         let quote = match (gap["from"].as_str(), words(&gap["words"])) {
             (Some("draft"), Some(_)) if echoes.contains(&&gap["draft"]) => Some(Quote::Sent),
             (Some("draft"), Some(text)) => Some(Quote::Wrote(text)),
@@ -223,7 +241,7 @@ impl Part {
         match self {
             Self::Failed => 0,
             Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) => 1,
-            Self::Promise { .. } => 2,
+            Self::Promise { .. } | Self::Amended { promise: true, .. } => 2,
             Self::Said { .. } | Self::Amended { .. } | Self::NoteLeft(_) => 3,
             Self::BrokeAfter { .. } => 4,
         }
@@ -237,7 +255,7 @@ impl Part {
         let place = |room: &Option<String>| room.clone().unwrap_or_else(|| "the room".to_owned());
         match self {
             Self::Said { room, text } | Self::Promise { room, text } => format!("{} has, from {obj}: {}.", capitalized(room), quoted(text)),
-            Self::Amended { room, added } => format!("{} has {poss} line, now ending with: {}.", capitalized(room), quoted(added)),
+            Self::Amended { room, added, .. } => format!("{} has {poss} line, now ending with: {}.", capitalized(room), quoted(added)),
             Self::NoteLeft(text) => format!("{cap_subj} left Self a note: {}.", quoted(text)),
             Self::Refused { reason: Refusal::Echo, room, .. } | Self::Gap { kind: GapKind::Conditional | GapKind::Unwritten | GapKind::Unresolved, room, .. } => format!("Nothing reached {}.", place(room)),
             Self::Refused { reason: Refusal::NoRoom, .. } => "Nothing reached anyone.".to_owned(),
@@ -269,7 +287,8 @@ impl Part {
         };
         match self {
             Self::Said { .. } => String::new(),
-            Self::Amended { .. } => " The rest of the line is as it was.".to_owned(),
+            Self::Amended { promise: false, .. } => " The rest of the line is as it was.".to_owned(),
+            Self::Amended { promise: true, .. } => format!(" The rest of the line is as it was. What {subj} added promises something {subj} {has} no way to do, now or later, and it will not happen by itself."),
             Self::Promise { .. } => format!(" It promises something {subj} {has} no way to do, now or later, and it will not happen by itself. The line stands as {subj} wrote it; {subj} can add to it."),
             Self::NoteLeft(_) => format!(" It waits in Self's inbox until Self reads it; nothing tells {obj} when, and nothing in it happens by itself."),
             Self::Refused { reason: Refusal::Echo, .. } => format!(" What {subj} wrote was mostly the words {subj} had just been sent, so none of it was sent."),

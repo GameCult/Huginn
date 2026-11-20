@@ -563,9 +563,9 @@ fn k21_a_lines_promises_words_found_in_it_are_the_promise_gap() {
     let told = crate::projection::outcome::outcome_of(&record).unwrap().lines(packet().forms);
     assert_eq!(told, ["- #minds:gamecult.org has, from him: \"Missed you too. I'll send the render tonight.\". It promises something he has no way to do, now or later, and it will not happen by itself. The line stands as he wrote it; he can add to it."]);
     let unfound = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "reply_to": null, "promises": "I'll mail you the render." }], "gaps": [] }));
-    assert_eq!((unfound["gaps"].as_array().unwrap().len(), unfound["promises_not_found"].clone()), (0, json!([{ "draft": 1, "promises": "I'll mail you the render." }])), "{unfound}");
+    assert_eq!((unfound["gaps"].as_array().unwrap().len(), unfound["promises_unused"].clone()), (0, json!([{ "draft": 1, "promises": "I'll mail you the render.", "why": "not in the draft" }])), "{unfound}");
     let none = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "reply_to": null, "promises": null }], "gaps": [] }));
-    assert!(none["gaps"].as_array().unwrap().is_empty() && none.get("promises_not_found").is_none(), "{none}");
+    assert!(none["gaps"].as_array().unwrap().is_empty() && none.get("promises_unused").is_none(), "{none}");
     let twice = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "reply_to": null, "promises": "I'll send the render tonight." }], "gaps": [{ "kind": "missing_affordance", "draft": 1, "quote": null, "detail": "" }] }));
     assert_eq!(twice["gaps"].as_array().unwrap().len(), 1, "{twice}");
     let prompt = speech_prompt(&packet(), "x", "y", &Tuning::default());
@@ -641,4 +641,42 @@ fn an_echo_is_no_note_either() {
 fn k18_a_note_whose_answer_does_not_say_private_is_refused_as_private() {
     let decision = noted(&packet(), json!([]), json!([{ "kind": "idea", "draft": 1, "about": null }]));
     assert_eq!((decision["suggestions"].as_array().unwrap().len(), refusals(&decision)), (0, vec![("suggest".to_owned(), "private".to_owned())]), "fails closed: {decision}");
+}
+
+/// Soul at 964ee50: "the" made "Also the kettle sounds fine." a promise; a promise's words differing from the draft
+/// only in case or in a curly apostrophe were reported not found; an addition could not carry a promise.
+#[test]
+fn k21_a_promise_is_four_words_or_more_found_case_blind_and_an_addition_carries_one_too() {
+    let prose = "<typed>Missed you too. I'll send the render tonight.</typed> <typed>Also the kettle sounds fine.</typed>";
+    let say = |draft: u64, promises: &str| answered(&packet(), prose, json!({ "say": [{ "draft": draft, "mentions": [], "reply_to": null, "promises": promises }], "gaps": [] }));
+    let short = say(2, "the");
+    assert_eq!((short["gaps"].as_array().unwrap().len(), short["promises_unused"].clone()), (0, json!([{ "draft": 2, "promises": "the", "why": "fewer than four words" }])), "{short}");
+    assert_eq!(say(1, "the render tonight")["promises_unused"][0]["why"], "fewer than four words");
+    for promises in ["i'll send the render tonight", "I\u{2019}ll send the render tonight.", "I\u{2018}LL SEND THE RENDER TONIGHT"] {
+        let decision = say(1, promises);
+        assert_eq!((decision["gaps"][0]["kind"].as_str(), decision["gaps"][0]["promises"].as_str(), decision.get("promises_unused")), (Some("missing_affordance"), Some(promises), None), "{promises}: {decision}");
+    }
+    let curly = answered(&packet(), "<typed>I\u{2019}ll send the render tonight.</typed>", json!({ "say": [{ "draft": 1, "mentions": [], "reply_to": null, "promises": "I'll send the render tonight." }], "gaps": [] }));
+    assert_eq!(curly["gaps"][0]["kind"], "missing_affordance", "a curly apostrophe in the draft: {curly}");
+
+    // An addition's promise: the same derivation, kept (not `acted`), and told on the addition's row.
+    let prose = "I should fix that. <typed>I'll send the file tomorrow instead, first thing.</typed>";
+    let amend = |promises: Value| answered(&amendable_packet(), prose, json!({ "say": [], "gaps": [], "amend": [{ "target": "a1", "draft": 1, "promises": promises }] }));
+    let decision = amend(json!("I'll send the file tomorrow"));
+    let gap = &decision["gaps"][0];
+    assert_eq!((gap["kind"].as_str(), gap["from"].as_str(), gap["draft"].as_u64(), gap["promises"].as_str()), (Some("missing_affordance"), Some("draft"), Some(1), Some("I'll send the file tomorrow")), "{decision}");
+    let told = |edited: Value| {
+        let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": edited })).unwrap();
+        (outcome.lines(packet().forms), outcome.omitted)
+    };
+    let (made, omitted) = told(json!([{ "event": "$ev-1", "refusal": null }]));
+    assert_eq!(made, ["- #minds:gamecult.org has his line, now ending with: \"I'll send the file tomorrow instead, first thing.\". The rest of the line is as it was. What he added promises something he has no way to do, now or later, and it will not happen by itself."]);
+    assert!(omitted.is_empty(), "{omitted:?}");
+    let (refused, omitted) = told(json!([{ "event": "$ev-1", "refusal": "not_found" }]));
+    assert_eq!(refused, ["- Nothing changed in #minds:gamecult.org: the line is gone. He wrote: \"I'll send the file tomorrow instead, first thing.\"."], "nothing was added, so nothing is promised");
+    assert!(omitted.iter().any(|why| why.contains("an addition that was not made")), "{omitted:?}");
+    assert_eq!(amend(json!("send"))["promises_unused"][0]["why"], "fewer than four words");
+    assert!(amend(Value::Null)["gaps"].as_array().unwrap().is_empty());
+    let prompt = speech_prompt(&amendable_packet(), "x", "y", &Tuning::default());
+    assert!(prompt.contains("and its words that promise an act he has no way to do, copied exactly (`promises`, or null)") && SPEECH_SCHEMA.contains(r#""required":["target","draft","promises"]"#), "{prompt}");
 }
