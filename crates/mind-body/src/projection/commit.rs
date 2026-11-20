@@ -84,8 +84,9 @@ pub(crate) enum Refusal {
     NoSuchPromise,
     /// The entry is gone from her state: an outside put removed it (4.4 rule 4).
     OutsidePutRemovedTarget,
-    /// The entry changed outside her turn after she was shown it: the outside put wins this turn (4.4 rule 3).
-    OutsidePutSameField,
+    /// The entry changed outside her turn after she was shown it, in any field: the outside put wins this turn (4.4 rule
+    /// 3, B6).
+    OutsidePutChanged,
     /// Closed already, this turn.
     AlreadyClosed,
     /// The same promise to the same person from the same line is open already.
@@ -272,8 +273,10 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
             if closed(&status) && applied.closed.iter().any(|done| done["entry"]["id"] == entry["id"]) {
                 return Err(Refusal::AlreadyClosed);
             }
-            if Some(status.as_str()) != listed["status"].as_str() {
-                return Err(Refusal::OutsidePutSameField);
+            // The whole entry against the turn's starting copy: an outside put wins on any field it changed (B6). A listing
+            // without the copy fails closed.
+            if listed["held"] != *entry {
+                return Err(Refusal::OutsidePutChanged);
             }
             let (act, event, words, who) = match (how, resolved) {
                 (How::Kept, _) if status == "blocked" => return Err(Refusal::BlockedNotKeepable),

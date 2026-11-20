@@ -385,6 +385,9 @@ pub(crate) struct Promised {
     pub place: String,
     pub made: String,
     pub words: String,
+    /// The entry whole, as her state held it when the packet was built: the turn's starting copy, which the commit
+    /// compares the entry against, so an outside put wins on any field it changed (4.4, B6). Never shown to a model.
+    pub held: Value,
 }
 
 /// A line of her domain as this packet shows it (map 16.22.2): by `id` (`d1`, `d2`) in the Interpreter's view only, so a
@@ -1793,6 +1796,7 @@ fn open_promises(inputs: &Inputs, her: Forms, bodies: &[String], context: &mut C
                 place: if room_kind(inputs, room) == RoomKind::Direct { "in a direct message".to_owned() } else { format!("in {room}") },
                 made: ago(inputs.now, *at),
                 words: text(entry, &["words"]).to_owned(),
+                held: (*entry).clone(),
             }
         })
         .collect();

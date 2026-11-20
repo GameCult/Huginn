@@ -235,7 +235,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     for refused in record["committed"]["refused"].as_array().into_iter().flatten() {
         let listed = decision["promises"].as_array().into_iter().flatten().find(|listed| listed["id"] == refused["proposal"]["promise"]);
         match (serde_json::from_value::<StateRefusal>(refused["reason"].clone()), listed) {
-            (Ok(reason @ (StateRefusal::DraftNotSent | StateRefusal::BlockedNotKeepable | StateRefusal::ReleaseNotByPromisee | StateRefusal::ReleaseBeforePromise | StateRefusal::NotWherePromised | StateRefusal::OutsidePutSameField)), Some(listed)) if refused["proposal"]["kind"] == "promise_close" => {
+            (Ok(reason @ (StateRefusal::DraftNotSent | StateRefusal::BlockedNotKeepable | StateRefusal::ReleaseNotByPromisee | StateRefusal::ReleaseBeforePromise | StateRefusal::NotWherePromised | StateRefusal::OutsidePutChanged)), Some(listed)) if refused["proposal"]["kind"] == "promise_close" => {
                 outcome.parts.push(Part::StillOpen { reason, to: listed["to_name"].as_str().unwrap_or("the room").to_owned(), words: listed["words"].as_str().unwrap_or_default().to_owned() });
             }
             _ => outcome.omitted.push(format!("a state change the commit refused that she is not told ({}): {}", refused["reason"], refused["proposal"])),

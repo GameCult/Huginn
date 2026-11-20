@@ -48,8 +48,9 @@ fn holding(status: &str) -> Value {
     json!({ "commitments": [{ "id": "c-r1-t1-1", "to": META, "room": MINDS, "event": "7", "madeAt": now().to_rfc3339(), "words": "send the render tonight", "status": status, "closedAt": null, "closedBy": null, "extensions": {} }] })
 }
 
+/// The Interpreter's list as a packet shows the entry `holding(status)` holds: with the whole entry as the turn began.
 fn shown(status: &str) -> Value {
-    json!([{ "id": "c1", "entry": "c-r1-t1-1", "status": status, "to": META, "to_name": "Meta", "place": "in #minds:gamecult.org", "made": "just now", "words": "send the render tonight" }])
+    json!([{ "id": "c1", "entry": "c-r1-t1-1", "status": status, "to": META, "to_name": "Meta", "place": "in #minds:gamecult.org", "made": "just now", "words": "send the render tonight", "held": holding(status)["commitments"][0] }])
 }
 
 fn reasons(applied: &Applied) -> Vec<Value> {
@@ -117,7 +118,7 @@ fn an_outside_put_survives_her_commit_and_wins_on_its_entry() {
     let (state, applied) = apply(&unblocked, &record(json!([to_kiko]), shown("blocked"), true), PROSE, "r1-t2", now());
     assert_eq!((state["commitments"][0]["status"].as_str(), state["commitments"][1]["status"].as_str()), (Some("open"), Some("blocked")), "{applied:?}");
     let (state, applied) = apply(&unblocked, &record(json!([close(How::Withdrawn, Evidence::Draft(1))]), shown("blocked"), true), PROSE, "r1-t2", now());
-    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("outside_put_same_field")]));
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("outside_put_changed")]));
     let (state, applied) = apply(&json!({ "commitments": [] }), &record(json!([close(How::Withdrawn, Evidence::Draft(1))]), shown("open"), true), PROSE, "r1-t2", now());
     assert_eq!((state["commitments"].as_array().map(Vec::len), reasons(&applied)), (Some(0), vec![json!("outside_put_removed_target")]));
 }
@@ -197,4 +198,21 @@ fn b5_a_close_counts_only_where_the_person_promised_can_read_it() {
     rec["interpreter"]["said"][0]["room"] = json!("#general:gamecult.org");
     rec["posted"][0]["room"] = json!("#general:gamecult.org");
     assert_eq!(reasons(&apply(&to_room, &rec, PROSE, "r1-t2", now()).1), vec![json!("not_where_promised")]);
+}
+
+/// B6: an outside put wins on any field it changed, not only the status: the whole entry is compared with the turn's
+/// starting copy, and a listing without one fails closed.
+#[test]
+fn b6_an_outside_put_wins_on_any_field_it_changed() {
+    let mut readdressed = holding("open");
+    readdressed["commitments"][0]["to"] = json!(KIKO);
+    readdressed["commitments"][0]["words"] = json!("ask Kiko for the render");
+    let (state, applied) = apply(&readdressed, &record(json!([close(How::Withdrawn, Evidence::Draft(1))]), shown("open"), true), PROSE, "r1-t2", now());
+    assert_eq!((state["commitments"][0].clone(), reasons(&applied)), (readdressed["commitments"][0].clone(), vec![json!("outside_put_changed")]));
+    let mut bare = shown("open");
+    bare[0].as_object_mut().unwrap().remove("held");
+    assert_eq!(reasons(&apply(&holding("open"), &record(json!([close(How::Withdrawn, Evidence::Draft(1))]), bare, true), PROSE, "r1-t2", now()).1), vec![json!("outside_put_changed")]);
+    // Unchanged, it closes.
+    let (state, _) = apply(&holding("open"), &record(json!([close(How::Withdrawn, Evidence::Draft(1))]), shown("open"), true), PROSE, "r1-t2", now());
+    assert_eq!(state["commitments"][0]["status"], "withdrawn");
 }
