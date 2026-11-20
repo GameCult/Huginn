@@ -221,7 +221,7 @@ fn i16_10_every_lines_first_clause_is_what_its_receipt_says_reached_the_room() {
         for part in &outcome.parts {
             let quoted = |text: &str| spoken(text);
             let (reached, rest) = (part.reached(her, &quoted), part.rest(her, &quoted));
-            assert_eq!(part.line(her, usize::MAX, &[]), format!("- {reached}{rest}"), "{part:?}");
+            assert_eq!(part.line(her, usize::MAX, &[], &[]), format!("- {reached}{rest}"), "{part:?}");
             // "{Room} has" only on a receipt that a line went out or was added to.
             let receipt = matches!(part, Part::Said { .. } | Part::Promise { .. } | Part::Amended { .. });
             assert_eq!(reached.starts_with("#minds:gamecult.org has"), receipt, "{part:?}: {reached}");
@@ -254,6 +254,6 @@ fn a_quote_that_is_mostly_words_she_was_sent_this_turn_is_not_shown_to_the_proje
     let said = "QUARTZ-HERON-SENTINEL is back at the door.";
     let outcome = outcome_of(&record(&format!("<typed>{said}</typed>"), json!({ "say": [{ "draft": 1 }], "gaps": [] }), &[said])).unwrap();
     let her = packet().forms;
-    assert_eq!(outcome.line(0, her, usize::MAX, &["Heimdall, QUARTZ-HERON-SENTINEL is back at the door.".to_owned()]), "- #minds:gamecult.org has, from him: (words he had been sent).");
+    assert_eq!(outcome.line(0, her, usize::MAX, &["Heimdall, QUARTZ-HERON-SENTINEL is back at the door.".to_owned()]), "- #minds:gamecult.org has, from him: (words that repeat what he had been sent).");
     assert_eq!(outcome.line(0, her, usize::MAX, &["Something else entirely, said today.".to_owned()]), format!("- #minds:gamecult.org has, from him: {}.", spoken(said)), "his own words are shown");
 }

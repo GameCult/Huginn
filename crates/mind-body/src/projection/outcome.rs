@@ -3,7 +3,8 @@
 //! never sees, so her next packet opens with them, first and under its own guard (`select`).
 //!
 //! `outcome_of` derives it from one turn's record, and nothing else writes it: no persona-state field, no file. The
-//! record is one of two shapes, never both (map 16.20.7): the Interpreter's decision unchanged under `interpreter`, with
+//! record is one of two shapes, never both (map 16.20.7): the Interpreter's decision unchanged under `interpreter` (its
+//! `heard`: the bodies of the lines she was shown that turn, which no quote she is told repeats a run of), with
 //! the actuator's receipts beside it (`posted`, each line that went out as `{event, room, text}`; `edited`) and
 //! `broke_after` when a later step broke; or `failed` alone, when the turn sent nothing and broke off. The simulator
 //! builds it from a turn's report and the lines its room appended; live, it is the C3c commit's trace record, which must
@@ -18,8 +19,7 @@
 
 use serde_json::Value;
 
-use super::interpret::{ECHO_OVERLAP, GapKind, MAX_LINES, Refusal};
-use super::narrate::heard_overlap;
+use super::interpret::{GapKind, MAX_LINES, Refusal};
 use super::select::{Forms, capitalized, clip, spoken};
 
 /// A line of hers that went out, as the actuator's receipt names it.
@@ -31,11 +31,13 @@ pub(crate) struct Posted {
     pub text: String,
 }
 
-/// Her words as she is shown them: a draft she wrote, or a passage of her thought.
+/// Her words as she is shown them: a draft she wrote, or a passage of her thought; or, for a draft refused as an echo,
+/// none of its words (`Sent`), as the echo's own line shows none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Quote {
     Wrote(String),
     Thought(String),
+    Sent,
 }
 
 /// Why the actuator did not change a line she meant to add to (B1's refusals; the simulated room's too).
@@ -79,6 +81,9 @@ pub(crate) struct Outcome {
     /// What the record held that she is not told, and why: reported, never shown to her.
     pub omitted: Vec<String>,
     pub posted: Vec<Posted>,
+    /// The bodies of the lines she was shown on the turn the record is from (the decision's `heard`): no quote she is
+    /// told repeats a run of them (`line`).
+    heard: Vec<String>,
 }
 
 fn words(value: &Value) -> Option<String> {
@@ -112,6 +117,9 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
         return Some(outcome);
     }
     let room = words(&decision["room"]);
+    outcome.heard = decision["heard"].as_array().into_iter().flatten().filter_map(|body| body.as_str().map(str::to_owned)).collect();
+    // A draft refused as an echo is shown by no row: the echo's line quotes none of it, and a gap naming it quotes nothing.
+    let echoes: Vec<&Value> = decision["refused"].as_array().into_iter().flatten().filter(|refusal| refusal["reason"] == "echo").map(|refusal| &refusal["draft"]).collect();
     let mut receipts: Vec<Posted> = Vec::new();
     for receipt in record["posted"].as_array().into_iter().flatten() {
         let (Some(event), Some(room), Some(text)) = (words(&receipt["event"]), words(&receipt["room"]), words(&receipt["text"])) else {
@@ -154,6 +162,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     for gap in decision["gaps"].as_array().into_iter().flatten() {
         let kind = serde_json::from_value::<GapKind>(gap["kind"].clone()).unwrap_or(GapKind::Unresolved);
         let quote = match (gap["from"].as_str(), words(&gap["words"])) {
+            (Some("draft"), Some(_)) if echoes.contains(&&gap["draft"]) => Some(Quote::Sent),
             (Some("draft"), Some(text)) => Some(Quote::Wrote(text)),
             (Some("thought"), Some(text)) => Some(Quote::Thought(text)),
             _ => None,
@@ -245,11 +254,12 @@ impl Part {
         let shown = |quote: &Quote| match quote {
             Quote::Wrote(text) => format!("{cap_subj} wrote: {}.", quoted(text)),
             Quote::Thought(text) => format!("In {poss} thought: {}.", quoted(text)),
+            Quote::Sent => format!("What {subj} wrote was mostly the words {subj} had just been sent."),
         };
         // A draft gap's words follow its sentence after a colon; a passage of her thought is shown as her thought.
         let after = |sentence: String, quote: &Quote| match quote {
             Quote::Wrote(text) => format!(" {sentence}: {}.", quoted(text)),
-            Quote::Thought(_) => format!(" {sentence}. {}", shown(quote)),
+            Quote::Thought(_) | Quote::Sent => format!(" {sentence}. {}", shown(quote)),
         };
         match self {
             Self::Said { .. } => String::new(),
@@ -281,14 +291,34 @@ impl Part {
     }
 
     /// The line she is told: what reached the room, then why and what will not happen by itself, her words held to
-    /// `quote_max` bytes. A quote that is mostly words she was sent this turn (`sent`, the turn's bodies, by the echo
-    /// check's metric) is shown as "(words she had been sent)", so no run of words said to her this turn reaches the
-    /// Projector through her outcome (16.20.4, I16.7).
-    fn line(&self, her: Forms, quote_max: usize, sent: &[String]) -> String {
-        let sent = sent.join("\n");
-        let quoted = |text: &str| if !sent.is_empty() && heard_overlap(text, &sent) >= ECHO_OVERLAP { format!("(words {} had been sent)", her.subj) } else { spoken(&clip(text, quote_max)) };
+    /// `quote_max` bytes. A quote that repeats any run of words she was sent, on the turn the record is from (`heard`)
+    /// or this turn (`sent`), is shown as "(words that repeat what she had been sent)" (`repeats`), so no one else's
+    /// words reach the Projector through her outcome (16.20.4, I16.7).
+    fn line(&self, her: Forms, quote_max: usize, heard: &[String], sent: &[String]) -> String {
+        let sent: Vec<&str> = heard.iter().chain(sent).map(String::as_str).collect();
+        let quoted = |text: &str| if repeats(text, &sent) { format!("(words that repeat what {} had been sent)", her.subj) } else { spoken(&clip(text, quote_max)) };
         format!("- {}{}", self.reached(her, &quoted), self.rest(her, &quoted))
     }
+}
+
+/// Whether `text` repeats a run of the words in any of `sent`: a word trigram they share, or, for a text under three
+/// words, the text's whole run of words. Words as `heard_overlap` reads them, lowercase.
+///
+/// Any shared run, not a share of them (Soul's K16 probe leaked a sentinel through a quote whose trigrams were 0.38 the
+/// words she was sent): a quote is her words shown back to her through the Projector, which sees no one else's
+/// (I16.7), and a share lets a run of someone else's words through inside a quote long enough to dilute it. A trigram
+/// is the shortest run that is someone's words rather than common vocabulary; bigrams would withhold nearly every quote
+/// ("of the", "I think"). What it gives up: a quote of hers that shares three words in a row with what she was sent is
+/// withheld, and she is told it repeated what she was sent instead of its words.
+fn repeats(text: &str, sent: &[&str]) -> bool {
+    let tokens = |text: &str| -> Vec<String> { text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).map(str::to_lowercase).collect() };
+    let mine = tokens(text);
+    let run = mine.len().min(3);
+    run > 0
+        && sent.iter().any(|body| {
+            let theirs = tokens(body);
+            mine.windows(run).any(|words| theirs.windows(run).any(|other| other == words))
+        })
 }
 
 impl Outcome {
@@ -297,9 +327,10 @@ impl Outcome {
         self.parts.len()
     }
 
-    /// The `at`th line she is told, its quotes held to `quote_max` bytes and none of them mostly the words in `sent`.
+    /// The `at`th line she is told, its quotes held to `quote_max` bytes, none repeating a run of the words she was sent
+    /// on the record's turn or this one (`sent`, this turn's bodies).
     pub(crate) fn line(&self, at: usize, her: Forms, quote_max: usize, sent: &[String]) -> String {
-        self.parts[at].line(her, quote_max, sent)
+        self.parts[at].line(her, quote_max, &self.heard, sent)
     }
 
     /// Every line she is told, whole: the report's.

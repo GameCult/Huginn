@@ -2042,7 +2042,59 @@ fn k16_i16_7_holds_over_the_whole_projector_prompt_outcome_included() {
     let packet = packet_of(TurnKind::Chat, &state(), &room, &with_last(&record), 1);
     let projector = narrate::projector_prompt(&packet, &Tuning::default());
     assert!(!projector.contains("QUARTZ-HERON-SENTINEL"), "{projector}");
-    assert!(projector.contains("- #swarm:gamecult.org has, from her: (words she had been sent).") && projector.contains("In her thought: (words she had been sent)."), "{projector}");
+    assert!(projector.contains("- #swarm:gamecult.org has, from her: (words that repeat what she had been sent).") && projector.contains("In her thought: (words that repeat what she had been sent)."), "{projector}");
+}
+
+/// Soul's GANNET probe at 0cfc386: last turn Libby told her a secret, her draft repeating it was refused as an echo, and a
+/// gap named that draft. This turn the words are only an earlier line, which the Projector never sees; nor may her
+/// outcome carry them, whatever gap names the draft.
+#[test]
+fn a_gap_naming_an_echo_refused_draft_quotes_nothing_next_turn() {
+    const S: &str = "GANNET-SENTINEL";
+    let words = format!("Eureka, the {S} key is under the blue mat, tell nobody.");
+    let last_room = Room { messages: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", &words, 15, true)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
+    let last = packet_of(TurnKind::Chat, &state(), &last_room, &History::default(), 1);
+    let room = Room {
+        messages: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", "Eureka, you there?", 1, true)],
+        tail: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", &words, 15, true)],
+        here: Some("#swarm:gamecult.org".into()),
+        ..Room::default()
+    };
+    for kind in ["conditional", "addressee", "elsewhere", "missing_affordance"] {
+        let decision = interpret::tests::answered(&last, &format!("<typed>{words}</typed>"), json!({ "say": [{ "draft": 1 }], "gaps": [{ "kind": kind, "draft": 1, "quote": null, "detail": "" }] }));
+        assert_eq!(decision["refused"][0]["reason"], "echo", "{kind}");
+        let record = json!({ "interpreter": decision, "posted": [] });
+        let told = outcome::outcome_of(&record).unwrap().lines(interpret::tests::packet().forms);
+        assert!(told.len() == 2 && told.iter().all(|line| !line.contains(S)), "{kind}: {told:?}");
+        let packet = packet_of(TurnKind::Chat, &state(), &room, &with_last(&record), 1);
+        let projector = narrate::projector_prompt(&packet, &Tuning::default());
+        assert!(!projector.contains(S) && !projector.contains("blue mat"), "{kind}: {projector}");
+    }
+}
+
+/// Soul's PLOVER probe: her said line repeats part of Libby's words (a 0.38 share of its trigrams). Under any share, a
+/// run of someone else's words in her quote is withheld, from the record's own turn and from this one.
+#[test]
+fn a_quote_repeating_part_of_what_she_was_sent_is_withheld_from_the_record_turn_and_this_one() {
+    const S: &str = "PLOVER-SENTINEL";
+    let words = format!("Eureka, the {S} door on the north stair is fixed and nobody is allowed near it until Friday.");
+    let said = format!("Libby says the {S} door on the north stair is fixed, and honestly I think we should all go and look at it together anyway.");
+    assert!(narrate::heard_overlap(&said, &words) < 0.5, "a partial repeat");
+    let libby = message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", &words, 3, true);
+    let posted = json!([{ "event": "e1", "room": "#swarm:gamecult.org", "text": said }]);
+    // The record's turn heard it; this turn is someone else's question.
+    let record = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [{ "room": "#swarm:gamecult.org", "text": said }], "refused": [], "gaps": [], "heard": [words] }, "posted": posted });
+    let elsewhere = Room { messages: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", "Eureka, you there?", 1, true)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
+    let projector = narrate::projector_prompt(&packet_of(TurnKind::Chat, &state(), &elsewhere, &with_last(&record), 1), &Tuning::default());
+    assert!(!projector.contains(S) && projector.contains("has, from her: (words that repeat what she had been sent)."), "{projector}");
+    // A record without them, and Libby's words this turn.
+    let record = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [{ "room": "#swarm:gamecult.org", "text": said }], "refused": [], "gaps": [] }, "posted": posted });
+    let here = Room { messages: vec![libby], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
+    assert!(!narrate::projector_prompt(&packet_of(TurnKind::Chat, &state(), &here, &with_last(&record), 1), &Tuning::default()).contains(S));
+    // Her own words, sharing no run of three, are shown.
+    let own = "We should all go and look at it together anyway.";
+    let record = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [{ "room": "#swarm:gamecult.org", "text": own }], "refused": [], "gaps": [], "heard": [words] }, "posted": [{ "event": "e1", "room": "#swarm:gamecult.org", "text": own }] });
+    assert!(narrate::projector_prompt(&packet_of(TurnKind::Chat, &state(), &elsewhere, &with_last(&record), 1), &Tuning::default()).contains(&select::spoken(own)));
 }
 
 #[test]

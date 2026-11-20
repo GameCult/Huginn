@@ -39,7 +39,7 @@ pub(crate) const MAX_LINES: usize = 2;
 /// A line of at least this many words whose word trigrams are at least this share of what she heard is an echo, not
 /// her speech.
 const ECHO_MIN_WORDS: usize = 8;
-pub(crate) const ECHO_OVERLAP: f64 = 0.8;
+const ECHO_OVERLAP: f64 = 0.8;
 /// The fewest words a passage of her thought shown back to her may be: a shorter quote ("tell") says nothing of what
 /// she meant, and is kept as unlocated.
 const GAP_QUOTE_MIN_WORDS: usize = 4;
@@ -412,7 +412,8 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
     };
     let found = drafts(prose);
     let gaps: Vec<Value> = parsed.gaps.iter().map(|raw| gap(prose, &found, raw)).collect();
-    let mut decision = json!({ "said": [], "refused": [], "gaps": gaps, "usage": answer.usage });
+    // What she was shown this turn rides in the record, so what she is told of it next turn quotes none of it (`outcome`).
+    let mut decision = json!({ "said": [], "refused": [], "gaps": gaps, "heard": packet.bodies, "usage": answer.usage });
     if let Some(open) = found.unfinished {
         decision["unfinished"] = json!(prose[open + DRAFT_OPEN.len()..].trim());
     }
