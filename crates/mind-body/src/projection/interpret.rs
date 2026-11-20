@@ -11,7 +11,9 @@
 //! whole sentences of her prose. A line may not start or end inside a quotation her sentence frames ("I won't say
 //! \"Nibu is lying.\"", "If she pushes, I'll say \"Fine.\""): that is what she would or would not say. An opening
 //! mark a budget left unclosed is not part of the sentence it starts. So a line is always whole sentences of her own,
-//! verbatim and in their order: no stitching, no dropped negation, no condition lifted off its clause. What this gives
+//! verbatim and in their order: no stitching, no dropped negation, no condition lifted off its clause. A standalone
+//! quotation's marks say that paragraph is speech, so the line carries its inside and not its marks, whether the model
+//! cited the marks or not (map section 16.7, I16.2). What this gives
 //! up: indirect speech ("I'll tell her I'm fine" says nothing), any paraphrase by the Interpreter, half a sentence, and
 //! a line quoted inside a sentence of narration ("\"Fine,\" I tell her."): she says a sentence whole or not at all.
 //!
@@ -143,6 +145,7 @@ fn segment(offset: usize, text: &str) -> Vec<(usize, usize)> {
 /// unclosed at a sentence's start is not part of that sentence.
 struct Reading {
     lists: Vec<Vec<(usize, usize)>>,
+    standalone: Vec<Quotation>,
     framed: Vec<Quotation>,
 }
 
@@ -158,23 +161,38 @@ fn read(prose: &str) -> Reading {
             sentence.0 = start;
         }
     }
-    let standalone = |quote: &Quotation| {
+    let stands = |quote: &Quotation| {
         let opens = top.iter().position(|sentence| sentence.0 == quote.open);
         let closes = top.iter().position(|sentence| sentence.0 < quote.close && sentence.1 >= quote.close && prose[quote.close..sentence.1].chars().all(|c| c.is_ascii_punctuation()));
         matches!((opens, closes), (Some(opens), Some(closes)) if opens <= closes)
     };
-    let framed = quotes.iter().copied().filter(|quote| !standalone(quote)).collect();
+    let (standalone, framed) = quotes.iter().copied().partition(stands);
     let mut lists = vec![top];
     lists.extend(quotes.iter().map(|quote| segment(quote.inside.0, &prose[quote.inside.0..quote.inside.1])));
-    Reading { lists, framed }
+    Reading { lists, standalone, framed }
+}
+
+/// `prose[first..end]` without the marks of the standalone quotations inside it (I16.2): her marks say a paragraph is
+/// speech, and the line is the speech. What lies between two quotations, a paragraph break, stays.
+fn unmarked(prose: &str, first: usize, end: usize, standalone: &[Quotation]) -> String {
+    let mut line = String::new();
+    let mut at = first;
+    for quote in standalone.iter().filter(|quote| first <= quote.open && quote.close <= end) {
+        line.push_str(&prose[at..quote.open]);
+        line.push_str(&prose[quote.inside.0..quote.inside.1]);
+        at = quote.close;
+    }
+    line.push_str(&prose[at..end]);
+    line
 }
 
 /// The line her cited spans make, or why not. Each span is located in her prose after the one before it and must be
 /// whole sentences of one list (`read`), each span's first sentence the one after the last span's last; the line is her
-/// prose from the first sentence to the last, verbatim, and it may neither start nor end inside a framed quotation. A
-/// line that holds a framed quotation whole ("Kiko's "plan" is a mess.") is hers to say.
+/// prose from the first sentence to the last, verbatim but for the marks of a standalone quotation (`unmarked`), and it
+/// may neither start nor end inside a framed quotation. A line that holds a framed quotation whole ("Kiko's "plan" is a
+/// mess.") is hers to say, marks and all.
 fn built(prose: &str, spans: &[String]) -> Result<(String, Vec<Value>), &'static str> {
-    let Reading { lists, framed } = read(prose);
+    let Reading { lists, standalone, framed } = read(prose);
     let mut from = 0;
     // The list the line is in, and its last sentence so far.
     let mut run: Option<(usize, usize)> = None;
@@ -212,7 +230,7 @@ fn built(prose: &str, spans: &[String]) -> Result<(String, Vec<Value>), &'static
     if inside(first) || inside(from) {
         return Err("it starts or ends inside a quotation her sentence frames: words she would or would not say, not words she says");
     }
-    Ok((prose[first..from].to_owned(), located))
+    Ok((unmarked(prose, first, from, &standalone), located))
 }
 
 /// Whether a line is someone else's words: long enough to judge, and nearly all a run of what she heard, by word

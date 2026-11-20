@@ -58,8 +58,14 @@ fn decided(prose: &str, say: serde_json::Value) -> Value {
     decided_in(&packet(), prose, say)
 }
 
+/// The lines said. Every line any test here says is held to I16.2: no speech mark at either end.
 fn texts(decision: &Value) -> Vec<String> {
-    decision["said"].as_array().unwrap().iter().map(|line| line["text"].as_str().unwrap().to_owned()).collect()
+    let said: Vec<String> = decision["said"].as_array().unwrap().iter().map(|line| line["text"].as_str().unwrap().to_owned()).collect();
+    for line in &said {
+        let marks = ['"', '\u{201C}', '\u{201D}'];
+        assert!(!line.starts_with(marks) && !line.ends_with(marks), "a posted line keeps a speech mark: {line:?}");
+    }
+    said
 }
 
 fn refused_why(decision: &Value) -> String {
@@ -99,6 +105,26 @@ fn a_standalone_quotation_is_sayable_sentence_by_sentence() {
     assert_eq!(texts(&decided(curly, json!([{ "spans": ["No.", "Not yet."] }]))), ["No. Not yet."]);
     assert_eq!(texts(&decided(curly, json!([{ "spans": ["Not yet."] }]))), ["Not yet."]);
     assert!(texts(&decided(curly, json!([{ "spans": ["Not"] }]))).is_empty());
+}
+
+#[test]
+fn a_quoted_paragraph_posts_without_its_marks_however_it_is_cited() {
+    let prose = "I lean in.\n\n\"Hi there.\"\n\nThat's enough.";
+    // Cited with its marks, the run is in her prose's own list; cited by its inside, in the quotation's. One line.
+    assert_eq!(says(prose, &["\"Hi there.\""]).0, ["Hi there."]);
+    assert_eq!(says(prose, &["Hi there."]).0, ["Hi there."]);
+    let curly = "\u{201C}No. Not yet.\u{201D} I shake my head.";
+    assert_eq!(says(curly, &["\u{201C}No.", "Not yet.\u{201D}"]).0, ["No. Not yet."]);
+    // Closing punctuation after the mark stays with the sentence.
+    assert_eq!(says("\"Fine\". I mean it.", &["\"Fine\"."]).0, ["Fine."]);
+}
+
+#[test]
+fn a_run_of_quoted_paragraphs_posts_each_inside_and_what_lies_between() {
+    let prose = "I think it over.\n\n\"Hi Meta.\"\n\n\"I'm here, and I'm fine.\"\n\nThen I wait.";
+    assert_eq!(says(prose, &["\"Hi Meta.\"", "\"I'm here, and I'm fine.\""]).0, ["Hi Meta.\n\nI'm here, and I'm fine."]);
+    // A framed quotation the line holds whole keeps its marks: they are hers, inside her sentence.
+    assert_eq!(says("\"Yes.\" Kiko's \"plan\" is a mess.", &["\"Yes.\"", "Kiko's \"plan\" is a mess."]).0, ["Yes. Kiko's \"plan\" is a mess."]);
 }
 
 /// Whether citing `spans` of `prose` says anything, and why not.
