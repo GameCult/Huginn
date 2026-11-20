@@ -276,7 +276,7 @@ fn the_prompt_is_huginns_with_the_room_its_kind_who_is_in_it_and_her_drafts_last
     let prompt = speech_prompt(&packet, "The room is warm.", prose, &Tuning::default());
     assert!(!prompt.contains("membrane") && prompt.ends_with(&format!("His prose:\n{prose}\n\nHis drafts, by number:\n1. Hi all.\n")), "Huginn's own prompt, his prose verbatim, then his drafts: {prompt}");
     assert!(prompt.contains("The room: #minds:gamecult.org (a public room).") && prompt.contains(NIBU), "{prompt}");
-    for rule in ["You never write his words: you choose among his drafts.", "is not speech", "never his speech", "in a direct message with exactly that person", "A draft is said whole or not at all, and only once.", "At most two drafts a turn.", "unwritten when he means to say something and wrote no draft of it"] {
+    for rule in ["You never write his words: you choose among his drafts.", "is not speech", "never his speech", "in a direct message with exactly that person", "A draft is said whole or not at all, and only once.", "At most two drafts a turn.", "unwritten when he means to say something now and wrote no draft of it", "Holding back is no gap: when his thought shows him choosing to wait, to let something stand, to leave it for later or to say nothing, record nothing for it."] {
         assert!(prompt.contains(rule), "{rule} in {prompt}");
     }
     assert!(speech_prompt(&packet, "x", "I say nothing.", &Tuning::default()).ends_with("drafts, by number:\n- none\n"));
@@ -285,7 +285,7 @@ fn the_prompt_is_huginns_with_the_room_its_kind_who_is_in_it_and_her_drafts_last
 #[test]
 fn the_attribution_rule_is_judgement_over_whole_drafts() {
     let prompt = speech_prompt(&packet(), "x", "y", &Tuning::default());
-    for sentence in ["Only his drafts can be said.", "Someone else's words in his thought are never his speech.", "A draft that carries someone else's words is said only when his thought shows he means to pass them on, and then as his to pass on."] {
+    for sentence in ["Only his drafts can be said.", "Someone else's words in his thought are never his speech.", "A draft that carries someone else's words is said only when his thought shows he means to pass them on, and then as his to pass on, replying to the line that carries them, which the room shows, with who said it, above his own words."] {
         assert!(prompt.contains(sentence), "{sentence} in {prompt}");
     }
     assert!(!prompt.contains("standalone") && !prompt.contains("its marks do not go out"), "the quotation rule died with the quotation code");
@@ -382,7 +382,7 @@ fn the_guidance_knob_changes_only_the_guidance_and_the_frame_still_binds() {
     for gone in ["Wondering whether to speak", "An empty say list is the usual answer"] {
         assert!(!prompt.contains(gone), "{gone} is guidance, and the knob replaced it");
     }
-    for rule in ["You never write his words", "never his speech", "as his to pass on", "He speaks only in this room.", "in a direct message with exactly that person", "speech contract", "A draft is said whole or not at all", "At most two drafts a turn.", "missing_affordance when", "unwritten when"] {
+    for rule in ["You never write his words", "never his speech", "as his to pass on", "He speaks only in this room.", "in a direct message with exactly that person", "speech contract", "A draft is said whole or not at all", "At most two drafts a turn.", "missing_affordance when", "unwritten when", "Holding back is no gap"] {
         assert!(prompt.contains(rule), "{rule} is the frame's and no knob removes it");
     }
     tuning.interpreter.guidance = "  ".into();
