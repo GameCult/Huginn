@@ -159,3 +159,13 @@ fn b1_telling_the_person_she_cannot_do_it_withdraws_a_blocked_promise() {
     assert_eq!((entry["status"].as_str(), entry["closedBy"].clone()), (Some("withdrawn"), json!({ "act": "said", "event": "8", "words": "Meta, I can't send it after all." })), "{applied:?}");
     assert_eq!(applied.closed[0]["how"], "withdrawn");
 }
+
+/// B3: two promises in one line to one person open two entries; the same words twice open once.
+#[test]
+fn b3_one_line_opens_one_entry_per_promise() {
+    let other = json!(Proposal::PromiseOpen { words: "the render tonight".into(), to: Some(META.into()), doable: true, evidence: Evidence::Draft(1) });
+    let (state, applied) = apply(&json!({}), &record(json!([open(false), other, open(false)]), json!([]), true), PROSE, "r1-t1", now());
+    let words: Vec<&str> = state["commitments"].as_array().unwrap().iter().map(|entry| entry["words"].as_str().unwrap()).collect();
+    assert_eq!(words, ["send the render tonight", "the render tonight"], "{applied:?}");
+    assert_eq!(reasons(&applied), vec![json!("already_open")]);
+}

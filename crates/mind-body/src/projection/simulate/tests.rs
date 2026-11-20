@@ -530,7 +530,7 @@ fn passing_on() -> Scripted {
         if !prompt.contains("Who he is:\nTobiah") {
             return json!({ "say": [], "gaps": [] }).to_string();
         }
-        json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": "q1", "promise": null }], "gaps": [] }).to_string()
+        json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": "q1", "promises": [] }], "gaps": [] }).to_string()
     })
 }
 
@@ -613,7 +613,7 @@ fn k22_a_promise_persists_across_silent_turns_until_the_person_releases_it() {
             return json!({ "say": [], "gaps": [] }).to_string();
         }
         if prompt.contains("1. I'll send the render tonight.") {
-            return json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promise": { "words": "I'll send the render tonight.", "to": "@meta:gamecult.org", "doable": false } }], "gaps": [] }).to_string();
+            return json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "I'll send the render tonight.", "to": "@meta:gamecult.org", "doable": false }] }], "gaps": [] }).to_string();
         }
         // The release: Meta's line, by its id in the list.
         let release = prompt.lines().find(|line| line.starts_with("- q") && line.contains("never mind the render")).and_then(|line| line[2..].split_whitespace().next());

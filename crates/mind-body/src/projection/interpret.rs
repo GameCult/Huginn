@@ -23,8 +23,8 @@
 //! Interpreter's judgement over the private items the packet lists to it (`Packet::private`), never a word match here.
 //! Every refusal and drop is reported. Every gap is typed (`GapKind`) and shown to her later (K9) only as what it is: a
 //! draft by number, or a located passage of her thought (`gap`). Each line she says, and each addition, carries a
-//! required `promise`: null, or the words of it that promise an act, to whom, and whether she can do it (map 16.21,
-//! 16.22.1). Words of at least `PROMISE_MIN_WORDS` found in the draft (`promise_found`) become a `promise_open`
+//! required `promises`: a list, empty or one entry per act it promises, each its words, to whom, and whether she can do
+//! it (map 16.21, 16.22.1, B3). Words of at least `PROMISE_MIN_WORDS` found in the draft (`promise_found`) become a `promise_open`
 //! proposal with the draft as evidence, and a promise she cannot do is also the `missing_affordance` gap; otherwise
 //! they are reported (`promises_unused`) and open nothing. The answer's `state` closes her listed open promises, each a
 //! `promise_close` proposal with its evidence. Nothing here writes her state: every proposal rides in the decision as
@@ -67,7 +67,7 @@ pub(crate) const SPEECH_OPENING: &str = "You decide what one person says aloud i
 
 /// The speech contract, sent as the schema turn's output schema (`--json-schema`): the drafts she sends now by number,
 /// and the gaps. The model writes no words of hers.
-pub(crate) const SPEECH_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["say","gaps","amend","suggest","state"],"properties":{"state":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","promise","how","evidence"],"properties":{"kind":{"type":"string","enum":["promise_close"]},"promise":{"type":"string"},"how":{"type":"string","enum":["kept","withdrawn","released"]},"evidence":{"type":"object","additionalProperties":false,"required":["draft","line"],"properties":{"draft":{"type":["integer","null"]},"line":{"type":["string","null"]}}}}}},"suggest":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","about","private"],"properties":{"kind":{"type":"string","enum":["feedback","idea"]},"draft":{"type":"integer","minimum":1},"about":{"type":["string","null"]},"private":{"type":"boolean"}}}},"amend":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["target","draft","promise"],"properties":{"target":{"type":"string"},"draft":{"type":"integer","minimum":1},"promise":{"type":["object","null"],"additionalProperties":false,"required":["words","to","doable"],"properties":{"words":{"type":"string"},"to":{"type":["string","null"]},"doable":{"type":"boolean"}}}}}},"say":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","mentions","in_reply_to","promise"],"properties":{"draft":{"type":"integer","minimum":1},"mentions":{"type":"array","items":{"type":"string"}},"in_reply_to":{"type":["string","null"]},"promise":{"type":["object","null"],"additionalProperties":false,"required":["words","to","doable"],"properties":{"words":{"type":"string"},"to":{"type":["string","null"]},"doable":{"type":"boolean"}}}}}},"gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","quote","detail"],"properties":{"kind":{"type":"string","enum":["conditional","addressee","elsewhere","missing_affordance","unwritten"]},"draft":{"type":["integer","null"]},"quote":{"type":["string","null"]},"detail":{"type":"string"}}}}}}"#;
+pub(crate) const SPEECH_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["say","gaps","amend","suggest","state"],"properties":{"state":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","promise","how","evidence"],"properties":{"kind":{"type":"string","enum":["promise_close"]},"promise":{"type":"string"},"how":{"type":"string","enum":["kept","withdrawn","released"]},"evidence":{"type":"object","additionalProperties":false,"required":["draft","line"],"properties":{"draft":{"type":["integer","null"]},"line":{"type":["string","null"]}}}}}},"suggest":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","about","private"],"properties":{"kind":{"type":"string","enum":["feedback","idea"]},"draft":{"type":"integer","minimum":1},"about":{"type":["string","null"]},"private":{"type":"boolean"}}}},"amend":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["target","draft","promises"],"properties":{"target":{"type":"string"},"draft":{"type":"integer","minimum":1},"promises":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["words","to","doable"],"properties":{"words":{"type":"string"},"to":{"type":["string","null"]},"doable":{"type":"boolean"}}}}}}},"say":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","mentions","in_reply_to","promises"],"properties":{"draft":{"type":"integer","minimum":1},"mentions":{"type":"array","items":{"type":"string"}},"in_reply_to":{"type":["string","null"]},"promises":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["words","to","doable"],"properties":{"words":{"type":"string"},"to":{"type":["string","null"]},"doable":{"type":"boolean"}}}}}}},"gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","quote","detail"],"properties":{"kind":{"type":"string","enum":["conditional","addressee","elsewhere","missing_affordance","unwritten"]},"draft":{"type":["integer","null"]},"quote":{"type":["string","null"]},"detail":{"type":"string"}}}}}}"#;
 
 /// The speech frame before the guidance: what to decide, from what, and the attribution rule. Code, not tuning (map
 /// 16.7), in her own pronouns (16.19.7). The tuning's `interpreter.guidance` (what counts as her choosing to send it
@@ -87,7 +87,7 @@ fn speech_frame_tail(her: Forms) -> String {
     format!(
         "{cap_subj} speak{s} only in this room. What {subj} know{s} privately is listed below as private: {subj} say{s} none of it here, and nothing that gives it away. A private matter may be said plainly only to the person it concerns, in a direct message with exactly that person; nothing listed is that here. Whether a draft fits who is listening is yours to judge.
 
-Answer with the speech contract's object. `say` lists the drafts {subj} send{s} now, each by its number, with the Matrix ids of anyone listed whom {subj} address{es} directly (`mentions`), the id of the line listed below that {subj} answer{s} or pass{es} on (`in_reply_to`, or null: the room shows that line, with who said it, above {poss} own words), and what the draft promises (`promise`, or null when it promises nothing): its words that promise an act, copied exactly, the Matrix id of the person listed to whom {subj} promise{s} it (`to`, null when {subj} promise{s} it to the room), and whether {subj} can do it with what {subj} can do here, now or later (`doable`). `gaps` records what {subj} meant and did not send. `amend` adds to one of {poss} own lines listed below, at most one a turn, only when {poss} thought shows {obj} choosing to correct or add to that line: name the line by its id, the draft that is {poss} addition, and what it promises, as a line's `promise`. The line stays as it was and the draft is added after it; {subj} never take{s} a word back. `suggest` leaves Self one note, at most one a turn, only when {poss} thought shows {obj} choosing to: name the draft that is the note, its kind (feedback when {subj} pass{es} on what someone listed said, with that person's Matrix id in `about`; idea when it is {poss} own, `about` null), and set `private` when it carries anything listed as private or gives it away; such a note is not left. `state` closes {poss} open promises listed below, each by its id: kept, citing the draft by which {subj} {does} it (`evidence.draft`); withdrawn, citing the draft in which {subj} take{s} it back to the person {subj} promised, or tell{s} them {subj} cannot do it; released, citing the id of the line listed below that {subj} may reply to in which the person {subj} promised lets {obj} off it (`evidence.line`). A draft cited closes the promise only when it goes out this turn, and a thought alone closes nothing. A promise {subj} {has} no way to do is never kept by {obj}: telling the person {subj} promised that {subj} cannot do it withdraws it, and they can release it.
+Answer with the speech contract's object. `say` lists the drafts {subj} send{s} now, each by its number, with the Matrix ids of anyone listed whom {subj} address{es} directly (`mentions`), the id of the line listed below that {subj} answer{s} or pass{es} on (`in_reply_to`, or null: the room shows that line, with who said it, above {poss} own words), and what the draft promises (`promises`, a list, empty when it promises nothing): for each act it promises, its words, copied exactly, the Matrix id of the person listed to whom {subj} promise{s} it (`to`, null when {subj} promise{s} it to the room), and whether {subj} can do it (`doable`). A promise is doable only when what {subj} can do here, listed below, carries it out, now or later, with no tool {subj} lack{s}: a promise to paste, quote or send something {subj} {has} not read is not doable while {subj} {has} no way to read it. `gaps` records what {subj} meant and did not send. `amend` adds to one of {poss} own lines listed below, at most one a turn, only when {poss} thought shows {obj} choosing to correct or add to that line: name the line by its id, the draft that is {poss} addition, and what it promises, as a line's `promises`. The line stays as it was and the draft is added after it; {subj} never take{s} a word back. `suggest` leaves Self one note, at most one a turn, only when {poss} thought shows {obj} choosing to: name the draft that is the note, its kind (feedback when {subj} pass{es} on what someone listed said, with that person's Matrix id in `about`; idea when it is {poss} own, `about` null), and set `private` when it carries anything listed as private or gives it away; such a note is not left. `state` closes {poss} open promises listed below, each by its id: kept, citing the draft by which {subj} {does} it (`evidence.draft`); withdrawn, citing the draft in which {subj} take{s} it back to the person {subj} promised, or tell{s} them {subj} cannot do it; released, citing the id of the line listed below that {subj} may reply to in which the person {subj} promised lets {obj} off it (`evidence.line`). A draft cited closes the promise only when it goes out this turn, and a thought alone closes nothing. A promise {subj} {has} no way to do is never kept by {obj}: telling the person {subj} promised that {subj} cannot do it withdraws it, and they can release it.
 
 A draft is said whole or not at all, and only once. At most two drafts a turn. Record a gap instead of guessing: conditional when {subj} {has} drafted something {subj} might say but {has} not chosen to, addressee when {subj} mean{s} to send a draft but whom to is unclear, elsewhere when {subj} mean{s} a draft for another room or another time; for these three, name the draft by number. missing_affordance when {subj} mean{s} to do something, now or later, that {poss} body cannot do (what {subj} can do here is listed below), whether {subj} said so in a draft or only thought it; name the draft when there is one. unwritten when {subj} mean{s} to say something now and wrote no draft of it. Holding back is no gap: when {poss} thought shows {obj} choosing to wait, to let something stand, to leave it for later or to say nothing, record nothing for it. Every other intent of {poss} that is not carried out has a kind: an intent to act is missing_affordance, an intent to say now with no draft is unwritten. When a gap names no draft, quote the words of {poss} thought that show it, at least four words, copied exactly.",
         es = if s.is_empty() { "" } else { "es" },
@@ -364,7 +364,7 @@ struct ProposedAmend {
     #[serde(default)]
     draft: Option<i64>,
     #[serde(default)]
-    promise: Option<ProposedPromise>,
+    promises: Vec<ProposedPromise>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -376,10 +376,10 @@ struct Proposed {
     /// The id of a line listed as one she may reply to (`Packet::quotable`), or none.
     #[serde(default)]
     in_reply_to: Option<String>,
-    /// What the draft promises (map 16.21, 16.22.1): found in the draft, code proposes opening it, which the commit applies
-    /// on the line's receipt; a promise she cannot do is also the `missing_affordance` gap.
+    /// What the draft promises (map 16.21, 16.22.1, B3), one entry per act: each found in the draft, code proposes opening
+    /// it, which the commit applies on the line's receipt; each she cannot do is also a `missing_affordance` gap.
     #[serde(default)]
-    promise: Option<ProposedPromise>,
+    promises: Vec<ProposedPromise>,
 }
 
 pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tuning: &Tuning) -> String {
@@ -539,7 +539,7 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
         said_drafts.push(draft.n);
         went.push(draft);
         said.push(json!({ "room": room, "text": draft.text, "mentions": mentions, "in_reply_to": target.map(|line| json!({ "id": line.id, "event": line.event, "who": line.who, "text": line.text })), "rests_on": { "draft": draft.n, "start_byte": draft.start, "end_byte": draft.end }, "dropped": { "mentions": unknown } }));
-        promised(&mut decision, Promising { unused: &mut unused, proposals: &mut proposals, to_dropped: &mut to_dropped }, draft, line.promise.as_ref(), &shown);
+        promised(&mut decision, Promising { unused: &mut unused, proposals: &mut proposals, to_dropped: &mut to_dropped }, draft, &line.promises, &shown);
     }
     // An amendment adds a whole draft after a line of hers listed as one she may add to; the actuator composes it, so
     // nothing here can rewrite the line (map 16.17).
@@ -566,7 +566,7 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
                 went.push(draft);
                 amended_drafts.push(draft.n);
                 amended.push(json!({ "target": line.id, "event": line.event, "room": line.room, "original": line.text, "added": draft.text, "draft": draft.n }));
-                promised(&mut decision, Promising { unused: &mut unused, proposals: &mut proposals, to_dropped: &mut to_dropped }, draft, proposed.promise.as_ref(), &shown);
+                promised(&mut decision, Promising { unused: &mut unused, proposals: &mut proposals, to_dropped: &mut to_dropped }, draft, &proposed.promises, &shown);
             }
             (reason, _) => refusals.push(refused(Act::Amend, Some(draft), None, reason.unwrap_or(Refusal::NotAmendable))),
         }
@@ -683,20 +683,38 @@ struct Promising<'a> {
     to_dropped: &'a mut Vec<Value>,
 }
 
-/// A promise in a draft she says or adds (map 16.21, 16.22.1): the field is required of every line and every addition,
-/// so the judgement is made for each. Words that do not name an act in the draft (`promise_found`) are reported in
-/// `unused` and open nothing. Found, code proposes opening it with the draft as evidence, which the commit applies only
-/// on the line's receipt; to whom is a Matrix id listed, or the room when it names no one listed (reported). A promise
-/// she cannot do is also the `missing_affordance` gap; a reach the answer already gapped on this draft is not recorded
-/// twice.
-fn promised(decision: &mut Value, into: Promising, draft: &Draft, promise: Option<&ProposedPromise>, shown: &dyn Fn(&str) -> bool) {
-    let Some(promise) = promise.filter(|promise| !promise.words.trim().is_empty()) else {
-        return;
-    };
+/// The promises in a draft she says or adds (map 16.21, 16.22.1, B3): the list is required of every line and every
+/// addition, so the judgement is made for each, and a line can carry several. Words that do not name an act in the draft
+/// (`promise_found`) are reported in `unused` and open nothing. Found, code proposes opening each with the draft as
+/// evidence, which the commit applies only on the line's receipt; to whom is a Matrix id listed, or the room when it names
+/// no one listed (reported). Each promise she cannot do is also its own `missing_affordance` gap; a reach the answer
+/// already gapped on this draft stands for the first of them, so none is recorded twice.
+fn promised(decision: &mut Value, into: Promising, draft: &Draft, promises: &[ProposedPromise], shown: &dyn Fn(&str) -> bool) {
+    let answered_reach = decision["gaps"].as_array().is_some_and(|gaps| gaps.iter().any(|gap| gap["kind"] == json!(GapKind::MissingAffordance) && gap["from"] == "draft" && gap["draft"] == json!(draft.n) && gap.get("promises").is_none()));
+    let Promising { unused, proposals, to_dropped } = into;
+    let mut undoable = 0;
+    for promise in promises.iter().filter(|promise| !promise.words.trim().is_empty()) {
+        let words = promise.words.trim();
+        if !promised_one(Promising { unused: &mut *unused, proposals: &mut *proposals, to_dropped: &mut *to_dropped }, draft, promise, shown) || promise.doable {
+            continue;
+        }
+        undoable += 1;
+        if undoable == 1 && answered_reach {
+            continue;
+        }
+        if let Some(gaps) = decision["gaps"].as_array_mut().filter(|gaps| !gaps.iter().any(|gap| gap["draft"] == json!(draft.n) && gap["promises"] == words)) {
+            gaps.push(json!({ "kind": GapKind::MissingAffordance, "from": "draft", "draft": draft.n, "words": draft.text, "promises": words, "detail": null }));
+        }
+    }
+}
+
+/// One promise of a draft: reported unused when its words name no act in the draft, else proposed to open. Whether it
+/// was found.
+fn promised_one(into: Promising, draft: &Draft, promise: &ProposedPromise, shown: &dyn Fn(&str) -> bool) -> bool {
     let words = promise.words.trim();
     if let Err(why) = promise_found(&draft.text, words) {
         into.unused.push(json!({ "draft": draft.n, "promises": words, "why": why }));
-        return;
+        return false;
     }
     let to = match promise.to.as_deref().map(str::trim).filter(|to| !to.is_empty()) {
         Some(id) if shown(id) => Some(id.to_owned()),
@@ -707,12 +725,7 @@ fn promised(decision: &mut Value, into: Promising, draft: &Draft, promise: Optio
         None => None,
     };
     into.proposals.push(json!(Proposal::PromiseOpen { words: words.to_owned(), to, doable: promise.doable, evidence: Evidence::Draft(draft.n) }));
-    if promise.doable {
-        return;
-    }
-    if let Some(gaps) = decision["gaps"].as_array_mut().filter(|gaps| !gaps.iter().any(|gap| gap["kind"] == json!(GapKind::MissingAffordance) && gap["from"] == "draft" && gap["draft"] == json!(draft.n))) {
-        gaps.push(json!({ "kind": GapKind::MissingAffordance, "from": "draft", "draft": draft.n, "words": draft.text, "promises": words, "detail": null }));
-    }
+    true
 }
 
 #[cfg(test)]

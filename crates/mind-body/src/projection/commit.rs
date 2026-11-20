@@ -168,6 +168,11 @@ fn resolve(evidence: &Evidence, record: &Value, prose: &str) -> Result<Resolved,
     }
 }
 
+/// Her posted words, verbatim: the promising words where they stand in the line as written, else the line.
+fn words_of(posted: &str, promised: &str) -> String {
+    posted.find(promised.trim()).map_or_else(|| posted.to_owned(), |at| posted[at..at + promised.trim().len()].to_owned())
+}
+
 fn millis(at: DateTime<Utc>) -> u64 {
     u64::try_from(at.timestamp_millis()).unwrap_or_default()
 }
@@ -229,11 +234,11 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
     match (proposal, resolved) {
         (Proposal::PromiseOpen { words: promised, to, doable, .. }, Resolved::Sent { event, room, text: posted, .. }) => {
             let entries = state["commitments"].as_array_mut().expect("commitments is an array");
-            if entries.iter().any(|entry| entry["event"] == event.as_str() && entry["to"] == json!(to) && !closed(entry["status"].as_str().unwrap_or_default())) {
+            // One line can carry several promises (B3): the same words to the same person from the same line open once.
+            if entries.iter().any(|entry| entry["event"] == event.as_str() && entry["to"] == json!(to) && entry["words"].as_str().is_some_and(|held| held == words_of(&posted, promised)) && !closed(entry["status"].as_str().unwrap_or_default())) {
                 return Err(Refusal::AlreadyOpen);
             }
-            // Her posted words, verbatim: the promising words where they stand in the line as written, else the line.
-            let words = posted.find(promised.trim()).map_or_else(|| posted.clone(), |at| posted[at..at + promised.trim().len()].to_owned());
+            let words = words_of(&posted, promised);
             let entry = json!({
                 "id": format!("c-{key}-{}", applied.opened.len() + 1), "to": to, "room": room, "event": event, "madeAt": now.to_rfc3339(),
                 "words": words, "status": if *doable { "open" } else { "blocked" }, "closedAt": null, "closedBy": null, "extensions": {}
