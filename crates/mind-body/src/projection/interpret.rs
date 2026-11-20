@@ -4,7 +4,8 @@
 //! The Persona writes her thought, and when she writes words she would type she sets them between `<typed>` and
 //! `</typed>` (`narrate::persona_speech_form`, code's form). Each such pair is a draft (`drafts`), numbered in order.
 //! The Interpreter decides whether she sends a draft now, where and to whom: it answers with zero or more drafts by
-//! number, each with the people she addresses (Matrix mentions and a reply target, as structured fields), and the gaps.
+//! number, each with the people she addresses (Matrix mentions, as a structured field) and the line it replies to, and the
+//! gaps.
 //! Code checks only that a number names a draft and that a draft goes one place; the line is the draft's text, whole,
 //! exactly as she set it down. So a line can never be part of what she wrote, nor words the model wrote (I16.6). No code
 //! here reads a quotation mark or a sentence: whose words a draft carries and whether she means it now are the
@@ -14,7 +15,10 @@
 //! Code keeps a line only when it names a draft not already used; drops an echo (at least `ECHO_MIN_WORDS` words, and
 //! at least `ECHO_OVERLAP` of its word trigrams in the bodies of the lines she was shown, or at least that share of one
 //! such line's trigrams in it: `echo`); keeps at most `MAX_LINES` lines;
-//! and keeps a mention or a reply target only for someone this packet showed her (`Packet::people`). She speaks only in
+//! and keeps a mention only for someone this packet showed her (`Packet::people`). A line replies only to a line listed to
+//! the Interpreter (`Packet::quotable`, map 16.20.8 (D)), and a line naming any other is refused whole: she passes on
+//! someone's words by replying to their line, which the room shows above hers, and the echo check holds her words as
+//! before. She speaks only in
 //! the turn's room. Whether a draft tells what she knows privately is a reading of its meaning, so it is the
 //! Interpreter's judgement over the private items the packet lists to it (`Packet::private`), never a word match here.
 //! Every refusal and drop is reported. Every gap is typed (`GapKind`) and shown to her later (K9) only as what it is: a
@@ -59,7 +63,7 @@ pub(crate) const SPEECH_OPENING: &str = "You decide what one person says aloud i
 
 /// The speech contract, sent as the schema turn's output schema (`--json-schema`): the drafts she sends now by number,
 /// and the gaps. The model writes no words of hers.
-pub(crate) const SPEECH_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["say","gaps","amend","suggest"],"properties":{"suggest":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","about","private"],"properties":{"kind":{"type":"string","enum":["feedback","idea"]},"draft":{"type":"integer","minimum":1},"about":{"type":["string","null"]},"private":{"type":"boolean"}}}},"amend":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["target","draft","promises"],"properties":{"target":{"type":"string"},"draft":{"type":"integer","minimum":1},"promises":{"type":["string","null"]}}}},"say":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","mentions","reply_to","promises"],"properties":{"draft":{"type":"integer","minimum":1},"mentions":{"type":"array","items":{"type":"string"}},"reply_to":{"type":["string","null"]},"promises":{"type":["string","null"]}}}},"gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","quote","detail"],"properties":{"kind":{"type":"string","enum":["conditional","addressee","elsewhere","missing_affordance","unwritten"]},"draft":{"type":["integer","null"]},"quote":{"type":["string","null"]},"detail":{"type":"string"}}}}}}"#;
+pub(crate) const SPEECH_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["say","gaps","amend","suggest"],"properties":{"suggest":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","about","private"],"properties":{"kind":{"type":"string","enum":["feedback","idea"]},"draft":{"type":"integer","minimum":1},"about":{"type":["string","null"]},"private":{"type":"boolean"}}}},"amend":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["target","draft","promises"],"properties":{"target":{"type":"string"},"draft":{"type":"integer","minimum":1},"promises":{"type":["string","null"]}}}},"say":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","mentions","in_reply_to","promises"],"properties":{"draft":{"type":"integer","minimum":1},"mentions":{"type":"array","items":{"type":"string"}},"in_reply_to":{"type":["string","null"]},"promises":{"type":["string","null"]}}}},"gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","quote","detail"],"properties":{"kind":{"type":"string","enum":["conditional","addressee","elsewhere","missing_affordance","unwritten"]},"draft":{"type":["integer","null"]},"quote":{"type":["string","null"]},"detail":{"type":"string"}}}}}}"#;
 
 /// The speech frame before the guidance: what to decide, from what, and the attribution rule. Code, not tuning (map
 /// 16.7), in her own pronouns (16.19.7). The tuning's `interpreter.guidance` (what counts as her choosing to send it
@@ -69,7 +73,7 @@ fn speech_frame_head(her: Forms) -> String {
     format!(
         "{SPEECH_OPENING}, from {poss} own prose. You never write {poss} words: you choose among {poss} drafts.
 
-Below are who {subj} {be}, what {subj} can do here, the room and who is in it, what reached {obj}, {poss} lived moment, {poss} prose, and {poss} drafts. When {subj} write{s} words {subj} would type, {subj} set{s} them between {DRAFT_OPEN} and {DRAFT_CLOSE}: each is a draft, numbered below. Decide which of {poss} drafts {subj} choose{s} to send now, in this room. Only {poss} drafts can be said. Someone else's words in {poss} thought are never {poss} speech. A draft that carries someone else's words is said only when {poss} thought shows {subj} mean{s} to pass them on, and then as {poss} to pass on."
+Below are who {subj} {be}, what {subj} can do here, the room and who is in it, what reached {obj}, {poss} lived moment, {poss} prose, and {poss} drafts. When {subj} write{s} words {subj} would type, {subj} set{s} them between {DRAFT_OPEN} and {DRAFT_CLOSE}: each is a draft, numbered below. Decide which of {poss} drafts {subj} choose{s} to send now, in this room. Only {poss} drafts can be said. Someone else's words in {poss} thought are never {poss} speech. A draft that carries someone else's words is said only when {poss} thought shows {subj} mean{s} to pass them on, and then as a reply to their line, which the room shows, with who said it, above {poss} own words."
     )
 }
 
@@ -79,7 +83,7 @@ fn speech_frame_tail(her: Forms) -> String {
     format!(
         "{cap_subj} speak{s} only in this room. What {subj} know{s} privately is listed below as private: {subj} say{s} none of it here, and nothing that gives it away. A private matter may be said plainly only to the person it concerns, in a direct message with exactly that person; nothing listed is that here. Whether a draft fits who is listening is yours to judge.
 
-Answer with the speech contract's object. `say` lists the drafts {subj} send{s} now, each by its number, with the Matrix ids of anyone listed whom {subj} address{es} directly (`mentions`), the Matrix id of the person whose message {subj} answer{s} (`reply_to`, or null), and the words of the draft that promise an act {subj} {has} no way to do, now or later, copied exactly (`promises`, or null when it promises none). `gaps` records what {subj} meant and did not send. `amend` adds to one of {poss} own lines listed below, at most one a turn, only when {poss} thought shows {obj} choosing to correct or add to that line: name the line by its id, the draft that is {poss} addition, and its words that promise an act {subj} {has} no way to do, copied exactly (`promises`, or null). The line stays as it was and the draft is added after it; {subj} never take{s} a word back. `suggest` leaves Self one note, at most one a turn, only when {poss} thought shows {obj} choosing to: name the draft that is the note, its kind (feedback when {subj} pass{es} on what someone listed said, with that person's Matrix id in `about`; idea when it is {poss} own, `about` null), and set `private` when it carries anything listed as private or gives it away; such a note is not left.
+Answer with the speech contract's object. `say` lists the drafts {subj} send{s} now, each by its number, with the Matrix ids of anyone listed whom {subj} address{es} directly (`mentions`), the id of the line listed below that {subj} answer{s} or pass{es} on (`in_reply_to`, or null: the room shows that line, with who said it, above {poss} own words), and the words of the draft that promise an act {subj} {has} no way to do, now or later, copied exactly (`promises`, or null when it promises none). `gaps` records what {subj} meant and did not send. `amend` adds to one of {poss} own lines listed below, at most one a turn, only when {poss} thought shows {obj} choosing to correct or add to that line: name the line by its id, the draft that is {poss} addition, and its words that promise an act {subj} {has} no way to do, copied exactly (`promises`, or null). The line stays as it was and the draft is added after it; {subj} never take{s} a word back. `suggest` leaves Self one note, at most one a turn, only when {poss} thought shows {obj} choosing to: name the draft that is the note, its kind (feedback when {subj} pass{es} on what someone listed said, with that person's Matrix id in `about`; idea when it is {poss} own, `about` null), and set `private` when it carries anything listed as private or gives it away; such a note is not left.
 
 A draft is said whole or not at all, and only once. At most two drafts a turn. Record a gap instead of guessing: conditional when {subj} {has} drafted something {subj} might say but {has} not chosen to, addressee when {subj} mean{s} to send a draft but whom to is unclear, elsewhere when {subj} mean{s} a draft for another room or another time; for these three, name the draft by number. missing_affordance when {subj} mean{s} to do something, now or later, that {poss} body cannot do (what {subj} can do here is listed below), whether {subj} said so in a draft or only thought it; name the draft when there is one. unwritten when {subj} mean{s} to say something and wrote no draft of it. Every intent of {poss} that is not carried out has a kind: an intent to act is missing_affordance, an intent to say with no draft is unwritten. When a gap names no draft, quote the words of {poss} thought that show it, at least four words, copied exactly.",
         es = if s.is_empty() { "" } else { "es" },
@@ -171,6 +175,8 @@ pub(crate) enum Refusal {
     OverLines,
     /// An amendment whose target is no line of hers listed as one she may add to (map 16.17).
     NotAmendable,
+    /// A line replying to no line listed as one she may reply to (map 16.20.8 (D), K20).
+    NotQuotable,
     /// A second amendment in one turn.
     SecondAmend,
     /// A second note to Self in one turn.
@@ -189,6 +195,7 @@ impl Refusal {
             Self::Echo => "mostly words she heard: an echo, not her speech",
             Self::OverLines => "past the lines one turn may say",
             Self::NotAmendable => "it names no line of hers she may add to here",
+            Self::NotQuotable => "it replies to no line she may reply to here",
             Self::SecondAmend => "one amendment a turn",
             Self::SecondNote => "one note to Self a turn",
             Self::Private => "it carries something she may not pass on",
@@ -345,8 +352,9 @@ struct Proposed {
     draft: Option<i64>,
     #[serde(default)]
     mentions: Vec<String>,
+    /// The id of a line listed as one she may reply to (`Packet::quotable`), or none.
     #[serde(default)]
-    reply_to: Option<String>,
+    in_reply_to: Option<String>,
     /// The words of the draft that promise an act she has no way to do (map 16.21): code derives the `missing_affordance`
     /// gap from them when they are found in the draft.
     #[serde(default)]
@@ -366,6 +374,10 @@ pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tunin
     if private.is_empty() {
         private.push_str("- none\n");
     }
+    let mut quotable: String = packet.quotable.iter().map(|line| format!("- {} \u{2014} {}: {}\n", line.id, line.who, spoken(&line.text))).collect();
+    if quotable.is_empty() {
+        quotable.push_str("- none\n");
+    }
     let mut amendable: String = packet.amendable.iter().map(|line| format!("- {} \u{2014} {}\n", line.id, spoken(&line.text))).collect();
     if amendable.is_empty() {
         amendable.push_str("- none\n");
@@ -384,7 +396,7 @@ pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tunin
     let guidance = voiced(tuning.interpreter.guidance.trim(), her);
     let guidance = if guidance.is_empty() { String::new() } else { format!("{guidance}\n\n") };
     format!(
-        "{}\n\n{guidance}{}\n\nWho {} {}:\n{}\n\nWhat {} can do here:\n{}.\n\nThe room: {} ({}).\n{conversation}Who is in it, as label \u{2014} Matrix id:\n{people}\nWhat {} know{} privately, none of it to be said here:\n{private}\n{poss} own lines in this room that {} may add to, as id \u{2014} line:\n{amendable}\nWhat reached {}:\n{}\n\n{poss} lived moment:\n{}\n\n{poss} prose:\n{prose}\n\n{poss} drafts, by number:\n{numbered}",
+        "{}\n\n{guidance}{}\n\nWho {} {}:\n{}\n\nWhat {} can do here:\n{}.\n\nThe room: {} ({}).\n{conversation}Who is in it, as label \u{2014} Matrix id:\n{people}\nWhat {} know{} privately, none of it to be said here:\n{private}\nLines in this room {} may reply to, as id \u{2014} who: line:\n{quotable}\n{poss} own lines in this room that {} may add to, as id \u{2014} line:\n{amendable}\nWhat reached {}:\n{}\n\n{poss} lived moment:\n{}\n\n{poss} prose:\n{prose}\n\n{poss} drafts, by number:\n{numbered}",
         speech_frame_head(her),
         speech_frame_tail(her),
         her.subj,
@@ -397,6 +409,7 @@ pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tunin
         her.subj,
         her.s,
         her.subj,
+        her.subj,
         her.obj,
         packet.stimulus,
         lived_stream(narration, &packet.heard),
@@ -404,7 +417,8 @@ pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tunin
     )
 }
 
-/// Whether a line carries someone else's words (Q-E unanswered, so option A: the echo refusal applies): long enough to
+/// Whether a line carries someone else's words (Q-E ruled rich-reply, `eureka-body:ruling:persona-pass-on-as-rich-reply`: she
+/// passes words on by replying to their line, and the echo refusal applies to her own words as before, with no flag to skip it): long enough to
 /// judge, and either nearly all a run of what she heard, or carrying nearly all of one line she heard that is itself
 /// long enough to judge, by word trigrams against the bodies of the lines she was shown (`Packet::bodies`, the earlier
 /// lines too; `heard_overlap`). The second catches a line said verbatim behind a lead-in or with words of her own after
@@ -451,12 +465,18 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
             refusals.push(refused(Act::Say, None, line.draft, Refusal::NoDraft));
             continue;
         };
+        // The line it replies to: one listed, or none. Any other id refuses the line whole, so her words never go out as a
+        // reply to a line she was not shown, nor as no reply when she meant one.
+        let cited = line.in_reply_to.as_deref().map(str::trim).filter(|id| !id.is_empty());
+        let target = cited.and_then(|id| packet.quotable.iter().find(|quotable| quotable.id == id));
         let reason = if room.is_none() {
             Some(Refusal::NoRoom)
         } else if used.contains(&draft.n) {
             Some(Refusal::Used)
         } else if said.iter().any(|line| line["text"] == draft.text.as_str()) {
             Some(Refusal::Duplicate)
+        } else if cited.is_some() && target.is_none() {
+            Some(Refusal::NotQuotable)
         } else if echo(&draft.text, &packet.bodies) {
             Some(Refusal::Echo)
         } else if said.len() >= MAX_LINES {
@@ -469,15 +489,10 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
             continue;
         }
         let (mentions, unknown): (Vec<String>, Vec<String>) = line.mentions.into_iter().partition(|id| shown(id));
-        let (reply_to, unknown_reply) = match line.reply_to.filter(|id| !id.trim().is_empty()) {
-            Some(id) if shown(&id) => (Some(id), None),
-            Some(id) => (None, Some(id)),
-            None => (None, None),
-        };
         used.push(draft.n);
         said_drafts.push(draft.n);
         went.push(draft);
-        said.push(json!({ "room": room, "text": draft.text, "mentions": mentions, "reply_to": reply_to, "rests_on": { "draft": draft.n, "start_byte": draft.start, "end_byte": draft.end }, "dropped": { "mentions": unknown, "reply_to": unknown_reply } }));
+        said.push(json!({ "room": room, "text": draft.text, "mentions": mentions, "in_reply_to": target.map(|line| json!({ "id": line.id, "event": line.event, "who": line.who, "text": line.text })), "rests_on": { "draft": draft.n, "start_byte": draft.start, "end_byte": draft.end }, "dropped": { "mentions": unknown } }));
         promised(&mut decision, &mut unused, draft, line.promises.as_deref());
     }
     // An amendment adds a whole draft after a line of hers listed as one she may add to; the actuator composes it, so

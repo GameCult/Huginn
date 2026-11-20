@@ -535,7 +535,7 @@ pub(crate) fn interpreter_markdown(out: &mut String, decision: &Value) {
         let _ = writeln!(out, "**Interpreter: said**\n");
         for line in &said {
             let mentions = line["mentions"].as_array().map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-            let reply = line["reply_to"].as_str().map_or_else(String::new, |id| format!("; reply to {id}"));
+            let reply = line["in_reply_to"]["who"].as_str().map_or_else(String::new, |who| format!("; replying to {who}'s line {}", line["in_reply_to"]["id"].as_str().unwrap_or_default()));
             let _ = writeln!(out, "- in {}{}{}: {}", line["room"].as_str().unwrap_or_default(), if mentions.is_empty() { String::new() } else { format!(", mentioning {mentions}") }, reply, line["text"].as_str().unwrap_or_default());
             let _ = writeln!(out, "  - draft {}", line["rests_on"]["draft"]);
         }

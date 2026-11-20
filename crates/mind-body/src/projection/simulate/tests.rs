@@ -248,7 +248,7 @@ fn tagging(mention: bool) -> Scripted {
         if !prompt.contains("Who he is:\nTobiah") {
             return json!({ "say": [], "gaps": [] }).to_string();
         }
-        json!({ "say": [{ "draft": 1, "mentions": mentions, "reply_to": null }], "gaps": [] }).to_string()
+        json!({ "say": [{ "draft": 1, "mentions": mentions, "in_reply_to": null }], "gaps": [] }).to_string()
     })
 }
 
@@ -433,7 +433,7 @@ fn reaching() -> Scripted {
         }
         let start = prompt.rfind("I want to see shape number").unwrap();
         let quote = &prompt[start..=start + prompt[start..].find('.').unwrap()];
-        json!({ "say": [{ "draft": 1, "mentions": [], "reply_to": null }], "gaps": [{ "kind": "missing_affordance", "draft": null, "quote": quote, "detail": "" }] }).to_string()
+        json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null }], "gaps": [{ "kind": "missing_affordance", "draft": null, "quote": quote, "detail": "" }] }).to_string()
     })
 }
 
@@ -522,6 +522,39 @@ fn the_rooms_edit_appends_to_her_own_line_only_and_every_view_reads_it() {
     assert_eq!(lines[1].says, "Thanks.", "nothing of hers changes another's line");
     let tail = pending_for(&lines, LIBBY, &[], |_| false).tail.unwrap();
     assert_eq!(tail[0].body, lines[0].says, "the next view reads the amended text");
+}
+
+/// Tobiah passes on Meta's opening line by replying to it with his own words; Libby says nothing.
+fn passing_on() -> Scripted {
+    Scripted::new(|prompt| if is_tobiah(prompt) { "<typed>She greeted all of us, Libby.</typed>".into() } else { "She lets it be.".into() }).interpreting(|prompt| {
+        if !prompt.contains("Who he is:\nTobiah") {
+            return json!({ "say": [], "gaps": [] }).to_string();
+        }
+        json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": "q1", "promises": null }], "gaps": [] }).to_string()
+    })
+}
+
+/// K20 in the simulator: the room records the reply relation by the replied line's event, as the mouth will (B3), and
+/// every later view shows Meta's line, with who said it, above Tobiah's; his line holds only his own words.
+#[test]
+fn k20_the_room_records_a_reply_and_another_minds_packet_shows_the_line_above_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = plan(dir.path(), "\"all_messages\"", 2, "");
+    let (_, run) = run_plan(&path, &passing_on());
+    let first = run["turns"].as_array().unwrap().iter().find(|turn| turn["persona"] == "Tobiah").expect("Meta's line wakes him");
+    assert_eq!(first["report"]["renders"][0]["interpreter"]["said"][0]["in_reply_to"]["event"], "$fixture-0", "{}", first["report"]["renders"][0]["interpreter"]);
+    let transcript = run["transcript"].as_array().unwrap();
+    assert!(transcript.iter().filter(|line| line["from"] == TOBIAH).all(|line| line["says"] == "She greeted all of us, Libby."), "his line holds his words alone: {transcript:?}");
+    let libby = run["turns"].as_array().unwrap().iter().find(|turn| turn["persona"] == "Libby" && turn["round"] == 2).expect("his line wakes her under all_messages");
+    let heard = libby["report"]["packet"]["heard"].as_str().unwrap();
+    assert!(heard.contains("> Meta (@meta:gamecult.org): \"good afternoon, everyone\"\nTobiah (@eureka:gamecult.org), replying to Meta (@meta:gamecult.org), "), "{heard}");
+}
+
+#[test]
+fn the_room_refuses_a_reply_to_an_event_not_in_the_lines_room() {
+    let line = |room: &str| Line { from: LIBBY.into(), name: String::new(), room: room.into(), at_ms: 0, says: "hi".into(), mentions: vec![], dm_to: None, follow_up: false, reply_to: None, new: false };
+    let lines = [line("#minds:x"), line("#other:x")];
+    assert_eq!((replied(&lines, "$fixture-0", "#minds:x"), replied(&lines, "$fixture-1", "#minds:x"), replied(&lines, "$fixture-9", "#minds:x"), replied(&lines, "0", "#minds:x")), (Some(0), None, None, None));
 }
 
 /// Tobiah leaves Self a note each turn; Libby says nothing.

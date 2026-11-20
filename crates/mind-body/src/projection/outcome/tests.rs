@@ -34,6 +34,14 @@ fn a_refused_echo_quotes_nothing_and_a_line_past_the_turns_lines_is_told_with_hi
     assert_eq!(over, ["- Nothing of this reached #minds:gamecult.org: he had already sent two lines that turn. He wrote: \"Three.\".", "- #minds:gamecult.org has, from him: \"One.\".", "- #minds:gamecult.org has, from him: \"Two.\"."], "what did not happen first, then what did");
 }
 
+/// K20: a line refused for replying to no line he may reply to is told as what it was, with his words.
+#[test]
+fn a_line_replying_to_no_listed_line_is_told_with_his_draft() {
+    let (lines, omitted) = told(&record("<typed>Passing it on.</typed>", json!({ "say": [{ "draft": 1, "in_reply_to": "q9" }], "gaps": [] }), &[]));
+    assert_eq!(lines, ["- Nothing of this reached #minds:gamecult.org: the line he meant to reply to is not one he can reply to here. He wrote: \"Passing it on.\"."]);
+    assert!(omitted.is_empty(), "{omitted:?}");
+}
+
 #[test]
 fn each_gap_is_told_by_its_kind_with_a_draft_as_written_and_a_thought_as_thought() {
     let prose = "If Kiko asks again: <typed>Fine, you win.</typed> I want to see the shape of that sound. I'll tell Meta I'm fine, more or less.";
@@ -203,6 +211,7 @@ fn every_row() -> Vec<Value> {
     vec![
         record("<typed>The economy is still the least-built part!</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [] }), &[]),
         record("<typed>One.</typed> <typed>Two.</typed> <typed>Three.</typed>", json!({ "say": [{ "draft": 1 }, { "draft": 2 }, { "draft": 3 }], "gaps": [] }), &["One.", "Two."]),
+        record("<typed>Passing it on.</typed>", json!({ "say": [{ "draft": 1, "in_reply_to": "q9" }], "gaps": [] }), &[]),
         record(
             "If Kiko asks again: <typed>Fine, you win.</typed> <typed>Tell her.</typed> <typed>Later, maybe.</typed> I want to see the shape of that sound. I'll tell Meta I'm fine, more or less. <typed>And then",
             json!({ "say": [], "gaps": [

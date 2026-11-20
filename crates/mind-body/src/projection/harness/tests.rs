@@ -46,7 +46,7 @@ impl Scripted {
 /// the speech rule: whether she means a draft now is the live Interpreter's judgement.
 pub(crate) fn drafted_lines(prompt: &str) -> String {
     let numbered = prompt.rsplit("drafts, by number:\n").next().unwrap_or_default();
-    let say: Vec<Value> = (1..).take_while(|n| numbered.lines().any(|line| line.starts_with(&format!("{n}. ")))).map(|n| json!({ "draft": n, "mentions": [], "reply_to": null })).collect();
+    let say: Vec<Value> = (1..).take_while(|n| numbered.lines().any(|line| line.starts_with(&format!("{n}. ")))).map(|n| json!({ "draft": n, "mentions": [], "in_reply_to": null })).collect();
     json!({ "say": say, "gaps": [] }).to_string()
 }
 

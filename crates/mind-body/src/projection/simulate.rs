@@ -16,7 +16,9 @@
 //! trace will (the Interpreter's decision and the lines the room appended for her), and passes it as her next turn's
 //! `last_outcome`; a failed turn's record is a failure. When she adds to a line of hers (map 16.17), the room is the
 //! actuator, as the mouth will be live (B1): it appends `EDIT_MARK` and her draft to that line itself, wakes no one, and
-//! records a receipt in her turn's record.
+//! records a receipt in her turn's record. When a line of hers replies to another (map 16.20.8 (D), K20), the room records
+//! the relation by the replied line's event, as the mouth will live (Bifrost B3), and refuses one not in the line's room;
+//! every view after it shows the replied line, with who said it, above hers.
 //!
 //! Her state does not move during a run: the Interpreter (C3b) and the commit (C3c) are not built. `state_after_turn`
 //! is the seam where they will. An explicit addressee (the Interpreter naming whom she speaks to) cannot be simulated
@@ -427,17 +429,29 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
             }
             // A failed call is a failure, never a silence.
             let failed = report.get("error").or_else(|| render.get("failed")).or_else(|| render["persona"].get("failed")).or_else(|| render["interpreter"].get("failed")).map(|fault| fault.as_str().unwrap_or_default().to_owned());
-            // What she says is the Interpreter's decision alone; who it wakes is its structured mentions and reply target.
+            // What she says is the Interpreter's decision alone; who it wakes is its structured mentions and the line it replies to.
             let said: Vec<Value> = if failed.is_some() { vec![] } else { render["interpreter"]["said"].as_array().cloned().unwrap_or_default() };
             let cause = cause_word(why.as_ref().map(|why| why.cause));
             let mut spoken: Vec<String> = Vec::new();
             // The room's receipts: each line it appended, by its index, which serves as its event.
             let mut posted: Vec<Value> = Vec::new();
+            let mut refused_sends: Vec<Value> = Vec::new();
             for (offset, decided) in said.iter().enumerate() {
                 let room = decided["room"].as_str().unwrap_or(&here).to_owned();
                 let says = decided["text"].as_str().unwrap_or_default().to_owned();
                 let mentions: Vec<String> = decided["mentions"].as_array().map(|ids| ids.iter().filter_map(Value::as_str).filter(|id| cast.contains(&(*id).to_owned()) || plan.operators.contains(&(*id).to_owned())).map(str::to_owned).collect()).unwrap_or_default();
-                let reply_to = decided["reply_to"].as_str().and_then(|person| lines.iter().rposition(|line| line.from == person && line.room == room));
+                // The room is the reply's actuator, as the mouth will be (B3): an event not in this room refuses the send, so
+                // nothing reached the room and no receipt is written.
+                let reply_to = match decided["in_reply_to"]["event"].as_str() {
+                    None => None,
+                    Some(event) => match replied(&lines, event, &room) {
+                        Some(at) => Some(at),
+                        None => {
+                            refused_sends.push(json!({ "text": says, "in_reply_to": event, "refusal": "reply_target_not_in_room" }));
+                            continue;
+                        }
+                    },
+                };
                 let at_ms = u64::try_from(now.timestamp_millis()).unwrap_or_default() + offset as u64;
                 let to = if room == here { dm_to.clone() } else { None };
                 posted.push(json!({ "event": lines.len().to_string(), "room": room, "text": says }));
@@ -460,7 +474,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
             }
             last[at] = Some(match &failed {
                 Some(failed) => json!({ "failed": failed }),
-                None => json!({ "interpreter": render["interpreter"], "posted": posted, "edited": edited }),
+                None => json!({ "interpreter": render["interpreter"], "posted": posted, "edited": edited, "refused_sends": refused_sends }),
             });
             let line = (!spoken.is_empty()).then(|| spoken.join(" / "));
             let outcome = if failed.is_some() { "failed" } else if line.is_some() { "spoke" } else { "silent" };
@@ -474,6 +488,12 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
     let metrics = metrics(members, &lines, &rounds_of, &causes, opening, &turns, plan.rounds);
     let transcript: Vec<Value> = lines.iter().zip(&rounds_of).zip(&causes).map(|((line, round), cause)| json!({ "round": round, "room": line.room, "from": line.from, "name": line.name, "says": line.says, "mind": cast.contains(&line.from), "woke": cause })).collect();
     Ok(json!({ "repeat": repeat + 1, "seed": seed, "transcript": transcript, "turns": turns, "metrics": metrics, "inbox": inbox }))
+}
+
+/// The line a reply of hers answers, by the event the room gave it (`$fixture-{index}`, as `harness::Line::delivery` names
+/// it), when it is a line of `room`: the mouth's check under B3. None refuses the send.
+fn replied(lines: &[Line], event: &str, room: &str) -> Option<usize> {
+    event.strip_prefix("$fixture-").and_then(|at| at.parse::<usize>().ok()).filter(|at| lines.get(*at).is_some_and(|line| line.room == room))
 }
 
 /// The simulated room's edit of a line of `her`s, by its event (the line's index): her words after `EDIT_MARK`, the line

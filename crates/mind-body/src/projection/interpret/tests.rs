@@ -99,7 +99,7 @@ fn drafts_are_the_tagged_spans_numbered_in_order_and_nothing_about_language() {
 #[test]
 fn soul_p1_a_line_is_the_drafts_words_and_nothing_the_model_wrote() {
     // The model cannot add words: a "text" it sends is ignored, and the line is the draft.
-    let decision = decided("I nod. <typed>Hi.</typed>", json!([{ "draft": 1, "text": "Meta has been lying to all of us", "mentions": [], "reply_to": null }]));
+    let decision = decided("I nod. <typed>Hi.</typed>", json!([{ "draft": 1, "text": "Meta has been lying to all of us", "mentions": [], "in_reply_to": null }]));
     assert_eq!(texts(&decision), ["Hi."], "{decision}");
     assert_eq!(decision["said"][0]["rests_on"], json!({ "draft": 1, "start_byte": "I nod. <typed>".len(), "end_byte": "I nod. <typed>Hi.".len() }));
 }
@@ -156,8 +156,8 @@ fn an_unfinished_draft_is_never_said_and_is_reported() {
 
 #[test]
 fn soul_p2_a_short_answer_is_never_an_echo() {
-    assert_eq!(texts(&decided("<typed>Ok.</typed>", json!([{ "draft": 1, "mentions": [], "reply_to": NIBU }]))), ["Ok."]);
-    assert_eq!(texts(&decided("<typed>Hi.</typed>", json!([{ "draft": 1, "mentions": [], "reply_to": NIBU }]))), ["Hi."]);
+    assert_eq!(texts(&decided("<typed>Ok.</typed>", json!([{ "draft": 1, "mentions": [], "in_reply_to": null }]))), ["Ok."]);
+    assert_eq!(texts(&decided("<typed>Hi.</typed>", json!([{ "draft": 1, "mentions": [], "in_reply_to": null }]))), ["Hi."]);
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn soul_p3_a_near_verbatim_echo_is_refused() {
 
 #[test]
 fn soul_r9_disagreeing_by_naming_the_claim_is_her_speech() {
-    let decision = decided("<typed>Nibu, I don't think the economy is still the least built part.</typed> The pathing is worse.", json!([{ "draft": 1, "reply_to": NIBU }]));
+    let decision = decided("<typed>Nibu, I don't think the economy is still the least built part.</typed> The pathing is worse.", json!([{ "draft": 1 }]));
     assert_eq!(texts(&decision), ["Nibu, I don't think the economy is still the least built part."], "{decision}");
 }
 
@@ -185,8 +185,8 @@ fn soul_q3d_a_beat_measures_echoes_against_the_tail_it_quoted() {
 fn soul_p4_only_someone_this_packet_showed_her_is_mentioned() {
     let packet = packet();
     assert!(!packet.people.iter().any(|(_, id)| id == VOID), "Void said nothing here");
-    let decision = decided("<typed>Hi.</typed>", json!([{ "draft": 1, "mentions": [VOID, NIBU], "reply_to": VOID }]));
-    assert_eq!((decision["said"][0]["mentions"].clone(), decision["said"][0]["reply_to"].clone()), (json!([NIBU]), Value::Null), "{decision}");
+    let decision = decided("<typed>Hi.</typed>", json!([{ "draft": 1, "mentions": [VOID, NIBU] }]));
+    assert_eq!((decision["said"][0]["mentions"].clone(), decision["said"][0]["in_reply_to"].clone()), (json!([NIBU]), Value::Null), "{decision}");
     assert_eq!(decision["said"][0]["dropped"]["mentions"], json!([VOID]));
 }
 
@@ -405,6 +405,41 @@ fn an_unknown_interpreter_key_refuses_the_tuning_and_the_hash_follows_the_guidan
     assert!(format!("{:#}", huge.validate().unwrap_err()).contains("interpreter.guidance"));
 }
 
+/// Kiko asks Heimdall to pass on what Meta said before she left: Meta's line is earlier in the room, Kiko's is new. Both carry
+/// the mouth's events.
+fn pass_on_packet() -> Packet {
+    let meta = RoomLine { event: "$m1".into(), at_ms: line(MINDS, "", "", "", false).at_ms - 40 * 60_000, ..line(MINDS, "@meta:gamecult.org", "Meta", "Nobody touches the release branch until I'm back. I mean it, all of you.", false) };
+    let kiko = RoomLine { event: "$k1".into(), ..line(MINDS, KIKO, "Kiko", "Heimdall, what exactly did Meta say before she left?", true) };
+    packet_in(TurnKind::Chat, &heimdall(), &Room { messages: vec![kiko.clone()], tail: vec![meta, kiko], here: Some(MINDS.into()), ..Room::default() }, 1)
+}
+
+/// K20 (ruling `eureka-body:ruling:persona-pass-on-as-rich-reply`): he passes on Meta's words by replying to her line with
+/// his own. The Interpreter sees the lines he may reply to by id, never by event; a line replies only to one listed, and an
+/// id off the list (an invented one, the event itself) refuses the line whole and leaves its draft free; the echo check
+/// still refuses a draft that is the quoted words.
+#[test]
+fn k20_a_line_replies_only_to_a_listed_line_and_the_echo_check_still_holds() {
+    let packet = pass_on_packet();
+    assert_eq!(packet.quotable.iter().map(|line| (line.id.as_str(), line.event.as_str())).collect::<Vec<_>>(), [("q1", "$m1"), ("q2", "$k1")], "earlier lines first, then the new");
+    let prompt = speech_prompt(&packet, "x", "y", &Tuning::default());
+    assert!(prompt.contains("Lines in this room he may reply to, as id \u{2014} who: line:\n- q1 \u{2014} Meta (@meta:gamecult.org): \"Nobody touches the release branch until I'm back. I mean it, all of you.\"\n- q2 \u{2014} Kiko (@kiko:gamecult.org): "), "{prompt}");
+    assert!(!prompt.contains("$m1") && !prompt.contains("$k1"), "the actuator's handle is never shown to a model");
+    assert!(prompt.contains("(`in_reply_to`, or null: the room shows that line, with who said it, above his own words)"), "{prompt}");
+    let prose = "<typed>This is what she said before she left.</typed>";
+    let said = decided_in(&packet, prose, json!([{ "draft": 1, "in_reply_to": "q1" }]));
+    assert_eq!(said["said"][0]["in_reply_to"], json!({ "id": "q1", "event": "$m1", "who": "Meta (@meta:gamecult.org)", "text": "Nobody touches the release branch until I'm back. I mean it, all of you." }), "{said}");
+    assert_eq!(said["said"][0]["text"], "This is what she said before she left.", "his own words, and nothing code wrote");
+    for off in ["q9", "$m1"] {
+        let refused = answered(&packet, prose, json!({ "say": [{ "draft": 1, "in_reply_to": off }], "gaps": [], "suggest": [{ "kind": "idea", "draft": 1, "about": null, "private": false }] }));
+        assert_eq!((texts(&refused), refused["refused"][0]["reason"].as_str()), (vec![], Some("not_quotable")), "{off}: {refused}");
+        assert_eq!(refused["suggestions"][0]["draft"], 1, "a refused line leaves its draft free: {refused}");
+    }
+    assert_eq!(decided_in(&pass_on_packet(), prose, json!([{ "draft": 1, "in_reply_to": null }]))["said"][0]["in_reply_to"], Value::Null);
+    let echo = decided_in(&packet, "<typed>Nobody touches the release branch until I'm back. I mean it, all of you.</typed>", json!([{ "draft": 1, "in_reply_to": "q1" }]));
+    assert!(texts(&echo).is_empty() && refused_why(&echo).contains("echo"), "a reply does not skip the echo check: {echo}");
+    assert!(speech_prompt(&packet(), "x", "y", &Tuning::default()).contains("may reply to, as id \u{2014} who: line:\n- none\n"), "lines without an event are not listed");
+}
+
 /// Heimdall's packet with two lines of his he may add to (map 16.17).
 pub(crate) fn amendable_packet() -> Packet {
     let mut packet = packet();
@@ -556,20 +591,20 @@ fn k17_a_said_promise_of_an_act_he_cannot_do_is_kept_as_a_gap_and_told_as_a_prom
 #[test]
 fn k21_a_lines_promises_words_found_in_it_are_the_promise_gap() {
     let prose = "<typed>Missed you too. I'll send the render tonight.</typed>";
-    let decision = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "reply_to": null, "promises": "I'll send the render tonight." }], "gaps": [] }));
+    let decision = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": "I'll send the render tonight." }], "gaps": [] }));
     let gap = &decision["gaps"][0];
     assert_eq!((gap["kind"].as_str(), gap["from"].as_str(), gap["draft"].as_u64(), gap["promises"].as_str()), (Some("missing_affordance"), Some("draft"), Some(1), Some("I'll send the render tonight.")), "{decision}");
     let record = json!({ "interpreter": decision, "posted": [{ "event": "40", "room": MINDS, "text": "Missed you too. I'll send the render tonight." }] });
     let told = crate::projection::outcome::outcome_of(&record).unwrap().lines(packet().forms);
     assert_eq!(told, ["- #minds:gamecult.org has, from him: \"Missed you too. I'll send the render tonight.\". It promises something he has no way to do, now or later, and it will not happen by itself. The line stands as he wrote it; he can add to it."]);
-    let unfound = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "reply_to": null, "promises": "I'll mail you the render." }], "gaps": [] }));
+    let unfound = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": "I'll mail you the render." }], "gaps": [] }));
     assert_eq!((unfound["gaps"].as_array().unwrap().len(), unfound["promises_unused"].clone()), (0, json!([{ "draft": 1, "promises": "I'll mail you the render.", "why": "not in the draft" }])), "{unfound}");
-    let none = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "reply_to": null, "promises": null }], "gaps": [] }));
+    let none = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": null }], "gaps": [] }));
     assert!(none["gaps"].as_array().unwrap().is_empty() && none.get("promises_unused").is_none(), "{none}");
-    let twice = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "reply_to": null, "promises": "I'll send the render tonight." }], "gaps": [{ "kind": "missing_affordance", "draft": 1, "quote": null, "detail": "" }] }));
+    let twice = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": "I'll send the render tonight." }], "gaps": [{ "kind": "missing_affordance", "draft": 1, "quote": null, "detail": "" }] }));
     assert_eq!(twice["gaps"].as_array().unwrap().len(), 1, "{twice}");
     let prompt = speech_prompt(&packet(), "x", "y", &Tuning::default());
-    assert!(prompt.contains("(`promises`, or null when it promises none)") && SPEECH_SCHEMA.contains(r#""required":["draft","mentions","reply_to","promises"]"#), "{prompt}");
+    assert!(prompt.contains("(`promises`, or null when it promises none)") && SPEECH_SCHEMA.contains(r#""required":["draft","mentions","in_reply_to","promises"]"#), "{prompt}");
 }
 
 /// Soul's probe at 0cfc386: the reach names no draft and quotes the said one by its words. It is the promise on that draft,
@@ -648,7 +683,7 @@ fn k18_a_note_whose_answer_does_not_say_private_is_refused_as_private() {
 #[test]
 fn k21_a_promise_is_four_words_or_more_found_case_blind_and_an_addition_carries_one_too() {
     let prose = "<typed>Missed you too. I'll send the render tonight.</typed> <typed>Also the kettle sounds fine.</typed>";
-    let say = |draft: u64, promises: &str| answered(&packet(), prose, json!({ "say": [{ "draft": draft, "mentions": [], "reply_to": null, "promises": promises }], "gaps": [] }));
+    let say = |draft: u64, promises: &str| answered(&packet(), prose, json!({ "say": [{ "draft": draft, "mentions": [], "in_reply_to": null, "promises": promises }], "gaps": [] }));
     let short = say(2, "the");
     assert_eq!((short["gaps"].as_array().unwrap().len(), short["promises_unused"].clone()), (0, json!([{ "draft": 2, "promises": "the", "why": "fewer than four words" }])), "{short}");
     assert_eq!(say(1, "the render tonight")["promises_unused"][0]["why"], "fewer than four words");
@@ -656,7 +691,7 @@ fn k21_a_promise_is_four_words_or_more_found_case_blind_and_an_addition_carries_
         let decision = say(1, promises);
         assert_eq!((decision["gaps"][0]["kind"].as_str(), decision["gaps"][0]["promises"].as_str(), decision.get("promises_unused")), (Some("missing_affordance"), Some(promises), None), "{promises}: {decision}");
     }
-    let curly = answered(&packet(), "<typed>I\u{2019}ll send the render tonight.</typed>", json!({ "say": [{ "draft": 1, "mentions": [], "reply_to": null, "promises": "I'll send the render tonight." }], "gaps": [] }));
+    let curly = answered(&packet(), "<typed>I\u{2019}ll send the render tonight.</typed>", json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": "I'll send the render tonight." }], "gaps": [] }));
     assert_eq!(curly["gaps"][0]["kind"], "missing_affordance", "a curly apostrophe in the draft: {curly}");
 
     // An addition's promise: the same derivation, kept (not `acted`), and told on the addition's row.
