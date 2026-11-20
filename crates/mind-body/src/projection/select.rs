@@ -7,7 +7,7 @@
 //! Every packet carries its fixed slots: what came of her last turn when there is one (`outcome`, first), identity, the
 //! hour, her mood when it leans, her body (`body_lines`: her senses
 //! and actuators from `embodiment`, and what this turn can do from `Affordance`), a bond line for each person
-//! present, who just spoke to her (`just_now`), who has been talking to whom (`conversation`; its speech cues are the
+//! present (ending, for whoever turned to her this turn, with that act: `turned_to_her`), who has been talking to whom (`conversation`; its speech cues are the
 //! Persona's and the Interpreter's, never the Projector's), and the stimulus. The rest comes from her
 //! state's pools. The context is rendered in headed sections (`Section`), each saying what kind of text its lines are,
 //! and every anchored thought by one renderer (`thought_line`). Each candidate is ordered by
@@ -984,27 +984,23 @@ fn beat_heard(inputs: &Inputs, tuning: &Tuning) -> String {
     newest_that_fit(&lines, tuning.select.heard_bytes).0.join("\n")
 }
 
-/// Who just spoke to her on a chat turn, as the room stands (map 16.20.1, I16.7): a line per message to her, then one per
-/// room where others spoke. Who, where and when, and nothing else: never the words, and nothing about what she has or
-/// has not read. "here" is the turn's room.
-fn just_now(inputs: &Inputs) -> Vec<String> {
-    let messages: Vec<&RoomLine> = inputs.room.messages.iter().filter(|line| line.sender != inputs.people.own_sender).collect();
-    let her = forms(inputs.state);
+/// Where each person who turned to her this turn did so (map 16.21): the people whose message to her is new on a chat
+/// turn, by person, with "here" for the turn's room and "in {room}" otherwise, newest first. The arrival is that act on
+/// the person's own line (a bond line, or the also-here line): who, where and when, as something a person does in the
+/// room, never as a line or its words (I16.7). Others who spoke this turn, not to her, are the conversation's room line.
+fn turned_to_her(inputs: &Inputs) -> Vec<(String, String)> {
+    if inputs.kind != TurnKind::Chat {
+        return Vec::new();
+    }
     let here = turn_room(inputs);
-    let place = |room: &str| if Some(room) == here { "here".to_owned() } else { format!("in {room}") };
-    let (to_her, others): (Vec<&RoomLine>, Vec<&RoomLine>) = messages.into_iter().partition(|line| line.to_her);
-    let mut lines: Vec<String> = to_her.iter().map(|line| format!("- just now: {} spoke to {} {}, {} min ago", name_of(line, inputs), her.obj, place(&line.room), minutes(inputs.now, line.at_ms))).collect();
-    let mut rooms: Vec<(&str, Vec<String>)> = Vec::new();
-    for line in others {
-        let name = name_of(line, inputs);
-        match rooms.iter_mut().find(|(room, _)| *room == line.room) {
-            Some((_, names)) if !names.contains(&name) => names.push(name),
-            Some(_) => {}
-            None => rooms.push((&line.room, vec![name])),
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in inputs.room.messages.iter().rev().filter(|line| line.to_her && line.sender != inputs.people.own_sender) {
+        let person = inputs.people.person_of(&line.sender);
+        if !out.iter().any(|(id, _)| *id == person) {
+            out.push((person, if Some(line.room.as_str()) == here { "here".to_owned() } else { format!("in {}", line.room) }));
         }
     }
-    lines.extend(rooms.into_iter().map(|(room, names)| format!("- also just now: {} spoke {}", names.join("; "), place(room))));
-    lines
+    out
 }
 
 /// The tail lines a beat's stimulus quotes: the newest `beat_tail_lines` of others'.
@@ -1041,8 +1037,9 @@ fn present_people(inputs: &Inputs, tuning: &Tuning) -> Vec<(String, String)> {
 }
 
 /// A bond line: the person, the kind of bond after a dash (a label may hold a comma: "Meta, the operator"), trust and
-/// friction as words when the bond carries them, and its summary. What the bond does not carry is left out.
-fn bond_line(bond: &Value, name: &str, tuning: &Tuning, scope: Scope, her: Forms) -> String {
+/// friction as words when the bond carries them, and its summary; then, when the person turned to her this turn, that act
+/// and where (`turned`, map 16.21). What the bond does not carry is left out.
+fn bond_line(bond: &Value, name: &str, tuning: &Tuning, scope: Scope, her: Forms, turned: Option<&str>) -> String {
     let feel: Vec<&str> = [number(bond, &["trust"]).map(trust_words), number(bond, &["tension"]).map(friction_words)].into_iter().flatten().collect();
     let custom = text(bond, &["customRelationshipKind"]);
     let kind = clip(&one_line(if custom.is_empty() { text(bond, &["relationshipKind"]) } else { custom }), NAME_BYTES);
@@ -1067,6 +1064,9 @@ fn bond_line(bond: &Value, name: &str, tuning: &Tuning, scope: Scope, her: Forms
         (false, false) => {
             let _ = write!(line, ": {}. {summary}", feel.join(", "));
         }
+    }
+    if let Some(place) = turned {
+        let _ = write!(line, "{}Just now {name} turned to {}, {place}.", if line.ends_with('.') { " " } else { ". " }, her.obj);
     }
     line
 }
@@ -1478,6 +1478,10 @@ impl Section {
 /// What a bond line takes beside its summary: its id, the label and the kind (each at most `NAME_BYTES`, rarely near it)
 /// and the trust and friction words.
 const BOND_HEAD_BYTES: usize = 80;
+/// What the act of turning to her takes at the end of a bond line (map 16.21): ". Just now {name} turned to {obj}, here.",
+/// the name at most `NAME_BYTES`. The people's guard holds it, so the act never pushes the bond it belongs beside off
+/// the section.
+const TURNED_BYTES: usize = NAME_BYTES + 40;
 
 /// The guard of each section, in `Section` order (map 16.19.4, I16.8): the tuning's, and the people's derived (`people_guard`).
 /// No section's guard is another's, so no section's content can displace another's.
@@ -1486,10 +1490,11 @@ fn guards(tuning: &Tuning, her: Forms) -> [usize; SECTIONS] {
     [select.outcome_bytes, select.here_bytes, select.body_bytes, people_guard(tuning, her), select.notes_bytes]
 }
 
-/// The people's guard: its heading and the bonds a packet shows in full, each a summary and its head with its newline.
+/// The people's guard: its heading and the bonds a packet shows in full, each a summary, its head, the act of turning to
+/// her, and its newline.
 pub(crate) fn people_guard(tuning: &Tuning, her: Forms) -> usize {
     let select = &tuning.select;
-    let bond = select.bond_summary_bytes.saturating_add(BOND_HEAD_BYTES).saturating_add(1);
+    let bond = select.bond_summary_bytes.saturating_add(BOND_HEAD_BYTES).saturating_add(TURNED_BYTES).saturating_add(1);
     Section::People.heading(her).len().saturating_add(select.people_full.saturating_mul(bond))
 }
 
@@ -1646,11 +1651,19 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let mut named = Vec::new();
     let mut private = Vec::new();
     let mut full = 0;
+    let turned = turned_to_her(inputs);
     for (id, name) in &present {
+        let turned = turned.iter().find(|(person, _)| person == id).map(|(_, place)| place.as_str());
+        // Unbonded, or no room for the bond line: named on the also-here line, with the act when there was one.
+        let also = match turned {
+            Some("here") => format!("{name}, who turned to {} just now", her.obj),
+            Some(place) => format!("{name}, who turned to {} just now, {place}", her.obj),
+            None => name.clone(),
+        };
         match bonds.iter().find(|bond| live(bond) && inputs.people.person_of(text(bond, &["object", "id"])) == *id) {
             Some(bond) if full < tuning.select.people_full => {
                 let scope = scope(inputs, concerns(&inputs.people, bond).as_ref(), &present_ids);
-                if context.push(Section::People, bond_line(bond, name, tuning, scope, her)) {
+                if context.push(Section::People, bond_line(bond, name, tuning, scope, her, turned)) {
                     full += 1;
                     ids.push(text(bond, &["id"]).to_owned());
                     if scope != Scope::Omitted && one_line(text(bond, &["summary"])).len() > tuning.select.bond_summary_bytes {
@@ -1660,22 +1673,10 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
                         private.push(one_line(text(bond, &["summary"])));
                     }
                 } else {
-                    named.push(name.clone());
+                    named.push(also);
                 }
             }
-            _ => named.push(name.clone()),
-        }
-    }
-    // Who just spoke to her, first among the room lines, in at most half of what the guard has left, newest kept and the
-    // rest counted.
-    if inputs.kind == TurnKind::Chat {
-        let lines = just_now(inputs);
-        let (kept, dropped) = newest_that_fit(&lines, context.room(Section::Here) / 2);
-        if dropped > 0 {
-            context.push(Section::Here, format!("- ({dropped} earlier just now not shown)"));
-        }
-        for line in kept {
-            context.push(Section::Here, line);
+            _ => named.push(also),
         }
     }
     let conversation = conversation(inputs, tuning);

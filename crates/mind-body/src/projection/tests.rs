@@ -1345,13 +1345,16 @@ fn no_section_crowds_another() {
         within_guards(&packet, &Tuning::default());
     }
     // A bond line that does not fit the people's guard names the person under here and now instead.
-    // Libby's bond carries a kind at its full 80 bytes, so her line's head passes what the guard allows a head.
+    // Libby's bond carries a label and a kind at their full 80 bytes, so her line's head passes what the guard allows a
+    // head, past the room the act of turning to her leaves unused (map 16.21); she is named with that act instead.
     let mut tuning = Tuning::default();
     tuning.select.bond_summary_bytes = 20;
     let mut wide = rich.clone();
+    let long = "L".repeat(80);
     wide["affect"]["socialBonds"][0]["customRelationshipKind"] = json!("k".repeat(80));
+    wide["affect"]["socialBonds"][0]["object"]["label"] = json!(long);
     let packet = packet_tuned(TurnKind::Chat, &wide, &chat_room(), &History::default(), 1, &tuning);
-    assert!(packet.context.contains("- bond [bond-kiko]") && !packet.context.contains("- bond [bond-libby]") && packet.context.contains("- also here: Libby"), "{}", packet.context);
+    assert!(packet.context.contains("- bond [bond-kiko]") && !packet.context.contains("- bond [bond-libby]") && packet.context.contains(&format!("- also here: {long}, who turned to her just now")), "{}", packet.context);
     assert_eq!(packet.sections.bound, ["people"], "the people's guard bound, and only it");
     within_guards(&packet, &tuning);
     // Here and now at its floor keeps the hour and the mood, and drops what does not fit.
@@ -1638,7 +1641,7 @@ fn a_state_without_a_mood_or_with_bare_items_says_nothing_of_records_or_readings
         for word in ["mood", "record", "reading", "measure", "none", "empty"] {
             assert!(!text.contains(word), "{word} in: {text}");
         }
-        assert!(packet.context.contains("- bond [bond-libby] Libby\n") || packet.context.ends_with("- bond [bond-libby] Libby"), "a bond with nothing in it names the person and no more: {}", packet.context);
+        assert!(packet.context.contains("- bond [bond-libby] Libby. Just now Libby turned to them, here.\n") || packet.context.ends_with("- bond [bond-libby] Libby. Just now Libby turned to them, here."), "a bond with nothing in it names the person and no more, then the act (map 16.21): {}", packet.context);
         assert!(!packet.context.contains("trust") && !packet.context.contains("friction") && !packet.context.contains("easy between"), "{}", packet.context);
     }
 }
@@ -1672,7 +1675,8 @@ fn the_projector_frame_is_huginns_lived_frame_and_carries_no_ghostlight_membrane
     }
     // Self's frame gaps after Soul's K1-K3 pass: Ghostlight's unknown-plainly and no-recap rules, focus, no options, no
     // invented acts or lines, and the sketch of who she is as material too.
-    for added in ["say plainly what is unknown rather than filling it", "Do not recap", "Render the two or three notes this moment touches and leave the rest.", "Do not weigh options, list what she might say or do, or steer toward a decision: end where the moment is, not on a resolution.", "no act or event of her own (nothing she did, drafted, sent or decided) and no line anyone said that is not below", "How her words run is the stream's idiom, never its material"] {
+    assert!(!narrate::projector_frame(packet.forms).contains("unknown"), "the unknown clause is deleted (map 16.21)");
+    for added in ["Do not recap", "Render the two or three notes this moment touches and leave the rest.", "Do not weigh options, list what she might say or do, or steer toward a decision: end where the moment is, not on a resolution.", "no act or event of her own (nothing she did, drafted, sent or decided) and no line anyone said that is not below", "How her words run is the stream's idiom, never its material"] {
         assert!(narrate::projector_frame(packet.forms).contains(added), "{added}");
     }
     let guidance = Tuning::default().projector.guidance;
@@ -1758,7 +1762,7 @@ fn every_frame_and_default_guidance_speaks_of_him_or_them_in_their_own_pronouns(
         assert!(parts[0].1.contains(&format!("in {theirs} own thought")) && parts[3].1.starts_with(&format!("Continue {theirs} inner stream")), "{pronouns}");
         // The prompts' own headings follow the same owner.
         let projector = narrate::projector_prompt(&packet, &tuning);
-        assert!(projector.contains(&format!("\n- just now: Libby spoke to {} here, 3 min ago\n", her.obj)) && projector.contains(&format!("\n\nWho {} {}:\nHeimdall", her.subj, her.be)), "{projector}");
+        assert!(projector.contains(&format!(" Just now Libby turned to {}, here.\n", her.obj)) && projector.contains(&format!("\n\nWho {} {}:\nHeimdall", her.subj, her.be)), "{projector}");
         let speech = interpret::speech_prompt(&packet, "x", "y", &tuning);
         assert!(speech.contains(&format!("{} prose:\ny", select::capitalized(her.poss))), "{speech}");
     }
@@ -2013,7 +2017,7 @@ fn soul_k13_the_projector_sees_who_said_something_and_never_the_words() {
         assert!(persona.contains(SENTINEL) && speech.contains(SENTINEL), "{kind:?}: the Persona and the Interpreter read the words verbatim: {persona}");
     }
     let packet = packet_of(TurnKind::Chat, &state(), &chat, &History::default(), 1);
-    assert!(packet.arrival.is_empty() && packet.context.contains("\n- just now: Libby spoke to her here, 3 min ago\n- also just now: Kiko spoke here\n"), "who, where and when is room state (map 16.20.1): {}", packet.context);
+    assert!(packet.arrival.is_empty() && packet.context.contains(" Just now Libby turned to her, here.\n") && !packet.context.contains("Kiko turned"), "who, where and when is the act on the person's line (map 16.21): {}", packet.context);
     assert!(!tuning.projector.guidance.contains("retell"), "the retelling sentence is dead: the Projector never sees the words");
 }
 
@@ -2116,12 +2120,63 @@ fn k15_the_speaking_cues_reach_the_persona_and_the_interpreter_and_never_the_pro
     }
     // The room line stays the Projector's: who has been talking with whom.
     let packet = packet_of(TurnKind::Chat, &state(), &waiting, &History::default(), 1);
-    assert!(packet.context.contains("- the conversation: Lately Meta, the operator with her; Kiko to the room.") && packet.context.contains("- just now: Meta, the operator spoke to her here, 2 min ago\n- also just now: Kiko spoke here"), "{}", packet.context);
+    assert!(packet.context.contains("- the conversation: Lately Meta, the operator with her; Kiko to the room.") && packet.context.contains(" Just now Meta, the operator turned to her, here.") && !packet.context.contains("just now:"), "{}", packet.context);
     // With the group state off, neither part is said.
     let mut off = Tuning::default();
     off.select.group_state = false;
     let quiet = packet_tuned(TurnKind::Chat, &state(), &waiting, &History::default(), 1, &off);
     assert!(quiet.speaking.is_empty() && !quiet.context.contains("- the conversation"), "{}", quiet.context);
+}
+
+/// Map 16.21: the arrival is an act on the person's own line, a bonded sender's bond line or an unbonded sender's name on
+/// the also-here line; someone who spoke this turn, not to her, gets none; and Here and now holds no "just now" line.
+#[test]
+fn k21_whoever_turned_to_her_does_so_on_their_own_line() {
+    let room = Room {
+        messages: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", "Eureka, are you around?", 2, true), message("#swarm:gamecult.org", "@deru:gamecult.org", "Deru", "Eureka, quick one", 2, true), message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "hi all", 1, false)],
+        here: Some("#swarm:gamecult.org".into()),
+        ..Room::default()
+    };
+    let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
+    let bond = packet.context.lines().find(|line| line.starts_with("- bond [bond-operator]")).unwrap_or_default();
+    assert!(bond.ends_with(" Just now Meta, the operator turned to her, here."), "the bonded sender's own line: {}", packet.context);
+    let also = packet.context.lines().find(|line| line.starts_with("- also here:")).unwrap_or_default();
+    assert!(also.contains("\"Deru\" (@deru:gamecult.org), who turned to her just now"), "the unbonded sender's own entry: {}", packet.context);
+    assert!(!packet.context.contains("Kiko turned") && !packet.context.contains("Kiko, who turned") && !packet.context.contains("just now:"), "{}", packet.context);
+}
+
+/// Map 16.21's negative check: outside the frame's no-furnishing sentence and the notes, the Projector's prompt says
+/// nothing of speech or of what is unknown. Also exempt, as about her own idiom and the budget and never the arrival: the
+/// voice heading, the frame's idiom sentence and the word budget ("words").
+#[test]
+fn k21_the_projector_prompt_names_no_speech_and_nothing_unknown() {
+    let room = Room {
+        messages: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", "Eureka, are you around?", 2, true), message("#swarm:gamecult.org", "@deru:gamecult.org", "Deru", "Eureka, quick one", 2, true), message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "hi all", 1, false)],
+        here: Some("#swarm:gamecult.org".into()),
+        ..Room::default()
+    };
+    let tuning = Tuning::default();
+    for seed in 1..=8 {
+        let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), seed);
+        let projector = narrate::projector_prompt(&packet, &tuning);
+        let notes = projector.find("Notes about her, set down at another time:").unwrap_or(projector.len());
+        let end = projector.find("\n\nUse at most").unwrap_or(projector.len());
+        let mut rest = format!("{}{}", &projector[..notes], &projector[end..]);
+        for exempt in [
+            "Furnish no place, object or event these do not give: no act or event of her own (nothing she did, drafted, sent or decided) and no line anyone said that is not below.",
+            "How her words run is the stream's idiom, never its material: it shows in how the stream moves, and nothing in the stream remarks on it.",
+            "How her words run:",
+            "Use at most 150 words.",
+        ] {
+            assert!(rest.contains(exempt), "{exempt}");
+            rest = rest.replace(exempt, "");
+        }
+        let words: Vec<String> = rest.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase).collect();
+        for banned in ["spoke", "said", "line", "words", "unknown"] {
+            assert!(!words.iter().any(|word| word == banned), "seed {seed}: {banned:?} in {rest}");
+        }
+        assert!(!rest.contains("just now:"), "{rest}");
+    }
 }
 
 #[test]
