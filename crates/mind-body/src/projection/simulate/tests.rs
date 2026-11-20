@@ -666,7 +666,6 @@ repo = "GameCult/Lodur"
 [[cast.domain.repos.pulls]]
 title = "Reflex: the knee bends first"
 opener = "nibu"
-opened_at = "2026-11-18T10:00:00Z"
 merged_at = "2026-11-19T12:00:00Z"
 [[cast]]
 id = "{LIBBY}"
@@ -684,7 +683,7 @@ says = "good afternoon, everyone"
     let model = silent();
     run_plan(&path, &model);
     let projector: Vec<String> = model.calls.borrow().iter().filter(|(_, prompt)| prompt.starts_with(PROJECTOR_OPENING)).map(|(_, prompt)| prompt.clone()).collect();
-    let with: Vec<&String> = projector.iter().filter(|prompt| prompt.contains("GameCult/Lodur: 1 pull request merged")).collect();
+    let with: Vec<&String> = projector.iter().filter(|prompt| prompt.contains("GameCult/Lodur: merged \"Reflex: the knee bends first\"")).collect();
     assert!(!with.is_empty() && with.len() < projector.len(), "{} of {}", with.len(), projector.len());
     assert!(with.iter().all(|prompt| !prompt.contains("Libby Test")), "only his packets carry his domain");
 }

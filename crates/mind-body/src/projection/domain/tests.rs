@@ -91,6 +91,11 @@ fn names() -> Names {
     Names { her: "Eureka".into(), operator: "Meta".into() }
 }
 
+/// The digest's items, as text, from `since()` to `now()`.
+fn texts(facts: &DomainFacts) -> Vec<String> {
+    digest(facts, since(), now(), &names()).items.into_iter().map(|item| item.text).collect()
+}
+
 fn read_through(mind: &TestMind, forge: &dyn ForgeGet) -> Result<DomainFacts> {
     read(&|selection: &Selection| mind.query(selection), &mind.instance().0, forge, since(), now())
 }
@@ -111,7 +116,7 @@ fn ruled(label: &str, title: &str) -> PipelineDocument {
 }
 
 /// A mind where an unnamed agent opened two follow-ups and closed one, and her own Self run's Soul ruled once, all inside
-/// the window.
+/// the window: the follow-ups are never shown, the ruling is.
 fn worked_on() -> TestMind {
     let mind = TestMind::seeded();
     mind.committed(vec![spec("x")]);
@@ -124,29 +129,27 @@ fn worked_on() -> TestMind {
 }
 
 #[test]
-fn the_window_opens_at_her_last_wake_within_a_day_and_a_week() {
+fn the_window_opens_at_her_last_wake_at_most_a_week_back() {
     let now = now();
     assert_eq!(super::since(None, now), now - Duration::days(7), "never woken: a week");
     assert_eq!(super::since(Some(now - Duration::days(30)), now), now - Duration::days(7));
-    assert_eq!(super::since(Some(now - Duration::minutes(10)), now), now - Duration::hours(24));
-    assert_eq!(super::since(Some(now - Duration::days(2)), now), now - Duration::days(2));
+    assert_eq!(super::since(Some(now - Duration::minutes(10)), now), now - Duration::minutes(10), "her last wake, however recent");
 }
 
 #[test]
-fn k23_her_door_and_the_forge_render_merged_and_ruled_titles_and_counts_of_what_is_open() {
+fn k23_her_door_and_the_forge_give_every_merged_and_ruled_item_whole_and_nothing_open() {
     let mind = worked_on();
     let forge = Forge::default().live(HUGINN, json!([
         pull("Persona: the domain digest", "kiko", now() - Duration::days(2), Some(now() - Duration::minutes(30))),
         pull("OPEN-PR-TITLE-SENTINEL", "nibu", now() - Duration::hours(3), None),
     ]));
     let facts = read_through(&mind, &forge).unwrap();
-    let lines = lines(&facts, since(), now(), &names());
-    assert_eq!(lines, vec![
-        "- GameCult/Huginn: 1 pull request merged since Tuesday (\"Persona: the domain digest\"), opened by kiko; 1 pull request opened since Tuesday and not merged yet.".to_owned(),
-        "- eureka-body: Eureka's own sessions worked on it since Tuesday; ruled \"The digest shows what merged\"; 1 thing still open.".to_owned(),
+    assert_eq!(texts(&facts), vec![
+        "- GameCult/Huginn: merged \"Persona: the domain digest\", opened by kiko".to_owned(),
+        "- eureka-body: ruled in Eureka's own session: \"The digest shows what merged\"".to_owned(),
     ]);
-    let all = lines.join("\n");
-    assert!(!all.contains("SEALED-FOLLOW-UP-ITEM") && !all.contains("OPEN-PR-TITLE-SENTINEL"), "nothing open is shown by name: {all}");
+    let all = texts(&facts).join("\n");
+    assert!(!all.contains("SEALED-FOLLOW-UP-ITEM") && !all.contains("OPEN-PR-TITLE-SENTINEL"), "nothing open is shown: {all}");
     // "Who" is the pull request's opener; no commit is ever read, so a commit's author can say nothing.
     assert!(forge.asked.borrow().iter().all(|path| !path.contains("/commits") && !path.contains("/git/")), "{:?}", forge.asked.borrow());
 }
@@ -162,8 +165,7 @@ fn k23_only_her_in_force_stewardships_name_her_repos_never_a_campaign_list() {
         .live("GameCult/NotHers", json!([pull("NOT-HERS-SENTINEL", "void", now() - Duration::days(1), Some(now() - Duration::hours(5)))]));
     let facts = read_through(&mind, &forge).unwrap();
     assert!(!forge.asked_about("NotHers"), "a campaign's repo list is never read: {:?}", forge.asked.borrow());
-    let all = lines(&facts, since(), now(), &names()).join("\n");
-    assert!(all.contains("- GameCult/Lonely: 1 pull request merged since Tuesday (\"Lonely: first light\"), opened by aqua.") && !all.contains("NOT-HERS"), "{all}");
+    assert_eq!(texts(&facts), vec!["- GameCult/Lonely: merged \"Lonely: first light\", opened by aqua".to_owned()]);
 }
 
 #[test]
@@ -182,8 +184,7 @@ fn k23_a_campaign_held_in_another_minds_mind_never_appears_in_hers() {
     theirs.committed(vec![ruled("r1", "THEIR-RULING-SENTINEL")]);
     let forge = Forge::default().live(HUGINN, json!([]));
     let facts = read_through(&hers, &forge).unwrap();
-    assert!(facts.campaigns.is_empty(), "{facts:?}");
-    assert!(!lines(&facts, since(), now(), &names()).join("\n").contains("THEIR-RULING-SENTINEL"));
+    assert!(facts.campaigns.is_empty() && texts(&facts).is_empty(), "{facts:?}");
 }
 
 #[test]
@@ -202,7 +203,7 @@ fn k23_an_archived_or_missing_or_moved_repo_renders_nothing_and_is_reported() {
     );
     assert!(facts.repos.is_empty(), "a skipped repo's pull requests are not read: {facts:?}");
     assert!(!forge.asked.borrow().iter().any(|path| path.contains("/pulls")), "{:?}", forge.asked.borrow());
-    assert!(lines(&facts, since(), now(), &names()).is_empty());
+    assert!(texts(&facts).is_empty());
 }
 
 #[test]
@@ -218,27 +219,28 @@ fn k23_a_failed_read_fails_whole_and_project_leaves_the_section_out_and_reports_
             read(&|selection: &Selection| self.0.query(selection), &self.0.instance().0, &Down, since, now)
         }
     }
-    let (lines, report) = crate::projection::read_domain(Some(&Live(&mind)), None, now(), &names());
-    assert!(lines.is_empty(), "{lines:?}");
+    let (digest, report) = crate::projection::read_domain(Some(&Live(&mind)), None, now(), &names());
+    assert!(digest.is_none());
     assert_eq!((report["read"].clone(), report["why"].as_str().is_some_and(|why| why.contains("forge"))), (json!(false), true), "{report}");
-    let (lines, report) = crate::projection::read_domain(None, None, now(), &names());
-    assert!(lines.is_empty() && report["read"] == json!(false), "{report}");
+    let (digest, report) = crate::projection::read_domain(None, None, now(), &names());
+    assert!(digest.is_none() && report["read"] == json!(false), "{report}");
 }
 
 #[test]
-fn k23_what_moved_before_the_window_is_not_shown() {
+fn k23_what_moved_before_the_window_is_not_in_the_digest() {
     let facts = DomainFacts {
-        repos: vec![RepoFacts { repo: HUGINN.into(), pulls: vec![Pull { title: "Old".into(), opener: "kiko".into(), opened_at: since() - Duration::days(3), merged_at: Some(since() - Duration::hours(1)), open: false }] }],
-        campaigns: vec![CampaignFacts { slug: "eureka-body".into(), events: vec![Admitted { what: Moved::Ruled, at: since() - Duration::hours(1), title: Some("Old".into()), who: Who::Her }], open: 0 }],
+        repos: vec![RepoFacts { repo: HUGINN.into(), pulls: vec![Pull { title: "Old".into(), opener: "kiko".into(), merged_at: Some(since() - Duration::hours(1)) }] }],
+        campaigns: vec![CampaignFacts { slug: "eureka-body".into(), rulings: vec![Ruled { at: since() - Duration::hours(1), title: "Old".into(), who: Who::Her }] }],
         skipped: vec![],
     };
-    assert!(lines(&facts, since(), now(), &names()).is_empty());
+    assert!(texts(&facts).is_empty());
 }
 
+/// Every item whole, newest first: no title is clipped, and nothing is counted.
 #[test]
-fn k23_lines_run_newest_first_and_clip_long_titles_and_count_past_two() {
+fn k23_items_run_newest_first_whole_and_uncounted() {
     let long = "x".repeat(300);
-    let merged = |hours: i64, title: &str| Pull { title: title.into(), opener: "kiko".into(), opened_at: now() - Duration::days(2), merged_at: Some(now() - Duration::hours(hours)), open: false };
+    let merged = |hours: i64, title: &str| Pull { title: title.into(), opener: "kiko".into(), merged_at: Some(now() - Duration::hours(hours)) };
     let facts = DomainFacts {
         repos: vec![
             RepoFacts { repo: "GameCult/Older".into(), pulls: vec![merged(30, "a")] },
@@ -246,10 +248,10 @@ fn k23_lines_run_newest_first_and_clip_long_titles_and_count_past_two() {
         ],
         ..DomainFacts::default()
     };
-    let lines = lines(&facts, since(), now(), &names());
-    assert!(lines[0].starts_with("- GameCult/Newer: 4 pull requests merged since Tuesday (") && lines[1].starts_with("- GameCult/Older"), "{lines:?}");
-    let clipped = format!("{}…", "x".repeat(TITLE_BYTES - '…'.len_utf8()));
-    assert!(lines[0].contains(&format!("\"{clipped}\", \"b\" and 2 more), opened by kiko.")), "{}", lines[0]);
+    let texts = texts(&facts);
+    assert_eq!(texts.len(), 5, "{texts:?}");
+    assert_eq!(texts[0], format!("- GameCult/Newer: merged \"{long}\", opened by kiko"));
+    assert!(texts[4].starts_with("- GameCult/Older"), "{texts:?}");
 }
 
 #[test]
@@ -261,12 +263,10 @@ fn a_fixture_reads_as_the_live_facts_do() {
         [[repos.pulls]]
         title = "Docs: passages made true"
         opener = "nibu"
-        opened_at = "2026-10-08T10:00:00Z"
         merged_at = "2026-10-09T09:00:00Z"
         [[campaigns]]
         slug = "aetheria-release"
-        [[campaigns.events]]
-        what = "ruled"
+        [[campaigns.rulings]]
         at = "2026-10-09T08:00:00Z"
         title = "Ship v0.2.0"
         who = "operator_with_her"
@@ -277,9 +277,9 @@ fn a_fixture_reads_as_the_live_facts_do() {
     )
     .unwrap();
     assert_eq!(DomainSource::read(&facts, since(), now()).unwrap(), facts);
-    assert_eq!(lines(&facts, since(), now(), &names()), vec![
-        "- GameCult/Aetheria: 1 pull request merged since Tuesday (\"Docs: passages made true\"), opened by nibu.".to_owned(),
-        "- aetheria-release: Meta and Eureka worked on it since Tuesday; ruled \"Ship v0.2.0\".".to_owned(),
+    assert_eq!(texts(&facts), vec![
+        "- GameCult/Aetheria: merged \"Docs: passages made true\", opened by nibu".to_owned(),
+        "- aetheria-release: ruled by Meta and Eureka: \"Ship v0.2.0\"".to_owned(),
     ]);
     assert!(toml::from_str::<DomainFacts>("[[repos]]\nrepo = \"x\"\nwho = \"y\"\n").is_err(), "an unknown key refuses the fixture");
 }
@@ -297,25 +297,15 @@ fn who_is_the_mind_or_person_that_ran_it_never_a_faculty() {
     for (agent, session) in [("eureka-self", "swarm-shakedown-2026-10-31"), ("hands", "x"), ("aqua", "x"), ("nibuish-hands", "x")] {
         assert_eq!(super::who(&provenance(Faculty::Hands, agent, session), "nibu"), Who::Unknown, "{agent}");
     }
-}
-
-/// The coordinator's rule for the digest's words: no faculty name and no count of the pipeline's machinery in any line,
-/// whoever ran what moved; ruling titles and "N things still open" are what it says.
-#[test]
-fn no_rendered_digest_names_a_faculty_or_counts_cut_reports_or_verdicts() {
-    let at = |hours: i64| now() - Duration::hours(hours);
-    let mut campaigns = Vec::new();
-    for (index, who) in [Who::Unknown, Who::Her, Who::OperatorWithHer, Who::Operator].into_iter().enumerate() {
-        let events = [Moved::Ruled, Moved::FollowUpOpened, Moved::FollowUpClosed, Moved::Worked].into_iter().map(|what| Admitted { what, at: at(index as i64 + 1), title: (what == Moved::Ruled).then(|| format!("Hated standing is kill on sight, part {index}")), who }).collect();
-        campaigns.push(CampaignFacts { slug: format!("camp-{index}"), events, open: 3 });
-    }
-    campaigns.push(CampaignFacts { slug: "quiet-machinery".into(), events: vec![Admitted { what: Moved::Worked, at: at(1), title: None, who: Who::Unknown }], open: 9 });
-    let facts = DomainFacts { campaigns, ..DomainFacts::default() };
-    let all = lines(&facts, since(), now(), &names()).join("\n");
-    for banned in ["Hands", "Soul", "Imagination", "Self session", "Eyes", "Life", "cut report", "verdict", "follow-up"] {
-        assert!(!all.contains(banned), "{banned}: {all}");
-    }
-    assert!(all.contains("- camp-1: Eureka's own sessions worked on it since Tuesday; ruled \"Hated standing is kill on sight, part 1\"; 3 things still open."), "{all}");
-    assert!(all.contains("- camp-2: Meta and Eureka worked on it") && all.contains("- camp-3: Meta worked on it") && all.contains("- camp-0: ruled since Tuesday \"Hated standing"), "{all}");
-    assert!(!all.contains("quiet-machinery"), "machinery alone with no one to name and no title is no line: {all}");
+    // In words: people and Minds only.
+    let facts = DomainFacts {
+        campaigns: [Who::Unknown, Who::Her, Who::OperatorWithHer, Who::Operator].into_iter().enumerate().map(|(at, who)| CampaignFacts { slug: format!("camp-{at}"), rulings: vec![Ruled { at: now() - Duration::hours(at as i64 + 1), title: format!("Hated standing is kill on sight, part {at}"), who }] }).collect(),
+        ..DomainFacts::default()
+    };
+    assert_eq!(texts(&facts), vec![
+        "- camp-0: ruled: \"Hated standing is kill on sight, part 0\"".to_owned(),
+        "- camp-1: ruled in Eureka's own session: \"Hated standing is kill on sight, part 1\"".to_owned(),
+        "- camp-2: ruled by Meta and Eureka: \"Hated standing is kill on sight, part 2\"".to_owned(),
+        "- camp-3: ruled by Meta: \"Hated standing is kill on sight, part 3\"".to_owned(),
+    ]);
 }

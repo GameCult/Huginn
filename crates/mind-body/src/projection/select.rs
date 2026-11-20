@@ -35,7 +35,7 @@ use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::Affordance;
-use super::domain::DOMAIN_LINES;
+use super::domain::{About, Digest, Item, floor_minute};
 use super::outcome::{self, Outcome};
 use super::tuning::{LensWeights, Tuning};
 use crate::address::localpart;
@@ -223,9 +223,9 @@ pub(crate) struct Inputs<'a> {
     pub seed: u64,
     /// What this turn can do (`super::affordances`).
     pub affordances: &'a [Affordance],
-    /// What moved in her domain lately, one line each, newest first (`domain::lines`, map 16.22.2): empty when nothing
+    /// What moved in her domain lately, every item of the window, newest first (`domain::digest`, map 16.22.2): none when
     /// moved, and when the read failed, which the report says.
-    pub domain: &'a [String],
+    pub domain: Option<&'a Digest>,
 }
 
 /// Where a turn begins.
@@ -340,6 +340,8 @@ pub(crate) struct Packet {
     pub promises: Vec<Promised>,
     /// The lines of her domain the packet shows her, for the Interpreter's view by id (map 16.22.2).
     pub domain: Vec<DomainLine>,
+    /// The window the domain section shows and what it left out: the report's, never a model's.
+    pub domain_shown: DomainShown,
     /// What came of her last turn that the outcome's guard left out, whole: counted in the packet's last outcome line and
     /// reported here (map 16.20.5, I16.11), never shown to a model.
     pub unshown: Vec<String>,
@@ -396,6 +398,17 @@ pub(crate) struct Promised {
 pub(crate) struct DomainLine {
     pub id: String,
     pub line: String,
+    /// What it is about, for a read of it (16.22.3).
+    pub about: About,
+}
+
+/// The window the domain section shows (its opening, none when no section), how many items of the read it left out by
+/// shrinking the window, and why it was left out whole, when it was.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct DomainShown {
+    pub since: Option<String>,
+    pub left_out: usize,
+    pub omitted: Option<&'static str>,
 }
 
 /// What the messages to her cost past the caps: bytes over the stimulus and heard caps, the older messages to her the
@@ -1824,27 +1837,50 @@ fn open_promises(inputs: &Inputs, her: Forms, bodies: &[String], context: &mut C
     listed
 }
 
-/// What moved in her domain lately (map 16.22.2): the lines `domain::lines` rendered, newest first, under the section's
-/// own guard (`domain_bytes`, I16.8) and at most `DOMAIN_LINES` lines. Past either the newest that fit are shown and the
-/// rest counted, never dropped silently (I16.11). The lines shown are the Interpreter's, by id.
-fn domain_lines(inputs: &Inputs, her: Forms, context: &mut Context) -> Vec<DomainLine> {
-    let lines = inputs.domain;
-    let count = |more: usize| format!("- {more} more {} of {} domain moved, not shown here.", if more == 1 { "part" } else { "parts" }, her.poss);
+/// The window a digest shows, in words from where `now` stands: "since 14:00 UTC today", "since yesterday, 21:30 UTC",
+/// "since Tuesday 17 November, 09:00 UTC".
+fn window_words(start: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let time = start.format("%H:%M UTC");
+    match (now.date_naive() - start.date_naive()).num_days() {
+        ..=0 => format!("since {time} today"),
+        1 => format!("since yesterday, {time}"),
+        _ => format!("since {}, {time}", start.format("%A %-d %B")),
+    }
+}
+
+/// What moved in her domain lately (map 16.22.2): every item of the digest, whole, newest first, under a line that states
+/// the window, all under the section's own guard (`domain_bytes`, I16.8). Nothing is counted and no item inside the window
+/// is dropped: when the whole window does not fit, the window shrinks from its old end, a whole minute at a time, until
+/// everything in it fits, and the line states the window shown. When not even the newest item fits, the section is left
+/// out and the report says so. The items shown are the Interpreter's, by id.
+fn domain_lines(inputs: &Inputs, her: Forms, context: &mut Context) -> (Vec<DomainLine>, DomainShown) {
+    let mut shown = DomainShown::default();
+    let Some(digest) = inputs.domain.filter(|digest| !digest.items.is_empty()) else { return (Vec::new(), shown) };
     let room = context.room(Section::Domain).saturating_sub(Section::Domain.heading(her).len() + 1);
-    let cost = |shown: usize| lines[..shown].iter().map(|line| line.len() + 1).sum::<usize>() + if shown < lines.len() { count(lines.len() - shown).len() + 1 } else { 0 };
-    let fits = |shown: usize| cost(shown) <= room && shown + usize::from(shown < lines.len()) <= DOMAIN_LINES;
-    let shown = (0..=lines.len()).rev().find(|&shown| fits(shown)).unwrap_or(0);
-    let mut listed = Vec::new();
-    for line in &lines[..shown] {
-        if context.push(Section::Domain, line.clone()) {
-            listed.push(DomainLine { id: format!("d{}", listed.len() + 1), line: line.clone() });
+    let mut start = digest.since;
+    loop {
+        let kept: Vec<&Item> = digest.items.iter().filter(|item| item.at >= start).collect();
+        let Some(oldest) = kept.last() else {
+            context.bound[Section::Domain as usize] = true;
+            shown.omitted = Some("not even the newest item fits the section's guard");
+            shown.left_out = digest.items.len();
+            return (Vec::new(), shown);
+        };
+        let head = format!("- Everything merged and ruled {}:", window_words(start, digest.now));
+        if head.len() + 1 + kept.iter().map(|item| item.text.len() + 1).sum::<usize>() <= room {
+            context.push(Section::Domain, head);
+            let listed = kept.iter().enumerate().map(|(at, item)| {
+                context.push(Section::Domain, item.text.clone());
+                DomainLine { id: format!("d{}", at + 1), line: item.text.clone(), about: item.about.clone() }
+            });
+            let listed: Vec<DomainLine> = listed.collect();
+            shown.since = Some(start.to_rfc3339());
+            shown.left_out = digest.items.len() - kept.len();
+            context.bound[Section::Domain as usize] |= shown.left_out > 0;
+            return (listed, shown);
         }
+        start = floor_minute(oldest.at) + chrono::Duration::minutes(1);
     }
-    if shown < lines.len() {
-        context.bound[Section::Domain as usize] = true;
-        context.push(Section::Domain, count(lines.len() - shown));
-    }
-    listed
 }
 
 /// The people's guard: its heading and the bonds a packet shows in full, each a summary, its head, the act of turning to
@@ -2063,7 +2099,7 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
             _ => named.push((also, turned.is_some())),
         }
     }
-    let domain = domain_lines(inputs, her, &mut context);
+    let (domain, domain_shown) = domain_lines(inputs, her, &mut context);
     // Here's room lines take its room by priority (map 16.21): the conversation, which opens with whoever turned to her
     // here; the arrivals on the also-here line (its least line, reserved); the pronouns, clipped to what is left; the
     // other names present. They are rendered in reading order: the pronouns, the conversation, the also-here line.
@@ -2143,5 +2179,5 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         .map(|(at, (event, room, text))| Amendable { id: format!("a{}", at + 1), event: event.clone(), room: room.clone(), text: text.clone() })
         .collect();
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections: context.sizes(), stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, quotable, promises, domain, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections: context.sizes(), stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, quotable, promises, domain, domain_shown, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
 }

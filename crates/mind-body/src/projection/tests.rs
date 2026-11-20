@@ -101,7 +101,7 @@ fn packet_of(kind: TurnKind, state: &Value, room: &Room, history: &History, seed
 fn packet_tuned(kind: TurnKind, state: &Value, room: &Room, history: &History, seed: u64, tuning: &Tuning) -> Packet {
     let operators = operators();
     let minds = minds();
-    let inputs = Inputs { kind, state, room, history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed, affordances: CAN, domain: &[] };
+    let inputs = Inputs { kind, state, room, history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed, affordances: CAN, domain: None };
     select(&inputs, tuning)
 }
 
@@ -575,7 +575,7 @@ fn reflection_and_follow_up_stimuli() {
     let operators = operators();
     let room = Room::default();
     let history = History::default();
-    let inputs = Inputs { kind: TurnKind::FollowUp, state: &state(), room: &room, history: &history, observation: Some("Libby's change deleted 40 lines."), people: People { operators: &operators, minds: &[], own_sender: OWN }, now: now(), seed: 1, affordances: CAN, domain: &[] };
+    let inputs = Inputs { kind: TurnKind::FollowUp, state: &state(), room: &room, history: &history, observation: Some("Libby's change deleted 40 lines."), people: People { operators: &operators, minds: &[], own_sender: OWN }, now: now(), seed: 1, affordances: CAN, domain: None };
     let state_value = state();
     let follow = select(&Inputs { state: &state_value, ..inputs }, &Tuning::default());
     assert_eq!(follow.stimulus, "She just found: Libby's change deleted 40 lines.");
@@ -2580,9 +2580,9 @@ fn k22_a_closed_promise_is_told_once_in_the_next_outcome() {
 // ---------------------------------------------------------------------------------------------
 // K23: her domain (map 16.22.2).
 
-fn packet_with_domain(lines: &[String], tuning: &Tuning) -> Packet {
+fn packet_with_domain(digest: Option<&domain::Digest>, tuning: &Tuning) -> Packet {
     let (operators, minds, history, room) = (operators(), minds(), History::default(), chat_room());
-    let inputs = Inputs { kind: TurnKind::Chat, state: &state(), room: &room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed: 1, affordances: CAN, domain: lines };
+    let inputs = Inputs { kind: TurnKind::Chat, state: &state(), room: &room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed: 1, affordances: CAN, domain: digest };
     select(&inputs, tuning)
 }
 
@@ -2591,42 +2591,61 @@ fn domain_section(packet: &Packet) -> Vec<String> {
     packet.context.lines().skip_while(|line| *line != "In her domain lately:").skip(1).take_while(|line| line.starts_with("- ")).map(str::to_owned).collect()
 }
 
-/// What moved in her domain is its own section under its own guard, the Projector's as news and the Interpreter's by id;
-/// past six lines or past the guard the newest are shown and the rest counted; nothing moved, and there is no heading.
+/// Nine merged pull requests, one an hour back from an hour ago, in a window that opened two days ago.
+fn nine() -> domain::Digest {
+    let items = (1..=9)
+        .map(|n| domain::Item { at: now() - chrono::Duration::hours(n), text: format!("- GameCult/Repo{n}: merged \"Change {n}, made whole\", opened by kiko"), about: domain::About::Repo(format!("GameCult/Repo{n}")) })
+        .collect();
+    domain::Digest { since: now() - chrono::Duration::days(2), now: now(), items }
+}
+
+/// What moved in her domain is its own section under its own guard: a line stating the window, then every item in it,
+/// whole; the Projector's as news and the Interpreter's by id. No count, no "more". Past the guard the window shrinks
+/// from its old end until everything in it fits, never dropping an item inside it; when not even the newest fits, the
+/// section is left out and the report says so.
 #[test]
-fn k23_her_domain_is_a_section_under_its_own_guard_with_ids_for_the_interpreter_alone() {
-    let lines: Vec<String> = (1..=9).map(|n| format!("- GameCult/Repo{n}: 1 pull request merged since Tuesday (\"Change {n}\"), opened by kiko.")).collect();
+fn k23_her_domain_shows_everything_in_a_stated_window_and_shrinks_the_window_never_the_items() {
     let tuning = Tuning::default();
-    let packet = packet_with_domain(&lines[..2], &tuning);
-    assert_eq!(domain_section(&packet), lines[..2].to_vec(), "{}", packet.context);
-    assert_eq!(packet.domain.iter().map(|line| line.id.as_str()).collect::<Vec<_>>(), ["d1", "d2"]);
+    let digest = nine();
+    let packet = packet_with_domain(Some(&digest), &tuning);
+    let shown = domain_section(&packet);
+    assert_eq!(shown[0], format!("- Everything merged and ruled since {}:", (now() - chrono::Duration::days(2)).format("%A %-d %B, %H:%M UTC")), "{shown:?}");
+    assert_eq!(shown[1..].to_vec(), digest.items.iter().map(|item| item.text.clone()).collect::<Vec<_>>(), "every item in the window, whole, newest first");
+    assert_eq!(packet.domain.iter().map(|line| line.id.as_str()).collect::<Vec<_>>(), ["d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9"]);
+    assert_eq!((packet.domain_shown.left_out, packet.domain_shown.omitted), (0, None));
     within_guards(&packet, &tuning);
     let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning);
-    assert!(speech.contains("What moved in her domain lately, as id \u{2014} line (news of her part of the coop, none of it work she owes):\n- d1 \u{2014} GameCult/Repo1: 1 pull request merged since Tuesday (\"Change 1\"), opened by kiko.\n- d2 \u{2014} GameCult/Repo2"), "{speech}");
+    assert!(speech.contains("What moved in her domain lately, as id \u{2014} line (news of her part of the coop, none of it work she owes):\n- d1 \u{2014} GameCult/Repo1: merged \"Change 1, made whole\", opened by kiko\n- d2 \u{2014} GameCult/Repo2"), "{speech}");
     let projector = narrate::projector_prompt(&packet, &tuning);
-    assert!(projector.contains("In her domain lately:\n- GameCult/Repo1") && !projector.contains("d1 \u{2014}"), "ids are the Interpreter's alone");
-    assert!(projector.contains("What is in her domain lately is news of her part of the coop, what was merged and ruled there and by whom: never a task, and none of it work she owes."), "the frame says what the heading is");
+    assert!(projector.contains("In her domain lately:\n- Everything merged and ruled since") && !projector.contains("d1 \u{2014}"), "ids are the Interpreter's alone");
 
-    // Past six lines: five and a count, never a silent drop.
-    let crowded = packet_with_domain(&lines, &tuning);
-    let shown = domain_section(&crowded);
-    assert_eq!(shown.len(), 6, "{shown:?}");
-    assert_eq!(shown[..5], lines[..5]);
-    assert_eq!(shown[5], "- 4 more parts of her domain moved, not shown here.");
-    assert_eq!(crowded.domain.len(), 5);
-
-    // Past the guard: the newest that fit and a count, within the guard.
+    // Past the guard: the window shrinks to the newest whole minutes that fit, and says so; every item inside it is there.
     let mut tight = Tuning::default();
-    tight.select.domain_bytes = 200;
-    let bound = packet_with_domain(&lines[..4], &tight);
+    tight.select.domain_bytes = 300;
+    let bound = packet_with_domain(Some(&digest), &tight);
     within_guards(&bound, &tight);
     let shown = domain_section(&bound);
-    let counted: usize = shown.last().and_then(|line| line.strip_prefix("- ")).and_then(|rest| rest.split(" more parts").next()).and_then(|n| n.parse().ok()).expect("a counted line");
-    assert_eq!(counted + bound.domain.len(), 4, "{shown:?}");
-    assert!(bound.sections.bound.contains(&"domain"), "{:?}", bound.sections.bound);
+    let start = DateTime::parse_from_rfc3339(bound.domain_shown.since.as_deref().unwrap()).unwrap().with_timezone(&Utc);
+    assert!(start > digest.since && shown[0] == format!("- Everything merged and ruled {}:", if start.date_naive() == now().date_naive() { format!("since {} today", start.format("%H:%M UTC")) } else { format!("since yesterday, {}", start.format("%H:%M UTC")) }), "{shown:?}");
+    let inside: Vec<String> = digest.items.iter().filter(|item| item.at >= start).map(|item| item.text.clone()).collect();
+    assert!(!inside.is_empty() && inside.len() < 9 && shown[1..] == inside[..], "everything inside the stated window, nothing outside it: {shown:?}");
+    assert_eq!(bound.domain_shown.left_out, 9 - inside.len());
+
+    // Not even the newest item fits: no section, and the report says why.
+    let mut tiny = Tuning::default();
+    tiny.select.domain_bytes = 128;
+    let long = domain::Digest { items: vec![domain::Item { at: now() - chrono::Duration::hours(1), text: format!("- GameCult/Long: merged \"{}\", opened by kiko", "y".repeat(200)), about: domain::About::Repo("GameCult/Long".into()) }], ..nine() };
+    let none = packet_with_domain(Some(&long), &tiny);
+    assert!(!none.context.contains("domain lately") && none.domain.is_empty() && none.domain_shown.omitted.is_some(), "{}", none.context);
+
+    // No count and no "more", in any of them.
+    for packet in [&packet, &bound] {
+        let section = domain_section(packet).join("\n");
+        assert!(!section.contains(" more") && !section.contains("pull requests") && !section.contains("things"), "{section}");
+    }
 
     // Nothing moved (or the read failed, which `project` reports): no heading at all, and no "nothing moved".
-    let quiet = packet_with_domain(&[], &tuning);
+    let quiet = packet_with_domain(None, &tuning);
     assert!(!quiet.context.contains("domain lately") && !interpret::speech_prompt(&quiet, "x", "y", &tuning).contains("domain lately"), "{}", quiet.context);
 }
 

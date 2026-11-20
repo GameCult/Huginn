@@ -244,18 +244,18 @@ fn own_addressee(addressing: Option<&dyn HeartbeatView>, own_sender: &str, publi
 /// What moved in her domain since her last wake, as lines, and what the read did: from when, how many lines, the repos it
 /// skipped (archived, not found, moved), or why it failed. A failed read shows her nothing and says so here; it is never
 /// rendered as nothing having moved (map 16.22.2).
-fn read_domain(source: Option<&dyn DomainSource>, last_wake: Option<DateTime<Utc>>, now: DateTime<Utc>, names: &domain::Names) -> (Vec<String>, Value) {
+fn read_domain(source: Option<&dyn DomainSource>, last_wake: Option<DateTime<Utc>>, now: DateTime<Utc>, names: &domain::Names) -> (Option<domain::Digest>, Value) {
     let since = domain::since(last_wake, now);
     let Some(source) = source else {
-        return (Vec::new(), json!({ "read": false, "why": "no domain source is configured" }));
+        return (None, json!({ "read": false, "why": "no domain source is configured" }));
     };
     match source.read(since, now) {
         Ok(facts) => {
-            let lines = domain::lines(&facts, since, now, names);
-            let report = json!({ "read": true, "since": since.to_rfc3339(), "lines": lines.len(), "skipped": facts.skipped });
-            (lines, report)
+            let digest = domain::digest(&facts, since, now, names);
+            let report = json!({ "read": true, "since": digest.since.to_rfc3339(), "items": digest.items.len(), "skipped": facts.skipped });
+            (Some(digest), report)
         }
-        Err(fault) => (Vec::new(), json!({ "read": false, "since": since.to_rfc3339(), "why": format!("{fault:#}") })),
+        Err(fault) => (None, json!({ "read": false, "since": since.to_rfc3339(), "why": format!("{fault:#}") })),
     }
 }
 
@@ -331,6 +331,7 @@ fn packet_json(packet: &Packet) -> Value {
         "quotable": packet.quotable,
         "promises": packet.promises,
         "domain": packet.domain,
+        "domain_shown": packet.domain_shown,
         "context": packet.context,
         "stimulus": packet.stimulus,
         "arrival": packet.arrival,
@@ -434,8 +435,8 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
     let history = History { recent: request.recent.clone(), last: request.last_outcome.as_ref().and_then(outcome::outcome_of), ..History::default() };
     let people = People { operators: &request.operators, minds: &request.minds, own_sender: &request.own_sender };
     let names = domain::Names::of(&state, &people, &request.instance);
-    let (domain_lines, domain_report) = read_domain(organs.domain, request.last_wake, now, &names);
-    let inputs = Inputs { kind: request.kind, state: &state, room: &room, history: &history, observation: None, people, now, seed: request.seed, affordances: &[], domain: &domain_lines };
+    let (digest, domain_report) = read_domain(organs.domain, request.last_wake, now, &names);
+    let inputs = Inputs { kind: request.kind, state: &state, room: &room, history: &history, observation: None, people, now, seed: request.seed, affordances: &[], domain: digest.as_ref() };
     let can = affordances(organs, room_report["read"] == true, turn_room(&inputs), request.through);
     let inputs = Inputs { affordances: &can, ..inputs };
 

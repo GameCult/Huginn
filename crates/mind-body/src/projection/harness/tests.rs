@@ -377,14 +377,14 @@ fn soul_k9_each_outcome_fixture_opens_the_packet_with_his_words_verbatim() {
 fn k23_a_room_fixtures_domain_renders_without_the_forge() {
     let dir = tempfile::tempdir().unwrap();
     let text = format!(
-        "{}\n[[domain.repos]]\nrepo = \"GameCult/Lodur\"\n[[domain.repos.pulls]]\ntitle = \"Reflex: the knee bends first\"\nopener = \"nibu\"\nopened_at = \"2026-11-18T10:00:00Z\"\nmerged_at = \"2026-11-19T12:00:00Z\"\n[[domain.skipped]]\nrepo = \"GameCult/Aetheria-legacy\"\nwhy = \"archived\"\n",
+        "{}\n[[domain.repos]]\nrepo = \"GameCult/Lodur\"\n[[domain.repos.pulls]]\ntitle = \"Reflex: the knee bends first\"\nopener = \"nibu\"\nmerged_at = \"2026-11-19T12:00:00Z\"\n[[domain.skipped]]\nrepo = \"GameCult/Aetheria-legacy\"\nwhy = \"archived\"\n",
         std::fs::read_to_string(fixtures().join("rooms/quiet-beat.toml")).unwrap()
     );
     let fixture = Fixture::parse(&text).unwrap();
     let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: None, domain: fixture.domain() };
     let report = project(&organs, &fixture_request(&harness(dir.path(), None, None), &fixture, Some(control()), 1, None, Through::Projector), fixture.now).unwrap();
     let context = report["packet"]["context"].as_str().unwrap();
-    assert!(context.contains("domain lately:\n- GameCult/Lodur: 1 pull request merged since last Friday (\"Reflex: the knee bends first\"), opened by nibu."), "{context}");
+    assert!(context.contains("domain lately:\n- Everything merged and ruled since Friday 13 November, 15:00 UTC:\n- GameCult/Lodur: merged \"Reflex: the knee bends first\", opened by nibu"), "{context}");
     assert_eq!((report["domain"]["read"].clone(), report["domain"]["skipped"][0]["why"].clone()), (json!(true), json!("archived")), "{}", report["domain"]);
     assert!(!context.contains("Aetheria-legacy"), "a skipped repo is reported, never shown to her");
 

@@ -4,16 +4,17 @@
 //! Sources:
 //! - Her repos are her in-force stewardship records, read through her own read door. A campaign's `repos` list is never
 //!   read: it does not own what she stewards, and K23a found it disagreeing with the records that do.
-//! - Campaigns enter only through their own documents held in her own mind: rulings admitted, follow-ups opened and
-//!   closed, cut reports and verdicts. A campaign in another Mind's mind is not in hers, whatever repo it names.
-//! - The forge gives each stewarded repo's pull requests: title, opening account, when opened and when merged. A commit
-//!   is never read: every agent commit is the operator's account, so its author says nothing about who worked.
+//! - Campaigns enter only through their own documents held in her own mind: the rulings admitted under them. A campaign in
+//!   another Mind's mind is not in hers, whatever repo it names.
+//! - The forge gives each stewarded repo's merged pull requests: title, opening account, when merged. A commit is never
+//!   read: every agent commit is the operator's account, so its author says nothing about who worked.
 //!
-//! Past tense only, and meaning over counts: merged and ruled titles are shown, because they happened, at most two a line
-//! and the rest counted. What is still open (a pull request, a follow-up) is a count, never a title, so the section is
-//! never a task queue. Cut reports and verdicts are never counted: a digest of the pipeline's machinery is the status
-//! talk the Persona-only turn removed. "Who" is people and Minds, never a faculty: a pull request's opener, and for an
-//! admission the Mind or person that ran it, read from its provenance (`Who`); when that cannot be told, no one is named.
+//! Everything, in full, in a stated window (the operator: "Either show the full commit log or don't show it at all,
+//! telling it a bunch of stuff moved without saying what is anti-signal"). The digest is one item per ruling admitted and
+//! per pull request merged in the window, each with its whole title and who: people and Minds, never a faculty (`Who`).
+//! It carries no count and no "and N more": nothing open, no follow-up, no cut report or verdict. Completeness comes from
+//! the window, not from the item count: when the whole window does not fit the section's guard, Select shrinks the window
+//! from its old end (`select::domain_lines`), never drops an item inside it, and states the window it shows.
 //!
 //! A stewarded repo that is archived, that the forge does not find, or that it answers with a redirect is skipped and
 //! reported, never shown to her. Any other failed read fails the whole read: `project` leaves the section out and its
@@ -23,7 +24,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, DurationRound, Utc};
 use cultnet_rs::Selection;
 use eureka_pipeline::PipelineKind;
 use eureka_state::HuginnClient;
@@ -32,33 +33,24 @@ use huginn_mind::{Faculty, HuginnMindRequest, HuginnMindResponse, PipelineDocume
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::select::{People, capitalized, clip, spoken};
+use super::select::{People, capitalized, spoken};
 use crate::queue::{any_of, in_force, of_kind};
 
-/// The most lines the section shows, a counted line included (map 16.22.2).
-pub(crate) const DOMAIN_LINES: usize = 6;
-/// A merged or ruled title is clipped to this, with a mark where it was cut.
-const TITLE_BYTES: usize = 120;
-/// The most titles one line quotes; the rest of its titles are counted.
-const TITLES_PER_LINE: usize = 2;
-/// The window: since her last wake, at least a day and at most a week.
-const WINDOW_MIN_HOURS: i64 = 24;
+/// The window when she has not woken before, and the furthest back it ever reaches.
 const WINDOW_MAX_DAYS: i64 = 7;
 /// One page of the forge's pull requests, and how many pages of one repo a read takes: 200 moved in a week is past
 /// anything the coop has seen, and a repo past it fails the read rather than show part of it.
 const PULLS_PAGE: usize = 50;
 const PULLS_PAGES: usize = 4;
-/// The page the mind's event read asks for.
+/// The page the mind's ruling read asks for.
 const EVENTS_PAGE: u32 = 200;
 /// The whole of one forge call.
 const FORGE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Where the window opens: her last wake, held to at least a day and at most a week before `now`; a week when she has
-/// not woken before.
+/// Where the window opens: her last wake, at most a week before `now`; a week when she has not woken before.
 pub(crate) fn since(last_wake: Option<DateTime<Utc>>, now: DateTime<Utc>) -> DateTime<Utc> {
     let earliest = now - chrono::Duration::days(WINDOW_MAX_DAYS);
-    let latest = now - chrono::Duration::hours(WINDOW_MIN_HOURS);
-    last_wake.map_or(earliest, |at| at.clamp(earliest, latest))
+    last_wake.map_or(earliest, |at| at.clamp(earliest, now))
 }
 
 /// What moved in her domain, as read: the facts the section is rendered from. A harness fixture carries the same
@@ -85,53 +77,33 @@ pub(crate) struct RepoFacts {
     pub(crate) pulls: Vec<Pull>,
 }
 
-/// A pull request as the forge lists it: its title, the account that opened it, when, and when it merged.
+/// A pull request as the forge lists it: its title, the account that opened it, and when it merged (none when it has not).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Pull {
     pub(crate) title: String,
     pub(crate) opener: String,
-    pub(crate) opened_at: DateTime<Utc>,
     #[serde(default)]
     pub(crate) merged_at: Option<DateTime<Utc>>,
-    /// Still open on the forge.
-    #[serde(default)]
-    pub(crate) open: bool,
 }
 
-/// A campaign held in her mind, what was admitted under it in the window, and how many of its follow-ups stand open now.
+/// A campaign held in her mind and the rulings admitted under it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CampaignFacts {
     pub(crate) slug: String,
     #[serde(default)]
-    pub(crate) events: Vec<Admitted>,
-    /// Its follow-ups in force now: told as "N things still open", never by name.
-    #[serde(default)]
-    pub(crate) open: usize,
+    pub(crate) rulings: Vec<Ruled>,
 }
 
-/// One admission under a campaign: what it was, when, a ruling's title, and who ran it.
+/// A ruling admitted: when, its whole title, and who ran the admission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Admitted {
-    pub(crate) what: Moved,
+pub(crate) struct Ruled {
     pub(crate) at: DateTime<Utc>,
-    /// A ruling's title; nothing else carries one here, so no open item's words can reach her.
-    #[serde(default)]
-    pub(crate) title: Option<String>,
+    pub(crate) title: String,
     #[serde(default)]
     pub(crate) who: Who,
-}
-
-/// What an admission was. `Worked` is a cut report or a verdict: it says who worked on the campaign and is never counted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Moved {
-    Ruled,
-    FollowUpOpened,
-    FollowUpClosed,
-    Worked,
 }
 
 /// Who ran an admission, as people and Minds: her own organs (her Persona turn, her Self runs and what they dispatch),
@@ -323,31 +295,14 @@ pub(crate) fn read(ask: &Ask, her: &str, forge: &dyn ForgeGet, since: DateTime<U
         }
     }
     let slugs: Vec<String> = all(ask, &in_force(of_kind(PipelineKind::Campaign)))?.iter().map(|item| root(item).to_owned()).collect::<BTreeSet<_>>().into_iter().collect();
-    let mut campaigns: Vec<CampaignFacts> = slugs.iter().map(|slug| CampaignFacts { slug: slug.clone(), events: Vec::new(), open: 0 }).collect();
+    let mut campaigns: Vec<CampaignFacts> = slugs.iter().map(|slug| CampaignFacts { slug: slug.clone(), rulings: Vec::new() }).collect();
     if !slugs.is_empty() {
-        let kinds = [PipelineKind::Ruling, PipelineKind::FollowUp, PipelineKind::CutReport, PipelineKind::Verdict, PipelineKind::Resolution];
-        let selection = Selection { schemas: Some(kinds.iter().map(|kind| kind.type_id().to_owned()).collect()), ..Selection::default() };
         let roots: Vec<&str> = slugs.iter().map(String::as_str).collect();
-        for item in all(ask, &any_of(in_force(of_kind(PipelineKind::FollowUp)), "root", &roots))? {
-            if let Some(campaign) = campaigns.iter_mut().find(|campaign| campaign.slug == root(&item)) {
-                campaign.open += 1;
-            }
-        }
-        for item in newest(ask, &any_of(selection, "root", &roots), since)? {
-            let what = match &item.facts {
-                PipelineFacts::Ruling { .. } => Moved::Ruled,
-                PipelineFacts::FollowUp { .. } => Moved::FollowUpOpened,
-                PipelineFacts::CutReport { .. } | PipelineFacts::Verdict { .. } => Moved::Worked,
-                PipelineFacts::Resolution { subject, .. } if subject.kind == PipelineKind::FollowUp => Moved::FollowUpClosed,
-                _ => continue,
-            };
-            let title = match &item.facts {
-                PipelineFacts::Ruling { title, .. } => Some(title.0.clone()),
-                _ => None,
-            };
+        for item in newest(ask, &any_of(of_kind(PipelineKind::Ruling), "root", &roots), since)? {
+            let PipelineFacts::Ruling { title, .. } = &item.facts else { continue };
             let at = admitted_at(&item)?;
             if let Some(campaign) = campaigns.iter_mut().find(|campaign| campaign.slug == root(&item)) {
-                campaign.events.push(Admitted { what, at, title, who: who(&item.admission.provenance, her) });
+                campaign.rulings.push(Ruled { at, title: title.0.clone(), who: who(&item.admission.provenance, her) });
             }
         }
     }
@@ -400,9 +355,8 @@ fn pulls(forge: &dyn ForgeGet, repo: &str, since: DateTime<Utc>, now: DateTime<U
             }
             let title = pull["title"].as_str().with_context(|| format!("a pull request of {repo} has no title"))?;
             let opener = pull["user"]["login"].as_str().with_context(|| format!("a pull request of {repo} has no opener"))?;
-            let opened_at = instant(&pull["created_at"]).with_context(|| format!("a pull request of {repo} has no opening time"))?;
             let merged_at = if pull["merged"].as_bool() == Some(true) { instant(&pull["merged_at"]) } else { None };
-            found.push(Pull { title: title.to_owned(), opener: opener.to_owned(), opened_at, merged_at: merged_at.filter(|at| *at <= now), open: pull["state"].as_str() == Some("open") });
+            found.push(Pull { title: title.to_owned(), opener: opener.to_owned(), merged_at: merged_at.filter(|at| *at <= now) });
         }
         if listed.len() < PULLS_PAGE {
             return Ok(found);
@@ -412,99 +366,69 @@ fn pulls(forge: &dyn ForgeGet, repo: &str, since: DateTime<Utc>, now: DateTime<U
 }
 
 // ---------------------------------------------------------------------------------------------
-// The lines.
+// The items.
 
-/// "since Tuesday": the window's opening in words, from where `now` stands.
-fn since_words(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let days = (now.date_naive() - since.date_naive()).num_days();
-    match days {
-        ..=1 => "since yesterday".to_owned(),
-        2..=6 => format!("since {}", since.format("%A")),
-        _ => format!("since last {}", since.format("%A")),
+/// What a digest item is about: a stewarded repo or a campaign of hers, so a read can name it (16.22.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "name", rename_all = "snake_case")]
+pub(crate) enum About {
+    Repo(String),
+    Campaign(String),
+}
+
+/// One thing that happened in her domain, in code's words, whole: a ruling admitted or a pull request merged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Item {
+    pub(crate) at: DateTime<Utc>,
+    pub(crate) text: String,
+    pub(crate) about: About,
+}
+
+/// `at` down to its whole minute: a window opens on a minute, so the minute it states holds everything after it.
+pub(crate) fn floor_minute(at: DateTime<Utc>) -> DateTime<Utc> {
+    at.duration_trunc(chrono::Duration::minutes(1)).unwrap_or(at)
+}
+
+/// What a read of her domain gave the packet: every item from `since` (a whole minute) to `now`, newest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Digest {
+    pub(crate) since: DateTime<Utc>,
+    pub(crate) now: DateTime<Utc>,
+    pub(crate) items: Vec<Item>,
+}
+
+/// Who ran a ruling's admission, in words after "ruled": by the operator and her where the operator drove a session of
+/// hers, by the operator, in her own session; nothing when no one can be told.
+fn by(who: Who, names: &Names) -> String {
+    match who {
+        Who::OperatorWithHer => format!(" by {} and {}", names.operator, names.her),
+        Who::Operator => format!(" by {}", names.operator),
+        Who::Her => format!(" in {}'s own session", names.her),
+        Who::Unknown => String::new(),
     }
 }
 
-fn plural(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
-}
-
-/// Names joined as a sentence says them: "a", "a and b", "a, b and c".
-fn joined(names: &[String]) -> String {
-    match names {
-        [] => String::new(),
-        [one] => one.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    }
-}
-
-/// At most `TITLES_PER_LINE` titles, each clipped and quoted, and the rest counted.
-fn titles(all: &[&str]) -> String {
-    let mut shown: Vec<String> = all.iter().take(TITLES_PER_LINE).map(|title| spoken(&clip(title, TITLE_BYTES))).collect();
-    if all.len() > TITLES_PER_LINE {
-        shown.push(format!("{} more", all.len() - TITLES_PER_LINE));
-    }
-    joined(&shown)
-}
-
-fn within(at: DateTime<Utc>, since: DateTime<Utc>, now: DateTime<Utc>) -> bool {
-    since <= at && at <= now
-}
-
-/// Who worked on a campaign, in words, from who ran what moved: "Meta and Nibu" where the operator drove, "Nibu's own
-/// sessions" where only hers ran, "Meta" alone; none when no one can be told.
-fn workers(events: &[&Admitted], names: &Names) -> Option<String> {
-    let has = |who: Who| events.iter().any(|event| event.who == who);
-    let operator = has(Who::Operator) || has(Who::OperatorWithHer);
-    let her = has(Who::Her) || has(Who::OperatorWithHer);
-    match (operator, her) {
-        (true, true) => Some(format!("{} and {}", names.operator, names.her)),
-        (true, false) => Some(names.operator.clone()),
-        (false, true) => Some(format!("{}'s own sessions", names.her)),
-        (false, false) => None,
-    }
-}
-
-/// One line per stewarded repo and per campaign that moved from `since` to `now`, newest activity first, each in code's
-/// words: merged and ruled titles, at most two and the rest counted, and what still stands open as a count. A repo or
-/// campaign where nothing moved, or where nothing moved that can be told (no title and no one to name), has no line.
-pub(crate) fn lines(facts: &DomainFacts, since: DateTime<Utc>, now: DateTime<Utc>, names: &Names) -> Vec<String> {
-    let when = since_words(since, now);
-    let mut dated: Vec<(DateTime<Utc>, String)> = Vec::new();
+/// Every ruling admitted and every pull request merged from `since` to `now`, one item each, newest first, each whole:
+/// `- lodur: ruled by Meta and Nibu: "…"` and `- GameCult/AquaSynth: merged "…", opened by aqua`. Nothing is counted.
+pub(crate) fn digest(facts: &DomainFacts, since: DateTime<Utc>, now: DateTime<Utc>, names: &Names) -> Digest {
+    let since = floor_minute(since);
+    let within = |at: DateTime<Utc>| since <= at && at <= now;
+    let mut items: Vec<Item> = Vec::new();
     for repo in &facts.repos {
-        let merged: Vec<&Pull> = repo.pulls.iter().filter(|pull| pull.merged_at.is_some_and(|at| within(at, since, now))).collect();
-        let opened = repo.pulls.iter().filter(|pull| pull.open && within(pull.opened_at, since, now)).count();
-        let latest = merged.iter().filter_map(|pull| pull.merged_at).chain(repo.pulls.iter().filter(|pull| pull.open && within(pull.opened_at, since, now)).map(|pull| pull.opened_at)).max();
-        let Some(latest) = latest else { continue };
-        let mut parts = Vec::new();
-        if !merged.is_empty() {
-            let openers: Vec<String> = merged.iter().map(|pull| pull.opener.clone()).collect::<BTreeSet<_>>().into_iter().collect();
-            let named: Vec<&str> = merged.iter().map(|pull| pull.title.as_str()).collect();
-            parts.push(format!("{} merged {when} ({}), opened by {}", plural(merged.len(), "pull request", "pull requests"), titles(&named), joined(&openers)));
+        for pull in &repo.pulls {
+            if let Some(at) = pull.merged_at.filter(|at| within(*at)) {
+                items.push(Item { at, text: format!("- {}: merged {}, opened by {}", repo.repo, spoken(pull.title.trim()), pull.opener), about: About::Repo(repo.repo.clone()) });
+            }
         }
-        if opened > 0 {
-            parts.push(format!("{} opened {when} and not merged yet", plural(opened, "pull request", "pull requests")));
-        }
-        dated.push((latest, format!("- {}: {}.", repo.repo, parts.join("; "))));
     }
     for campaign in &facts.campaigns {
-        let events: Vec<&Admitted> = campaign.events.iter().filter(|event| within(event.at, since, now)).collect();
-        let Some(latest) = events.iter().map(|event| event.at).max() else { continue };
-        let ruled: Vec<&str> = events.iter().filter(|event| event.what == Moved::Ruled).filter_map(|event| event.title.as_deref()).collect();
-        let mut parts = Vec::new();
-        match (workers(&events, names), ruled.is_empty()) {
-            (Some(who), true) => parts.push(format!("{who} worked on it {when}")),
-            (Some(who), false) => parts.push(format!("{who} worked on it {when}; ruled {}", titles(&ruled))),
-            (None, false) => parts.push(format!("ruled {when} {}", titles(&ruled))),
-            (None, true) => continue,
+        for ruled in campaign.rulings.iter().filter(|ruled| within(ruled.at)) {
+            items.push(Item { at: ruled.at, text: format!("- {}: ruled{}: {}", campaign.slug, by(ruled.who, names), spoken(ruled.title.trim())), about: About::Campaign(campaign.slug.clone()) });
         }
-        if campaign.open > 0 {
-            parts.push(plural(campaign.open, "thing still open", "things still open"));
-        }
-        dated.push((latest, format!("- {}: {}.", campaign.slug, parts.join("; "))));
     }
-    // Newest activity first; a tie keeps the order read.
-    dated.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-    dated.into_iter().map(|(_, line)| line).collect()
+    // Newest first; a tie keeps the order read.
+    items.sort_by_key(|item| std::cmp::Reverse(item.at));
+    Digest { since, now, items }
 }
 
 #[cfg(test)]
