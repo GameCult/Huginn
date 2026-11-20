@@ -169,3 +169,32 @@ fn b3_one_line_opens_one_entry_per_promise() {
     assert_eq!(words, ["send the render tonight", "the render tonight"], "{applied:?}");
     assert_eq!(reasons(&applied), vec![json!("already_open")]);
 }
+
+/// B5: a keep or a withdrawal must reach the person promised: a line in the promise's room, or a direct message with them.
+#[test]
+fn b5_a_close_counts_only_where_the_person_promised_can_read_it() {
+    let elsewhere = |how: How, kind: &str, mentions: Value| {
+        let mut rec = record(json!([close(how, Evidence::Draft(1))]), shown("open"), true);
+        rec["interpreter"]["said"][0]["room"] = json!("!dm:gamecult.org");
+        rec["interpreter"]["said"][0]["mentions"] = mentions;
+        rec["interpreter"]["room"] = json!("!dm:gamecult.org");
+        rec["interpreter"]["room_kind"] = json!(kind);
+        rec["posted"][0]["room"] = json!("!dm:gamecult.org");
+        apply(&holding("open"), &rec, PROSE, "r1-t2", now())
+    };
+    for how in [How::Kept, How::Withdrawn] {
+        let (state, applied) = elsewhere(how, "public", json!([META]));
+        assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("not_where_promised")]), "another room: {how:?}");
+        let (_, applied) = elsewhere(how, "direct", json!([KIKO]));
+        assert_eq!(reasons(&applied), vec![json!("not_where_promised")], "a direct message with someone else: {how:?}");
+        let (state, applied) = elsewhere(how, "direct", json!([META]));
+        assert!(applied.refused.is_empty() && state["commitments"][0]["status"] != "open", "a direct message with Meta: {how:?} {applied:?}");
+    }
+    // A promise to the room closes only in its room.
+    let mut to_room = holding("open");
+    to_room["commitments"][0]["to"] = Value::Null;
+    let mut rec = record(json!([close(How::Withdrawn, Evidence::Draft(1))]), shown("open"), true);
+    rec["interpreter"]["said"][0]["room"] = json!("#general:gamecult.org");
+    rec["posted"][0]["room"] = json!("#general:gamecult.org");
+    assert_eq!(reasons(&apply(&to_room, &rec, PROSE, "r1-t2", now()).1), vec![json!("not_where_promised")]);
+}

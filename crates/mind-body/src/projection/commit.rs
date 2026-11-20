@@ -96,6 +96,9 @@ pub(crate) enum Refusal {
     ReleaseNotByPromisee,
     /// A release cited to a line said before she made the promise.
     ReleaseBeforePromise,
+    /// A keep or a withdrawal said where the person she promised was not: not the promise's room, nor a direct message
+    /// with them (B5).
+    NotWherePromised,
 }
 
 /// Which evidence each kind accepts: the table of map 16.22.7, one row per kind (and per close).
@@ -103,8 +106,8 @@ pub(crate) enum Refusal {
 /// | proposal | evidence | needs | bound |
 /// |---|---|---|---|
 /// | `promise_open` | `Draft` | the line went out | one entry per person and words |
-/// | `promise_close` kept | `Draft`, `Read` | the act succeeded | not a blocked entry |
-/// | `promise_close` withdrawn | `Draft` | the line went out | a blocked entry too: a line telling the person she cannot do it |
+/// | `promise_close` kept | `Draft`, `Read` | the act succeeded | not a blocked entry; a line in the promise's room or a direct message with the person |
+/// | `promise_close` withdrawn | `Draft` | the line went out | a blocked entry too: a line telling the person she cannot do it; in the promise's room or a direct message with the person |
 /// | `promise_close` released | `Heard` | — | from the person promised, after the promise |
 fn accepts(proposal: &Proposal, evidence: &Evidence) -> bool {
     matches!(
@@ -121,9 +124,9 @@ fn accepts(proposal: &Proposal, evidence: &Evidence) -> bool {
 enum Resolved {
     /// A passage of her thought: its bytes in her prose.
     Prose,
-    /// A draft whose act went out, by the actuator's receipt: the act (`said`, `amended`), the line's event, its room and
-    /// her words that went out.
-    Sent { act: &'static str, event: String, room: String, text: String },
+    /// A draft whose act went out, by the actuator's receipt: the act (`said`, `amended`), the line's event, its room, her
+    /// words that went out, and whom the line mentioned.
+    Sent { act: &'static str, event: String, room: String, text: String, mentions: Vec<String> },
     /// A line she heard: its event, sender, room and time.
     Heard { event: String, sender: String, room: String, at_ms: u64, who: String },
 }
@@ -145,13 +148,14 @@ fn resolve(evidence: &Evidence, record: &Value, prose: &str) -> Result<Resolved,
             let posted = record["posted"].as_array().into_iter().flatten();
             for line in decision["said"].as_array().into_iter().flatten().filter(|line| line["rests_on"]["draft"].as_u64() == Some(*n as u64)) {
                 if let Some(receipt) = posted.clone().find(|receipt| receipt["room"] == line["room"] && receipt["text"] == line["text"]) {
-                    return Ok(Resolved::Sent { act: "said", event: text(&receipt["event"]), room: text(&receipt["room"]), text: text(&receipt["text"]) });
+                    let mentions = line["mentions"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+                    return Ok(Resolved::Sent { act: "said", event: text(&receipt["event"]), room: text(&receipt["room"]), text: text(&receipt["text"]), mentions });
                 }
             }
             for amended in decision["amended"].as_array().into_iter().flatten().filter(|amended| amended["draft"].as_u64() == Some(*n as u64)) {
                 let made = record["edited"].as_array().into_iter().flatten().any(|receipt| receipt["event"] == amended["event"] && receipt["refusal"].is_null());
                 if made {
-                    return Ok(Resolved::Sent { act: "amended", event: text(&amended["event"]), room: text(&amended["room"]), text: text(&amended["added"]) });
+                    return Ok(Resolved::Sent { act: "amended", event: text(&amended["event"]), room: text(&amended["room"]), text: text(&amended["added"]), mentions: Vec::new() });
                 }
             }
             if drafts(prose).drafts.iter().any(|draft| draft.n == *n) { Err(Refusal::DraftNotSent) } else { Err(Refusal::NoDraft) }
@@ -175,6 +179,19 @@ fn words_of(posted: &str, promised: &str) -> String {
 
 fn millis(at: DateTime<Utc>) -> u64 {
     u64::try_from(at.timestamp_millis()).unwrap_or_default()
+}
+
+/// Whether a line in `room` reached the person she promised (B5, map 16.22.1): it is in the promise's own room, or, for a
+/// promise to a person, in a direct message with them, where they wrote or the line mentions them. A promise to the room
+/// is reached only in its room.
+fn reaches(entry: &Value, room: &str, mentions: &[String], record: &Value) -> bool {
+    if entry["room"].as_str() == Some(room) {
+        return true;
+    }
+    let Some(to) = entry["to"].as_str() else { return false };
+    let decision = &record["interpreter"];
+    let direct = decision["room"].as_str() == Some(room) && decision["room_kind"] == "direct";
+    direct && (mentions.iter().any(|id| id == to) || decision["lines"].as_array().into_iter().flatten().any(|line| line["room"].as_str() == Some(room) && line["sender"].as_str() == Some(to)))
 }
 
 fn closed(status: &str) -> bool {
@@ -260,7 +277,12 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
             }
             let (act, event, words, who) = match (how, resolved) {
                 (How::Kept, _) if status == "blocked" => return Err(Refusal::BlockedNotKeepable),
-                (How::Kept | How::Withdrawn, Resolved::Sent { act, event, text, .. }) => (act, json!(event), json!(text), Value::Null),
+                (How::Kept | How::Withdrawn, Resolved::Sent { act, event, text, room, mentions }) => {
+                    if !reaches(entry, &room, &mentions, record) {
+                        return Err(Refusal::NotWherePromised);
+                    }
+                    (act, json!(event), json!(text), Value::Null)
+                }
                 (How::Released, Resolved::Heard { event, sender, room, at_ms, who }) => {
                     let by_promisee = match entry["to"].as_str() {
                         Some(to) => sender == to,
