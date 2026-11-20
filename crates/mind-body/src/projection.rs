@@ -434,7 +434,12 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
         let words_left = (tuning.persona.words * 2).saturating_sub(words(&prose));
         let bytes_left = tuning.interpreter.wake_read_bytes.saturating_sub(read_bytes);
         if reads.len() >= tuning.interpreter.reads_per_wake || bytes_left == 0 || words_left < tuning.persona.words {
-            ended = Some(if reads.len() >= tuning.interpreter.reads_per_wake { "reads_per_wake" } else if bytes_left == 0 { "wake_read_bytes" } else { "prose_words" });
+            let cap = if reads.len() >= tuning.interpreter.reads_per_wake { "reads_per_wake" } else if bytes_left == 0 { "wake_read_bytes" } else { "prose_words" };
+            ended = Some(cap);
+            // A read a cap refuses is recorded with what it was, and told to her next wake (`outcome`).
+            let mut refused = decision["read_refused"].as_array().cloned().unwrap_or_default();
+            refused.push(json!({ "read": read, "why": cap, "what": read["what"] }));
+            decision["read_refused"] = json!(refused);
             break;
         }
         let Ok(request) = serde_json::from_value::<ReadRequest>(read["request"].clone()) else { break };

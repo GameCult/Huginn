@@ -521,3 +521,25 @@ fn k24_every_call_of_a_reading_wake_is_counted() {
     let counted: u64 = usage_total(std::slice::from_ref(&report)).values().map(|row| row["calls"]).sum();
     assert_eq!((counted, model.calls.borrow().len()), (5, 5), "projector, persona, interpreter, continuation, interpreter");
 }
+
+/// Soul at 7d43695: a read a cap or a rule refused is told to her next wake too, in code's words; what it was only when a
+/// cap refused a read already resolved.
+#[test]
+fn k24_her_next_outcome_tells_her_of_reads_refused_by_a_cap_or_a_rule() {
+    let fixture = reading_room("quiet-beat.toml");
+    let model = Scripted::new(|prompt| if prompt.contains("LOOP-READ") { "So the knee goes first. I want to see what changed in GameCult/Lodur#12 again.".into() } else { "I want to see what changed in GameCult/Lodur#12.".into() }).interpreting(|_| {
+        json!({ "say": [], "gaps": [], "read": { "kind": "repo", "target": "GameCult/Lodur#12", "quote": "I want to see what changed" } }).to_string()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("persona-tuning.toml"), "[interpreter]
+reads_per_wake = 1
+").unwrap();
+    let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: Some(&model), domain: None, reads: fixture.reads() };
+    let report = project(&organs, &fixture_request(&harness(dir.path(), None, Some(&model)), &fixture, Some(control()), 1, Some(1), Through::Interpreter), fixture.now).unwrap();
+    let mut decision = report["renders"][0]["interpreter"].clone();
+    assert_eq!(decision["read_refused"][0]["why"], "reads_per_wake", "{decision}");
+    decision["read_refused"].as_array_mut().unwrap().push(json!({ "read": { "kind": "web", "target": "http://made.up/x", "quote": "x" }, "why": "web_address_not_in_front_of_her" }));
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] })).unwrap().lines(crate::projection::select::forms(&control()));
+    assert!(told.contains(&"- He reached for GameCult/Lodur#12 on the forge and it was not read: he has read as much as one turn reads.".to_owned()), "{told:?}");
+    assert!(told.contains(&"- He reached for something to read and it was not read: the address was not in front of him.".to_owned()) && !told.join("\n").contains("made.up"), "a model's target is never told: {told:?}");
+}

@@ -114,6 +114,46 @@ impl ReadFailure {
     }
 }
 
+/// Why a read she reached for was not performed: a rule `interpret::reading` holds, or a cap of her wake (map 16.22.3).
+/// Her next outcome tells her, in these words and no model's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReadRefusal {
+    NoReadHere,
+    NotTheContract,
+    QuoteNotInHerThought,
+    NoSuchDomainLine,
+    NoRecallWords,
+    NotAGamecultRepo,
+    WebAddressNotInFrontOfHer,
+    ReadsPerWake,
+    WakeReadBytes,
+    ProseWords,
+}
+
+impl ReadRefusal {
+    /// Whether a cap refused it: then the read was resolved, and what it was can be told.
+    pub(crate) fn cap(self) -> bool {
+        matches!(self, Self::ReadsPerWake | Self::WakeReadBytes | Self::ProseWords)
+    }
+
+    pub(crate) fn words(self, her: Forms) -> String {
+        let Forms { subj, obj, poss, has, .. } = her;
+        match self {
+            Self::NoReadHere => "that turn could not read".to_owned(),
+            Self::NotTheContract => "the read could not be named".to_owned(),
+            Self::QuoteNotInHerThought => format!("nothing in {poss} thought reached for it"),
+            Self::NoSuchDomainLine => format!("it is no line of what moved in {poss} domain"),
+            Self::NoRecallWords => "there was nothing to recall by".to_owned(),
+            Self::NotAGamecultRepo => "it is not a public GameCult repo".to_owned(),
+            Self::WebAddressNotInFrontOfHer => format!("the address was not in front of {obj}"),
+            Self::ReadsPerWake => format!("{subj} {has} read as much as one turn reads"),
+            Self::WakeReadBytes => format!("{subj} {has} read as much as one turn holds"),
+            Self::ProseWords => format!("{poss} thought {has} run as long as one turn runs"),
+        }
+    }
+}
+
 /// What performs her reads. Read-only by type: nothing here writes, sends or admits.
 pub trait ReadSource {
     /// The text of `request`, verbatim; `since` is when her domain's window opened, for a campaign read.

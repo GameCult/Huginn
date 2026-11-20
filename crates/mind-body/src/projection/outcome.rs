@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use super::commit::{How, Refusal as StateRefusal};
 use super::interpret::{GapKind, MAX_LINES, Refusal};
-use super::read::ReadFailure;
+use super::read::{ReadFailure, ReadRefusal};
 use super::select::{Forms, capitalized, clip, spoken};
 
 /// A line of hers that went out, as the actuator's receipt names it.
@@ -85,6 +85,9 @@ enum Part {
     Read { what: String, quote: String },
     /// A read that returned nothing, and why, from code's table.
     ReadFailed { what: String, failure: ReadFailure },
+    /// A read she reached for that a rule or a cap refused, and why; what it was only when a cap refused it, since a
+    /// read a rule refused was never resolved.
+    ReadRefused { what: Option<String>, why: ReadRefusal },
 }
 
 /// What came of her last turn: what she is told, what she is not and why, and the lines that went out.
@@ -233,6 +236,12 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
             _ => outcome.omitted.push(format!("a read she cannot be told truly: {read}")),
         }
     }
+    for refused in decision["read_refused"].as_array().into_iter().flatten() {
+        match serde_json::from_value::<ReadRefusal>(refused["why"].clone()) {
+            Ok(why) => outcome.parts.push(Part::ReadRefused { what: words(&refused["what"]).filter(|_| why.cap()), why }),
+            Err(_) => outcome.omitted.push(format!("a refused read she cannot be told truly: {refused}")),
+        }
+    }
     if let Some(text) = words(&decision["unfinished"]) {
         outcome.parts.push(Part::Unfinished { room: room.clone(), text });
     }
@@ -279,7 +288,7 @@ impl Part {
     fn rank(&self) -> u8 {
         match self {
             Self::Failed => 0,
-            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) | Self::StillOpen { .. } | Self::ReadFailed { .. } => 1,
+            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) | Self::StillOpen { .. } | Self::ReadFailed { .. } | Self::ReadRefused { .. } => 1,
             Self::Promise { .. } | Self::Amended { promise: true, .. } => 2,
             Self::Said { .. } | Self::Amended { .. } | Self::NoteLeft(_) | Self::Closed { .. } | Self::Read { .. } => 3,
             Self::BrokeAfter { .. } => 4,
@@ -312,6 +321,8 @@ impl Part {
             Self::StillOpen { to, words, .. } => format!("{} promise to {to}, {}, is still open:", capitalized(poss), quoted(words)),
             Self::Read { what, quote } => format!("{cap_subj} read {what}, because of {poss} thought: {}.", quoted(quote)),
             Self::ReadFailed { what, .. } => format!("{cap_subj} reached for {what} and could not read it:"),
+            Self::ReadRefused { what: Some(what), .. } => format!("{cap_subj} reached for {what} and it was not read:"),
+            Self::ReadRefused { what: None, .. } => format!("{cap_subj} reached for something to read and it was not read:"),
         }
     }
 
@@ -369,6 +380,7 @@ impl Part {
             Self::BrokeAfter { .. } => format!(" the rest of that turn broke off, not by {poss} choice."),
             Self::Read { .. } => format!(" It is not in front of {obj} now."),
             Self::ReadFailed { failure, .. } => format!(" {}.", failure.words()),
+            Self::ReadRefused { why, .. } => format!(" {}.", why.words(her)),
         }
     }
 
