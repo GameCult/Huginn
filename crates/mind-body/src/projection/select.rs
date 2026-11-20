@@ -757,7 +757,7 @@ fn sender_name(sender: &str, inputs: &Inputs) -> String {
 /// A reply as every line renders it (map 16.20.8 (D), K20): the line it answers, above it, by who said it and in the words
 /// the mouth quoted (`> {other}: "…"`), and `, replying to {other}` after the speaker's name. Both empty for a line that
 /// replies to nothing. When the page lists the answered line whole (`listed`), the reply names it by who and when
-/// (`, replying to {other}'s line (15 min ago, shown here)`) and quotes it no second time, wherever the name is no longer
+/// (`, replying to a line shown here ({other}, 15 min ago)`) and quotes it no second time, wherever the name is no longer
 /// than the quote: a selection made on quoted lines then still fits.
 fn reply_parts(line: &RoomLine, inputs: &Inputs, listed: &[&RoomLine]) -> (String, String) {
     let Some(replied) = &line.reply else {
@@ -765,7 +765,7 @@ fn reply_parts(line: &RoomLine, inputs: &Inputs, listed: &[&RoomLine]) -> (Strin
     };
     let other = sender_name(&replied.sender, inputs);
     let (above, replying) = (format!("> {other}: {}\n", excerpt(replied)), format!(", replying to {other}"));
-    let named = listed.iter().find(|shown| !replied.event.is_empty() && shown.event == replied.event).map(|shown| format!(", replying to {other}'s line ({}, shown here)", when(shown, inputs)));
+    let named = listed.iter().find(|shown| !replied.event.is_empty() && shown.event == replied.event).map(|shown| format!(", replying to a line shown here ({other}, {})", when(shown, inputs)));
     match named {
         Some(named) if named.len() <= above.len() + replying.len() => (String::new(), named),
         _ => (above, replying),

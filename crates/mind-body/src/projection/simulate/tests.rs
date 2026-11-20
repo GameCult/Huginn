@@ -535,7 +535,8 @@ fn passing_on() -> Scripted {
 }
 
 /// K20 in the simulator: the room records the reply relation by the replied line's event, as the mouth will (B3), and
-/// every later view shows Meta's line, with who said it, above Tobiah's; his line holds only his own words.
+/// every later view shows Meta's line, with who said it, above Tobiah's, or names it where the view lists it whole; his line
+/// holds only his own words.
 #[test]
 fn k20_the_room_records_a_reply_and_another_minds_packet_shows_the_line_above_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -547,7 +548,8 @@ fn k20_the_room_records_a_reply_and_another_minds_packet_shows_the_line_above_it
     assert!(transcript.iter().filter(|line| line["from"] == TOBIAH).all(|line| line["says"] == "She greeted all of us, Libby."), "his line holds his words alone: {transcript:?}");
     let libby = run["turns"].as_array().unwrap().iter().find(|turn| turn["persona"] == "Libby" && turn["round"] == 2).expect("his line wakes her under all_messages");
     let heard = libby["report"]["packet"]["heard"].as_str().unwrap();
-    assert!(heard.contains("Just now:\n> Meta, who runs the place: \"good afternoon, everyone\"\n\"Tobiah\" (@eureka:gamecult.org), replying to Meta, who runs the place, in #minds:gamecult.org: \"She greeted all of us, Libby.\""), "{heard}");
+    assert!(heard.contains("Meta, who runs the place, 4 min ago: \"good afternoon, everyone\"\nJust now:\n\"Tobiah\" (@eureka:gamecult.org), replying to a line shown here (Meta, who runs the place, 4 min ago), in #minds:gamecult.org: \"She greeted all of us, Libby.\""), "{heard}");
+    assert_eq!(heard.matches("good afternoon, everyone").count(), 1, "Meta's line is listed once: {heard}");
 }
 
 #[test]

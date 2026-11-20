@@ -2307,13 +2307,13 @@ fn k20_a_reply_to_a_line_listed_whole_names_it_and_quotes_it_no_second_time() {
     for page in [&packet.heard, &packet.bridged] {
         assert_eq!((page.matches("MARMOSET").count(), page.matches("OSPREY").count()), (1, 1), "{page}");
         assert!(!page.contains("> "), "{page}");
-        assert!(page.contains("Kiko, replying to Eureka's line (15 min ago, shown here), in #minds:gamecult.org: \"did the file go out?\""), "{page}");
-        assert!(page.contains(", replying to Meta, the operator's line (just now, shown here), in #minds:gamecult.org: \"I can't confirm that.\""), "{page}");
+        assert!(page.contains("Kiko, replying to a line shown here (Eureka, 15 min ago), in #minds:gamecult.org: \"did the file go out?\""), "{page}");
+        assert!(page.contains(", replying to a line shown here (Meta, the operator, just now), in #minds:gamecult.org: \"I can't confirm that.\""), "{page}");
     }
     let stimulus = &packet.stimulus;
     assert_eq!((stimulus.matches("MARMOSET").count(), stimulus.matches("OSPREY").count(), stimulus.contains("> ")), (0, 1, false), "{stimulus}");
-    assert!(stimulus.contains("- Kiko in #minds:gamecult.org, replying to Eureka's line (15 min ago, shown here): "), "{stimulus}");
-    assert!(stimulus.contains(", replying to Meta, the operator's line (just now, shown here): "), "{stimulus}");
+    assert!(stimulus.contains("- Kiko in #minds:gamecult.org, replying to a line shown here (Eureka, 15 min ago): "), "{stimulus}");
+    assert!(stimulus.contains(", replying to a line shown here (Meta, the operator, just now): "), "{stimulus}");
     assert!(packet.bodies.iter().any(|body| body == META), "{:?}", packet.bodies);
 }
 
