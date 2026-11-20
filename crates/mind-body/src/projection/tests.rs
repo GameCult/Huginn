@@ -1660,7 +1660,7 @@ fn the_projector_frame_is_huginns_lived_frame_and_carries_no_ghostlight_membrane
     }
     // Self's frame gaps after Soul's K1-K3 pass: Ghostlight's unknown-plainly and no-recap rules, focus, no options, no
     // invented acts or lines, and the sketch of who she is as material too.
-    for added in ["say plainly what is unknown rather than filling it", "Do not recap", "Render the two or three notes this moment touches and leave the rest.", "Do not weigh options, list what they might say or do, or steer toward a decision: end where the moment is, not on a resolution.", "no act or event of their own (nothing they did, drafted, sent or decided) and no line anyone said that is not below", "who they are is a sketch made at another time too: all of it is material for the stream and never its wording", "never as a remark about their own manner"] {
+    for added in ["say plainly what is unknown rather than filling it", "Do not recap", "Render the two or three notes this moment touches and leave the rest.", "Do not weigh options, list what they might say or do, or steer toward a decision: end where the moment is, not on a resolution.", "no act or event of their own (nothing they did, drafted, sent or decided) and no line anyone said that is not below", "How their words run is the stream's idiom, never its material"] {
         assert!(PROJECTOR_FRAME.contains(added), "{added}");
     }
     let guidance = Tuning::default().projector.guidance;
@@ -1669,8 +1669,9 @@ fn the_projector_frame_is_huginns_lived_frame_and_carries_no_ghostlight_membrane
         assert!(prompt.contains(kept), "{kept}");
     }
     let at = |part: &str| prompt.find(part).unwrap_or_else(|| panic!("{part} in {prompt}"));
-    let order = ["Guidance:\n", "Begin from ", "Who they are:\n", "Here and now:\n", "People here, as she holds them:\n", "Notes about her, set down at another time:\n", "What reaches them:\n", "Use at most "];
-    assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])), "the frame, the guidance, the lens, the identity, the sections, the stimulus, the budget: {prompt}");
+    let order = ["How her words run:\n", "Guidance:\n", "Begin from ", "Who they are:\n", "Here and now:\n", "People here, as she holds them:\n", "Notes about her, set down at another time:\n", "What reaches them:\n", "Use at most "];
+    assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])), "the frame, the voice, the guidance, the lens, the name, the sections, the stimulus, the budget: {prompt}");
+    assert!(!PROJECTOR_FRAME.contains("manner"), "the heading carries what the manner sentence said");
     assert!(!prompt.contains("Notes on their present"), "the sections carry their own headings: {prompt}");
 }
 
@@ -1681,7 +1682,12 @@ fn her_voice_reaches_the_projector_and_no_other_stage() {
     let packet = packet_of(TurnKind::Chat, &voiced, &chat_room(), &History::default(), 1);
     let tuning = Tuning::default();
     let projector = narrate::projector_prompt(&packet, &tuning);
-    assert!(projector.contains("Who they are:\nEureka (she/her). Speaks in quartz-sentinel cadences.\n"), "{projector}");
+    // Under its own heading, after the frame and before the guidance: the stream's idiom, not who she is (map 16.19.3).
+    assert!(projector.contains("\n\nHow her words run:\nSpeaks in quartz-sentinel cadences.\n\nGuidance:\n") && projector.contains("Who they are:\nEureka (she/her)\n"), "{projector}");
+    assert_eq!(projector.matches("quartz-sentinel").count(), 1, "{projector}");
+    let mut quiet = packet.clone();
+    quiet.voice = String::new();
+    assert!(!narrate::projector_prompt(&quiet, &tuning).contains("words run:"), "no voice, no heading over nothing");
     let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
     let speech = interpret::speech_prompt(&packet, "The room is warm.", "I say hi.", &Tuning::default());
     assert!(persona.contains("Who you are:\nEureka (she/her)\n"), "her name and pronouns: {persona}");
