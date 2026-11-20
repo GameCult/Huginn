@@ -136,6 +136,38 @@ says = "the kettle again"
     assert_eq!(for_her(&fixture), vec![true, true, false]);
 }
 
+/// A reply records its relation (map 16.20.8 (D)): the delivery and the tail line both quote the line it replies to, with its
+/// event, its sender and its words, as a Matrix client shows the original above the reply; a line that replies to nothing quotes
+/// nothing.
+#[test]
+fn the_room_shows_the_line_a_reply_answers_above_it() {
+    let fixture = Fixture::parse(
+        r##"
+her = "@eureka:gamecult.org"
+kind = "chat"
+now = "2026-11-20T15:00:00Z"
+rooms = ["#minds:gamecult.org"]
+[[message]]
+from = "@meta:gamecult.org"
+room = "#minds:gamecult.org"
+ago = "1h"
+says = "Back at six, tell Kiko the render can wait."
+[[message]]
+from = "@heimdall:gamecult.org"
+room = "#minds:gamecult.org"
+new = true
+reply_to = 1
+says = "This is what she said before she left."
+"##,
+    )
+    .unwrap();
+    let pending = MouthReader::pending(&fixture).unwrap();
+    let quote = ReplyTo { event_id: "$fixture-0".into(), sender: "@meta:gamecult.org".into(), excerpt: Some("Back at six, tell Kiko the render can wait.".into()) };
+    assert_eq!(pending.deliveries[0].reply_to, ReplyLink::Quote(quote.clone()));
+    let tail = pending.tail.unwrap();
+    assert_eq!((&tail[0].reply_to, &tail[1].reply_to), (&ReplyLink::Absent, &ReplyLink::Quote(quote)));
+}
+
 #[test]
 fn a_fixture_that_is_not_a_room_is_refused_naming_what_is_wrong() {
     let head = "her = \"@eureka:gamecult.org\"\nkind = \"chat\"\nnow = \"2026-11-20T15:00:00Z\"\nrooms = [\"#a:x\"]\n";

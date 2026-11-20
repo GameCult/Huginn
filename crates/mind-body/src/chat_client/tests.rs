@@ -129,10 +129,26 @@ fn the_pending_answer_decodes_with_the_tail_field_and_without_it() {
     golden(PENDING_UNPROVEN_NOTICE_TAILED_BYTES, &one(false, &[], None, Form::Notice, Some(vec![])));
     let tailed: ChatPending = decode(PENDING_TAIL_BYTES).unwrap();
     assert!(tailed.deliveries.is_empty());
-    let line = |event: &str, at, form, basis, body: &str| TailLine { room: "#operator:gamecult.org".into(), event_id: event.into(), at_unix_ms: at, sender: "@meta:gamecult.org".into(), form, basis, body: body.into() };
+    let line = |event: &str, at, form, basis, body: &str| TailLine { room: "#operator:gamecult.org".into(), event_id: event.into(), at_unix_ms: at, sender: "@meta:gamecult.org".into(), form, basis, body: body.into(), reply_to: ReplyLink::Absent };
     assert_eq!(tailed.tail, Some(vec![line("$e0", 1_700_000_000_000, Form::Message, None, "earlier"), line("$e1", 1_700_000_001_000, Form::Notice, Some(Basis::Tag), "hello eureka")]));
     golden(PENDING_TAIL_BYTES, &tailed);
     assert_eq!(rmp_serde::from_slice::<serde_json::Value>(PENDING_TAIL_BYTES).unwrap()[2][0].as_array().unwrap().len(), 7, "a tail line is seven fields");
+}
+
+/// A tail line may carry the event it replies to at index 7, quoted as a delivery's is (Bifrost B3, map 16.20.10 K20): a quote decodes,
+/// a defective one is dropped without failing the poll, and a line without it replies to nothing and encodes as seven fields again.
+#[test]
+fn a_tail_line_carries_the_event_it_replies_to() {
+    let mut value: serde_json::Value = rmp_serde::from_slice(PENDING_TAIL_BYTES).unwrap();
+    value[2][1].as_array_mut().unwrap().push(serde_json::json!(["$e0", "@meta:gamecult.org", "earlier"]));
+    value[2][0].as_array_mut().unwrap().push(serde_json::json!(["$q", "@a:b", 5]));
+    let tail = decode::<ChatPending>(&rmp_serde::to_vec(&value).unwrap()).unwrap().tail.unwrap();
+    assert_eq!(tail[1].reply_to, ReplyLink::Quote(ReplyTo { event_id: "$e0".into(), sender: "@meta:gamecult.org".into(), excerpt: Some("earlier".into()) }));
+    assert_eq!(tail[0].reply_to, ReplyLink::Dropped(ReplyViolation::ExcerptNotText), "a defective link drops that quote only");
+    let plain: ChatPending = decode(PENDING_TAIL_BYTES).unwrap();
+    assert!(plain.tail.unwrap().iter().all(|line| line.reply_to == ReplyLink::Absent), "seven fields reply to nothing");
+    let reencoded: serde_json::Value = rmp_serde::from_slice(&encode(&decode::<ChatPending>(&rmp_serde::to_vec(&value).unwrap()).unwrap()).unwrap()).unwrap();
+    assert_eq!((reencoded[2][0].as_array().unwrap().len(), reencoded[2][1].as_array().unwrap().len()), (7, 8), "only a quote is sent");
 }
 
 #[test]

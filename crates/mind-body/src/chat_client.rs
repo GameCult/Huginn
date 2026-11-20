@@ -455,8 +455,10 @@ pub struct ChatPending {
     pub tail_gaps: Vec<String>,
 }
 
-/// One line of the room tail: `[room, event_id, at_unix_ms, sender, form, basis, body]`. `room` is the configured alias (the room id
-/// for a DM); `basis` is what Matrix says on the event itself, none being unproven; `body` is untrusted text clipped by the mouth.
+/// One line of the room tail: `[room, event_id, at_unix_ms, sender, form, basis, body, reply_to]`. `room` is the configured alias (the
+/// room id for a DM); `basis` is what Matrix says on the event itself, none being unproven; `body` is untrusted text clipped by the
+/// mouth; `reply_to` is the event the line replies to, quoted as a delivery's is (Bifrost B3, map 16.20.10 K20). A mouth that sends
+/// seven fields sends no reply links, and every line reads as replying to nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailLine {
     pub room: String,
@@ -466,6 +468,8 @@ pub struct TailLine {
     pub form: Form,
     pub basis: Option<Basis>,
     pub body: String,
+    #[serde(default, skip_serializing_if = "ReplyLink::sends_nothing")]
+    pub reply_to: ReplyLink,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

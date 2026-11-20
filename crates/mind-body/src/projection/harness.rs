@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use super::narrate::{Model, distinct_2};
 use super::{MouthReader, Organs, PersonaSource, Request, Through, TurnKind, project};
 use crate::address::{Addressee, localpart};
-use crate::chat_client::{Basis, ChatDelivery, ChatPending, Form, TailLine};
+use crate::chat_client::{Basis, ChatDelivery, ChatPending, Form, REPLY_EXCERPT_CHARS, ReplyLink, ReplyTo, TailLine};
 use crate::heartbeat::{Addressing, HeartbeatView};
 
 pub use super::simulate::simulate;
@@ -174,6 +174,16 @@ impl Line {
         }
     }
 
+    /// The line it replies to, as the mouth quotes it (a `chat_pending.v4` delivery's `reply_to`, and a tail line's under
+    /// Bifrost B3): the event, its sender and its words up to the mouth's excerpt limit. Every Matrix client shows that
+    /// original, with its sender, above the reply (map 16.20.8 (D)); the simulated room shows it the same way.
+    fn reply_link(&self, lines: &[Line]) -> ReplyLink {
+        match self.reply_to.and_then(|at| lines.get(at).map(|replied| (at, replied))) {
+            Some((at, replied)) => ReplyLink::Quote(ReplyTo { event_id: format!("$fixture-{at}"), sender: replied.from.clone(), excerpt: Some(replied.says.chars().take(REPLY_EXCERPT_CHARS).collect()) }),
+            None => ReplyLink::Absent,
+        }
+    }
+
     pub(crate) fn delivery(&self, index: usize, viewer: &str, lines: &[Line]) -> ChatDelivery {
         ChatDelivery {
             seq: index as u64 + 1,
@@ -190,7 +200,7 @@ impl Line {
             image: None,
             basis: self.basis(viewer, lines),
             form: Form::Message,
-            reply_to: Default::default(),
+            reply_to: self.reply_link(lines),
         }
     }
 }
@@ -204,7 +214,7 @@ pub(crate) fn pending_for(lines: &[Line], viewer: &str, rooms: &[String], new: i
         .iter()
         .enumerate()
         .filter(|(_, line)| hers(line))
-        .map(|(at, line)| TailLine { room: line.room.clone(), event_id: format!("$fixture-{at}"), at_unix_ms: line.at_ms, sender: line.from.clone(), form: Form::Message, basis: line.basis(viewer, lines), body: line.says.clone() })
+        .map(|(at, line)| TailLine { room: line.room.clone(), event_id: format!("$fixture-{at}"), at_unix_ms: line.at_ms, sender: line.from.clone(), form: Form::Message, basis: line.basis(viewer, lines), body: line.says.clone(), reply_to: line.reply_link(lines) })
         .collect();
     let tail = tail[tail.len().saturating_sub(TAIL_LINES)..].to_vec();
     ChatPending { persona: localpart(viewer).to_owned(), deliveries, tail: Some(tail), tail_gaps: vec![] }

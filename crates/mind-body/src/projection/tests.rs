@@ -928,7 +928,7 @@ fn delivery_by(seq: u64, room: &str, sender: &str, display: &str, text: &str, me
 }
 
 fn mouth() -> ReadOnlyMouth {
-    let tail = vec![TailLine { room: "#swarm:gamecult.org".into(), event_id: "$t1".into(), at_unix_ms: u64::try_from((now() - chrono::Duration::hours(2)).timestamp_millis()).unwrap(), sender: "@kiko:gamecult.org".into(), form: Form::Message, basis: None, body: "pipeline again".into() }];
+    let tail = vec![TailLine { room: "#swarm:gamecult.org".into(), event_id: "$t1".into(), at_unix_ms: u64::try_from((now() - chrono::Duration::hours(2)).timestamp_millis()).unwrap(), sender: "@kiko:gamecult.org".into(), form: Form::Message, basis: None, body: "pipeline again".into(), reply_to: Default::default() }];
     let deliveries = vec![delivery(1, "#swarm:gamecult.org", "@libby:gamecult.org", "Libby", "Eureka, the door?", &[OWN]), delivery(2, "#general:gamecult.org", "@kiko:gamecult.org", "Kiko", "elsewhere", &[])];
     ReadOnlyMouth { pending: ChatPending { persona: "eureka".into(), deliveries, tail: Some(tail), tail_gaps: vec![] }, reads: Cell::new(0) }
 }
@@ -1275,7 +1275,7 @@ fn project_refuses_to_run_without_her_own_id() {
 
 #[test]
 fn the_room_filter_holds_on_the_tail() {
-    let tail = |room: &str, body: &str| TailLine { room: room.into(), event_id: format!("${body}"), at_unix_ms: u64::try_from((now() - chrono::Duration::hours(1)).timestamp_millis()).unwrap(), sender: "@kiko:gamecult.org".into(), form: Form::Message, basis: None, body: body.into() };
+    let tail = |room: &str, body: &str| TailLine { room: room.into(), event_id: format!("${body}"), at_unix_ms: u64::try_from((now() - chrono::Duration::hours(1)).timestamp_millis()).unwrap(), sender: "@kiko:gamecult.org".into(), form: Form::Message, basis: None, body: body.into(), reply_to: Default::default() };
     let report = project_over(vec![], vec![tail("#swarm:gamecult.org", "here-line"), tail("#general:gamecult.org", "there-line")], |request| Request { kind: TurnKind::Beat, room: Some("#swarm:gamecult.org".into()), ..request });
     let stimulus = stimulus_of(&report);
     assert!(stimulus.contains("here-line") && !stimulus.contains("there-line"), "{stimulus}");

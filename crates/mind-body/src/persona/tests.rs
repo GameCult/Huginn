@@ -59,7 +59,7 @@ const LIBBY: &str = "@libby:chat";
 
 /// A line of a room the mouth holds, the `n`th, stamped so lines order by `n`.
 fn tl(room: &str, n: u64, sender: &str, body: &str) -> TailLine {
-    TailLine { room: room.into(), event_id: format!("$t{room}{n}"), at_unix_ms: 1_700_000_000_000 + n, sender: sender.into(), form: crate::chat_client::Form::Message, basis: None, body: body.into() }
+    TailLine { room: room.into(), event_id: format!("$t{room}{n}"), at_unix_ms: 1_700_000_000_000 + n, sender: sender.into(), form: crate::chat_client::Form::Message, basis: None, body: body.into(), reply_to: Default::default() }
 }
 
 fn no_one() -> Addressees {
