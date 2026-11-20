@@ -550,6 +550,28 @@ fn k17_a_said_promise_of_an_act_he_cannot_do_is_kept_as_a_gap_and_told_as_a_prom
     assert_eq!(told, ["- #minds:gamecult.org has, from him: \"I'll send the render tonight.\". It promises something he has no way to do, now or later, and it will not happen by itself. The line stands as he wrote it; he can add to it."]);
 }
 
+/// Map 16.21: each line's required `promises` is where the promise is judged. Found in the draft, code records the
+/// missing_affordance gap and she is told the promise; not found, it is reported and records no gap; a reach the answer
+/// already gapped is not recorded twice.
+#[test]
+fn k21_a_lines_promises_words_found_in_it_are_the_promise_gap() {
+    let prose = "<typed>Missed you too. I'll send the render tonight.</typed>";
+    let decision = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "reply_to": null, "promises": "I'll send the render tonight." }], "gaps": [] }));
+    let gap = &decision["gaps"][0];
+    assert_eq!((gap["kind"].as_str(), gap["from"].as_str(), gap["draft"].as_u64(), gap["promises"].as_str()), (Some("missing_affordance"), Some("draft"), Some(1), Some("I'll send the render tonight.")), "{decision}");
+    let record = json!({ "interpreter": decision, "posted": [{ "event": "40", "room": MINDS, "text": "Missed you too. I'll send the render tonight." }] });
+    let told = crate::projection::outcome::outcome_of(&record).unwrap().lines(packet().forms);
+    assert_eq!(told, ["- #minds:gamecult.org has, from him: \"Missed you too. I'll send the render tonight.\". It promises something he has no way to do, now or later, and it will not happen by itself. The line stands as he wrote it; he can add to it."]);
+    let unfound = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "reply_to": null, "promises": "I'll mail you the render." }], "gaps": [] }));
+    assert_eq!((unfound["gaps"].as_array().unwrap().len(), unfound["promises_not_found"].clone()), (0, json!([{ "draft": 1, "promises": "I'll mail you the render." }])), "{unfound}");
+    let none = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "reply_to": null, "promises": null }], "gaps": [] }));
+    assert!(none["gaps"].as_array().unwrap().is_empty() && none.get("promises_not_found").is_none(), "{none}");
+    let twice = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "reply_to": null, "promises": "I'll send the render tonight." }], "gaps": [{ "kind": "missing_affordance", "draft": 1, "quote": null, "detail": "" }] }));
+    assert_eq!(twice["gaps"].as_array().unwrap().len(), 1, "{twice}");
+    let prompt = speech_prompt(&packet(), "x", "y", &Tuning::default());
+    assert!(prompt.contains("(`promises`, or null when it promises none)") && SPEECH_SCHEMA.contains(r#""required":["draft","mentions","reply_to","promises"]"#), "{prompt}");
+}
+
 /// Soul's probe at 0cfc386: the reach names no draft and quotes the said one by its words. It is the promise on that draft,
 /// not `acted`.
 #[test]
