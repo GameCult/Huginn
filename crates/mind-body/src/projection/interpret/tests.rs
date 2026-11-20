@@ -513,7 +513,7 @@ fn soul_an_answer_without_say_or_gaps_is_a_failure_not_a_silence() {
 fn soul_the_same_words_go_out_once_whatever_their_draft_numbers() {
     let twice = decided("<typed>On it.</typed> I mean it. <typed>On it.</typed>", json!([{ "draft": 1 }, { "draft": 2 }]));
     assert_eq!(texts(&twice), ["On it."], "{twice}");
-    assert!(refused_why(&twice).contains("one draft goes one place"), "{twice}");
+    assert!(refused_why(&twice).contains("the same words already went out"), "{twice}");
 }
 
 #[test]
@@ -559,4 +559,32 @@ fn k17_a_thought_only_intent_is_a_reach_and_any_other_gap_on_an_acted_draft_is_a
     assert_eq!(decision["gaps"][0]["words"], "I'll look into it.");
     let prompt = speech_prompt(&packet(), "x", "y", &Tuning::default());
     assert!(prompt.contains("missing_affordance when he means to do something, now or later, that his body cannot do") && prompt.contains("an intent to act is missing_affordance, an intent to say with no draft is unwritten"), "{prompt}");
+}
+
+#[test]
+fn k18_two_identical_drafts_are_two_drafts_and_the_second_said_is_a_duplicate() {
+    let prose = "<typed>On it.</typed> I mean it. <typed>On it.</typed>";
+    let twice = decided(prose, json!([{ "draft": 1 }, { "draft": 2 }]));
+    assert_eq!((texts(&twice), refusals(&twice)), (vec!["On it.".to_owned()], vec![("say".to_owned(), "duplicate".to_owned())]), "{twice}");
+    assert_eq!(twice["refused"][0]["text"], "On it.", "every refusal carries its draft's words");
+    let note = answered(&packet(), prose, json!({ "say": [{ "draft": 1 }], "gaps": [], "suggest": [{ "kind": "idea", "draft": 2, "about": null, "private": false }] }));
+    assert_eq!((texts(&note), note["suggestions"][0]["text"].as_str(), refusals(&note)), (vec!["On it.".to_owned()], Some("On it."), vec![]), "the second may still be a note: {note}");
+}
+
+#[test]
+fn k18_a_refused_act_does_not_use_up_its_draft_and_is_told() {
+    let prose = "I should fix that. <typed>Couldn't send it after all.</typed>";
+    let decision = answered(&amendable_packet(), prose, json!({ "say": [], "gaps": [], "amend": [{ "target": "zz", "draft": 1 }], "suggest": [{ "kind": "idea", "draft": 1, "about": null, "private": false }] }));
+    assert_eq!((refusals(&decision), decision["suggestions"][0]["text"].as_str()), (vec![("amend".to_owned(), "not_amendable".to_owned())], Some("Couldn't send it after all.")), "{decision}");
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] })).unwrap().lines(packet().forms);
+    assert!(told.iter().any(|line| line.starts_with("- Nothing changed, and nothing reached #minds:gamecult.org:")) && told.iter().any(|line| line.starts_with("- He left Self a note:")), "{told:?}");
+    // An echo-refused line leaves its draft free for a note too.
+    let echoed = answered(&packet(), "<typed>The economy is still the least-built part!</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [], "suggest": [{ "kind": "feedback", "draft": 1, "about": NIBU, "private": false }] }));
+    assert_eq!((refusals(&echoed), echoed["suggestions"].as_array().unwrap().len()), (vec![("say".to_owned(), "echo".to_owned())], 1), "{echoed}");
+}
+
+#[test]
+fn k18_a_note_whose_answer_does_not_say_private_is_refused_as_private() {
+    let decision = noted(&packet(), json!([]), json!([{ "kind": "idea", "draft": 1, "about": null }]));
+    assert_eq!((decision["suggestions"].as_array().unwrap().len(), refusals(&decision)), (0, vec![("suggest".to_owned(), "private".to_owned())]), "fails closed: {decision}");
 }

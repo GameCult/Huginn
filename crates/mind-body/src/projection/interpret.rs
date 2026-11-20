@@ -156,6 +156,8 @@ pub(crate) enum Refusal {
     NoDraft,
     /// The draft already went somewhere this turn.
     Used,
+    /// The same words already went out this turn, from another draft: said once (map 16.20.7).
+    Duplicate,
     /// Mostly the words she had just heard.
     Echo,
     /// Past the lines one turn may say.
@@ -175,7 +177,8 @@ impl Refusal {
         match self {
             Self::NoRoom => "the turn has no room to speak in",
             Self::NoDraft => "it names no draft she set down",
-            Self::Used => "one draft goes one place: its words were already used this turn",
+            Self::Used => "one draft goes one place: it already went somewhere this turn",
+            Self::Duplicate => "the same words already went out this turn",
             Self::Echo => "mostly words she heard: an echo, not her speech",
             Self::OverLines => "past the lines one turn may say",
             Self::NotAmendable => "it names no line of hers she may add to here",
@@ -309,8 +312,9 @@ struct ProposedNote {
     draft: Option<i64>,
     #[serde(default)]
     about: Option<String>,
+    /// Absent is not "not private": a note whose answer does not say is refused as private (fails closed, map 16.20.7).
     #[serde(default)]
-    private: bool,
+    private: Option<bool>,
 }
 
 /// An amendment as the model proposes it: the id of a line she may add to, and the draft that is her addition.
@@ -412,9 +416,11 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
     let shown = |id: &str| packet.people.iter().any(|(_, person)| person == id);
     let mut said: Vec<Value> = Vec::new();
     let mut refusals = Vec::new();
-    // One draft goes one place, and the same words go out once: a draft is used by its words, so two identical drafts
-    // are one. `went` holds the drafts that went somewhere.
-    let mut used: Vec<&str> = Vec::new();
+    // A draft is its number (map 16.20.7): one draft goes one place, and a draft is used only when its act succeeds, so a
+    // refused act leaves it free. The same words go out once: a said draft whose words already went out is `Duplicate`,
+    // and only speech is held to that, so two identical drafts may still be a line and a note. `went` holds the drafts
+    // that went somewhere; `said_drafts` the ones said.
+    let mut used: Vec<usize> = Vec::new();
     let mut went: Vec<&Draft> = Vec::new();
     let mut said_drafts: Vec<usize> = Vec::new();
     for line in parsed.say {
@@ -424,8 +430,10 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
         };
         let reason = if room.is_none() {
             Some(Refusal::NoRoom)
-        } else if used.contains(&draft.text.as_str()) {
+        } else if used.contains(&draft.n) {
             Some(Refusal::Used)
+        } else if said.iter().any(|line| line["text"] == draft.text.as_str()) {
+            Some(Refusal::Duplicate)
         } else if echo(&draft.text, &packet.bodies) {
             Some(Refusal::Echo)
         } else if said.len() >= MAX_LINES {
@@ -433,7 +441,6 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
         } else {
             None
         };
-        used.push(&draft.text);
         if let Some(reason) = reason {
             refusals.push(refused(Act::Say, Some(draft), None, reason));
             continue;
@@ -444,6 +451,7 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
             Some(id) => (None, Some(id)),
             None => (None, None),
         };
+        used.push(draft.n);
         said_drafts.push(draft.n);
         went.push(draft);
         said.push(json!({ "room": room, "text": draft.text, "mentions": mentions, "reply_to": reply_to, "rests_on": { "draft": draft.n, "start_byte": draft.start, "end_byte": draft.end }, "dropped": { "mentions": unknown, "reply_to": unknown_reply } }));
@@ -457,7 +465,7 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
             continue;
         };
         let target = proposed.target.as_deref().and_then(|id| packet.amendable.iter().find(|line| line.id == id.trim()));
-        let reason = if used.contains(&draft.text.as_str()) {
+        let reason = if used.contains(&draft.n) {
             Some(Refusal::Used)
         } else if echo(&draft.text, &packet.bodies) {
             Some(Refusal::Echo)
@@ -466,9 +474,9 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
         } else {
             None
         };
-        used.push(&draft.text);
         match (reason, target) {
             (None, Some(line)) => {
+                used.push(draft.n);
                 went.push(draft);
                 amended.push(json!({ "target": line.id, "event": line.event, "room": line.room, "original": line.text, "added": draft.text, "draft": draft.n }));
             }
@@ -483,16 +491,15 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
             refusals.push(refused(Act::Suggest, None, proposed.draft, Refusal::NoDraft));
             continue;
         };
-        let reason = if used.contains(&draft.text.as_str()) {
+        let reason = if used.contains(&draft.n) {
             Some(Refusal::Used)
         } else if !suggestions.is_empty() {
             Some(Refusal::SecondNote)
-        } else if proposed.private {
+        } else if proposed.private != Some(false) {
             Some(Refusal::Private)
         } else {
             None
         };
-        used.push(&draft.text);
         if let Some(reason) = reason {
             refusals.push(refused(Act::Suggest, Some(draft), None, reason));
             continue;
@@ -502,6 +509,7 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
             Some(id) => (None, Some(id)),
             None => (None, None),
         };
+        used.push(draft.n);
         went.push(draft);
         suggestions.push(json!({ "kind": proposed.kind, "about": about, "room": room, "text": draft.text, "draft": draft.n, "dropped": { "about": dropped } }));
     }

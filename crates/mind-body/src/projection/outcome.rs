@@ -131,7 +131,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
             (Ok(reason @ (Refusal::Echo | Refusal::OverLines)), Some(text)) => outcome.parts.push(Part::Refused { reason, room: room.clone(), text }),
             (Ok(Refusal::NotAmendable), Some(added)) => outcome.parts.push(Part::NotAmended { refusal: None, room: room.clone(), added }),
             (Ok(reason @ (Refusal::Private | Refusal::SecondNote)), Some(_)) => outcome.parts.push(Part::NoteRefused(reason)),
-            _ => outcome.omitted.push(format!("a refusal that is no act of hers: {}", refusal["why"])),
+            _ => outcome.omitted.push(format!("a refusal she is not told ({}): {}", refusal["reason"], refusal["why"])),
         }
     }
     // An amendment is told by the actuator's receipt (`edited`: `{event, refusal}`), never by the decision alone.
