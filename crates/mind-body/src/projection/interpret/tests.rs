@@ -635,7 +635,7 @@ fn k17_a_thought_only_intent_is_a_reach_and_any_other_gap_on_an_acted_draft_is_a
     assert_eq!(from, ["thought", "acted", "acted"], "a reach in his thought; a conditional on the said draft; a reach naming the draft left for Self: {decision}");
     assert_eq!(decision["gaps"][0]["words"], "I'll look into it.");
     let prompt = speech_prompt(&packet(), "x", "y", &Tuning::default());
-    assert!(prompt.contains("missing_affordance when he means to do something, now or later, that his body cannot do") && prompt.contains("an intent to act is missing_affordance, an intent to say with no draft is unwritten"), "{prompt}");
+    assert!(prompt.contains("missing_affordance when he means to do something, now or later, that his body cannot do") && prompt.contains("an intent to act is missing_affordance, an intent to say now with no draft is unwritten"), "{prompt}");
 }
 
 #[test]
