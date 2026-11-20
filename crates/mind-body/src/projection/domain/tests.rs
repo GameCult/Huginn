@@ -279,7 +279,7 @@ fn a_fixture_reads_as_the_live_facts_do() {
     assert_eq!(DomainSource::read(&facts, since(), now()).unwrap(), facts);
     assert_eq!(texts(&facts), vec![
         "- GameCult/Aetheria: merged \"Docs: passages made true\", opened by nibu".to_owned(),
-        "- aetheria-release: ruled by Meta and Eureka: \"Ship v0.2.0\"".to_owned(),
+        "- aetheria-release: ruled by Eureka with Meta: \"Ship v0.2.0\"".to_owned(),
     ]);
     assert!(toml::from_str::<DomainFacts>("[[repos]]\nrepo = \"x\"\nwho = \"y\"\n").is_err(), "an unknown key refuses the fixture");
 }
@@ -305,7 +305,7 @@ fn who_is_the_mind_or_person_that_ran_it_never_a_faculty() {
     assert_eq!(texts(&facts), vec![
         "- camp-0: ruled: \"Hated standing is kill on sight, part 0\"".to_owned(),
         "- camp-1: ruled in Eureka's own session: \"Hated standing is kill on sight, part 1\"".to_owned(),
-        "- camp-2: ruled by Meta and Eureka: \"Hated standing is kill on sight, part 2\"".to_owned(),
+        "- camp-2: ruled by Eureka with Meta: \"Hated standing is kill on sight, part 2\"".to_owned(),
         "- camp-3: ruled by Meta: \"Hated standing is kill on sight, part 3\"".to_owned(),
     ]);
 }

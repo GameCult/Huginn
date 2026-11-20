@@ -397,11 +397,12 @@ pub(crate) struct Digest {
     pub(crate) items: Vec<Item>,
 }
 
-/// Who ran a ruling's admission, in words after "ruled": by the operator and her where the operator drove a session of
-/// hers, by the operator, in her own session; nothing when no one can be told.
+/// Who ran a ruling's admission, in words after "ruled": by her with the operator where the operator drove a session of
+/// hers (her bond's label for the operator may carry a clause, "Meta, the operator", so it comes last), by the operator,
+/// in her own session; nothing when no one can be told.
 fn by(who: Who, names: &Names) -> String {
     match who {
-        Who::OperatorWithHer => format!(" by {} and {}", names.operator, names.her),
+        Who::OperatorWithHer => format!(" by {} with {}", names.her, names.operator),
         Who::Operator => format!(" by {}", names.operator),
         Who::Her => format!(" in {}'s own session", names.her),
         Who::Unknown => String::new(),
