@@ -127,3 +127,15 @@ fn an_amendment_is_told_by_the_actuators_receipt() {
     let (off, _) = told(&amended("zz", json!([])));
     assert_eq!(off, ["- He meant to add to something he said, and it was not changed. He wrote: \"Couldn't send it after all.\""]);
 }
+
+#[test]
+fn a_note_to_self_is_told_as_left_and_never_as_read() {
+    let note = |suggest: Value| record("<typed>The kettle wants a softer attack.</typed> <typed>And the door.</typed>", json!({ "say": [], "gaps": [], "suggest": suggest }), &[]);
+    let (left, _) = told(&note(json!([{ "kind": "idea", "draft": 1, "about": null, "private": false }])));
+    assert_eq!(left, ["- He left a note for Self: \"The kettle wants a softer attack.\". It is in Self's inbox, for when Self next reads it."]);
+    let (private, _) = told(&note(json!([{ "kind": "idea", "draft": 1, "about": null, "private": true }])));
+    assert_eq!(private, ["- He meant to leave Self a note, and it was not left: it carried something he may not pass on. He wrote: \"The kettle wants a softer attack.\""]);
+    let (second, _) = told(&note(json!([{ "kind": "idea", "draft": 1, "about": null, "private": false }, { "kind": "idea", "draft": 2, "about": null, "private": false }])));
+    assert!(second.contains(&"- He had already left Self a note that turn. He wrote: \"And the door.\"".to_owned()) && second.len() == 2, "{second:?}");
+    assert!(left.iter().chain(&private).chain(&second).all(|line| !line.contains(" read it") || line.contains("next reads it")), "read is never claimed");
+}

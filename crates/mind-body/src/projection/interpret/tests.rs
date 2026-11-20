@@ -446,3 +446,56 @@ fn the_interpreter_sees_his_lines_by_id_never_by_event_and_is_told_he_never_take
     assert!(prompt.contains("The line stays as it was and the draft is added after it; he never takes a word back."), "{prompt}");
     assert!(speech_prompt(&packet(), "x", "y", &Tuning::default()).contains("may add to, as id \u{2014} line:\n- none\n"));
 }
+
+const NOTE: &str = "Deru says the kettle's top note is too shrill to live with. I think the start-up sound wants a softer attack.";
+
+fn noted(packet: &Packet, say: Value, suggest: Value) -> Value {
+    answered(packet, &format!("I'll leave Self a note. <typed>{NOTE}</typed> And then: <typed>Another thought.</typed>"), json!({ "say": say, "gaps": [], "suggest": suggest }))
+}
+
+fn refusals(decision: &Value) -> Vec<(String, String)> {
+    decision["refused"].as_array().unwrap().iter().map(|refused| (refused["act"].as_str().unwrap().to_owned(), refused["reason"].as_str().unwrap().to_owned())).collect()
+}
+
+#[test]
+fn a_note_to_self_is_one_whole_draft_of_his_with_its_kind_and_whose_feedback_it_is() {
+    let decision = noted(&packet(), json!([]), json!([{ "kind": "feedback", "draft": 1, "about": NIBU, "private": false, "text": "MODEL-WORDS" }]));
+    assert_eq!(decision["suggestions"], json!([{ "kind": "feedback", "about": NIBU, "room": MINDS, "text": NOTE, "draft": 1, "dropped": { "about": null } }]), "{decision}");
+    assert!(!decision.to_string().contains("MODEL-WORDS"), "the model writes none of his words");
+    // Whose feedback it is must be someone the packet showed him: anyone else is dropped and reported, the note kept.
+    let stranger = noted(&packet(), json!([]), json!([{ "kind": "feedback", "draft": 1, "about": VOID, "private": false }]));
+    assert_eq!((stranger["suggestions"][0]["about"].clone(), stranger["suggestions"][0]["dropped"]["about"].clone()), (Value::Null, json!(VOID)), "{stranger}");
+}
+
+#[test]
+fn a_private_note_a_second_note_or_a_draft_already_said_is_refused_and_reported() {
+    let private = noted(&packet(), json!([]), json!([{ "kind": "idea", "draft": 1, "about": null, "private": true }]));
+    assert_eq!((private["suggestions"].as_array().unwrap().len(), refusals(&private)), (0, vec![("suggest".to_owned(), "private".to_owned())]), "{private}");
+    let second = noted(&packet(), json!([]), json!([{ "kind": "idea", "draft": 1, "about": null, "private": false }, { "kind": "idea", "draft": 2, "about": null, "private": false }]));
+    assert_eq!((second["suggestions"].as_array().unwrap().len(), refusals(&second)), (1, vec![("suggest".to_owned(), "second_note".to_owned())]), "{second}");
+    // One draft goes one place across say, amend and suggest.
+    let both = noted(&packet(), json!([{ "draft": 1 }]), json!([{ "kind": "idea", "draft": 1, "about": null, "private": false }]));
+    assert_eq!((texts(&both), refusals(&both)), (vec![NOTE.to_owned()], vec![("suggest".to_owned(), "used".to_owned())]), "{both}");
+}
+
+#[test]
+fn a_note_needs_no_room_and_speech_does() {
+    let mut roomless = packet();
+    roomless.room = None;
+    let decision = noted(&roomless, json!([{ "draft": 2 }]), json!([{ "kind": "idea", "draft": 1, "about": null, "private": false }]));
+    assert_eq!((decision["suggestions"][0]["text"].as_str(), decision["suggestions"][0]["room"].clone()), (Some(NOTE), Value::Null), "{decision}");
+    assert_eq!(refusals(&decision), [("say".to_owned(), "no_room".to_owned())]);
+}
+
+#[test]
+fn the_frame_offers_one_note_and_no_path_from_a_note_reaches_a_write() {
+    let prompt = speech_prompt(&packet(), "x", "y", &Tuning::default());
+    assert!(prompt.contains("`suggest` leaves Self one note, at most one a turn, only when his thought shows him choosing to"), "{prompt}");
+    for (name, source) in [("interpret.rs", include_str!("../interpret.rs")), ("outcome.rs", include_str!("../outcome.rs")), ("simulate.rs", include_str!("../simulate.rs")), ("harness.rs", include_str!("../harness.rs"))] {
+        for write in ["persona_put", "PersonaPut", "admit", "HuginnClient", "MindPort", "self_run"] {
+            assert!(!source.contains(write), "{name} reaches a write: {write}");
+        }
+    }
+    let projection = include_str!("../../projection.rs");
+    assert!(!projection.contains("persona_put") && !projection.contains(".admit("), "project holds the persona door read-only");
+}

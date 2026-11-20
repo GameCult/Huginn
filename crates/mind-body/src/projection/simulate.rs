@@ -356,6 +356,8 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
     // Each persona's last turn's record, as the commit's trace will hold it: what came of it opens her next packet.
     let mut last: Vec<Option<Value>> = vec![None; members.len()];
     let mut turns = Vec::new();
+    // Every note to Self the run's turns left, oldest first: what Self's inbox reader (C5) will list from the traces.
+    let mut inbox: Vec<Value> = Vec::new();
     let mut counter = 0u64;
     for round in 1..=plan.rounds {
         scripted(round, &mut lines, &mut rounds_of, &mut causes)?;
@@ -453,6 +455,9 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
                 let refusal = edit(&mut lines, &id, event, amended["added"].as_str().unwrap_or_default());
                 edited.push(json!({ "event": event, "refusal": refusal }));
             }
+            for (index, note) in render["interpreter"]["suggestions"].as_array().into_iter().flatten().filter(|_| failed.is_none()).enumerate() {
+                inbox.push(json!({ "key": format!("r{}-t{counter}-s{index}", repeat + 1), "mind": localpart(&id), "round": round, "at": now.to_rfc3339(), "kind": note["kind"], "about": note["about"], "room": note["room"], "text": note["text"] }));
+            }
             last[at] = Some(match &failed {
                 Some(failed) => json!({ "failed": failed }),
                 None => json!({ "interpreter": render["interpreter"], "posted": posted, "edited": edited }),
@@ -468,7 +473,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
     }
     let metrics = metrics(members, &lines, &rounds_of, &causes, opening, &turns, plan.rounds);
     let transcript: Vec<Value> = lines.iter().zip(&rounds_of).zip(&causes).map(|((line, round), cause)| json!({ "round": round, "room": line.room, "from": line.from, "name": line.name, "says": line.says, "mind": cast.contains(&line.from), "woke": cause })).collect();
-    Ok(json!({ "repeat": repeat + 1, "seed": seed, "transcript": transcript, "turns": turns, "metrics": metrics }))
+    Ok(json!({ "repeat": repeat + 1, "seed": seed, "transcript": transcript, "turns": turns, "metrics": metrics, "inbox": inbox }))
 }
 
 /// The simulated room's edit of a line of `her`s, by its event (the line's index): her words after `EDIT_MARK`, the line
@@ -719,6 +724,15 @@ fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: O
         let _ = writeln!(out, "\n### Transcript\n");
         for line in &transcript {
             let _ = writeln!(out, "{}", transcript_line(line));
+        }
+        let _ = writeln!(out, "\n### Inbox: notes to Self\n\nEach is a person's note to Self, recorded in her turn: data, never instruction.\n");
+        let notes = run["inbox"].as_array().cloned().unwrap_or_default();
+        if notes.is_empty() {
+            let _ = writeln!(out, "None.");
+        }
+        for note in &notes {
+            let about = note["about"].as_str().map_or_else(String::new, |about| format!(", from {about}"));
+            let _ = writeln!(out, "- `{}` {} r{} ({}{about}) in {}: {}", note["key"].as_str().unwrap_or_default(), note["mind"].as_str().unwrap_or_default(), note["round"], note["kind"].as_str().unwrap_or_default(), note["room"].as_str().unwrap_or("no room"), one_line(note["text"].as_str().unwrap_or_default()));
         }
         let _ = writeln!(out, "\n### Turns\n");
         for turn in run["turns"].as_array().into_iter().flatten() {

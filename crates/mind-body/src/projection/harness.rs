@@ -532,6 +532,10 @@ pub(crate) fn interpreter_markdown(out: &mut String, decision: &Value) {
     for line in decision["amended"].as_array().into_iter().flatten() {
         let _ = writeln!(out, "- added to her line {} in {} (draft {}): {}", line["target"].as_str().unwrap_or_default(), line["room"].as_str().unwrap_or_default(), line["draft"], line["added"].as_str().unwrap_or_default());
     }
+    for note in decision["suggestions"].as_array().into_iter().flatten() {
+        let about = note["about"].as_str().map_or_else(String::new, |about| format!(", from {about}"));
+        let _ = writeln!(out, "- note to Self ({}{about}, draft {}): {}", note["kind"].as_str().unwrap_or_default(), note["draft"], note["text"].as_str().unwrap_or_default());
+    }
     for line in decision["refused"].as_array().into_iter().flatten() {
         let what = line["text"].as_str().map_or_else(|| format!("draft {}", line["draft"]), str::to_owned);
         let _ = writeln!(out, "- refused {} ({}): {what}", line["act"].as_str().unwrap_or("say"), line["why"].as_str().unwrap_or_default());

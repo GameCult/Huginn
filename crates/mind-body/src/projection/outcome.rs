@@ -54,6 +54,10 @@ enum Part {
     Amended { room: String, added: String },
     /// An addition that changed nothing: refused by code (None) or by the actuator.
     NotAmended(Option<EditRefusal>, String),
+    /// A note to Self, recorded in her turn's record: never claimed read.
+    NoteLeft(String),
+    /// A note not left: private, or a second one.
+    NoteRefused(Refusal, String),
     Failed,
 }
 
@@ -101,6 +105,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
         match (serde_json::from_value::<Refusal>(refusal["reason"].clone()), words(&refusal["text"])) {
             (Ok(reason @ (Refusal::Echo | Refusal::OverLines)), Some(text)) => outcome.parts.push(Part::Refused(reason, text)),
             (Ok(Refusal::NotAmendable), Some(text)) => outcome.parts.push(Part::NotAmended(None, text)),
+            (Ok(reason @ (Refusal::Private | Refusal::SecondNote)), Some(text)) => outcome.parts.push(Part::NoteRefused(reason, text)),
             _ => outcome.omitted.push(format!("a refusal that is no act of hers: {}", refusal["why"])),
         }
     }
@@ -128,6 +133,13 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
         match quote {
             Some(quote) if kind != GapKind::Unresolved => outcome.parts.push(Part::Gap { kind, room: room.clone(), quote }),
             _ => outcome.omitted.push(format!("a gap she cannot be shown truly (kind {}, from {}): {}", gap["kind"], gap["from"], gap["quote"])),
+        }
+    }
+    // A note is recorded by the record that holds it: the turn's record is Self's inbox.
+    for note in decision["suggestions"].as_array().into_iter().flatten() {
+        match words(&note["text"]) {
+            Some(text) => outcome.parts.push(Part::NoteLeft(text)),
+            None => outcome.omitted.push(format!("a note without its words: {note}")),
         }
     }
     if let Some(text) = words(&decision["unfinished"]) {
@@ -170,6 +182,9 @@ impl Part {
                 };
                 format!("- {why} {}", shown(&Quote::Wrote(added.clone())))
             }
+            Self::NoteLeft(text) => format!("- {cap_subj} left a note for Self: {}. It is in Self's inbox, for when Self next reads it.", quoted(text)),
+            Self::NoteRefused(Refusal::SecondNote, text) => format!("- {cap_subj} had already left Self a note that turn. {}", shown(&Quote::Wrote(text.clone()))),
+            Self::NoteRefused(_, text) => format!("- {cap_subj} meant to leave Self a note, and it was not left: it carried something {subj} may not pass on. {}", shown(&Quote::Wrote(text.clone()))),
             Self::Failed => format!("- Nothing came of {poss} last moment: it broke off before anything happened, not by {poss} choice."),
         }
     }

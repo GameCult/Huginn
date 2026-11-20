@@ -115,8 +115,8 @@ pub struct Organs<'a> {
 
 /// One thing she can do this turn, typed by what it does (map 16.6, 16.18). Derived by `affordances` from what the turn
 /// actually holds, never written in state or in guidance, nor taken from what the request asks for (map 16.19.5). C3b
-/// adds `Read` from the Interpreter's tool list and K12 adds `Suggest`; neither is listed before the organ that backs it
-/// exists, so she is never told she can do what this turn cannot.
+/// adds `Read` from the Interpreter's tool list; it is not listed before the organ that backs it exists, so she is never
+/// told she can do what this turn cannot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Affordance {
@@ -124,6 +124,9 @@ pub(crate) enum Affordance {
     Perceive,
     /// She sends a draft of hers in the turn's room (`interpret`).
     Speak,
+    /// She leaves Self a note, recorded in her turn's record for Self's inbox (map 16.18). Not a write: it builds, changes
+    /// and ships nothing (16.19.6).
+    Suggest,
     /// A test's stand-in for the first affordance that builds, changes or ships something (map 16.19.6): none exists yet.
     #[cfg(test)]
     TestWrite,
@@ -134,7 +137,7 @@ impl Affordance {
     /// write affordance is added it must answer here, and the body line's "nothing she does here builds…" goes with it.
     pub(crate) fn writes(self) -> bool {
         match self {
-            Self::Perceive | Self::Speak => false,
+            Self::Perceive | Self::Speak | Self::Suggest => false,
             #[cfg(test)]
             Self::TestWrite => true,
         }
@@ -148,9 +151,12 @@ impl Affordance {
 ///   commit sends through, a fixture's, or the simulated room), a room to speak in (`select::turn_room`, the only one the
 ///   Interpreter lets her speak in), and the Interpreter running this turn. A run that stops at the Projector or the
 ///   Persona says nothing, and its packet says she can say nothing.
+/// - `Suggest` when the Interpreter runs this turn: its report is the turn's record and carries `suggestions[]` (map
+///   16.19.5); no room is needed.
 pub(crate) fn affordances(organs: &Organs, read: bool, room: Option<&str>, through: Through) -> Vec<Affordance> {
-    let speaks = organs.chat.is_some() && room.is_some() && through == Through::Interpreter;
-    [(read, Affordance::Perceive), (speaks, Affordance::Speak)].into_iter().filter_map(|(can, affordance)| can.then_some(affordance)).collect()
+    let interprets = through == Through::Interpreter;
+    let speaks = organs.chat.is_some() && room.is_some() && interprets;
+    [(read, Affordance::Perceive), (speaks, Affordance::Speak), (interprets, Affordance::Suggest)].into_iter().filter_map(|(can, affordance)| can.then_some(affordance)).collect()
 }
 
 /// How far a render runs: the Projector's narration, or on through the Persona stage to her prose.
