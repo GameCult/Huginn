@@ -270,7 +270,9 @@ fn packet_json(packet: &Packet) -> Value {
         "lens": packet.lens,
         "present": packet.present,
         "selected": packet.selected,
-        "bytes": { "identity": packet.identity().len(), "context": packet.context.len(), "identity_and_context": packet.identity().len() + packet.context.len(), "stimulus": packet.stimulus.len(), "heard": packet.heard.len() },
+        // Each section's bytes under its own guard, and the sum the Projector is shown of her (map 16.19.4).
+        "bytes": { "identity": packet.identity().len(), "here": packet.sections.here, "body": packet.sections.body, "people": packet.sections.people, "notes": packet.sections.notes, "total": packet.identity().len() + packet.context.len(), "stimulus": packet.stimulus.len(), "heard": packet.heard.len() },
+        "bound": packet.sections.bound,
         "overflow": packet.overflow,
         "clipped": packet.clipped,
         "name": packet.name,

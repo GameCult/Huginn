@@ -113,6 +113,19 @@ fn body_section(packet: &Packet) -> String {
 ")).collect()
 }
 
+/// Each section of the packet within its own guard and the identity within its own (map 16.19.4, I16.8); and the
+/// sections' reported bytes are the context's as rendered.
+fn within_guards(packet: &Packet, tuning: &Tuning) {
+    let select = &tuning.select;
+    let sections = &packet.sections;
+    assert!(packet.identity().len() <= select.identity_bytes, "identity {}", packet.identity().len());
+    for (name, bytes, guard) in [("here", sections.here, select.here_bytes), ("body", sections.body, select.body_bytes), ("people", sections.people, select.people_full * (select.bond_summary_bytes + 80)), ("notes", sections.notes, select.notes_bytes)] {
+        assert!(bytes <= guard, "{name}: {bytes} bytes over its guard of {guard}:\n{}", packet.context);
+    }
+    let shown: Vec<usize> = [sections.here, sections.body, sections.people, sections.notes].into_iter().filter(|bytes| *bytes > 0).collect();
+    assert_eq!(shown.iter().sum::<usize>() + shown.len().saturating_sub(1), packet.context.len(), "the reported bytes are the rendered ones");
+}
+
 fn ids(packet: &Packet) -> Vec<String> {
     packet.selected.iter().map(|pick| pick.id.clone()).collect()
 }
@@ -257,6 +270,10 @@ fn a_state_with_one_sense_renders_it_and_a_state_with_none_only_the_turn_line() 
     // A retired sense is no sense; a state with none renders the turn line alone.
     let mut retired = aqua.clone();
     retired["embodiment"]["senses"][0]["status"] = json!("retired");
+    // At the least body guard the tuning allows, her one sense still renders whole beside the turn line.
+    let mut floor = Tuning::default();
+    floor.select.body_bytes = tuning::BODY_ROOM_MIN;
+    assert_eq!(body_section(&packet_tuned(TurnKind::Chat, &aqua, &chat_room(), &History::default(), 1, &floor)), body);
     for none in [state(), retired] {
         let body = body_section(&packet_of(TurnKind::Chat, &none, &chat_room(), &History::default(), 1));
         assert_eq!(body.lines().count(), 2, "{body}");
@@ -350,7 +367,7 @@ fn the_body_guard_clips_an_entry_reports_it_and_keeps_the_turn_line() {
     assert!(body.contains("- sense [sense-spectrogram]") && body.contains('\u{2026}') && body.contains("- this turn the room reaches her"), "{body}");
     assert!(!body.contains("act-after"), "{body}");
     assert_eq!(packet.clipped, ["sense-spectrogram", "act-after"], "every entry the guard cut is reported");
-    assert!(packet.identity().len() + packet.context.len() <= tuning.select.context_bytes);
+    within_guards(&packet, &tuning);
 }
 
 #[test]
@@ -579,8 +596,7 @@ fn budgets_hold_under_adversarial_sizes() {
     for kind in [TurnKind::Chat, TurnKind::Beat, TurnKind::Reflection] {
         for seed in 1..=10 {
             let packet = packet_of(kind, &big, &room, &History::default(), seed);
-            assert!(packet.identity().len() <= tuning.select.identity_bytes, "identity {}", packet.identity().len());
-            assert!(packet.identity().len() + packet.context.len() <= tuning.select.context_bytes, "{kind:?}: packet {} bytes", packet.identity().len() + packet.context.len());
+            within_guards(&packet, &tuning);
             assert!(packet.clipped.first().is_some_and(|first| first == "(identity)") && packet.selected.iter().filter(|pick| pick.id[1..].parse::<u32>().is_ok()).all(|pick| packet.clipped.contains(&pick.id)), "every clip is reported: {:?}", packet.clipped);
             assert!(packet.stimulus.len() <= 1500 && packet.heard.len() <= 1500, "{kind:?}: stimulus {} heard {}", packet.stimulus.len(), packet.heard.len());
         }
@@ -605,14 +621,17 @@ fn a_hundred_and_twenty_bonds_never_overflow_a_beat() {
 fn a_crowd_or_a_huge_label_never_squeezes_out_the_mood() {
     let messages: Vec<RoomLine> = (0..300).map(|at| message("#swarm:gamecult.org", &format!("@stranger{at}:gamecult.org"), &format!("Stranger {at}"), "hi", 300 - at, false)).collect();
     let packet = packet_of(TurnKind::Chat, &state(), &Room { messages, ..Room::default() }, &History::default(), 1);
-    assert!(packet.context.contains("- mood") && packet.context.contains("- also here: \"Stranger 299\" (@stranger299:gamecult.org)") && packet.context.contains(" more"), "{}", packet.context);
-    assert!(packet.identity().len() + packet.context.len() <= Tuning::default().select.context_bytes);
+    // Here and now takes the pronouns, then the conversation, then the names, within its own guard: in a crowd the
+    // names give way, and the hour and the mood never do.
+    assert!(packet.context.contains("- mood") && packet.context.contains("- pronouns: \"Stranger 0\" (@stranger0:gamecult.org)"), "{}", packet.context);
+    within_guards(&packet, &Tuning::default());
     let mut huge = state();
     huge["affect"]["socialBonds"] = json!([{ "id": "bond-libby", "object": { "id": "libby", "kind": "person", "label": "L".repeat(3000) }, "relationshipKind": "k".repeat(3000), "status": "active", "summary": "s" }]);
     let room = Room { messages: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", "hi", 1, true)], ..Room::default() };
     let packet = packet_of(TurnKind::Chat, &huge, &room, &History::default(), 1);
     assert!(packet.context.contains("- mood") && packet.context.contains("- bond [bond-libby]"), "{}", packet.context);
-    assert!(packet.identity().len() + packet.context.len() <= Tuning::default().select.context_bytes && packet.heard.len() < 3000);
+    within_guards(&packet, &Tuning::default());
+    assert!(packet.heard.len() < 3000);
 }
 
 #[test]
@@ -638,18 +657,19 @@ fn the_fill_stops_at_the_first_candidate_that_does_not_fit_and_never_takes_a_sho
     // Ordered by score alone: the long one is always drawn first.
     tuning.select.temperature = 0.01;
     let fixed = packet_tuned(TurnKind::Beat, &json!({ "publicName": "Eureka" }), &Room::default(), &History::default(), 1, &tuning);
-    tuning.select.context_bytes = fixed.identity().len() + fixed.context.len() + 1 + "Notes about them, set down at another time:\n".len() + 60;
+    assert!(fixed.context.contains("Here and now:"), "the other sections are not the notes' room: {}", fixed.context);
+    tuning.select.notes_bytes = "Notes about them, set down at another time:\n".len() + 60;
     let mut neither = 0;
     for seed in 1..=40 {
         let packet = packet_tuned(TurnKind::Beat, &state, &Room::default(), &History::default(), seed, &tuning);
         let taken = ids(&packet);
         assert!(taken != ["short"], "seed {seed}: the short one took the long one's place: {}", packet.context);
         neither += usize::from(taken.is_empty());
-        assert!(packet.identity().len() + packet.context.len() <= tuning.select.context_bytes);
+        within_guards(&packet, &tuning);
     }
     assert_eq!(neither, 40, "the long one, drawn first, stops the fill");
     // Under the guard, both are taken.
-    tuning.select.context_bytes = Tuning::default().select.context_bytes;
+    tuning.select.notes_bytes = Tuning::default().select.notes_bytes;
     let packet = packet_tuned(TurnKind::Beat, &state, &Room::default(), &History::default(), 1, &tuning);
     assert_eq!(ids(&packet).len(), 2, "{}", packet.context);
 }
@@ -657,18 +677,33 @@ fn the_fill_stops_at_the_first_candidate_that_does_not_fit_and_never_takes_a_sho
 #[test]
 fn the_guards_are_generous_and_a_seed_within_them_reports_no_clip() {
     let guards = Tuning::default().select;
-    assert_eq!((guards.identity_bytes, guards.bond_summary_bytes, guards.item_bytes, guards.context_bytes), (700, 600, 700, 4500));
+    assert_eq!((guards.identity_bytes, guards.bond_summary_bytes, guards.item_bytes, guards.notes_bytes, guards.here_bytes, guards.body_bytes), (700, 600, 700, 5120, 768, 1024));
     // A rich seed at the standard's upper targets: a 500-byte voice, 450-byte bonds and thoughts.
     let mut rich = state();
     rich["presentation"]["voiceSummary"] = json!("v".repeat(500));
     for bond in rich["affect"]["socialBonds"].as_array_mut().unwrap() {
         bond["summary"] = json!("b".repeat(450));
     }
+    // Every pool has more candidates than its cap, each at the 450-byte item target, and her body one sense at its target.
+    let thought = |kind: &str, at: usize| json!({ "id": format!("{kind}{at}"), "label": "L", "summary": "m".repeat(400), "tension": "t".repeat(49), "createdAt": hours_ago(1), "status": "active", "intensity": 0.8, "priority": 0.8 });
     rich["thoughtMemory"]["memories"] = Value::Array((0..6).map(|at| json!({ "id": format!("m{at}"), "summary": "m".repeat(400), "tension": "t".repeat(49), "createdAt": hours_ago(1), "status": "crystallized" })).collect());
-    for seed in 1..=20 {
+    rich["thoughtMemory"]["incubation"] = Value::Array((0..3).map(|at| thought("w", at)).collect());
+    rich["affect"]["needs"] = Value::Array((0..3).map(|at| thought("n", at)).collect());
+    rich["affect"]["doctrineStances"] = Value::Array((0..3).map(|at| thought("s", at)).collect());
+    rich["values"] = Value::Array((0..3).map(|at| thought("v", at)).collect());
+    rich["embodiment"] = aqua_ears();
+    rich["embodiment"]["senses"][0]["summary"] = json!("e".repeat(300));
+    // Soul's probe over 40 seeds bound a guard on 30 of them under one pool (map 16.19.4); under one guard per section
+    // none binds.
+    let mut unbounded = Tuning::default();
+    unbounded.select.notes_bytes *= 10;
+    for seed in 1..=40 {
         let packet = packet_of(TurnKind::Chat, &rich, &chat_room(), &History::default(), seed);
         assert!(packet.clipped.is_empty() && !packet.context.contains('\u{2026}'), "seed {seed}: {:?}", packet.clipped);
-        assert!(packet.identity().len() + packet.context.len() <= guards.context_bytes);
+        assert!(packet.sections.bound.is_empty(), "seed {seed}: {:?} bound:\n{}", packet.sections.bound, packet.context);
+        within_guards(&packet, &Tuning::default());
+        // The pool caps and the draw chose the notes, not the bytes: a guard ten times larger chooses the same.
+        assert_eq!(ids(&packet), ids(&packet_tuned(TurnKind::Chat, &rich, &chat_room(), &History::default(), seed, &unbounded)), "seed {seed}");
     }
     let mut long = rich.clone();
     long["affect"]["socialBonds"][0]["summary"] = json!("b".repeat(601));
@@ -715,7 +750,7 @@ fn an_overrun_is_cut_at_the_last_sentence_end_inside_the_budget() {
 #[test]
 fn field_names_are_caught_and_prose_is_not() {
     let ids = vec!["bond-libby".to_owned(), "t1-m0".to_owned(), "curse".to_owned()];
-    for leak in ["Her socialBonds hum.", "SocialBonds hum", "social_bonds hum", "her voiceStyle shifts", "her stableDispositions", "behavioralDimensions", "the inclusion_score", "context_bytes", "beat_words", "presentationStrategy", "currentActivation rises", "bond-libby pulls at her", "the t1-m0 note", "a [curse] tag"] {
+    for leak in ["Her socialBonds hum.", "SocialBonds hum", "social_bonds hum", "her voiceStyle shifts", "her stableDispositions", "behavioralDimensions", "the inclusion_score", "notes_bytes", "beat_words", "presentationStrategy", "currentActivation rises", "bond-libby pulls at her", "the t1-m0 note", "a [curse] tag"] {
         assert!(!field_names(leak, &ids).is_empty(), "{leak:?} leaks an identifier");
     }
     for prose in ["She keeps it need-to-know.", "A bond-deep loyalty.", "It comes down to trust: she waits.", "The stance-taking tires her.", "Tension: that is the word.", "trust=0.6", "She trusts Libby, and the tension between them is old.", "Her curse is the knife.", "A mind-numbing hour.", "a Learned memory", "Values matter."] {
@@ -735,7 +770,7 @@ fn tuning_absent_is_the_defaults_and_a_file_overrides_and_an_unknown_key_refuses
     std::fs::write(&path, "[select]\ntemperature = 0.3\n\n[select.caps]\nvalue = 3\n\n[projector]\nwords = 120\n").unwrap();
     let file = tuning::load(&path).unwrap();
     assert_eq!((file.tuning.select.temperature, file.tuning.select.caps.value, file.tuning.projector.words, file.source), (0.3, 3, 120, "file"));
-    assert_eq!(file.tuning.select.context_bytes, 4500, "an unnamed key keeps its default");
+    assert_eq!(file.tuning.select.notes_bytes, 5120, "an unnamed key keeps its default");
     assert_ne!(file.sha256, absent.sha256);
     std::fs::write(&path, "[select]\ntemprature = 0.3\n").unwrap();
     assert!(format!("{:#}", tuning::load(&path).unwrap_err()).contains("temprature"), "a mistyped knob refuses the file");
@@ -746,7 +781,7 @@ fn the_hash_is_of_the_effective_tuning() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(TUNING_FILE);
     let absent = tuning::load(&path).unwrap();
-    std::fs::write(&path, "[select]\ntemperature = 0.7\ncontext_bytes = 4500\n\n[projector]\nwords = 150\n").unwrap();
+    std::fs::write(&path, "[select]\ntemperature = 0.7\nnotes_bytes = 5120\n\n[projector]\nwords = 150\n").unwrap();
     let spelled = tuning::load(&path).unwrap();
     assert_eq!((absent.source, spelled.source), ("defaults", "file"));
     assert_eq!(absent.sha256, spelled.sha256, "a file that spells out the defaults is the defaults");
@@ -764,7 +799,8 @@ fn a_value_out_of_range_refuses_the_tuning() {
         ("[select]\ntemperature = 0.0\n", "select.temperature"),
         ("[select]\ntemperature = -1.0\n", "select.temperature"),
         ("[select]\nfreshness_base = -0.5\n", "select.freshness_base"),
-        ("[select]\ncontext_bytes = 0\n", "select.context_bytes"),
+        ("[select]\nnotes_bytes = 0\n", "select.notes_bytes"),
+        ("[select]\ncontext_bytes = 4500\n", "unknown field `context_bytes`"),
         ("[select]\nstimulus_bytes = 0\n", "select.stimulus_bytes"),
         ("[select]\nheard_bytes = 0\n", "select.heard_bytes"),
         ("[select]\ninclusion_score = 0.0\n", "select.inclusion_score"),
@@ -1290,21 +1326,45 @@ fn retired_and_resolved_items_never_reach_a_packet() {
 }
 
 #[test]
-fn a_bond_line_or_the_crowd_line_that_does_not_fit_gives_way_to_the_mood() {
-    // Pools empty, so only the fixed slots compete: the hour and the mood (about 120 bytes), a bond line (about 115 each), the crowd line.
-    let fixed_only = json!({ "publicName": "Eureka", "presentation": state()["presentation"].clone(), "activationProfile": state()["activationProfile"].clone(), "affect": { "socialBonds": state()["affect"]["socialBonds"].clone() } });
+fn no_section_crowds_another() {
+    // A 600-byte bond is the people's to hold: the pronoun line is here and now's, and stays.
+    let mut rich = state();
+    for bond in rich["affect"]["socialBonds"].as_array_mut().unwrap() {
+        bond["summary"] = json!("b".repeat(600));
+    }
+    for seed in 1..=20 {
+        let packet = packet_of(TurnKind::Chat, &rich, &chat_room(), &History::default(), seed);
+        assert!(packet.context.contains("- pronouns: Libby \u{2014} she/her; Kiko \u{2014} she/her"), "seed {seed}: {}", packet.context);
+        within_guards(&packet, &Tuning::default());
+    }
+    // A bond line that does not fit the people's guard names the person under here and now instead.
     let mut tuning = Tuning::default();
-    let base = packet_tuned(TurnKind::Chat, &fixed_only, &chat_room(), &History::default(), 1, &tuning);
-    // The body is fixed like the hour, so it is room the test does not count.
-    let identity = base.identity().len() + body_section(&base).len();
-    tuning.select.context_bytes = identity + 200;
-    let packet = packet_tuned(TurnKind::Chat, &fixed_only, &chat_room(), &History::default(), 1, &tuning);
-    assert!(packet.context.contains("- mood") && !packet.context.contains("bond ["), "{}", packet.context);
-    assert!(packet.context.contains("- also here: Kiko; Libby"), "a bond line that does not fit names the person instead: {}", packet.context);
-    tuning.select.context_bytes = identity + 100;
-    let packet = packet_tuned(TurnKind::Chat, &fixed_only, &chat_room(), &History::default(), 1, &tuning);
-    assert!(packet.context.contains("- mood") && !packet.context.contains("also here"), "{}", packet.context);
-    assert!(packet.identity().len() + packet.context.len() <= tuning.select.context_bytes);
+    tuning.select.bond_summary_bytes = 20;
+    let packet = packet_tuned(TurnKind::Chat, &rich, &chat_room(), &History::default(), 1, &tuning);
+    assert!(packet.context.contains("- bond [bond-kiko]") && !packet.context.contains("- bond [bond-libby]") && packet.context.contains("- also here: Libby"), "{}", packet.context);
+    assert_eq!(packet.sections.bound, ["people"], "the people's guard bound, and only it");
+    within_guards(&packet, &tuning);
+    // Here and now at its floor keeps the hour and the mood, and drops what does not fit.
+    tuning.select.here_bytes = tuning::HERE_ROOM_MIN;
+    let crowd: Vec<RoomLine> = (0..300).map(|at| message("#swarm:gamecult.org", &format!("@stranger{at}:gamecult.org"), &format!("Stranger {at}"), "hi", 300 - at, false)).collect();
+    let packet = packet_tuned(TurnKind::Chat, &state(), &Room { messages: crowd, ..Room::default() }, &History::default(), 1, &tuning);
+    assert!(packet.context.contains("- now:") && packet.context.contains("- mood") && packet.sections.bound.contains(&"here"), "{}", packet.context);
+    within_guards(&packet, &tuning);
+}
+
+#[test]
+fn select_only_reports_each_sections_bytes_the_total_and_what_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let stored = Stored(state());
+    let chat = mouth();
+    let report = project(&Organs { persona: Some(&stored), chat: Some(&chat), addressing: None, model: None }, &request(dir.path(), None, None), now()).unwrap();
+    let bytes = &report["packet"]["bytes"];
+    let context = report["packet"]["context"].as_str().unwrap();
+    for section in ["identity", "here", "body", "people", "notes", "total", "stimulus", "heard"] {
+        assert!(bytes[section].is_u64(), "{section}: {bytes}");
+    }
+    assert_eq!(bytes["total"].as_u64().unwrap() as usize, bytes["identity"].as_u64().unwrap() as usize + context.len(), "{bytes}");
+    assert_eq!(report["packet"]["bound"], json!([]), "a seed within the standard binds no guard");
 }
 
 #[test]
@@ -1358,10 +1418,10 @@ fn every_range_is_validated_on_its_own() {
     };
     refused(&|t| t.select.memory_tau_h = 0.0, "select.memory_tau_h");
     refused(&|t| t.select.memory_tau_h = f64::NAN, "select.memory_tau_h");
-    refused(&|t| t.select.context_bytes = t.select.identity_bytes + t.select.body_bytes + 255, "select.context_bytes");
+    refused(&|t| t.select.here_bytes = tuning::HERE_ROOM_MIN - 1, "select.here_bytes");
     refused(&|t| t.select.body_bytes = tuning::BODY_ROOM_MIN - 1, "select.body_bytes");
     refused(&|t| t.select.identity_bytes = usize::MAX, "select.identity_bytes");
-    refused(&|t| t.select.identity_bytes = 32 * 1024, "select.context_bytes");
+    refused(&|t| t.select.notes_bytes = 32 * 1024 + 1, "select.notes_bytes");
     refused(&|t| t.lens.wondering = -1.0, "lens");
     refused(&|t| t.lens.person_present = f64::INFINITY, "lens");
     refused(&|t| t.lens.body_and_hour = 0.0, "lens");
@@ -1372,8 +1432,11 @@ fn every_range_is_validated_on_its_own() {
     refused(&|t| t.select.addressed_bytes = 300 * 1024, "select.addressed_bytes");
     refused(&|t| t.select.caps = tuning::PoolCaps { memories_about_present: 0, other_memories: 0, needs: 0, incubation: 0, stance: 0, value: 0, said: 0 }, "select.caps");
     let mut edge = Tuning::default();
+    // Each guard at its floor, and no guard measured against another's: a large identity beside small sections is fine.
     edge.select.body_bytes = tuning::BODY_ROOM_MIN;
-    edge.select.context_bytes = edge.select.identity_bytes + edge.select.body_bytes + 256;
+    edge.select.here_bytes = tuning::HERE_ROOM_MIN;
+    edge.select.identity_bytes = 32 * 1024;
+    edge.select.notes_bytes = 1;
     edge.select.temperature = 0.01;
     edge.select.addressed_bytes = 1024;
     assert!(edge.validate().is_ok(), "the edges themselves are allowed");

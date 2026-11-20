@@ -10,8 +10,8 @@
 //! state's pools. The context is rendered in headed sections (`Section`), each saying what kind of text its lines are,
 //! and every anchored thought by one renderer (`thought_line`). Each candidate is ordered by
 //! `log(score) / T` plus Gumbel noise and included with probability `1 - exp(-score / inclusion_score)`, where
-//! `score = salience × recency × touch × relevance × unresolved × freshness`; then each pool's cap and the context
-//! budget bound what is kept. A cap is a maximum, never a target: a pool with fewer candidates than its cap still
+//! `score = salience × recency × touch × relevance × unresolved × freshness`; then each pool's cap and the notes'
+//! guard (`notes_bytes`, one guard per section, map 16.19.4) bound what is kept. A cap is a maximum, never a target: a pool with fewer candidates than its cap still
 //! rotates. Recency decays only the short-term items: a crystallized memory, a value or a stance is as near as it ever
 //! was, and comes forward by what the room is touching (`relevance`, a lexical overlap with the stimulus).
 //!
@@ -248,6 +248,8 @@ pub(crate) struct Packet {
     /// it, so no other stage's prompt is built from it.
     pub voice: String,
     pub context: String,
+    /// What each section of the context took, and which guards bound.
+    pub sections: Sections,
     pub stimulus: String,
     /// What was said to her, verbatim, rendered by code for the Persona stage.
     pub heard: String,
@@ -1343,17 +1345,42 @@ impl Section {
     }
 }
 
-/// The context under one byte budget that counts the headings with the lines. A heading with no lines is left out.
+/// What a bond line takes beside its summary: its id, the label and the kind (each at most `NAME_BYTES`, rarely near it)
+/// and the trust and friction words.
+const BOND_HEAD_BYTES: usize = 80;
+
+/// The guard of each section, in `Section` order (map 16.19.4, I16.8): the tuning's, and the people's derived from the
+/// bonds a packet shows in full. No section's guard is another's, so no section's content can displace another's.
+fn guards(tuning: &Tuning) -> [usize; 4] {
+    let select = &tuning.select;
+    [select.here_bytes, select.body_bytes, select.people_full.saturating_mul(select.bond_summary_bytes.saturating_add(BOND_HEAD_BYTES)), select.notes_bytes]
+}
+
+/// The bytes each section of the context took as rendered, its heading included, and the sections whose guard refused a
+/// line: what `--select-only` reports.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct Sections {
+    pub here: usize,
+    pub body: usize,
+    pub people: usize,
+    pub notes: usize,
+    pub bound: Vec<&'static str>,
+}
+
+/// The context in headed sections, each under its own guard, which counts its heading with its lines. A heading with no
+/// lines is left out.
 struct Context {
-    budget: usize,
-    /// The rendered bytes plus one: each heading and each line counts its newline.
-    used: usize,
     sections: [(String, Vec<String>); 4],
+    guards: [usize; 4],
+    /// Each section's rendered bytes plus one: its heading and each line count their newlines.
+    used: [usize; 4],
+    /// Whether a section's guard refused a line.
+    bound: [bool; 4],
 }
 
 impl Context {
-    fn new(budget: usize, her: Forms) -> Self {
-        Self { budget, used: 0, sections: [Section::Here, Section::Body, Section::People, Section::Notes].map(|section| (section.heading(her), Vec::new())) }
+    fn new(guards: [usize; 4], her: Forms) -> Self {
+        Self { sections: [Section::Here, Section::Body, Section::People, Section::Notes].map(|section| (section.heading(her), Vec::new())), guards, used: [0; 4], bound: [false; 4] }
     }
 
     fn cost(&self, section: Section, line: &str) -> usize {
@@ -1361,28 +1388,32 @@ impl Context {
         line.len() + 1 + if lines.is_empty() { heading.len() + 1 } else { 0 }
     }
 
-    fn fits(&self, section: Section, line: &str) -> bool {
-        self.used + self.cost(section, line) <= self.budget + 1
-    }
-
-    /// Adds a line whether or not it fits: only the hour, the mood and the body, which the tuning's validation leaves room
-    /// for (`FIXED_ROOM` and `body_bytes`).
+    /// Adds a line whether or not it fits: only the hour and the mood, which the floor of `here_bytes` leaves room for,
+    /// and the body's lines, which `body_lines` held to `body_bytes` itself.
     fn force(&mut self, section: Section, line: String) {
-        self.used += self.cost(section, &line);
+        self.used[section as usize] += self.cost(section, &line);
         self.sections[section as usize].1.push(line);
     }
 
-    /// Adds a line if it fits; a line that would pass the budget is refused whole.
+    /// Adds a line if it fits its section's guard; a line that would pass it is refused whole, and the section is bound.
     fn push(&mut self, section: Section, line: String) -> bool {
-        let fits = self.fits(section, &line);
+        let fits = self.used[section as usize] + self.cost(section, &line) <= self.guards[section as usize] + 1;
         if fits {
             self.force(section, line);
+        } else {
+            self.bound[section as usize] = true;
         }
         fits
     }
 
     fn render(&self) -> String {
         self.sections.iter().filter(|(_, lines)| !lines.is_empty()).map(|(heading, lines)| format!("{heading}\n{}", lines.join("\n"))).collect::<Vec<_>>().join("\n")
+    }
+
+    fn sizes(&self) -> Sections {
+        let bytes = |section: Section| self.used[section as usize].saturating_sub(1);
+        let names = ["here", "body", "people", "notes"];
+        Sections { here: bytes(Section::Here), body: bytes(Section::Body), people: bytes(Section::People), notes: bytes(Section::Notes), bound: names.into_iter().zip(self.bound).filter_map(|(name, bound)| bound.then_some(name)).collect() }
     }
 }
 
@@ -1397,11 +1428,11 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         TurnKind::Reflection => (reflection_stimulus(inputs, tuning), String::new(), Overflow::default()),
     };
 
-    // The fixed slots, each bounded on its own and taken in priority order inside the context budget: the hour and the
-    // mood always, then a bond line per person present while they fit, then the names of the rest, the conversation and
-    // the pronouns.
+    // Each section under its own guard: here and now, the hour and the mood always, then the pronouns, the conversation
+    // and the names of the people present without a bond line; the body; a bond line per person present while they fit;
+    // the notes.
     let her = forms(inputs.state);
-    let mut context = Context::new(tuning.select.context_bytes.saturating_sub(joined(&name, &voice).len()), her);
+    let mut context = Context::new(guards(tuning), her);
     let present = present_people(inputs, tuning);
     let present_ids: BTreeSet<String> = present.iter().map(|(id, _)| id.clone()).collect();
     let bonds = items(inputs.state, &["affect", "socialBonds"]);
@@ -1440,7 +1471,7 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
             _ => named.push(name.clone()),
         }
     }
-    let room_lines = [also_here(&named), group_line(inputs, tuning).filter(|_| tuning.select.group_state), pronoun_line(inputs, tuning)];
+    let room_lines = [pronoun_line(inputs, tuning), group_line(inputs, tuning).filter(|_| tuning.select.group_state), also_here(&named)];
     for line in room_lines.into_iter().flatten() {
         context.push(Section::Here, line);
     }
@@ -1488,5 +1519,5 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         TurnKind::FollowUp | TurnKind::Reflection => Vec::new(),
     };
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), stimulus, heard, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections: context.sizes(), stimulus, heard, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped }
 }

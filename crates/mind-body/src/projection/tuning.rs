@@ -28,10 +28,11 @@ const PERSONA_GUIDANCE: &str = "Continue her inner stream where the paragraph le
 const GUIDANCE: &str = "This person is a Mind of the GameCult swarm. She lives in its chat rooms among the operator, the other Minds and whoever drops by. Render the moment as she lives it: who is here and how they sit with her, what she carries, what she wants. What was said reaches her word for word after this stream, so never retell or summarise it: render what it stirs in her and what she makes of the people who said it. Render the conversation as it stands. Leave out whatever the context does not carry: an absence is not part of her moment. Use each person's pronouns as given.";
 
 
-/// The context room the fixed slots need beside the identity and the body: the hour and the mood lines always fit.
-const FIXED_ROOM: usize = 256;
-/// The least `body_bytes` may be: the body heading and the longest turn line always fit (`select::turn_words`).
-pub(crate) const BODY_ROOM_MIN: usize = 256;
+/// The least `here_bytes` may be: the heading, the hour and the longest mood line always fit.
+pub(crate) const HERE_ROOM_MIN: usize = 256;
+/// The least `body_bytes` may be: the body heading, the longest turn line (`select::turn_words`) and one entry at the
+/// standard's upper target always fit.
+pub(crate) const BODY_ROOM_MIN: usize = 768;
 /// The temperatures a selection may run at: colder is deterministic in all but name, hotter is noise.
 const TEMPERATURE_RANGE: std::ops::RangeInclusive<f64> = 0.01..=10.0;
 /// The ceiling of the messages to her: at least a long message whole, and far under the connector's 256 KiB frame, which
@@ -109,9 +110,10 @@ pub struct PersonaTuning {
 
 /// The selection: its temperature and inclusion, its budgets, its half-life, the freshness decay and the pool caps.
 ///
-/// The `*_bytes` of the identity, a bond, an item and the context are guards, not focus controls (map 16.8): a seed
+/// The `*_bytes` of the identity, a bond, an item and each section are guards, not focus controls (map 16.8): a seed
 /// written to the Persona State Standard's targets never meets them. Focus is the pool caps', the word budgets' and the
-/// Projector frame's.
+/// Projector frame's. Each section has its own guard and none is another's (map 16.19.4): the people's is derived,
+/// `people_full` bond lines of `bond_summary_bytes` and their heads; no one number caps the whole prompt.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SelectTuning {
@@ -119,8 +121,11 @@ pub struct SelectTuning {
     pub temperature: f64,
     /// The score at which a candidate is included 63% of the time: inclusion is `1 - exp(-score / inclusion_score)`.
     pub inclusion_score: f64,
-    /// Identity plus typed context, in bytes. The fill stops at the first candidate that would pass it.
-    pub context_bytes: usize,
+    /// Her state's notes about her, in bytes, heading included. The fill stops at the first candidate that would pass it.
+    pub notes_bytes: usize,
+    /// Here and now, in bytes, heading included: the hour and the mood always; then, while they fit, the pronouns, the
+    /// conversation (`group_bytes`) and the names of the people present without a bond line.
+    pub here_bytes: usize,
     pub stimulus_bytes: usize,
     /// What was said to her, verbatim, for the Persona stage.
     pub heard_bytes: usize,
@@ -132,8 +137,7 @@ pub struct SelectTuning {
     pub bond_summary_bytes: usize,
     /// One selected item's text, in bytes.
     pub item_bytes: usize,
-    /// Her body section (map 16.6): its heading, her senses and actuators and the turn line. Taken after the hour and the
-    /// mood and before the people, inside the context budget; the turn line always fits.
+    /// Her body section (map 16.6): its heading, her senses and actuators and the turn line, which always fits.
     pub body_bytes: usize,
     /// The recency time constant of her memories and short-term items, in hours.
     pub memory_tau_h: f64,
@@ -215,14 +219,15 @@ impl Default for SelectTuning {
         Self {
             temperature: 0.7,
             inclusion_score: 0.5,
-            context_bytes: 4500,
+            notes_bytes: 5120,
+            here_bytes: 768,
             stimulus_bytes: 1500,
             heard_bytes: 1500,
             addressed_bytes: 8 * 1024,
             identity_bytes: 700,
             bond_summary_bytes: 600,
             item_bytes: 700,
-            body_bytes: 600,
+            body_bytes: 1024,
             memory_tau_h: 24.0,
             freshness_base: 0.5,
             freshness_window: 5,
@@ -278,13 +283,12 @@ impl Tuning {
             bail!("select.freshness_base must be from 0 to 1, not {}", select.freshness_base);
         }
         for (name, bytes) in [
-            ("select.context_bytes", select.context_bytes),
+            ("select.notes_bytes", select.notes_bytes),
             ("select.stimulus_bytes", select.stimulus_bytes),
             ("select.heard_bytes", select.heard_bytes),
             ("select.identity_bytes", select.identity_bytes),
             ("select.bond_summary_bytes", select.bond_summary_bytes),
             ("select.item_bytes", select.item_bytes),
-            ("select.body_bytes", select.body_bytes),
             ("select.group_lines", select.group_lines),
             ("select.group_bytes", select.group_bytes),
             ("projector.words", self.projector.words),
@@ -296,7 +300,8 @@ impl Tuning {
             }
         }
         for (name, bytes) in [
-            ("select.context_bytes", select.context_bytes),
+            ("select.notes_bytes", select.notes_bytes),
+            ("select.here_bytes", select.here_bytes),
             ("select.stimulus_bytes", select.stimulus_bytes),
             ("select.heard_bytes", select.heard_bytes),
             ("select.identity_bytes", select.identity_bytes),
@@ -320,11 +325,12 @@ impl Tuning {
                 bail!("{name} must be at most {WORDS_MAX}, not {words}");
             }
         }
+        // A guard below its floor would cut what the section always carries. No guard is checked against another's.
         if select.body_bytes < BODY_ROOM_MIN {
-            bail!("select.body_bytes must be at least {BODY_ROOM_MIN}, not {}: the turn line always fits", select.body_bytes);
+            bail!("select.body_bytes must be at least {BODY_ROOM_MIN}, not {}: the turn line and one entry always fit", select.body_bytes);
         }
-        if select.identity_bytes.checked_add(FIXED_ROOM).and_then(|needed| needed.checked_add(select.body_bytes)).is_none_or(|needed| select.context_bytes < needed) {
-            bail!("select.context_bytes must leave {FIXED_ROOM} bytes beside select.identity_bytes and select.body_bytes for the hour and the mood");
+        if select.here_bytes < HERE_ROOM_MIN {
+            bail!("select.here_bytes must be at least {HERE_ROOM_MIN}, not {}: the hour and the mood always fit", select.here_bytes);
         }
         let lens = &self.lens;
         let weights = [lens.body_and_hour, lens.person_present, lens.unresolved_want, lens.memory_surfacing, lens.wondering];
