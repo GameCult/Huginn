@@ -124,10 +124,15 @@ impl TestMind {
 
     /// Admits as `faculty`, one second after the last admission.
     pub(crate) fn put_as(&self, faculty: Faculty, documents: Vec<PipelineDocument>) -> PipelineAdmissionOutcome {
+        self.put_by(faculty, "test", "test", documents)
+    }
+
+    /// Admits as `faculty`, by `agent` in `session`, one second after the last admission.
+    pub(crate) fn put_by(&self, faculty: Faculty, agent: &str, session: &str, documents: Vec<PipelineDocument>) -> PipelineAdmissionOutcome {
         self.now.set(self.now.get() + Duration::seconds(1));
         let batch = PipelineAdmissionBatch {
             instance: self.instance.clone(),
-            provenance: PipelineProvenance { faculty, agent: "test".into(), session: "test".into(), tool: "test".into(), imported_from: None },
+            provenance: PipelineProvenance { faculty, agent: agent.into(), session: session.into(), tool: "test".into(), imported_from: None },
             documents,
         };
         self.mind.borrow_mut().admit(batch, self.now.get())

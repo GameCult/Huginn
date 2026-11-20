@@ -244,14 +244,14 @@ fn own_addressee(addressing: Option<&dyn HeartbeatView>, own_sender: &str, publi
 /// What moved in her domain since her last wake, as lines, and what the read did: from when, how many lines, the repos it
 /// skipped (archived, not found, moved), or why it failed. A failed read shows her nothing and says so here; it is never
 /// rendered as nothing having moved (map 16.22.2).
-fn read_domain(source: Option<&dyn DomainSource>, last_wake: Option<DateTime<Utc>>, now: DateTime<Utc>) -> (Vec<String>, Value) {
+fn read_domain(source: Option<&dyn DomainSource>, last_wake: Option<DateTime<Utc>>, now: DateTime<Utc>, names: &domain::Names) -> (Vec<String>, Value) {
     let since = domain::since(last_wake, now);
     let Some(source) = source else {
         return (Vec::new(), json!({ "read": false, "why": "no domain source is configured" }));
     };
     match source.read(since, now) {
         Ok(facts) => {
-            let lines = domain::lines(&facts, since, now);
+            let lines = domain::lines(&facts, since, now, names);
             let report = json!({ "read": true, "since": since.to_rfc3339(), "lines": lines.len(), "skipped": facts.skipped });
             (lines, report)
         }
@@ -433,7 +433,8 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
     // until then only what the caller carried from earlier turns of its own.
     let history = History { recent: request.recent.clone(), last: request.last_outcome.as_ref().and_then(outcome::outcome_of), ..History::default() };
     let people = People { operators: &request.operators, minds: &request.minds, own_sender: &request.own_sender };
-    let (domain_lines, domain_report) = read_domain(organs.domain, request.last_wake, now);
+    let names = domain::Names::of(&state, &people, &request.instance);
+    let (domain_lines, domain_report) = read_domain(organs.domain, request.last_wake, now, &names);
     let inputs = Inputs { kind: request.kind, state: &state, room: &room, history: &history, observation: None, people, now, seed: request.seed, affordances: &[], domain: &domain_lines };
     let can = affordances(organs, room_report["read"] == true, turn_room(&inputs), request.through);
     let inputs = Inputs { affordances: &can, ..inputs };

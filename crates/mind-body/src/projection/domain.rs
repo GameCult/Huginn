@@ -9,9 +9,11 @@
 //! - The forge gives each stewarded repo's pull requests: title, opening account, when opened and when merged. A commit
 //!   is never read: every agent commit is the operator's account, so its author says nothing about who worked.
 //!
-//! Past tense only: merged and ruled titles are shown, because they happened. What is still open (a pull request, a
-//! follow-up) is a count, never a title, so the section is never a task queue. "Who" is a pull request's opener and an
-//! admission's provenance.
+//! Past tense only, and meaning over counts: merged and ruled titles are shown, because they happened, at most two a line
+//! and the rest counted. What is still open (a pull request, a follow-up) is a count, never a title, so the section is
+//! never a task queue. Cut reports and verdicts are never counted: a digest of the pipeline's machinery is the status
+//! talk the Persona-only turn removed. "Who" is people and Minds, never a faculty: a pull request's opener, and for an
+//! admission the Mind or person that ran it, read from its provenance (`Who`); when that cannot be told, no one is named.
 //!
 //! A stewarded repo that is archived, that the forge does not find, or that it answers with a redirect is skipped and
 //! reported, never shown to her. Any other failed read fails the whole read: `project` leaves the section out and its
@@ -30,7 +32,7 @@ use huginn_mind::{Faculty, HuginnMindRequest, HuginnMindResponse, PipelineDocume
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::select::{clip, spoken};
+use super::select::{People, capitalized, clip, spoken};
 use crate::queue::{any_of, in_force, of_kind};
 
 /// The most lines the section shows, a counted line included (map 16.22.2).
@@ -97,16 +99,19 @@ pub(crate) struct Pull {
     pub(crate) open: bool,
 }
 
-/// A campaign held in her mind and what was admitted under it in the window.
+/// A campaign held in her mind, what was admitted under it in the window, and how many of its follow-ups stand open now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CampaignFacts {
     pub(crate) slug: String,
     #[serde(default)]
     pub(crate) events: Vec<Admitted>,
+    /// Its follow-ups in force now: told as "N things still open", never by name.
+    #[serde(default)]
+    pub(crate) open: usize,
 }
 
-/// One admission under a campaign: what it was, when, a ruling's title, and who admitted it, in words.
+/// One admission under a campaign: what it was, when, a ruling's title, and who ran it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Admitted {
@@ -115,17 +120,54 @@ pub(crate) struct Admitted {
     /// A ruling's title; nothing else carries one here, so no open item's words can reach her.
     #[serde(default)]
     pub(crate) title: Option<String>,
-    pub(crate) who: String,
+    #[serde(default)]
+    pub(crate) who: Who,
 }
 
+/// What an admission was. `Worked` is a cut report or a verdict: it says who worked on the campaign and is never counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Moved {
     Ruled,
     FollowUpOpened,
     FollowUpClosed,
-    CutReported,
-    Verdict,
+    Worked,
+}
+
+/// Who ran an admission, as people and Minds: her own organs (her Persona turn, her Self runs and what they dispatch),
+/// the operator driving a session on her behalf, or the operator; never a faculty. `Unknown` names no one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Who {
+    #[default]
+    Unknown,
+    Her,
+    OperatorWithHer,
+    Operator,
+}
+
+/// The names a line calls people by: hers, and the operator's as her state holds the operator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Names {
+    pub(crate) her: String,
+    pub(crate) operator: String,
+}
+
+impl Names {
+    /// Her public name (her instance, capitalized, when the state has none), and the operator by the label of her live
+    /// bond with the operator ("the operator" when she holds none).
+    pub(crate) fn of(state: &Value, people: &People, instance: &str) -> Self {
+        let her = state["publicName"].as_str().map(str::trim).filter(|name| !name.is_empty()).map_or_else(|| capitalized(instance), str::to_owned);
+        let operator = state["affect"]["socialBonds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|bond| !matches!(bond["status"].as_str(), Some("retired" | "cooled" | "resolved")))
+            .find(|bond| bond["object"]["id"].as_str().is_some_and(|id| people.person_of(id) == "operator"))
+            .and_then(|bond| bond["object"]["label"].as_str().map(str::trim).filter(|label| !label.is_empty()).map(str::to_owned))
+            .unwrap_or_else(|| "the operator".to_owned());
+        Self { her, operator }
+    }
 }
 
 /// A stewarded repo the read skipped.
@@ -247,18 +289,23 @@ fn root(item: &PipelineDocumentSummary) -> &str {
     item.id.id.0.split(':').next().unwrap_or_default()
 }
 
-/// Who admitted it, in words: the faculty, a Self session, the operator, or a member or steward by name. Never a git
-/// author.
-fn who(provenance: &PipelineProvenance) -> String {
-    match provenance.faculty {
-        Faculty::SelfFaculty => "a Self session".to_owned(),
-        Faculty::Imagination => "Imagination".to_owned(),
-        Faculty::Hands => "Hands".to_owned(),
-        Faculty::Soul => "Soul".to_owned(),
-        Faculty::Life => "Life".to_owned(),
-        Faculty::Eyes => "Eyes".to_owned(),
-        Faculty::Operator => "the operator".to_owned(),
-        Faculty::Member | Faculty::Steward => provenance.agent.0.clone(),
+/// Who ran an admission in her mind, from its provenance, never its faculty: the operator's own admission; an agent of her
+/// own organs (`mind-persona`, `mind-self-run` and the runs it dispatches: every `mind-` agent), which is her; an agent or
+/// a session named for her (`nibu-hands`, `nibu-self-2026-11-17`: the per-Mind sessions the operator runs for her), which
+/// is the operator with her. A replayed admission, and any other agent, names no one. Never a git author.
+fn who(provenance: &PipelineProvenance, her: &str) -> Who {
+    let (agent, session) = (provenance.agent.0.as_str(), provenance.session.0.as_str());
+    let named = |text: &str| text.strip_prefix(her).is_some_and(|rest| rest.starts_with('-'));
+    if provenance.imported_from.is_some() {
+        Who::Unknown
+    } else if provenance.faculty == Faculty::Operator {
+        Who::Operator
+    } else if agent.starts_with("mind-") {
+        Who::Her
+    } else if named(agent) || named(session) {
+        Who::OperatorWithHer
+    } else {
+        Who::Unknown
     }
 }
 
@@ -276,17 +323,21 @@ pub(crate) fn read(ask: &Ask, her: &str, forge: &dyn ForgeGet, since: DateTime<U
         }
     }
     let slugs: Vec<String> = all(ask, &in_force(of_kind(PipelineKind::Campaign)))?.iter().map(|item| root(item).to_owned()).collect::<BTreeSet<_>>().into_iter().collect();
-    let mut campaigns: Vec<CampaignFacts> = slugs.iter().map(|slug| CampaignFacts { slug: slug.clone(), events: Vec::new() }).collect();
+    let mut campaigns: Vec<CampaignFacts> = slugs.iter().map(|slug| CampaignFacts { slug: slug.clone(), events: Vec::new(), open: 0 }).collect();
     if !slugs.is_empty() {
         let kinds = [PipelineKind::Ruling, PipelineKind::FollowUp, PipelineKind::CutReport, PipelineKind::Verdict, PipelineKind::Resolution];
         let selection = Selection { schemas: Some(kinds.iter().map(|kind| kind.type_id().to_owned()).collect()), ..Selection::default() };
         let roots: Vec<&str> = slugs.iter().map(String::as_str).collect();
+        for item in all(ask, &any_of(in_force(of_kind(PipelineKind::FollowUp)), "root", &roots))? {
+            if let Some(campaign) = campaigns.iter_mut().find(|campaign| campaign.slug == root(&item)) {
+                campaign.open += 1;
+            }
+        }
         for item in newest(ask, &any_of(selection, "root", &roots), since)? {
             let what = match &item.facts {
                 PipelineFacts::Ruling { .. } => Moved::Ruled,
                 PipelineFacts::FollowUp { .. } => Moved::FollowUpOpened,
-                PipelineFacts::CutReport { .. } => Moved::CutReported,
-                PipelineFacts::Verdict { .. } => Moved::Verdict,
+                PipelineFacts::CutReport { .. } | PipelineFacts::Verdict { .. } => Moved::Worked,
                 PipelineFacts::Resolution { subject, .. } if subject.kind == PipelineKind::FollowUp => Moved::FollowUpClosed,
                 _ => continue,
             };
@@ -296,7 +347,7 @@ pub(crate) fn read(ask: &Ask, her: &str, forge: &dyn ForgeGet, since: DateTime<U
             };
             let at = admitted_at(&item)?;
             if let Some(campaign) = campaigns.iter_mut().find(|campaign| campaign.slug == root(&item)) {
-                campaign.events.push(Admitted { what, at, title, who: who(&item.admission.provenance) });
+                campaign.events.push(Admitted { what, at, title, who: who(&item.admission.provenance, her) });
             }
         }
     }
@@ -399,9 +450,24 @@ fn within(at: DateTime<Utc>, since: DateTime<Utc>, now: DateTime<Utc>) -> bool {
     since <= at && at <= now
 }
 
+/// Who worked on a campaign, in words, from who ran what moved: "Meta and Nibu" where the operator drove, "Nibu's own
+/// sessions" where only hers ran, "Meta" alone; none when no one can be told.
+fn workers(events: &[&Admitted], names: &Names) -> Option<String> {
+    let has = |who: Who| events.iter().any(|event| event.who == who);
+    let operator = has(Who::Operator) || has(Who::OperatorWithHer);
+    let her = has(Who::Her) || has(Who::OperatorWithHer);
+    match (operator, her) {
+        (true, true) => Some(format!("{} and {}", names.operator, names.her)),
+        (true, false) => Some(names.operator.clone()),
+        (false, true) => Some(format!("{}'s own sessions", names.her)),
+        (false, false) => None,
+    }
+}
+
 /// One line per stewarded repo and per campaign that moved from `since` to `now`, newest activity first, each in code's
-/// words: merged and ruled titles, open things as counts. A repo or campaign where nothing moved has no line.
-pub(crate) fn lines(facts: &DomainFacts, since: DateTime<Utc>, now: DateTime<Utc>) -> Vec<String> {
+/// words: merged and ruled titles, at most two and the rest counted, and what still stands open as a count. A repo or
+/// campaign where nothing moved, or where nothing moved that can be told (no title and no one to name), has no line.
+pub(crate) fn lines(facts: &DomainFacts, since: DateTime<Utc>, now: DateTime<Utc>, names: &Names) -> Vec<String> {
     let when = since_words(since, now);
     let mut dated: Vec<(DateTime<Utc>, String)> = Vec::new();
     for repo in &facts.repos {
@@ -423,24 +489,16 @@ pub(crate) fn lines(facts: &DomainFacts, since: DateTime<Utc>, now: DateTime<Utc
     for campaign in &facts.campaigns {
         let events: Vec<&Admitted> = campaign.events.iter().filter(|event| within(event.at, since, now)).collect();
         let Some(latest) = events.iter().map(|event| event.at).max() else { continue };
-        let count = |what: Moved| events.iter().filter(|event| event.what == what).count();
-        let workers: Vec<String> = events.iter().map(|event| event.who.clone()).collect::<BTreeSet<_>>().into_iter().collect();
-        let mut parts = vec![format!("{} worked on it {when}", joined(&workers))];
         let ruled: Vec<&str> = events.iter().filter(|event| event.what == Moved::Ruled).filter_map(|event| event.title.as_deref()).collect();
-        if !ruled.is_empty() {
-            parts.push(format!("ruled {}", titles(&ruled)));
+        let mut parts = Vec::new();
+        match (workers(&events, names), ruled.is_empty()) {
+            (Some(who), true) => parts.push(format!("{who} worked on it {when}")),
+            (Some(who), false) => parts.push(format!("{who} worked on it {when}; ruled {}", titles(&ruled))),
+            (None, false) => parts.push(format!("ruled {when} {}", titles(&ruled))),
+            (None, true) => continue,
         }
-        let (opened, closed) = (count(Moved::FollowUpOpened), count(Moved::FollowUpClosed));
-        match (opened, closed) {
-            (0, 0) => {}
-            (opened, 0) => parts.push(format!("{} opened", plural(opened, "follow-up", "follow-ups"))),
-            (0, closed) => parts.push(format!("{} closed", plural(closed, "follow-up", "follow-ups"))),
-            (opened, closed) => parts.push(format!("{} opened, {closed} closed", plural(opened, "follow-up", "follow-ups"))),
-        }
-        let (reports, verdicts) = (count(Moved::CutReported), count(Moved::Verdict));
-        let checked: Vec<String> = [(reports, "cut report", "cut reports"), (verdicts, "verdict", "verdicts")].into_iter().filter(|(n, ..)| *n > 0).map(|(n, one, many)| plural(n, one, many)).collect();
-        if !checked.is_empty() {
-            parts.push(joined(&checked));
+        if campaign.open > 0 {
+            parts.push(plural(campaign.open, "thing still open", "things still open"));
         }
         dated.push((latest, format!("- {}: {}.", campaign.slug, parts.join("; "))));
     }
