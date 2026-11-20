@@ -252,8 +252,9 @@ fn read_room(chat: &dyn MouthReader, request: &Request, own: &Addressee) -> (Roo
             display: delivery.sender_display.clone(),
             text: delivery.text.clone(),
             at_ms: delivery.at_unix_ms,
-            // The heartbeat's rule, the one that woke her: never a second opinion here.
-            to_her: is_for(own, delivery),
+            // The heartbeat's rule, the one that woke her: never a second opinion here. Under humans_pace a human's line in
+            // her own room always wakes her, so it is to her, as a direct message is (the plan's or unit's `own_rooms`).
+            to_her: is_for(own, delivery) || (request.own_rooms.contains(&delivery.room_alias) && delivery.sender != request.own_sender && !request.minds.contains(&delivery.sender)),
             event: delivery.event_id.clone(),
             reply: replied(&delivery.reply_to),
         })
