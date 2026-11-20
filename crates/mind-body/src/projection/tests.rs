@@ -1832,7 +1832,7 @@ fn the_group_state_reads_one_room_and_never_folds_a_direct_message_in() {
     };
     let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
     let line = packet.context.lines().find(|line| line.starts_with("- the conversation")).unwrap_or_else(|| panic!("{}", packet.context)).to_owned();
-    assert!(line.contains("Kiko with her") && line.contains("Libby"), "{line}");
+    assert!(line.contains("Kiko has been talking with her") && line.contains("Libby"), "{line}");
     assert!(!line.contains("Deru") && !packet.context.contains("@deru"), "the direct message is its own room: {}", packet.context);
 }
 
@@ -2154,7 +2154,7 @@ fn k15_the_speaking_cues_reach_the_persona_and_the_interpreter_and_never_the_pro
     }
     // The room line stays the Projector's: who has been talking with whom.
     let packet = packet_of(TurnKind::Chat, &state(), &waiting, &History::default(), 1);
-    assert!(packet.context.contains("- the conversation: Lately Meta, the operator with her; Kiko to the room.") && packet.context.contains(" Just now Meta, the operator turned to her, here.") && !packet.context.contains("just now:"), "{}", packet.context);
+    assert!(packet.context.contains("- the conversation: Meta, the operator has been talking with her; Kiko has been talking to the room.") && packet.context.contains(" Just now Meta, the operator turned to her, here.") && !packet.context.contains("just now:"), "{}", packet.context);
     // With the group state off, neither part is said.
     let mut off = Tuning::default();
     off.select.group_state = false;
@@ -2348,7 +2348,7 @@ fn the_arrival_survives_a_busy_room() {
             within_guards(&packet, &tuning);
             let case = format!("{others} others, Deru {order}");
             assert!(packet.context.contains("- also here: \"Deru\" (@deru:gamecult.org), who turned to her just now"), "{case}: {}", packet.context);
-            assert!(packet.context.contains("\n- the conversation: Lately \"Deru\" (@deru:gamecult.org) with her"), "{case}: {}", packet.context);
+            assert!(packet.context.contains("\n- the conversation: \"Deru\" (@deru:gamecult.org) has been talking with her"), "{case}: {}", packet.context);
             assert!(packet.context.contains("\n- pronouns: "), "{case}: the pronouns are clipped, not dropped: {}", packet.context);
         }
     }
@@ -2358,7 +2358,7 @@ fn the_arrival_survives_a_busy_room() {
     messages.extend((0..14).map(|at| message(SW, &format!("@p{at}:gamecult.org"), &format!("Person{at}"), "chatter in the room here", 4, false)));
     let packet = packet_of(TurnKind::Chat, &state(), &Room { messages, here: Some(SW.into()), ..Room::default() }, &History::default(), 1);
     within_guards(&packet, &tuning);
-    assert!(packet.context.contains("- bond [bond-libby] Libby") && packet.context.contains(" Just now Libby turned to her, here.") && packet.context.contains("\n- the conversation: Lately Libby with her"), "{}", packet.context);
+    assert!(packet.context.contains("- bond [bond-libby] Libby") && packet.context.contains(" Just now Libby turned to her, here.") && packet.context.contains("\n- the conversation: Libby has been talking with her"), "{}", packet.context);
 }
 
 /// Map 16.21: what the Persona reads after the stream opens on the arrival the stream ended on. A bonded sender: the

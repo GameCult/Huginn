@@ -1329,7 +1329,8 @@ fn label_of(line: &RoomLine, inputs: &Inputs) -> String {
 }
 
 /// The group state (`select.group_state`): the conversation as it stands over the room's last `group_lines` lines, in two
-/// parts by who reads them (map 16.20.2, I16.12). `room` is who has been talking with whom ("lately X with Y"), opening
+/// parts by who reads them (map 16.20.2, I16.12). `room` is who has been talking with whom ("X has been talking with Y", no word of it
+/// readable as a quote: re-test R1 found "lately" narrated and once posted as something Kiko said), opening
 /// with whoever turned to her here this turn: room state, the Projector's. `speaking` is the speech cues: a human waiting on her by name since she last spoke, a human's
 /// question to the room that others have answered (one nobody answered is not mentioned), when a human last spoke, and how
 /// many Mind lines in a row. They are for the stages that decide speech, the Persona and the Interpreter, and never the
@@ -1360,7 +1361,7 @@ fn conversation(inputs: &Inputs, tuning: &Tuning) -> Conversation {
     // (map 16.21): no crowd and no clip cuts them from it.
     let mut talk: Vec<String> = Vec::new();
     for line in inputs.room.messages.iter().rev().filter(|line| line.to_her && line.sender != own && Some(line.room.as_str()) == turn_room(inputs)) {
-        let pair = format!("{} with {}", label_of(line, inputs), forms(inputs.state).obj);
+        let pair = format!("{} has been talking with {}", label_of(line, inputs), forms(inputs.state).obj);
         if !talk.contains(&pair) {
             talk.push(pair);
         }
@@ -1379,8 +1380,8 @@ fn conversation(inputs: &Inputs, tuning: &Tuning) -> Conversation {
             continue;
         }
         let pair = match target {
-            Some(target) => format!("{speaker} with {target}"),
-            None => format!("{speaker} to the room"),
+            Some(target) => format!("{speaker} has been talking with {target}"),
+            None => format!("{speaker} has been talking to the room"),
         };
         if !talk.contains(&pair) {
             talk.push(pair);
@@ -1408,7 +1409,7 @@ fn conversation(inputs: &Inputs, tuning: &Tuning) -> Conversation {
     // Each part a sentence of its own: the lists inside a part use semicolons, and a label may hold a comma.
     let sentences = |parts: &[String]| parts.iter().map(|part| sentence(part)).collect::<Vec<_>>().join(" ");
     Conversation {
-        room: (!talk.is_empty()).then(|| clip(&format!("- the conversation: {}", sentence(&format!("lately {}", talk.join("; ")))), tuning.select.group_bytes)),
+        room: (!talk.is_empty()).then(|| clip(&format!("- the conversation: {}", sentence(&talk.join("; "))), tuning.select.group_bytes)),
         speaking: (!speaking.is_empty()).then(|| clip(&sentences(&speaking), tuning.select.group_bytes)),
     }
 }
