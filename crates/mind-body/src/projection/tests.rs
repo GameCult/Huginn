@@ -2712,15 +2712,26 @@ fn k25_her_domain_is_in_her_view_whole_in_a_stated_window_that_shrinks_and_never
     assert!(quiet.in_view.is_empty() && !interpret::speech_prompt(&quiet, "x", "y", &tuning).contains("domain lately"), "{}", quiet.in_view);
 }
 
-/// Map 16.23.4: the outcome guard compares against others' words only, minus any run she wrote first. Her line that
-/// Meta quotes back is hers and is shown; a quote that repeats Meta's own words is still withheld.
+/// Map 16.23.4 as Soul's R5 settles it, through the real pipeline: the record turn's own words are its receipts, and a
+/// run is hers only when she wrote it before the other person said it. Her line that Meta quotes back afterwards is shown;
+/// Meta's words she echoed are still withheld, because Meta said them first (`after_echo_withheld`).
 #[test]
 fn k25_the_outcome_guard_withholds_only_others_words() {
+    const SW: &str = "#swarm:gamecult.org";
+    let (operators, minds, history) = (operators(), minds(), History::default());
+    let earlier = now() - chrono::Duration::minutes(30);
+    let first_room = Room { messages: vec![message(SW, OPERATOR, "Meta", "the blue lantern sways at midnight over the harbour", 40, true)], here: Some(SW.into()), ..Room::default() };
+    let first = select(&Inputs { kind: TurnKind::Chat, state: &state(), room: &first_room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: earlier, seed: 1, affordances: CAN, domain: None }, &Tuning::default());
+    let echo = "Yes, the blue lantern sways at midnight.";
     let mine = "I'll send the render tonight, after the boil.";
-    let record = |own: Value| json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [{ "room": "#swarm:gamecult.org", "text": mine }], "refused": [], "gaps": [], "heard": ["Meta: you said I'll send the render tonight, after the boil, and I believe you"], "own": own }, "posted": [{ "event": "e1", "room": "#swarm:gamecult.org", "text": mine }] });
-    let told = |record: &Value| outcome::outcome_of(record).unwrap().lines(select::forms(&state()));
-    assert_eq!(told(&record(json!([mine]))), [format!("- #swarm:gamecult.org has, from her: \"{mine}\".")], "quoted back, still hers");
-    assert_eq!(told(&record(json!([]))), ["- #swarm:gamecult.org has, from her: (her words, not shown here).".to_owned()], "Meta's words with no line of hers behind them are withheld");
+    let model = crate::projection::harness::tests::Scripted::new(|_| String::new()).interpreting(|_| json!({ "say": [{ "draft": 1 }, { "draft": 2 }], "gaps": [] }).to_string());
+    let decision = interpret::decide(&model, "test", &first, "The room is warm.", &format!("<typed>{echo}</typed> <typed>{mine}</typed>"), &Tuning::default());
+    let record = json!({ "interpreter": decision, "posted": [{ "event": "e1", "room": SW, "text": echo }, { "event": "e2", "room": SW, "text": mine }] });
+    // Now, after she wrote, Meta quotes her back, and says the lantern line again.
+    let room = Room { messages: vec![message(SW, OPERATOR, "Meta", "you said I'll send the render tonight, after the boil. and the blue lantern sways at midnight", 5, true)], here: Some(SW.into()), ..Room::default() };
+    let packet = packet_of(TurnKind::Chat, &state(), &room, &with_last(&record), 1);
+    let outcome: Vec<&str> = packet.context.lines().skip_while(|line| !line.starts_with("What came of her last turn:")).skip(1).take_while(|line| line.starts_with("- ")).collect();
+    assert_eq!(outcome, ["- #swarm:gamecult.org has, from her: (her words, not shown here).", &format!("- #swarm:gamecult.org has, from her: \"{mine}\".")], "{}", packet.context);
 }
 
 /// B2, and 16.23.4: her own posted lines are never what she was sent, and her promises are in her view whole: not

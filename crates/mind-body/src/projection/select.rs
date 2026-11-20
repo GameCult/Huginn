@@ -347,9 +347,8 @@ pub(crate) struct Packet {
     pub in_view: String,
     /// Her open promises took more than `promises_bytes`: every one is still shown, and the report says so.
     pub promises_over: bool,
-    /// Lines of hers in the room and her promises' words: no outcome quote is withheld for a run of words she wrote first
-    /// (map 16.23.4).
-    pub own_words: Vec<String>,
+    /// When the turn is, unix ms: when the lines she posts this turn were written, for the outcome guard (map 16.23.4).
+    pub now_ms: u64,
     /// What came of her last turn that the outcome's guard left out, whole: counted in the packet's last outcome line and
     /// reported here (map 16.20.5, I16.11), never shown to a model.
     pub unshown: Vec<String>,
@@ -2005,11 +2004,13 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let mut context = Context::new(guards(tuning, her), her);
     // Her own posted lines are never what she was sent: the quote guard and the echo check compare against others' words only.
     let others = |line: &RoomLine| line.sender != inputs.people.own_sender;
-    let bodies: Vec<String> = match inputs.kind {
-        TurnKind::Chat => inputs.room.messages.iter().chain(earlier_shown.iter().copied()).filter(|line| others(line)).flat_map(|line| shown_words(line, inputs.people.own_sender)).collect(),
-        TurnKind::Beat => beat_tail(inputs, tuning).iter().filter(|line| others(line)).flat_map(|line| shown_words(line, inputs.people.own_sender)).collect(),
+    // Each with when it was said, so the outcome guard can tell a run she wrote first from one she repeated (map 16.23.4).
+    let timed: Vec<(u64, String)> = match inputs.kind {
+        TurnKind::Chat => inputs.room.messages.iter().chain(earlier_shown.iter().copied()).filter(|line| others(line)).flat_map(|line| shown_words(line, inputs.people.own_sender).map(|words| (line.at_ms, words))).collect(),
+        TurnKind::Beat => beat_tail(inputs, tuning).iter().filter(|line| others(line)).flat_map(|line| shown_words(line, inputs.people.own_sender).map(|words| (line.at_ms, words))).collect(),
         TurnKind::FollowUp | TurnKind::Reflection => Vec::new(),
     };
+    let bodies: Vec<String> = timed.iter().map(|(_, words)| words.clone()).collect();
     // What she may reply to (map 16.20.8 (D), K20): the lines of others in the turn's room whose words this packet shows
     // her, oldest first, as K19's earlier lines then the new ones; a beat's tail lines. Each by a short id; the mouth's event
     // is the actuator's handle, never shown to a model.
@@ -2031,7 +2032,7 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let mut unshown: Vec<String> = Vec::new();
     if let Some(outcome) = &inputs.history.last {
         let count = |more: usize| format!("- {more} more {} from {} last turn {} not shown here.", if more == 1 { "thing" } else { "things" }, her.poss, if more == 1 { "is" } else { "are" });
-        let least: Vec<usize> = (0..outcome.len()).map(|at| outcome.line(at, her, OUTCOME_QUOTE_MIN, &bodies).len() + 1).collect();
+        let least: Vec<usize> = (0..outcome.len()).map(|at| outcome.line(at, her, OUTCOME_QUOTE_MIN, &timed).len() + 1).collect();
         let room = context.room(Section::Outcome).saturating_sub(Section::Outcome.heading(her).len() + 1);
         // The most parts, in order, whose least lines fit beside the count of the rest.
         let shown = (0..=outcome.len()).rev().find(|&shown| least[..shown].iter().sum::<usize>() + if shown < outcome.len() { count(outcome.len() - shown).len() + 1 } else { 0 } <= room).unwrap_or(0);
@@ -2039,11 +2040,11 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         for at in 0..shown {
             let reserve: usize = least[at + 1..shown].iter().sum::<usize>() + counted;
             let past = |context: &Context, line: &str| (context.cost(Section::Outcome, line) + reserve).saturating_sub(context.room(Section::Outcome));
-            let mut line = outcome.line(at, her, usize::MAX, &bodies);
+            let mut line = outcome.line(at, her, usize::MAX, &timed);
             let mut quote_max = line.len();
             while past(&context, &line) > 0 && quote_max > OUTCOME_QUOTE_MIN {
                 quote_max = quote_max.saturating_sub(past(&context, &line)).max(OUTCOME_QUOTE_MIN);
-                line = outcome.line(at, her, quote_max, &bodies);
+                line = outcome.line(at, her, quote_max, &timed);
                 context.bound[Section::Outcome as usize] = true;
                 if !clipped.iter().any(|id| id == "(outcome)") {
                     clipped.push("(outcome)".to_owned());
@@ -2054,7 +2055,7 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         if shown < outcome.len() {
             context.bound[Section::Outcome as usize] = true;
             context.push(Section::Outcome, count(outcome.len() - shown));
-            unshown = (shown..outcome.len()).map(|at| outcome.line(at, her, usize::MAX, &bodies)).collect();
+            unshown = (shown..outcome.len()).map(|at| outcome.line(at, her, usize::MAX, &timed)).collect();
         }
     }
     let (promises, promises_view) = open_promises(inputs, her);
@@ -2190,7 +2191,6 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let in_view = [promises_view.as_str(), domain_view.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
     let mut sections = context.sizes();
     (sections.promises, sections.domain) = (promises_view.len(), domain_view.len());
-    // Her own words: her lines in the room and her promises', for the outcome guard (map 16.23.4).
-    let own_words: Vec<String> = inputs.room.messages.iter().chain(&inputs.room.tail).filter(|line| line.sender == inputs.people.own_sender).map(|line| line.text.clone()).chain(items(inputs.state, &["commitments"]).iter().map(|entry| text(entry, &["words"]).to_owned())).filter(|words| !words.is_empty()).collect();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, quotable, promises, domain, domain_shown, in_view, promises_over, own_words, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
+    let now_ms = u64::try_from(inputs.now.timestamp_millis()).unwrap_or_default();
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, quotable, promises, domain, domain_shown, in_view, promises_over, now_ms, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
 }
