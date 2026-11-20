@@ -35,6 +35,8 @@ pub(crate) const OUTCOME_ROOM_MIN: usize = 256;
 /// The least `promises_bytes` may be: the heading and the line counting the promises not shown always fit, so none is
 /// dropped silently (I16.11).
 pub(crate) const PROMISES_ROOM_MIN: usize = 128;
+/// The least `domain_bytes` may be: the heading and the line counting the lines of her domain not shown always fit (I16.11).
+pub(crate) const DOMAIN_ROOM_MIN: usize = 128;
 /// The least `body_bytes` may be: the body heading, the longest turn line (`select::turn_words`) and one entry at the
 /// standard's upper target always fit.
 pub(crate) const BODY_ROOM_MIN: usize = 768;
@@ -135,6 +137,8 @@ pub struct SelectTuning {
     pub outcome_bytes: usize,
     /// Her open promises, in bytes, heading included: under their own guard (map 16.22.1, I16.8).
     pub promises_bytes: usize,
+    /// What moved in her domain lately, in bytes, heading included: under its own guard (map 16.22.2, I16.8).
+    pub domain_bytes: usize,
     pub stimulus_bytes: usize,
     /// What was said to her, verbatim, for the Persona stage: on a chat turn, the room's earlier lines too, before the new
     /// ones (map 16.20.3).
@@ -234,6 +238,7 @@ impl Default for SelectTuning {
             here_bytes: 768,
             outcome_bytes: 1200,
             promises_bytes: 600,
+            domain_bytes: 900,
             stimulus_bytes: 1500,
             heard_bytes: 2500,
             addressed_bytes: 8 * 1024,
@@ -317,6 +322,7 @@ impl Tuning {
             ("select.here_bytes", select.here_bytes),
             ("select.outcome_bytes", select.outcome_bytes),
             ("select.promises_bytes", select.promises_bytes),
+            ("select.domain_bytes", select.domain_bytes),
             ("select.stimulus_bytes", select.stimulus_bytes),
             ("select.heard_bytes", select.heard_bytes),
             ("select.identity_bytes", select.identity_bytes),
@@ -352,6 +358,9 @@ impl Tuning {
         }
         if select.promises_bytes < PROMISES_ROOM_MIN {
             bail!("select.promises_bytes must be at least {PROMISES_ROOM_MIN}, not {}: the line counting the promises not shown always fits", select.promises_bytes);
+        }
+        if select.domain_bytes < DOMAIN_ROOM_MIN {
+            bail!("select.domain_bytes must be at least {DOMAIN_ROOM_MIN}, not {}: the line counting what of her domain is not shown always fits", select.domain_bytes);
         }
         let lens = &self.lens;
         let weights = [lens.body_and_hour, lens.person_present, lens.unresolved_want, lens.memory_surfacing, lens.wondering];

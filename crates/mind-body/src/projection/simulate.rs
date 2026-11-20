@@ -38,7 +38,7 @@ use super::commit;
 use super::harness::{Harness, Line, Message, OVERLAP_FLAG, cosine, pending_for, state_file, turn_markdown, usage_markdown, usage_total};
 use super::select::Draw;
 use super::tuning;
-use super::{MouthReader, Organs, Request, Through, TurnKind, project};
+use super::{DomainFacts, DomainSource, MouthReader, Organs, Request, Through, TurnKind, project};
 use crate::address::{Addressee, is_for, localpart};
 use crate::chat_client::ChatPending;
 use crate::heartbeat::{Addressing, DEFAULT_BEAT_S, FileStore, HeartbeatView, LineFacts, Speaker, WakeCause, WakePolicy, addressed_by_member, wakes};
@@ -118,6 +118,10 @@ struct CastEntry {
     /// `persona.env` records which rooms a Mind owns, so the plan says; a direct message is always hers.
     #[serde(default)]
     own_rooms: Vec<String>,
+    /// What a read of her domain returns on every turn of hers (`[cast.domain]`, `domain::DomainFacts`), windowed from her
+    /// last turn in the run; none leaves her packets without the section. No forge and no mind is read.
+    #[serde(default)]
+    domain: Option<DomainFacts>,
 }
 
 struct Member {
@@ -411,10 +415,11 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
                 recent: recent[at].clone(),
                 own_rooms: member.entry.own_rooms.clone(),
                 last_outcome: last[at].take(),
+                last_wake: last_turn[at],
             };
             let view = View { lines: &lines, viewer: &id, rooms: &member.rooms, seen: &seen[at] };
             let names = Names(&member.addressee);
-            let organs = Organs { persona: None, chat: Some(&view), addressing: Some(&names), model: harness.model };
+            let organs = Organs { persona: None, chat: Some(&view), addressing: Some(&names), model: harness.model, domain: member.entry.domain.as_ref().map(|facts| facts as &dyn DomainSource) };
             let report = project(&organs, &request, now).unwrap_or_else(|fault| json!({ "error": format!("{fault:#}") }));
             // Only the room she read is seen.
             seen[at].insert(here.clone(), lines.len());

@@ -293,7 +293,7 @@ fn a_direct_message_in_one_of_the_plans_rooms_is_refused() {
 
 #[test]
 fn the_mind_run_is_counted_across_her_rooms_and_an_uncounted_run_is_at_the_cap() {
-    let her = Member { names_from: "test", addressee: Addressee::new("@kiko:x", ["kiko"]), entry: CastEntry { id: "@kiko:x".into(), name: "Kiko".into(), state: PathBuf::new(), rooms: vec![], own_rooms: vec![] }, state: Value::Null, rooms: vec!["#a:x".into(), "#b:x".into()] };
+    let her = Member { names_from: "test", addressee: Addressee::new("@kiko:x", ["kiko"]), entry: CastEntry { id: "@kiko:x".into(), name: "Kiko".into(), state: PathBuf::new(), rooms: vec![], own_rooms: vec![], domain: None }, state: Value::Null, rooms: vec!["#a:x".into(), "#b:x".into()] };
     let cast = vec![TOBIAH.to_owned(), LIBBY.to_owned(), "@kiko:x".to_owned(), "@other:x".to_owned()];
     let line = |from: &str, room: &str| Line { from: from.into(), name: String::new(), room: room.into(), at_ms: 0, says: "hi".into(), mentions: vec![], dm_to: None, follow_up: false, reply_to: None, new: false };
     let lines = [line("@meta:x", "#a:x"), line(TOBIAH, "#a:x"), line("@other:x", "#b:x"), line(TOBIAH, "#b:x"), line("@meta:x", "#c:x")];
@@ -639,4 +639,52 @@ fn k22_a_promise_persists_across_silent_turns_until_the_person_releases_it() {
     assert!(!context(his[3]).contains(shown), "a closed promise is not shown again: {}", context(his[3]));
     let tobiah = members.iter().find(|member| member.entry.id == TOBIAH).unwrap();
     assert_eq!(tobiah.state["commitments"][0]["status"], "released", "his in-run state holds it, closed, until it is removed");
+}
+
+/// A cast entry's `[cast.domain]` reaches her packets and no one else's, windowed from her last turn in the run.
+#[test]
+fn k23_a_cast_members_domain_reaches_her_packets_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    cast(dir.path());
+    let path = dir.path().join("plan.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r##"rounds = 1
+seed = 11
+wake = "ruled"
+beat_s = 0
+start = "2026-11-20T15:00:00Z"
+rooms = ["#minds:gamecult.org"]
+operators = ["@meta:gamecult.org"]
+[[cast]]
+id = "{TOBIAH}"
+name = "Tobiah"
+state = "tobiah.json"
+[[cast.domain.repos]]
+repo = "GameCult/Lodur"
+[[cast.domain.repos.pulls]]
+title = "Reflex: the knee bends first"
+opener = "nibu"
+opened_at = "2026-11-18T10:00:00Z"
+merged_at = "2026-11-19T12:00:00Z"
+[[cast]]
+id = "{LIBBY}"
+name = "Libby"
+state = "libby.json"
+[[message]]
+from = "@meta:gamecult.org"
+name = "Meta"
+room = "#minds:gamecult.org"
+says = "good afternoon, everyone"
+"##
+        ),
+    )
+    .unwrap();
+    let model = silent();
+    run_plan(&path, &model);
+    let projector: Vec<String> = model.calls.borrow().iter().filter(|(_, prompt)| prompt.starts_with(PROJECTOR_OPENING)).map(|(_, prompt)| prompt.clone()).collect();
+    let with: Vec<&String> = projector.iter().filter(|prompt| prompt.contains("GameCult/Lodur: 1 pull request merged")).collect();
+    assert!(!with.is_empty() && with.len() < projector.len(), "{} of {}", with.len(), projector.len());
+    assert!(with.iter().all(|prompt| !prompt.contains("Libby Test")), "only his packets carry his domain");
 }

@@ -6,19 +6,22 @@
 //! map section 16.3; the Persona stage's membrane stays Ghostlight's). Every knob of both is `persona-tuning.toml` (`tuning`), read at each
 //! wake, its hash carried with the packet.
 //!
-//! The Projector shows her self and her room: her persona state and what the mouth showed. It does not read her Mind;
-//! that is the Interpreter's read tools' (C3b), when wondering leads to reading.
+//! The Projector shows her self and her room: her persona state and what the mouth showed. It reads her Mind for one thing
+//! only, what moved in her domain lately (`domain`, map 16.22.2): her stewardships and campaigns through her read door, her
+//! repos' pull requests on the forge, rendered by code as news, never as a task. Anything else she reads is the
+//! Interpreter's read tools' (C3b), when wondering leads to reading.
 //!
 //! `project` is the experiment tool over both (`mind-persona project`): what Select would build from her real or a
 //! hypothetical state, what the Projector would narrate, and with `Through::Persona` what she would answer in her own
 //! prose and which of her drafts would be said (the Persona stage, C3b's first piece). `harness` runs `project`
 //! over fixtures: one turn from a mocked room (`--room`), a plan of states by scenarios (`--batch`), and the cast of the
 //! swarm taking turns in one simulated room (`--simulate`). It adds no second turn: every case is one `project`. Its organs are read-only by type: `PersonaSource` gets,
-//! `MouthReader` reads pending chat, `Model` asks. None of them can put, admit, send, ack or open a conversation, so
+//! `MouthReader` reads pending chat, `DomainSource` reads her domain, `Model` asks. None of them can put, admit, send, ack or open a conversation, so
 //! `project` cannot write and runs under a held brake.
 
 pub mod harness;
 mod commit;
+mod domain;
 mod interpret;
 mod narrate;
 mod outcome;
@@ -38,6 +41,7 @@ use crate::address::{Addressee, is_for, localpart};
 use crate::chat_client::{Chat, ChatPending, Form, ReplyLink};
 use crate::heartbeat::HeartbeatView;
 
+pub use domain::{DomainFacts, DomainSource, HttpForge, MindDomain};
 pub use narrate::{Answer, Failed, KitModel, Model, Spent, connector_key};
 pub use select::TurnKind;
 pub use tuning::{TUNING_FILE, TUNING_ROOT};
@@ -112,6 +116,9 @@ pub struct Organs<'a> {
     pub addressing: Option<&'a dyn HeartbeatView>,
     /// The Projector and the judge; required for renders.
     pub model: Option<&'a dyn Model>,
+    /// Her domain: her mind through her read door and the forge, live; a fixture's facts in a harness run. None, and the
+    /// packet has no domain section, and the report says so.
+    pub domain: Option<&'a dyn DomainSource>,
 }
 
 /// One thing she can do this turn, typed by what it does (map 16.6, 16.18). Derived by `affordances` from what the turn
@@ -204,6 +211,9 @@ pub struct Request {
     /// simulation carries each turn's to her next; a harness run takes a fixture's (`--last-outcome`). None live until
     /// the commit's trace (C3c) carries it.
     pub last_outcome: Option<Value>,
+    /// When she last woke: her domain's window opens there, held to at least a day and at most a week (map 16.22.2). A
+    /// simulation carries each Mind's; none, as live until the commit's trace (C3c) carries it, is a week.
+    pub last_wake: Option<DateTime<Utc>>,
 }
 
 /// Her addressee: the heartbeat's row for her when its table holds one, else her own names (handle and public name).
@@ -229,6 +239,24 @@ fn own_addressee(addressing: Option<&dyn HeartbeatView>, own_sender: &str, publi
         (Some(Ok(None)), Some(_)) => "the heartbeat file holds no addressing table".to_owned(),
     };
     (Addressee::new(own_sender, [localpart(own_sender), public_name]), report("own names only", &why))
+}
+
+/// What moved in her domain since her last wake, as lines, and what the read did: from when, how many lines, the repos it
+/// skipped (archived, not found, moved), or why it failed. A failed read shows her nothing and says so here; it is never
+/// rendered as nothing having moved (map 16.22.2).
+fn read_domain(source: Option<&dyn DomainSource>, last_wake: Option<DateTime<Utc>>, now: DateTime<Utc>) -> (Vec<String>, Value) {
+    let since = domain::since(last_wake, now);
+    let Some(source) = source else {
+        return (Vec::new(), json!({ "read": false, "why": "no domain source is configured" }));
+    };
+    match source.read(since, now) {
+        Ok(facts) => {
+            let lines = domain::lines(&facts, since, now);
+            let report = json!({ "read": true, "since": since.to_rfc3339(), "lines": lines.len(), "skipped": facts.skipped });
+            (lines, report)
+        }
+        Err(fault) => (Vec::new(), json!({ "read": false, "since": since.to_rfc3339(), "why": format!("{fault:#}") })),
+    }
 }
 
 /// The room through the mouth's pending read, which acks nothing: new messages and the tail, own lines kept for the
@@ -292,7 +320,7 @@ fn packet_json(packet: &Packet) -> Value {
         "present": packet.present,
         "selected": packet.selected,
         // Each section's bytes under its own guard, and the sum the Projector is shown of her (map 16.19.4).
-        "bytes": { "identity": packet.identity().len(), "outcome": packet.sections.outcome, "promises": packet.sections.promises, "here": packet.sections.here, "body": packet.sections.body, "people": packet.sections.people, "notes": packet.sections.notes, "total": packet.identity().len() + packet.context.len(), "stimulus": packet.stimulus.len(), "arrival": packet.arrival.len(), "heard": packet.heard.len() },
+        "bytes": { "identity": packet.identity().len(), "outcome": packet.sections.outcome, "promises": packet.sections.promises, "here": packet.sections.here, "body": packet.sections.body, "people": packet.sections.people, "domain": packet.sections.domain, "notes": packet.sections.notes, "total": packet.identity().len() + packet.context.len(), "stimulus": packet.stimulus.len(), "arrival": packet.arrival.len(), "heard": packet.heard.len() },
         "bound": packet.sections.bound,
         "overflow": packet.overflow,
         "clipped": packet.clipped,
@@ -302,6 +330,7 @@ fn packet_json(packet: &Packet) -> Value {
         "amendable": packet.amendable,
         "quotable": packet.quotable,
         "promises": packet.promises,
+        "domain": packet.domain,
         "context": packet.context,
         "stimulus": packet.stimulus,
         "arrival": packet.arrival,
@@ -404,7 +433,8 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
     // until then only what the caller carried from earlier turns of its own.
     let history = History { recent: request.recent.clone(), last: request.last_outcome.as_ref().and_then(outcome::outcome_of), ..History::default() };
     let people = People { operators: &request.operators, minds: &request.minds, own_sender: &request.own_sender };
-    let inputs = Inputs { kind: request.kind, state: &state, room: &room, history: &history, observation: None, people, now, seed: request.seed, affordances: &[] };
+    let (domain_lines, domain_report) = read_domain(organs.domain, request.last_wake, now);
+    let inputs = Inputs { kind: request.kind, state: &state, room: &room, history: &history, observation: None, people, now, seed: request.seed, affordances: &[], domain: &domain_lines };
     let can = affordances(organs, room_report["read"] == true, turn_room(&inputs), request.through);
     let inputs = Inputs { affordances: &can, ..inputs };
 
@@ -415,6 +445,7 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
         "tuning": { "path": request.tuning.display().to_string(), "source": loaded.source, "sha256": loaded.sha256 },
         "room": room_report,
         "addressing": addressing,
+        "domain": domain_report,
         "history": if request.recent.is_empty() { json!("none: freshness and her own recent words come from trace v2, which the commit writes (C3c)") } else { json!({ "recent_projections": request.recent.len() }) },
         // What she is told of her last turn, whole, and what of its record she is not told, and why.
         "last_outcome": history.last.as_ref().map_or_else(|| json!("none"), |last| json!({ "told": last.lines(select::forms(&state)), "omitted": last.omitted })),

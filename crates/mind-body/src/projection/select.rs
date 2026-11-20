@@ -35,6 +35,7 @@ use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::Affordance;
+use super::domain::DOMAIN_LINES;
 use super::outcome::{self, Outcome};
 use super::tuning::{LensWeights, Tuning};
 use crate::address::localpart;
@@ -222,6 +223,9 @@ pub(crate) struct Inputs<'a> {
     pub seed: u64,
     /// What this turn can do (`super::affordances`).
     pub affordances: &'a [Affordance],
+    /// What moved in her domain lately, one line each, newest first (`domain::lines`, map 16.22.2): empty when nothing
+    /// moved, and when the read failed, which the report says.
+    pub domain: &'a [String],
 }
 
 /// Where a turn begins.
@@ -333,6 +337,8 @@ pub(crate) struct Packet {
     pub quotable: Vec<Quotable>,
     /// Her open promises the packet shows her, for the Interpreter's list (map 16.22.1).
     pub promises: Vec<Promised>,
+    /// The lines of her domain the packet shows her, for the Interpreter's view by id (map 16.22.2).
+    pub domain: Vec<DomainLine>,
     /// What came of her last turn that the outcome's guard left out, whole: counted in the packet's last outcome line and
     /// reported here (map 16.20.5, I16.11), never shown to a model.
     pub unshown: Vec<String>,
@@ -378,6 +384,14 @@ pub(crate) struct Promised {
     pub place: String,
     pub made: String,
     pub words: String,
+}
+
+/// A line of her domain as this packet shows it (map 16.22.2): by `id` (`d1`, `d2`) in the Interpreter's view only, so a
+/// read can name it (16.22.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct DomainLine {
+    pub id: String,
+    pub line: String,
 }
 
 /// What the messages to her cost past the caps: bytes over the stimulus and heard caps, the older messages to her the
@@ -1704,6 +1718,8 @@ enum Section {
     Body,
     /// The bonds of the people present.
     People,
+    /// What moved in her domain lately (map 16.22.2): news of her part of the coop, never a task.
+    Domain,
     /// Her state's notes about her: anchored thoughts, values, what she said.
     Notes,
 }
@@ -1716,6 +1732,7 @@ impl Section {
             Self::Here => "Here and now:".into(),
             Self::Body => format!("{} body:", capitalized(her.poss)),
             Self::People => format!("People here, as {} hold{} them:", her.subj, her.s),
+            Self::Domain => format!("In {} domain lately:", her.poss),
             Self::Notes => format!("Notes about {}, set down at another time:", her.obj),
         }
     }
@@ -1733,7 +1750,7 @@ const TURNED_BYTES: usize = NAME_BYTES + 40;
 /// No section's guard is another's, so no section's content can displace another's.
 fn guards(tuning: &Tuning, her: Forms) -> [usize; SECTIONS] {
     let select = &tuning.select;
-    [select.outcome_bytes, select.promises_bytes, select.here_bytes, select.body_bytes, people_guard(tuning, her), select.notes_bytes]
+    [select.outcome_bytes, select.promises_bytes, select.here_bytes, select.body_bytes, people_guard(tuning, her), select.domain_bytes, select.notes_bytes]
 }
 
 /// How long ago a promise was made, in words.
@@ -1802,6 +1819,29 @@ fn open_promises(inputs: &Inputs, her: Forms, bodies: &[String], context: &mut C
     listed
 }
 
+/// What moved in her domain lately (map 16.22.2): the lines `domain::lines` rendered, newest first, under the section's
+/// own guard (`domain_bytes`, I16.8) and at most `DOMAIN_LINES` lines. Past either the newest that fit are shown and the
+/// rest counted, never dropped silently (I16.11). The lines shown are the Interpreter's, by id.
+fn domain_lines(inputs: &Inputs, her: Forms, context: &mut Context) -> Vec<DomainLine> {
+    let lines = inputs.domain;
+    let count = |more: usize| format!("- {more} more {} of {} domain moved, not shown here.", if more == 1 { "part" } else { "parts" }, her.poss);
+    let room = context.room(Section::Domain).saturating_sub(Section::Domain.heading(her).len() + 1);
+    let cost = |shown: usize| lines[..shown].iter().map(|line| line.len() + 1).sum::<usize>() + if shown < lines.len() { count(lines.len() - shown).len() + 1 } else { 0 };
+    let fits = |shown: usize| cost(shown) <= room && shown + usize::from(shown < lines.len()) <= DOMAIN_LINES;
+    let shown = (0..=lines.len()).rev().find(|&shown| fits(shown)).unwrap_or(0);
+    let mut listed = Vec::new();
+    for line in &lines[..shown] {
+        if context.push(Section::Domain, line.clone()) {
+            listed.push(DomainLine { id: format!("d{}", listed.len() + 1), line: line.clone() });
+        }
+    }
+    if shown < lines.len() {
+        context.bound[Section::Domain as usize] = true;
+        context.push(Section::Domain, count(lines.len() - shown));
+    }
+    listed
+}
+
 /// The people's guard: its heading and the bonds a packet shows in full, each a summary, its head, the act of turning to
 /// her, and its newline.
 pub(crate) fn people_guard(tuning: &Tuning, her: Forms) -> usize {
@@ -1810,7 +1850,7 @@ pub(crate) fn people_guard(tuning: &Tuning, her: Forms) -> usize {
     Section::People.heading(her).len().saturating_add(select.people_full.saturating_mul(bond))
 }
 
-const SECTIONS: usize = 6;
+const SECTIONS: usize = 7;
 
 /// The bytes each section of the context took as rendered, its heading included, and the sections whose guard refused a
 /// line: what `--select-only` reports.
@@ -1821,6 +1861,7 @@ pub(crate) struct Sections {
     pub here: usize,
     pub body: usize,
     pub people: usize,
+    pub domain: usize,
     pub notes: usize,
     pub bound: Vec<&'static str>,
 }
@@ -1838,7 +1879,7 @@ struct Context {
 
 impl Context {
     fn new(guards: [usize; SECTIONS], her: Forms) -> Self {
-        Self { sections: [Section::Outcome, Section::Promises, Section::Here, Section::Body, Section::People, Section::Notes].map(|section| (section.heading(her), Vec::new())), guards, used: [0; SECTIONS], bound: [false; SECTIONS] }
+        Self { sections: [Section::Outcome, Section::Promises, Section::Here, Section::Body, Section::People, Section::Domain, Section::Notes].map(|section| (section.heading(her), Vec::new())), guards, used: [0; SECTIONS], bound: [false; SECTIONS] }
     }
 
     fn cost(&self, section: Section, line: &str) -> usize {
@@ -1880,8 +1921,8 @@ impl Context {
 
     fn sizes(&self) -> Sections {
         let bytes = |section: Section| self.used[section as usize].saturating_sub(1);
-        let names = ["outcome", "promises", "here", "body", "people", "notes"];
-        Sections { outcome: bytes(Section::Outcome), promises: bytes(Section::Promises), here: bytes(Section::Here), body: bytes(Section::Body), people: bytes(Section::People), notes: bytes(Section::Notes), bound: names.into_iter().zip(self.bound).filter_map(|(name, bound)| bound.then_some(name)).collect() }
+        let names = ["outcome", "promises", "here", "body", "people", "domain", "notes"];
+        Sections { outcome: bytes(Section::Outcome), promises: bytes(Section::Promises), here: bytes(Section::Here), body: bytes(Section::Body), people: bytes(Section::People), domain: bytes(Section::Domain), notes: bytes(Section::Notes), bound: names.into_iter().zip(self.bound).filter_map(|(name, bound)| bound.then_some(name)).collect() }
     }
 }
 
@@ -2015,6 +2056,7 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
             _ => named.push((also, turned.is_some())),
         }
     }
+    let domain = domain_lines(inputs, her, &mut context);
     // Here's room lines take its room by priority (map 16.21): the conversation, which opens with whoever turned to her
     // here; the arrivals on the also-here line (its least line, reserved); the pronouns, clipped to what is left; the
     // other names present. They are rendered in reading order: the pronouns, the conversation, the also-here line.
@@ -2094,5 +2136,5 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         .map(|(at, (event, room, text))| Amendable { id: format!("a{}", at + 1), event: event.clone(), room: room.clone(), text: text.clone() })
         .collect();
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections: context.sizes(), stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, quotable, promises, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections: context.sizes(), stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, quotable, promises, domain, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
 }

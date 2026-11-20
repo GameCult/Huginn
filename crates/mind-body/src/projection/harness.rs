@@ -4,7 +4,9 @@
 //! - A **room fixture** (`mind-persona project --room <file>`) is a TOML file standing in for the mouth and the room tail:
 //!   her Matrix id, the rooms, the messages with who said them, when and where, and which were new to her, plus a mocked
 //!   clock and a mocked "last heard from" table. The fixture is a `MouthReader`, so `project` reads it exactly as it reads
-//!   the mouth, and whether a message is for her is still `address::is_for`, over the fixture's names.
+//!   the mouth, and whether a message is for her is still `address::is_for`, over the fixture's names. Its optional
+//!   `[domain]` is what a read of her domain returned (`domain::DomainFacts`: repos and their pull requests, campaigns and
+//!   what was admitted under them, repos skipped), so a re-test renders her domain without the forge or her mind.
 //! - A **batch** (`--batch <plan>`) runs `project` once per state, scenario and sample and writes one Markdown report.
 //! - A **simulation** (`--simulate <plan>`, `simulate.rs`) runs the cast of the swarm in turn in one simulated room.
 //!
@@ -22,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::narrate::{Model, distinct_2};
-use super::{MouthReader, Organs, PersonaSource, Request, Through, TurnKind, project};
+use super::{DomainFacts, DomainSource, MouthReader, Organs, PersonaSource, Request, Through, TurnKind, project};
 use crate::address::{Addressee, localpart};
 use crate::chat_client::{Basis, ChatDelivery, ChatPending, Form, REPLY_EXCERPT_CHARS, ReplyLink, ReplyTo, TailLine};
 use crate::heartbeat::{Addressing, HeartbeatView};
@@ -242,6 +244,8 @@ struct FixtureFile {
     last_heard: BTreeMap<String, String>,
     #[serde(default, rename = "message")]
     messages: Vec<Message>,
+    #[serde(default)]
+    domain: Option<DomainFacts>,
 }
 
 /// A mocked room: it stands in for the mouth and the room tail, the clock, and who is who.
@@ -258,6 +262,7 @@ pub struct Fixture {
     pub minds: Vec<String>,
     pub last_heard: Vec<(String, u64)>,
     lines: Vec<Line>,
+    domain: Option<DomainFacts>,
 }
 
 impl Fixture {
@@ -291,13 +296,18 @@ impl Fixture {
             lines.push(Line::of(message, at, Some(&file.her), index)?);
         }
         let last_heard = file.last_heard.iter().map(|(id, when)| Ok((id.clone(), unix_ms(file.now - ago(when)?)))).collect::<Result<_>>()?;
-        Ok(Self { her: file.her, names: file.names, kind: file.kind, now: file.now, here: file.here, operators: file.operators, minds: file.minds, last_heard, lines })
+        Ok(Self { her: file.her, names: file.names, kind: file.kind, now: file.now, here: file.here, operators: file.operators, minds: file.minds, last_heard, lines, domain: file.domain })
     }
 
     /// Her addressee, as the heartbeat's table would carry it, when the fixture names her: her handle and its names.
     /// None leaves `project` her own names.
     pub fn addressee(&self) -> Option<&dyn HeartbeatView> {
         (!self.names.is_empty()).then_some(self as &dyn HeartbeatView)
+    }
+
+    /// What a read of her domain returned, when the fixture says (`[domain]`); none leaves the packet without the section.
+    pub fn domain(&self) -> Option<&dyn DomainSource> {
+        self.domain.as_ref().map(|facts| facts as &dyn DomainSource)
     }
 }
 
@@ -345,6 +355,7 @@ pub fn fixture_request(harness: &Harness, fixture: &Fixture, state: Option<Value
         recent: vec![],
         own_rooms: vec![],
         last_outcome: None,
+        last_wake: None,
     }
 }
 
@@ -407,7 +418,7 @@ pub fn batch(harness: &Harness, plan_path: &Path) -> Result<String> {
         for (scenario_name, fixture) in &scenarios {
             for sample in 0..plan.samples {
                 let seed = plan.seed.wrapping_add(sample as u64);
-                let organs = Organs { persona: harness.persona, chat: Some(fixture), addressing: fixture.addressee(), model: harness.model };
+                let organs = Organs { persona: harness.persona, chat: Some(fixture), addressing: fixture.addressee(), model: harness.model, domain: fixture.domain() };
                 let request = fixture_request(harness, fixture, state.clone(), seed, Some(1), plan.through);
                 let report = project(&organs, &request, fixture.now).unwrap_or_else(|fault| json!({ "error": format!("{fault:#}") }));
                 cases.push(json!({ "state": state_name, "scenario": scenario_name, "sample": sample + 1, "seed": seed, "report": report }));

@@ -35,6 +35,11 @@
 //! and writes one Markdown report: a batch of states by scenarios by samples (`harness::batch`), or the swarm's cast taking
 //! turns in one simulated room (`harness::simulate`). Each case is one `project`.
 //!
+//! Her domain (what moved lately in her stewarded repos and her campaigns, map 16.22.2) is read when `MIND_PERSONA_FORGE_URL`
+//! names the forge's API root (on Yggdrasil the loopback `http://127.0.0.1:3310`) and a daemon endpoint is given: her
+//! mind through that endpoint, which a Persona reaches at her read door, and the forge anonymously. Without either the
+//! packet has no domain section and the report says so. A room fixture's `[domain]` replaces both.
+//!
 //! The tuning is `MIND_PERSONA_TUNING`, else `/etc/gamecult/minds/<instance>/persona-tuning.toml`; renders and plans need
 //! `MIND_PERSONA_CONNECTOR_ENDPOINT` (`<loopback ip>:<port>`) and the `connector-key` credential in
 //! `CREDENTIALS_DIRECTORY`. Without `--select-only` or `--renders` it renders once.
@@ -51,7 +56,7 @@ use mind_body::control::{CONTROL_ROOT, FileSource, control_path, swarm_path};
 use mind_body::persona::{Config, carry};
 use mind_body::heartbeat::{FileStore, HeartbeatView};
 use mind_body::projection::harness::{Fixture, Harness, batch, fixture_request, simulate, state_file};
-use mind_body::projection::{HuginnPersonaSource, KitModel, Model, MouthReader, Organs as ProjectOrgans, PersonaSource, Request as ProjectRequest, TUNING_FILE, TUNING_ROOT, Through, TurnKind, connector_key, project};
+use mind_body::projection::{DomainSource, HttpForge, HuginnPersonaSource, KitModel, MindDomain, Model, MouthReader, Organs as ProjectOrgans, PersonaSource, Request as ProjectRequest, TUNING_FILE, TUNING_ROOT, Through, TurnKind, connector_key, project};
 
 const USAGE: &str = "usage: mind-persona --instance <slug> [--endpoint rudp://<ip>:<port>] [--rooms a,b] [--operator id[,id]] [--minds id[,id]] [--self-sender id]";
 const PROJECT_USAGE: &str = "usage: mind-persona project --instance <slug> [--endpoint rudp://<ip>:<port>] [--kind chat|beat|reflection] [--in <room>] [--room <fixture.toml>] [--seed N] [--state <file>] [--last-outcome <record.json>] [--select-only | --renders K [--through projector|persona|interpreter] [--judge <state-file>]] | (--batch <plan> | --simulate <plan>) --out <report.md>";
@@ -176,7 +181,7 @@ fn run_project(args: &[String]) -> Result<String> {
     let seed_now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
     if let Some(fixture) = &fixture {
         // The fixture is the room, the clock and who is who: no mouth, no heartbeat table, no persona.env.
-        let organs = ProjectOrgans { persona: harness.persona, chat: Some(fixture), addressing: fixture.addressee(), model: harness.model };
+        let organs = ProjectOrgans { persona: harness.persona, chat: Some(fixture), addressing: fixture.addressee(), model: harness.model, domain: fixture.domain() };
         let request = ProjectRequest { judge_against: judge, last_outcome, ..fixture_request(&harness, fixture, state, seed.unwrap_or(seed_now), renders, through) };
         return Ok(serde_json::to_string_pretty(&project(&organs, &request, fixture.now)?)?);
     }
@@ -188,11 +193,17 @@ fn run_project(args: &[String]) -> Result<String> {
         _ => None,
     };
     let heartbeat = setting("MIND_HEARTBEAT_STATE").map(FileStore::new);
+    // Her domain: her mind through the endpoint given (her read door, for a Persona) and the forge, both read-only.
+    let domain = match (address, setting("MIND_PERSONA_FORGE_URL")) {
+        (Some(address), Some(forge)) => Some(MindDomain::new(HuginnClient::new(address, instance.clone(), TIMEOUT), HttpForge::new(&forge))),
+        _ => None,
+    };
     let organs = ProjectOrgans {
         persona: harness.persona,
         chat: chat.as_ref().map(|chat| chat as &dyn MouthReader),
         addressing: heartbeat.as_ref().map(|store| store as &dyn HeartbeatView),
         model: harness.model,
+        domain: domain.as_ref().map(|domain| domain as &dyn DomainSource),
     };
     let request = ProjectRequest {
         instance: instance.0.clone(),
@@ -211,6 +222,7 @@ fn run_project(args: &[String]) -> Result<String> {
         recent: vec![],
         own_rooms: vec![],
         last_outcome,
+        last_wake: None,
     };
     let report = project(&organs, &request, chrono::Utc::now())?;
     let addressing = &report["addressing"];

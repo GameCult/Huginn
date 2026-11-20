@@ -49,6 +49,9 @@ toml = { version = "0.9", default-features = false, features = ["std", "serde", 
 unicode-general-category = "1"
 # Clips on grapheme boundaries (`projection::select::clip`), so no ZWJ sequence is split; already in the graph through Ghostlight.
 unicode-segmentation = "1"
+# The domain digest's forge reads (`projection::domain`, map 16.22.2): plain HTTP to the forge's loopback API, the same
+# crate and features the daemon's forge read uses, so the graph gains no crate.
+ureq = { version = "~3.3", default-features = false }
 uuid = { version = "1", default-features = false, features = ["v5"] }
 
 [target.'cfg(unix)'.dependencies]

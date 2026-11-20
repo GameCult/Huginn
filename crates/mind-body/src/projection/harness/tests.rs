@@ -203,7 +203,7 @@ fn through_the_interpreter_her_prose_continues_the_narration_and_the_interpreter
     let model = Scripted::new(|_| "He smiles at the screen, then types. <typed>Missed you too, friend.</typed> He does not mention the kettle.".into());
     let fixture = room("operator-warm.toml");
     let harness = harness(dir.path(), Some(&NeverAsked), Some(&model));
-    let organs = Organs { persona: harness.persona, chat: Some(&fixture), addressing: fixture.addressee(), model: harness.model };
+    let organs = Organs { persona: harness.persona, chat: Some(&fixture), addressing: fixture.addressee(), model: harness.model, domain: None };
     let report = project(&organs, &fixture_request(&harness, &fixture, Some(control()), 3, Some(1), Through::Interpreter), fixture.now).unwrap();
     let render = &report["renders"][0];
     assert_eq!(render["interpreter"]["said"][0]["text"], "Missed you too, friend.", "{render}");
@@ -230,7 +230,7 @@ fn prose_over_budget_is_cut_and_silence_says_nothing() {
     let model = Scripted::new(move |_| long.clone());
     let fixture = room("deru-passing.toml");
     let harness = harness(dir.path(), None, Some(&model));
-    let organs = Organs { persona: None, chat: Some(&fixture), addressing: None, model: harness.model };
+    let organs = Organs { persona: None, chat: Some(&fixture), addressing: None, model: harness.model, domain: None };
     let report = project(&organs, &fixture_request(&harness, &fixture, Some(control()), 1, Some(1), Through::Interpreter), fixture.now).unwrap();
     let persona = &report["renders"][0]["persona"];
     assert_eq!((persona["words"].as_u64(), persona["cut_at_budget"].as_bool()), (Some(180), Some(true)));
@@ -283,7 +283,7 @@ fn a_batch_state_without_a_file_is_her_stored_state() {
 fn group_line_of(dir: &Path, name: &str) -> Option<String> {
     let fixture = room(name);
     let harness = harness(dir, None, None);
-    let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: None };
+    let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: None, domain: None };
     let report = project(&organs, &fixture_request(&harness, &fixture, Some(control()), 1, None, Through::Projector), fixture.now).unwrap();
     let room = report["packet"]["context"].as_str().unwrap().lines().find(|line| line.starts_with("- the conversation")).map(str::to_owned);
     let speaking = report["packet"]["speaking"].as_str().filter(|speaking| !speaking.is_empty()).map(str::to_owned);
@@ -335,7 +335,7 @@ fn the_third_to_eighth_responder_sees_a_covered_question_and_no_duty() {
     let mut rendered = String::new();
     for answered in 2..=7 {
         let fixture = chorus(answered);
-        let organs = Organs { persona: None, chat: Some(&fixture), addressing: None, model: None };
+        let organs = Organs { persona: None, chat: Some(&fixture), addressing: None, model: None, domain: None };
         let report = project(&organs, &fixture_request(&harness, &fixture, Some(control()), 1, None, Through::Projector), fixture.now).unwrap();
         let context = report["packet"]["context"].as_str().unwrap().to_owned();
         let line = report["packet"]["speaking"].as_str().unwrap_or_default().to_owned();
@@ -361,7 +361,7 @@ fn soul_k9_each_outcome_fixture_opens_the_packet_with_his_words_verbatim() {
         ("missing-affordance.json", "it will not happen by itself. In his thought: \"I want to show her the render, not describe it.\"."),
     ] {
         let record: Value = serde_json::from_str(&std::fs::read_to_string(fixtures().join("outcomes").join(file)).unwrap()).unwrap();
-        let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: None };
+        let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: None, domain: None };
         let request = Request { last_outcome: Some(record), ..fixture_request(&harness(dir.path(), None, None), &fixture, Some(control()), 1, None, Through::Projector) };
         let report = project(&organs, &request, fixture.now).unwrap();
         let context = report["packet"]["context"].as_str().unwrap();
@@ -369,4 +369,27 @@ fn soul_k9_each_outcome_fixture_opens_the_packet_with_his_words_verbatim() {
         assert!(first.starts_with("What came of his last turn:\n") && first.contains(told), "{file}: {context}");
         assert_eq!(report["last_outcome"]["omitted"], json!([]), "{file}");
     }
+}
+
+/// A room fixture's `[domain]` is what a read of her domain returned: `project` renders it with no forge and no mind, and
+/// reports what it skipped. Without one, no section, and the report says why.
+#[test]
+fn k23_a_room_fixtures_domain_renders_without_the_forge() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = format!(
+        "{}\n[[domain.repos]]\nrepo = \"GameCult/Lodur\"\n[[domain.repos.pulls]]\ntitle = \"Reflex: the knee bends first\"\nopener = \"nibu\"\nopened_at = \"2026-11-18T10:00:00Z\"\nmerged_at = \"2026-11-19T12:00:00Z\"\n[[domain.skipped]]\nrepo = \"GameCult/Aetheria-legacy\"\nwhy = \"archived\"\n",
+        std::fs::read_to_string(fixtures().join("rooms/quiet-beat.toml")).unwrap()
+    );
+    let fixture = Fixture::parse(&text).unwrap();
+    let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: None, domain: fixture.domain() };
+    let report = project(&organs, &fixture_request(&harness(dir.path(), None, None), &fixture, Some(control()), 1, None, Through::Projector), fixture.now).unwrap();
+    let context = report["packet"]["context"].as_str().unwrap();
+    assert!(context.contains("domain lately:\n- GameCult/Lodur: 1 pull request merged since last Friday (\"Reflex: the knee bends first\"), opened by nibu."), "{context}");
+    assert_eq!((report["domain"]["read"].clone(), report["domain"]["skipped"][0]["why"].clone()), (json!(true), json!("archived")), "{}", report["domain"]);
+    assert!(!context.contains("Aetheria-legacy"), "a skipped repo is reported, never shown to her");
+
+    let plain = room("quiet-beat.toml");
+    let organs = Organs { persona: None, chat: Some(&plain), addressing: plain.addressee(), model: None, domain: plain.domain() };
+    let report = project(&organs, &fixture_request(&harness(dir.path(), None, None), &plain, Some(control()), 1, None, Through::Projector), plain.now).unwrap();
+    assert!(!report["packet"]["context"].as_str().unwrap().contains("domain lately") && report["domain"]["read"] == json!(false), "{}", report["domain"]);
 }

@@ -415,6 +415,14 @@ pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tunin
     if promises.is_empty() {
         promises.push_str("- none\n");
     }
+    // What moved in her domain, by id, so a later read can name a line (map 16.22.2, 16.22.3); listed only when the packet
+    // showed her some, since an empty list would read as nothing having moved.
+    let domain: String = if packet.domain.is_empty() {
+        String::new()
+    } else {
+        let lines: String = packet.domain.iter().map(|moved| format!("- {} \u{2014} {}\n", moved.id, moved.line.trim_start_matches("- "))).collect();
+        format!("What moved in {} domain lately, as id \u{2014} line (news of {} part of the coop, none of it work {} owe{}):\n{lines}\n", her.poss, her.poss, her.subj, her.s)
+    };
     let found = drafts(prose);
     let mut numbered: String = found.drafts.iter().map(|draft| format!("{}. {}\n", draft.n, draft.text)).collect();
     if numbered.is_empty() {
@@ -429,7 +437,7 @@ pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tunin
     let guidance = voiced(tuning.interpreter.guidance.trim(), her);
     let guidance = if guidance.is_empty() { String::new() } else { format!("{guidance}\n\n") };
     format!(
-        "{}\n\n{guidance}{}\n\nWho {} {}:\n{}\n\nWhat {} can do here:\n{}.\n\nThe room: {} ({}).\n{conversation}Who is in it, as label \u{2014} Matrix id:\n{people}\nWhat {} know{} privately, none of it to be said here:\n{private}\nLines in this room {} may reply to, as id \u{2014} who: line:\n{quotable}\n{poss} own lines in this room that {} may add to, as id \u{2014} line:\n{amendable}\n{poss} open promises, as id \u{2014} to whom: words:\n{promises}\nWhat reached {}:\n{}\n\n{poss} lived moment:\n{}\n\n{poss} prose:\n{prose}\n\n{poss} drafts, by number:\n{numbered}",
+        "{}\n\n{guidance}{}\n\nWho {} {}:\n{}\n\nWhat {} can do here:\n{}.\n\nThe room: {} ({}).\n{conversation}Who is in it, as label \u{2014} Matrix id:\n{people}\nWhat {} know{} privately, none of it to be said here:\n{private}\nLines in this room {} may reply to, as id \u{2014} who: line:\n{quotable}\n{poss} own lines in this room that {} may add to, as id \u{2014} line:\n{amendable}\n{poss} open promises, as id \u{2014} to whom: words:\n{promises}\n{domain}What reached {}:\n{}\n\n{poss} lived moment:\n{}\n\n{poss} prose:\n{prose}\n\n{poss} drafts, by number:\n{numbered}",
         speech_frame_head(her),
         speech_frame_tail(her),
         her.subj,
