@@ -131,7 +131,8 @@ pub struct SelectTuning {
     /// What came of her last turn, in bytes, heading included: taken first, under its own guard (map 16.16).
     pub outcome_bytes: usize,
     pub stimulus_bytes: usize,
-    /// What was said to her, verbatim, for the Persona stage.
+    /// What was said to her, verbatim, for the Persona stage: on a chat turn, the room's earlier lines too, before the new
+    /// ones (map 16.20.3).
     pub heard_bytes: usize,
     /// The ceiling of the messages to her, in the stimulus and in the heard lines alike: they pass the stimulus and heard
     /// caps whole, newest first, up to this, and the older ones are counted.
@@ -228,7 +229,7 @@ impl Default for SelectTuning {
             here_bytes: 768,
             outcome_bytes: 1200,
             stimulus_bytes: 1500,
-            heard_bytes: 1500,
+            heard_bytes: 2500,
             addressed_bytes: 8 * 1024,
             identity_bytes: 700,
             bond_summary_bytes: 600,

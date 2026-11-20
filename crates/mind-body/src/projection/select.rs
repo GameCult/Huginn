@@ -867,8 +867,40 @@ fn chat_stimulus(inputs: &Inputs, tuning: &Tuning) -> (String, String, Overflow)
         }
         heard_text.push_str(&line);
     }
+    // The conversation as it is on screen (map 16.20.3): the room's lines before the new ones, verbatim, newest kept in
+    // what `heard_bytes` leaves, then the new ones as above. The Persona's and the Interpreter's, never the Projector's
+    // (I16.7); the echo check's bodies stay the new messages.
+    let earlier = earlier_lines(inputs);
+    if !earlier.is_empty() {
+        let (room, just) = (turn_room(inputs).unwrap_or_default(), "Just now:");
+        let heading = format!("Earlier in {room}:");
+        let left = tuning.select.heard_bytes.saturating_sub(heard_text.len() + just.len() + heading.len() + 3);
+        let (kept, _) = newest_that_fit(&earlier, left);
+        if !kept.is_empty() {
+            heard_text = format!("{heading}\n{}\n{just}\n{heard_text}", kept.join("\n"));
+        }
+    }
     let overflow = Overflow { stimulus: stimulus.len().saturating_sub(tuning.select.stimulus_bytes), heard: heard_text.len().saturating_sub(tuning.select.heard_bytes), said_to_her_not_shown: left_out, clipped_bytes: clipped };
     (stimulus, heard_text, overflow)
+}
+
+/// The turn room's lines before this turn's new messages, oldest first, as the Persona reads them: who (her own lines by
+/// her name), how long ago, and the words verbatim.
+fn earlier_lines(inputs: &Inputs) -> Vec<String> {
+    let messages = &inputs.room.messages;
+    let Some(newest) = messages.iter().map(|line| line.at_ms).max() else {
+        return Vec::new();
+    };
+    let new = |line: &RoomLine| messages.iter().any(|message| message.sender == line.sender && message.at_ms == line.at_ms && message.text == line.text);
+    let own = text(inputs.state, &["publicName"]);
+    recent_lines(inputs)
+        .into_iter()
+        .filter(|line| !new(line) && line.at_ms <= newest)
+        .map(|line| {
+            let name = if line.sender == inputs.people.own_sender && !own.is_empty() { clip(&one_line(own), NAME_BYTES) } else { name_of(line, inputs) };
+            format!("{name}, {} min ago: {}", minutes(inputs.now, line.at_ms), spoken(&line.text))
+        })
+        .collect()
 }
 
 /// Whole lines, newest kept, that fit `budget` bytes with their newlines, and how many older ones did not.

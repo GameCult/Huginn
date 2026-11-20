@@ -530,13 +530,13 @@ fn a_short_message_to_her_survives_long_chatter_after_it() {
 
 #[test]
 fn a_message_to_her_over_the_cap_goes_in_whole_and_the_overflow_is_recorded() {
-    let big = format!("Eureka, {}", "please read this whole thing ".repeat(70));
-    assert_eq!(big.len(), 2038);
+    let big = format!("Eureka, {}", "please read this whole thing ".repeat(100));
+    assert_eq!(big.len(), 2908);
     let room = Room { messages: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", &big, 1, true)], tail: vec![], here: None, ..Room::default() };
     let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
     assert_eq!(packet.heard, format!("Libby, in #swarm:gamecult.org: \"{big}\""));
     assert!(packet.stimulus.contains(big.trim_end()) && !packet.stimulus.contains("not shown"), "no note claims messages that do not exist: {}", &packet.stimulus[..80]);
-    assert_eq!(packet.overflow, Overflow { stimulus: packet.stimulus.len() - 1500, heard: packet.heard.len() - 1500, said_to_her_not_shown: 0, clipped_bytes: 0 });
+    assert_eq!(packet.overflow, Overflow { stimulus: packet.stimulus.len() - 1500, heard: packet.heard.len() - 2500, said_to_her_not_shown: 0, clipped_bytes: 0 });
     assert!(packet.overflow.stimulus > 0 && packet.overflow.heard > 0);
 }
 
@@ -604,7 +604,7 @@ fn budgets_hold_under_adversarial_sizes() {
             let packet = packet_of(kind, &big, &room, &History::default(), seed);
             within_guards(&packet, &tuning);
             assert!(packet.clipped.first().is_some_and(|first| first == "(identity)") && packet.selected.iter().filter(|pick| pick.id[1..].parse::<u32>().is_ok()).all(|pick| packet.clipped.contains(&pick.id)), "every clip is reported: {:?}", packet.clipped);
-            assert!(packet.stimulus.len() <= 1500 && packet.heard.len() <= 1500, "{kind:?}: stimulus {} heard {}", packet.stimulus.len(), packet.heard.len());
+            assert!(packet.stimulus.len() <= 1500 && packet.heard.len() <= 2500, "{kind:?}: stimulus {} heard {}", packet.stimulus.len(), packet.heard.len());
         }
     }
     let packet = packet_of(TurnKind::Chat, &big, &room, &History::default(), 1);
@@ -2070,6 +2070,28 @@ fn k15_the_speaking_cues_reach_the_persona_and_the_interpreter_and_never_the_pro
     off.select.group_state = false;
     let quiet = packet_tuned(TurnKind::Chat, &state(), &waiting, &History::default(), 1, &off);
     assert!(quiet.speaking.is_empty() && !quiet.context.contains("- the conversation"), "{}", quiet.context);
+}
+
+#[test]
+fn k19_the_conversation_on_screen_reaches_the_persona_and_the_interpreter_and_never_the_projector() {
+    const QUESTION: &str = "Eureka, WALNUT-QUESTION: how is the door fix going?";
+    let room = Room {
+        messages: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", "Eureka, back yet?", 1, true)],
+        tail: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", QUESTION, 12, true), message("#swarm:gamecult.org", OWN, "", "In a minute.", 11, false), message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", "Eureka, back yet?", 1, true)],
+        here: Some("#swarm:gamecult.org".into()),
+        ..Room::default()
+    };
+    let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
+    let escaped = serde_json::to_string(QUESTION).unwrap();
+    assert_eq!(packet.heard, format!("Earlier in #swarm:gamecult.org:\nMeta, the operator, 12 min ago: {escaped}\nEureka, 11 min ago: \"In a minute.\"\nJust now:\nLibby, in #swarm:gamecult.org: \"Eureka, back yet?\""), "the new message once, under Just now");
+    assert_eq!(packet.bodies, ["Eureka, back yet?"], "an echo is measured against the new messages only");
+    let tuning = Tuning::default();
+    let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
+    let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning);
+    assert!(persona.contains(&format!("Earlier in #swarm:gamecult.org:\nMeta, the operator, 12 min ago: {escaped}")) && speech.contains(&format!("Earlier in #swarm:gamecult.org:\nMeta, the operator, 12 min ago: {escaped}")), "{persona}\n{speech}");
+    assert!(!narrate::projector_prompt(&packet, &tuning).contains("WALNUT-QUESTION"), "the Projector never sees the words");
+    // With no earlier line, what she reads is as it was.
+    assert_eq!(packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1).heard, "Libby, in #swarm:gamecult.org: \"Eureka, did you see the door fix?\"\nKiko, in #swarm:gamecult.org: \"She saw it. She hated it.\"");
 }
 
 #[test]
