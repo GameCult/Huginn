@@ -485,6 +485,10 @@ fn a_note_needs_no_room_and_speech_does() {
     let decision = noted(&roomless, json!([{ "draft": 2 }]), json!([{ "kind": "idea", "draft": 1, "about": null, "private": false }]));
     assert_eq!((decision["suggestions"][0]["text"].as_str(), decision["suggestions"][0]["room"].clone()), (Some(NOTE), Value::Null), "{decision}");
     assert_eq!(refusals(&decision), [("say".to_owned(), "no_room".to_owned())]);
+    // He is told the line he meant to say had nowhere to go (Soul at 0cfc386: it was omitted).
+    let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] })).unwrap();
+    assert!(outcome.lines(packet().forms).contains(&"- Nothing reached anyone. That turn had no room for him to speak in, so it was not sent: \"Another thought.\".".to_owned()), "{:?}", outcome.lines(packet().forms));
+    assert!(outcome.omitted.is_empty(), "{:?}", outcome.omitted);
 }
 
 #[test]
