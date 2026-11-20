@@ -776,21 +776,21 @@ fn asked(packet: &Packet, prose: &str, read: Value) -> Value {
 #[test]
 fn k24_a_read_is_what_her_thought_reaches_for_and_nothing_a_model_made_up() {
     let prose = "I want to see what Nibu actually changed in the knee. And that page at http://example.org/knee too.";
-    let packet = reading_packet();
-    let domain = asked(&packet, prose, json!({ "kind": "domain", "target": "d1", "quote": "I want to see what Nibu actually changed" }));
+    let reading = reading_packet();
+    let domain = asked(&reading, prose, json!({ "kind": "domain", "target": "d1", "quote": "I want to see what Nibu actually changed" }));
     assert_eq!((domain["read"]["request"].clone(), domain["read"]["what"].as_str()), (json!({ "kind": "repo", "target": "GameCult/Lodur" }), Some("GameCult/Lodur on the forge")), "{domain}");
     assert_eq!(domain["read"]["quote"], "I want to see what Nibu actually changed");
-    let web = asked(&packet, prose, json!({ "kind": "web", "target": "http://example.org/knee", "quote": "that page at http://example.org/knee too" }));
+    let web = asked(&reading, prose, json!({ "kind": "web", "target": "http://example.org/knee", "quote": "that page at http://example.org/knee too" }));
     assert_eq!(web["read"]["request"], json!({ "kind": "web", "target": "http://example.org/knee" }), "{web}");
-    let invented = asked(&packet, prose, json!({ "kind": "web", "target": "http://evil.example/x", "quote": "I want to see what Nibu actually changed" }));
+    let invented = asked(&reading, prose, json!({ "kind": "web", "target": "http://evil.example/x", "quote": "I want to see what Nibu actually changed" }));
     assert_eq!((invented["read"].clone(), invented["read_refused"][0]["why"].as_str()), (Value::Null, Some("web_address_not_in_front_of_her")), "{invented}");
-    let unquoted = asked(&packet, prose, json!({ "kind": "domain", "target": "d1", "quote": "she should read the repo" }));
+    let unquoted = asked(&reading, prose, json!({ "kind": "domain", "target": "d1", "quote": "she should read the repo" }));
     assert_eq!(unquoted["read_refused"][0]["why"], "quote_not_in_her_thought");
-    let not_ours = asked(&packet, prose, json!({ "kind": "repo", "target": "Elsewhere/Lodur", "quote": "I want to see what Nibu actually changed" }));
+    let not_ours = asked(&reading, prose, json!({ "kind": "repo", "target": "Elsewhere/Lodur", "quote": "I want to see what Nibu actually changed" }));
     assert_eq!(not_ours["read_refused"][0]["why"], "not_a_gamecult_repo");
     let cannot = asked(&packet(), prose, json!({ "kind": "domain", "target": "d1", "quote": "I want to see what Nibu actually changed" }));
     assert_eq!(cannot["read_refused"][0]["why"], "no_read_here", "{cannot}");
-    let prompt = speech_prompt(&packet, "x", prose, &Tuning::default());
+    let prompt = speech_prompt(&reading, "x", prose, &Tuning::default());
     assert!(prompt.contains("`read` names one thing he reaches for") && !speech_prompt(&packet(), "x", prose, &Tuning::default()).contains("`read` names"), "the read contract only on a turn that can read");
     assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","read"]"#));
 }

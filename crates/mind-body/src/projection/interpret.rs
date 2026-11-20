@@ -400,6 +400,7 @@ struct Proposed {
     promises: Vec<ProposedPromise>,
 }
 
+#[cfg(test)]
 pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tuning: &Tuning) -> String {
     speech_prompt_in(packet, narration, prose, tuning, "", &drafts(prose))
 }
@@ -463,10 +464,11 @@ pub(crate) fn speech_prompt_in(packet: &Packet, narration: &str, prose: &str, tu
     let reading = if packet.affordances.contains(&Affordance::Read) { format!("{}\n\n", read_frame(her)) } else { String::new() };
     // Her earlier segments this wake, already decided on: context, never hers to send again.
     let before = if before.is_empty() { String::new() } else { format!("Earlier in {} moment, already decided on (any draft in it is gone by):\n{before}\n\n", her.poss) };
+    let tail = format!("{reading}{}", speech_frame_tail(her));
     format!(
         "{}\n\n{guidance}{}\n\nWho {} {}:\n{}\n\nWhat {} can do here:\n{}.\n\nThe room: {} ({}).\n{conversation}Who is in it, as label \u{2014} Matrix id:\n{people}\nWhat {} know{} privately, none of it to be said here:\n{private}\nLines in this room {} may reply to, as id \u{2014} who: line:\n{quotable}\n{poss} own lines in this room that {} may add to, as id \u{2014} line:\n{amendable}\n{poss} open promises, as id \u{2014} to whom: words:\n{promises}\n{domain}What reached {}:\n{}\n\n{poss} lived moment:\n{}\n\n{before}{poss} prose:\n{prose}\n\n{poss} drafts, by number:\n{numbered}",
         speech_frame_head(her),
-        format!("{reading}{}", speech_frame_tail(her)),
+        tail,
         her.subj,
         her.be,
         packet.name,
