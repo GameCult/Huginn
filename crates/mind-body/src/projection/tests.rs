@@ -122,7 +122,7 @@ fn within_guards(packet: &Packet, tuning: &Tuning) {
     for (name, bytes, guard) in [("outcome", sections.outcome, select.outcome_bytes), ("promises", sections.promises, select.promises_bytes), ("here", sections.here, select.here_bytes), ("body", sections.body, select.body_bytes), ("people", sections.people, select::people_guard(tuning, packet.forms)), ("domain", sections.domain, select.domain_bytes), ("notes", sections.notes, select.notes_bytes)] {
         assert!(bytes <= guard, "{name}: {bytes} bytes over its guard of {guard}:\n{}", packet.context);
     }
-    let shown: Vec<usize> = [sections.outcome, sections.promises, sections.here, sections.body, sections.people, sections.domain, sections.notes].into_iter().filter(|bytes| *bytes > 0).collect();
+    let shown: Vec<usize> = [sections.outcome, sections.here, sections.body, sections.people, sections.notes].into_iter().filter(|bytes| *bytes > 0).collect();
     assert_eq!(shown.iter().sum::<usize>() + shown.len().saturating_sub(1), packet.context.len(), "the reported bytes are the rendered ones");
 }
 
@@ -2591,27 +2591,30 @@ fn promising(entries: usize) -> Value {
     with
 }
 
-/// Map 16.22.1: her open promises are a section of every packet, from her state, after the outcome and before Here and
-/// now, in code's third person; a blocked one says she has no way to do it yet; a closed one is not shown. The
-/// Interpreter lists the same ones by id. Past the section's own guard the newest are shown and the rest counted.
+/// Map 16.22.1 as 16.23.1 moves it: her open promises are in her view, after the narration, every one whole with her own
+/// words, oldest first, in code's third person; a blocked one says she has no way to do it yet; a closed one is not shown.
+/// The Projector gets nothing of them. The Interpreter lists them all by id. Past `promises_bytes` none is dropped: every
+/// one is still shown, and the report says they overflowed (the coordinator's K25 rule).
 #[test]
-fn k22_her_open_promises_are_a_section_of_every_packet_and_the_interpreters_list() {
+fn k22_her_open_promises_are_in_her_view_whole_and_the_interpreters_list() {
     let packet = packet_of(TurnKind::Chat, &promising(1), &chat_room(), &History::default(), 1);
-    let line = "Her open promises:\n- to Meta, the operator, 2 days ago, in #swarm:gamecult.org, her promise: \"I'll send the render tonight, part 0.\". She has no way to do it yet.\nHere and now:";
-    assert!(packet.context.contains(line) && !packet.context.contains("KEPT-ONE"), "{}", packet.context);
+    let line = "Her open promises:\n- to Meta, the operator, 2 days ago, in #swarm:gamecult.org, her promise: \"I'll send the render tonight, part 0.\". She has no way to do it yet.";
+    assert!(packet.in_view.starts_with(line) && !packet.in_view.contains("KEPT-ONE"), "{}", packet.in_view);
+    assert!(!packet.context.contains("open promises") && !narrate::projector_prompt(&packet, &Tuning::default()).contains("render tonight"), "the Projector gets nothing of them");
     assert_eq!((packet.promises.len(), packet.promises[0].id.as_str(), packet.promises[0].entry.as_str()), (1, "c1", "c-r1-t1-0"));
     let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &Tuning::default());
     assert!(speech.contains("Her open promises, as id \u{2014} to whom: words:\n- c1 \u{2014} to Meta, the operator (@meta:gamecult.org), which she has no way to do, made 2 days ago in #swarm:gamecult.org: \"I'll send the render tonight, part 0.\""), "{speech}");
-    assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("c-r1-t1-0"), "the state's id never reaches a model");
+    let persona = narrate::persona_prompt(&packet, "The room is warm.", &Tuning::default());
+    assert!(persona.contains(line) && !persona.contains("c1") && !persona.contains("c-r1-t1-0"), "in her view, with no id: {persona}");
     // A beat shows them too: they are facts about her, not about the turn.
-    assert!(packet_of(TurnKind::Beat, &promising(1), &chat_room(), &History::default(), 1).context.contains("Her open promises:"));
-    // Past the guard: the newest that fit, oldest first, and the rest counted, never dropped silently.
-    let crowded = packet_of(TurnKind::Chat, &promising(12), &chat_room(), &History::default(), 1);
-    let section = crowded.context.split("Here and now:").next().unwrap();
-    assert!(section.len() <= Tuning::default().select.promises_bytes + "Here and now:".len(), "{section}");
-    let counted: usize = section.lines().find_map(|line| line.strip_prefix("- ").and_then(|rest| rest.split(" older promises are not shown here.").next()).and_then(|n| n.parse().ok())).expect("a counted line");
-    assert_eq!(counted + crowded.promises.len(), 12, "{section}");
-    assert!(section.contains("part 11.") && !section.contains("part 0."), "the newest are kept: {section}");
+    assert!(packet_of(TurnKind::Beat, &promising(1), &chat_room(), &History::default(), 1).in_view.contains("Her open promises:"));
+    // Past the guard: every one shown, oldest first, none dropped, and the overflow reported.
+    let mut tight = Tuning::default();
+    tight.select.promises_bytes = 300;
+    let crowded = packet_tuned(TurnKind::Chat, &promising(12), &chat_room(), &History::default(), 1, &tight);
+    assert!((0..12).all(|at| crowded.in_view.contains(&format!("part {at}."))) && crowded.promises.len() == 12 && crowded.promises_over, "{}", crowded.in_view);
+    assert!(crowded.in_view.find("part 0.") < crowded.in_view.find("part 11."), "oldest first");
+    assert!(!crowded.in_view.contains("not shown") && !crowded.in_view.contains("made before"), "no count and no cut");
 }
 
 /// Map 16.22.1 and 16.22.7: a close is told once, in the outcome of the turn after it; a refused close says the promise
@@ -2642,9 +2645,9 @@ fn packet_with_domain(digest: Option<&domain::Digest>, tuning: &Tuning) -> Packe
     select(&inputs, tuning)
 }
 
-/// The lines of the domain section as rendered, heading excluded.
+/// The lines of her domain in her view, its heading excluded: the window's headings and the items under them.
 fn domain_section(packet: &Packet) -> Vec<String> {
-    packet.context.lines().skip_while(|line| *line != "In her domain lately:").skip(1).take_while(|line| line.starts_with("- ")).map(str::to_owned).collect()
+    packet.in_view.lines().skip_while(|line| *line != "Her domain, as she looks at it now:").skip(1).map(str::to_owned).collect()
 }
 
 /// Nine merged pull requests, one an hour back from an hour ago, in a window that opened two days ago.
@@ -2652,71 +2655,85 @@ fn nine() -> domain::Digest {
     let items = (1..=9)
         .map(|n| domain::Item { at: now() - chrono::Duration::hours(n), text: format!("- GameCult/Repo{n}: merged \"Change {n}, made whole\", opened by kiko"), about: domain::About::Repo(format!("GameCult/Repo{n}")) })
         .collect();
-    domain::Digest { since: now() - chrono::Duration::days(2), now: now(), items }
+    domain::Digest { since: now() - chrono::Duration::days(2), last_look: Some(now() - chrono::Duration::minutes(270)), now: now(), items }
 }
 
-/// What moved in her domain is its own section under its own guard: a line stating the window, then every item in it,
-/// whole; the Projector's as news and the Interpreter's by id. No count, no "more". Past the guard the window shrinks
-/// from its old end until everything in it fits, never dropping an item inside it; when not even the newest fits, the
-/// section is left out and the report says so.
+/// Map 16.23: her domain is in her view, after the narration, whole: what came after her last look under `New since she
+/// last looked (…)`, the rest of the window under `Earlier, since …`, every item complete; the Projector gets nothing of
+/// it; the Persona sees no id and the Interpreter every item fetched, by id. No count, no "more". Past `domain_bytes` the
+/// window shrinks from its old end and the heading holding the oldest item kept states where it now starts; dropped items
+/// still resolve for the Interpreter. When not even the newest fits, there is no view of it and the report says so.
 #[test]
-fn k23_her_domain_shows_everything_in_a_stated_window_and_shrinks_the_window_never_the_items() {
+fn k25_her_domain_is_in_her_view_whole_in_a_stated_window_that_shrinks_and_never_counts() {
     let tuning = Tuning::default();
     let digest = nine();
     let packet = packet_with_domain(Some(&digest), &tuning);
     let shown = domain_section(&packet);
-    assert_eq!(shown[0], format!("- Everything merged and ruled since {}:", (now() - chrono::Duration::days(2)).format("%A %-d %B, %H:%M UTC")), "{shown:?}");
-    assert_eq!(shown[1..].to_vec(), digest.items.iter().map(|item| item.text.clone()).collect::<Vec<_>>(), "every item in the window, whole, newest first");
+    let texts: Vec<String> = digest.items.iter().map(|item| item.text.clone()).collect();
+    let look = now() - chrono::Duration::minutes(270);
+    let earlier_start = now() - chrono::Duration::days(2);
+    let mut expected = vec![format!("New since she last looked ({} today):", look.format("%H:%M UTC"))];
+    expected.extend(texts[..4].iter().cloned());
+    expected.push(format!("Earlier, since {}:", earlier_start.format("%A %-d %B, %H:%M UTC")));
+    expected.extend(texts[4..].iter().cloned());
+    assert_eq!(shown, expected, "{}", packet.in_view);
+    assert!(!packet.context.contains("GameCult/Repo") && !narrate::projector_prompt(&packet, &tuning).contains("Change 1"), "the Projector gets nothing of it");
+    let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
+    assert!(persona.contains("Her domain, as she looks at it now:\nNew since she last looked") && !persona.contains("d1"), "{persona}");
     assert_eq!(packet.domain.iter().map(|line| line.id.as_str()).collect::<Vec<_>>(), ["d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9"]);
-    assert_eq!((packet.domain_shown.left_out, packet.domain_shown.omitted), (0, None));
-    within_guards(&packet, &tuning);
     let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning);
-    assert!(speech.contains("What moved in her domain lately, as id \u{2014} line (news of her part of the coop, none of it work she owes):\n- d1 \u{2014} GameCult/Repo1: merged \"Change 1, made whole\", opened by kiko\n- d2 \u{2014} GameCult/Repo2"), "{speech}");
-    let projector = narrate::projector_prompt(&packet, &tuning);
-    assert!(projector.contains("In her domain lately:\n- Everything merged and ruled since") && !projector.contains("d1 \u{2014}"), "ids are the Interpreter's alone");
+    assert!(speech.contains("- d1 \u{2014} GameCult/Repo1: merged \"Change 1, made whole\", opened by kiko\n- d2 \u{2014} GameCult/Repo2"), "{speech}");
 
-    // Past the guard: the window shrinks to the newest whole minutes that fit, and says so; every item inside it is there.
+    // Past the guard: the window shrinks into the new items, says where it starts, and every item inside it is there.
     let mut tight = Tuning::default();
     tight.select.domain_bytes = 300;
     let bound = packet_with_domain(Some(&digest), &tight);
-    within_guards(&bound, &tight);
     let shown = domain_section(&bound);
     let start = DateTime::parse_from_rfc3339(bound.domain_shown.since.as_deref().unwrap()).unwrap().with_timezone(&Utc);
-    assert!(start > digest.since && shown[0] == format!("- Everything merged and ruled {}:", if start.date_naive() == now().date_naive() { format!("since {} today", start.format("%H:%M UTC")) } else { format!("since yesterday, {}", start.format("%H:%M UTC")) }), "{shown:?}");
     let inside: Vec<String> = digest.items.iter().filter(|item| item.at >= start).map(|item| item.text.clone()).collect();
-    assert!(!inside.is_empty() && inside.len() < 9 && shown[1..] == inside[..], "everything inside the stated window, nothing outside it: {shown:?}");
+    assert!(start > look && shown[0] == format!("New since {} today:", start.format("%H:%M UTC")) && shown[1..] == inside[..] && !inside.is_empty(), "{shown:?}");
     assert_eq!(bound.domain_shown.left_out, 9 - inside.len());
+    assert_eq!(bound.domain.len(), 9, "every item fetched still resolves for the Interpreter");
 
-    // Not even the newest item fits: no section, and the report says why.
+    // Not even the newest item fits: no view of it, and the report says why.
     let mut tiny = Tuning::default();
     tiny.select.domain_bytes = 128;
     let long = domain::Digest { items: vec![domain::Item { at: now() - chrono::Duration::hours(1), text: format!("- GameCult/Long: merged \"{}\", opened by kiko", "y".repeat(200)), about: domain::About::Repo("GameCult/Long".into()) }], ..nine() };
     let none = packet_with_domain(Some(&long), &tiny);
-    assert!(!none.context.contains("domain lately") && none.domain.is_empty() && none.domain_shown.omitted.is_some(), "{}", none.context);
+    assert!(!none.in_view.contains("domain") && none.domain_shown.omitted.is_some(), "{}", none.in_view);
 
     // No count and no "more", in any of them.
     for packet in [&packet, &bound] {
         let section = domain_section(packet).join("\n");
-        assert!(!section.contains(" more") && !section.contains("pull requests") && !section.contains("things"), "{section}");
+        assert!(!section.contains(" more") && !section.contains("pull requests") && !section.contains("things") && !section.contains("left out"), "{section}");
     }
-
-    // Nothing moved (or the read failed, which `project` reports): no heading at all, and no "nothing moved".
+    // Nothing moved (or the read failed, which `project` reports): no heading at all.
     let quiet = packet_with_domain(None, &tuning);
-    assert!(!quiet.context.contains("domain lately") && !interpret::speech_prompt(&quiet, "x", "y", &tuning).contains("domain lately"), "{}", quiet.context);
+    assert!(quiet.in_view.is_empty() && !interpret::speech_prompt(&quiet, "x", "y", &tuning).contains("domain lately"), "{}", quiet.in_view);
 }
 
-/// B2: her own posted lines are never what she was sent. A promise of hers whose words stand in the room as her own line
-/// is shown, not withheld; someone else's words in the room still withhold a quote that repeats them (I16.7).
+/// Map 16.23.4: the outcome guard compares against others' words only, minus any run she wrote first. Her line that
+/// Meta quotes back is hers and is shown; a quote that repeats Meta's own words is still withheld.
 #[test]
-fn b2_her_own_lines_never_withhold_her_promise_words() {
+fn k25_the_outcome_guard_withholds_only_others_words() {
+    let mine = "I'll send the render tonight, after the boil.";
+    let record = |own: Value| json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [{ "room": "#swarm:gamecult.org", "text": mine }], "refused": [], "gaps": [], "heard": ["Meta: you said I'll send the render tonight, after the boil, and I believe you"], "own": own }, "posted": [{ "event": "e1", "room": "#swarm:gamecult.org", "text": mine }] });
+    let told = |record: &Value| outcome::outcome_of(record).unwrap().lines(select::forms(&state()));
+    assert_eq!(told(&record(json!([mine]))), [format!("- #swarm:gamecult.org has, from her: \"{mine}\".")], "quoted back, still hers");
+    assert_eq!(told(&record(json!([]))), ["- #swarm:gamecult.org has, from her: (her words, not shown here).".to_owned()], "Meta's words with no line of hers behind them are withheld");
+}
+
+/// B2, and 16.23.4: her own posted lines are never what she was sent, and her promises are in her view whole: not
+/// withheld for her own line in the room, nor for someone repeating them.
+#[test]
+fn b2_her_promise_words_are_never_withheld() {
     let mut room = chat_room();
     room.messages.push(message("#swarm:gamecult.org", OWN, "Eureka", "Meta, I'll send the render tonight, part 0.", 30, false));
     let packet = packet_of(TurnKind::Chat, &promising(1), &room, &History::default(), 1);
-    assert!(packet.context.contains("her promise: \"I'll send the render tonight, part 0.\"."), "{}", packet.context);
+    assert!(packet.in_view.contains("her promise: \"I'll send the render tonight, part 0.\"."), "{}", packet.in_view);
     assert!(!packet.bodies.iter().any(|body| body.contains("part 0")), "{:?}", packet.bodies);
-    // Kiko saying the same words withholds them: others' words stay guarded.
     let mut echoed = chat_room();
     echoed.messages.push(message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "she said she'll send the render tonight, part 0.", 1, false));
     let packet = packet_of(TurnKind::Chat, &promising(1), &echoed, &History::default(), 1);
-    assert!(packet.context.contains("her promise: (her words, not shown here)."), "{}", packet.context);
+    assert!(packet.in_view.contains("her promise: \"I'll send the render tonight, part 0.\"."), "{}", packet.in_view);
 }

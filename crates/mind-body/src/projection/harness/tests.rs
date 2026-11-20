@@ -383,15 +383,17 @@ fn k23_a_room_fixtures_domain_renders_without_the_forge() {
     let fixture = Fixture::parse(&text).unwrap();
     let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: None, domain: fixture.domain(), reads: None };
     let report = project(&organs, &fixture_request(&harness(dir.path(), None, None), &fixture, Some(control()), 1, None, Through::Projector), fixture.now).unwrap();
+    let view = report["packet"]["in_view"].as_str().unwrap();
+    assert!(view.contains("His domain, as he looks at it now:\nNew since Friday 13 November, 15:00 UTC:\n- GameCult/Lodur: merged \"Reflex: the knee bends first\", opened by nibu"), "{view}");
     let context = report["packet"]["context"].as_str().unwrap();
-    assert!(context.contains("domain lately:\n- Everything merged and ruled since Friday 13 November, 15:00 UTC:\n- GameCult/Lodur: merged \"Reflex: the knee bends first\", opened by nibu"), "{context}");
+    assert!(!context.contains("Lodur"), "the Projector gets nothing of it: {context}");
     assert_eq!((report["domain"]["read"].clone(), report["domain"]["skipped"][0]["why"].clone()), (json!(true), json!("archived")), "{}", report["domain"]);
     assert!(!context.contains("Aetheria-legacy"), "a skipped repo is reported, never shown to her");
 
     let plain = room("quiet-beat.toml");
     let organs = Organs { persona: None, chat: Some(&plain), addressing: plain.addressee(), model: None, domain: plain.domain(), reads: None };
     let report = project(&organs, &fixture_request(&harness(dir.path(), None, None), &plain, Some(control()), 1, None, Through::Projector), plain.now).unwrap();
-    assert!(!report["packet"]["context"].as_str().unwrap().contains("domain lately") && report["domain"]["read"] == json!(false), "{}", report["domain"]);
+    assert!(report["packet"]["in_view"] == "" && report["domain"]["read"] == json!(false), "{}", report["domain"]);
 }
 
 /// Map 16.22.3, the wake as a loop, over a room fixture's recorded reads: the Interpreter names a read, code performs it

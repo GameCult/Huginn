@@ -262,7 +262,7 @@ fn read_domain(source: Option<&dyn DomainSource>, last_wake: Option<DateTime<Utc
     };
     match source.read(since, now) {
         Ok(facts) => {
-            let digest = domain::digest(&facts, since, now, names);
+            let digest = domain::digest(&facts, since, last_wake, now, names);
             let report = json!({ "read": true, "since": digest.since.to_rfc3339(), "items": digest.items.len(), "skipped": facts.skipped });
             (Some(digest), report)
         }
@@ -343,6 +343,8 @@ fn packet_json(packet: &Packet) -> Value {
         "promises": packet.promises,
         "domain": packet.domain,
         "domain_shown": packet.domain_shown,
+        "in_view": packet.in_view,
+        "promises_over": packet.promises_over,
         "context": packet.context,
         "stimulus": packet.stimulus,
         "arrival": packet.arrival,

@@ -137,11 +137,11 @@ pub struct SelectTuning {
     pub here_bytes: usize,
     /// What came of her last turn, in bytes, heading included: taken first, under its own guard (map 16.16).
     pub outcome_bytes: usize,
-    /// Her open promises, in bytes, heading included: under their own guard (map 16.22.1, I16.8).
+    /// Her open promises in her view, in bytes, heading included (map 16.23): a measure, never a cut. Every open promise is
+    /// shown whole; past it the report says the promises overflowed.
     pub promises_bytes: usize,
-    /// What moved in her domain lately, in bytes, heading included: under its own guard (map 16.22.2, I16.8). It is her
-    /// main window on her domain, so it is generous: about twenty whole items at their usual length. A busier window does
-    /// not crowd the packet: it shrinks to the newest whole minutes that fit.
+    /// Her domain in her view, in bytes, headings included (map 16.23.3): her main window on her domain, so generous, Soul's
+    /// 3000 B log and a margin. A busier window does not crowd her view: it shrinks from its old end to what fits.
     pub domain_bytes: usize,
     pub stimulus_bytes: usize,
     /// What was said to her, verbatim, for the Persona stage: on a chat turn, the room's earlier lines too, before the new
@@ -246,8 +246,8 @@ impl Default for SelectTuning {
             notes_bytes: 5120,
             here_bytes: 768,
             outcome_bytes: 1200,
-            promises_bytes: 600,
-            domain_bytes: 3000,
+            promises_bytes: 2000,
+            domain_bytes: 4000,
             stimulus_bytes: 1500,
             heard_bytes: 2500,
             addressed_bytes: 8 * 1024,

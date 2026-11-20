@@ -101,6 +101,9 @@ pub(crate) struct Outcome {
     /// told repeats a run of them (`line`). None when the record does not carry them (a record older than the field, a
     /// hand-made one): then what she was sent is unknown, and every quote is withheld.
     heard: Option<Vec<String>>,
+    /// Her own words on the turn the record is from (the decision's `own`: her lines in the room, her promises' words): a
+    /// run of them quoted back by someone is hers, and is not withheld (map 16.23.4).
+    own: Vec<String>,
 }
 
 fn words(value: &Value) -> Option<String> {
@@ -135,6 +138,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     }
     let room = words(&decision["room"]);
     outcome.heard = decision["heard"].as_array().map(|heard| heard.iter().filter_map(|body| body.as_str().map(str::to_owned)).collect());
+    outcome.own = decision["own"].as_array().into_iter().flatten().filter_map(|words| words.as_str().map(str::to_owned)).collect();
     // A draft refused as an echo is shown by no row: the echo's line quotes none of it, and a gap naming it quotes nothing.
     let echoes: Vec<&Value> = decision["refused"].as_array().into_iter().flatten().filter(|refusal| refusal["reason"] == "echo").map(|refusal| &refusal["draft"]).collect();
     // Each addition's draft, and the part that tells it when the actuator made it.
@@ -391,9 +395,10 @@ impl Part {
     /// promise is still told as a promise she has no way to keep, which she can add to.
     ///
     /// A record that does not say what she was sent on its turn (`heard` None) fails closed: every quote is withheld.
-    fn line(&self, her: Forms, quote_max: usize, heard: Option<&[String]>, sent: &[String]) -> String {
+    fn line(&self, her: Forms, quote_max: usize, heard: Option<&[String]>, sent: &[String], own: &[String]) -> String {
         let sent: Vec<&str> = heard.into_iter().flatten().chain(sent).map(String::as_str).collect();
-        let quoted = |text: &str| if heard.is_none() || repeats(text, &sent) { withheld(her) } else { spoken(&clip(text, quote_max)) };
+        let own: Vec<&str> = own.iter().map(String::as_str).collect();
+        let quoted = |text: &str| if heard.is_none() || repeats(text, &sent, &own) { withheld(her) } else { spoken(&clip(text, quote_max)) };
         format!("- {}{}", self.reached(her, &quoted), self.rest(her, &quoted))
     }
 }
@@ -422,14 +427,13 @@ const REPEAT_RUN: usize = 3;
 /// ("of the", "I think"). What it gives up: a quote of hers that shares three words in a row with what she was sent,
 /// or with what was said to her this turn (her own words quoted back included), is withheld; and someone's words of
 /// one or two words reach the Projector inside a short quote of hers.
-pub(crate) fn repeats(text: &str, sent: &[&str]) -> bool {
+pub(crate) fn repeats(text: &str, sent: &[&str], own: &[&str]) -> bool {
     let tokens = |text: &str| -> Vec<String> { text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).map(str::to_lowercase).collect() };
-    let mine = tokens(text);
-    mine.len() >= REPEAT_RUN
-        && sent.iter().any(|body| {
-            let theirs = tokens(body);
-            mine.windows(REPEAT_RUN).any(|words| theirs.windows(REPEAT_RUN).any(|other| other == words))
-        })
+    let runs = |texts: &[&str]| -> std::collections::BTreeSet<Vec<String>> { texts.iter().flat_map(|text| tokens(text).windows(REPEAT_RUN).map(<[String]>::to_vec).collect::<Vec<_>>()).collect() };
+    // Others' words only (map 16.23.4): a run that also occurs in her own lines or promises is hers, quoted back.
+    let mine = runs(&[text]);
+    let (theirs, own) = (runs(sent), runs(own));
+    mine.iter().any(|run| theirs.contains(run) && !own.contains(run))
 }
 
 impl Outcome {
@@ -441,7 +445,7 @@ impl Outcome {
     /// The `at`th line she is told, its quotes held to `quote_max` bytes, none repeating a run of the words she was sent
     /// on the record's turn or this one (`sent`, this turn's bodies).
     pub(crate) fn line(&self, at: usize, her: Forms, quote_max: usize, sent: &[String]) -> String {
-        self.parts[at].line(her, quote_max, self.heard.as_deref(), sent)
+        self.parts[at].line(her, quote_max, self.heard.as_deref(), sent, &self.own)
     }
 
     /// Every line she is told, whole: the report's.

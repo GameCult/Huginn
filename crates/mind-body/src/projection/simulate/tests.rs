@@ -629,7 +629,7 @@ fn k22_a_promise_persists_across_silent_turns_until_the_person_releases_it() {
     assert_eq!(rounds, [1, 2, 3, 4], "{:?}", turns(&run));
     let opened = &his[0]["committed"]["opened"][0];
     assert_eq!((opened["status"].as_str(), opened["to"].as_str(), opened["words"].as_str()), (Some("blocked"), Some("@meta:gamecult.org"), Some("I'll send the render tonight.")), "{}", his[0]["committed"]);
-    let context = |turn: &Value| turn["report"]["packet"]["context"].as_str().unwrap().to_owned();
+    let context = |turn: &Value| turn["report"]["packet"]["in_view"].as_str().unwrap().to_owned();
     let shown = "His open promises:\n- to Meta";
     assert_eq!((his[1]["outcome"].as_str(), context(his[1]).contains(shown), context(his[2]).contains(shown)), (Some("silent"), true, true), "it stays in front of him through a silent turn: {}", context(his[1]));
     assert!(context(his[1]).contains("his promise: \"I'll send the render tonight.\". He has no way to do it yet."), "{}", context(his[1]));
@@ -682,10 +682,12 @@ says = "good afternoon, everyone"
     .unwrap();
     let model = silent();
     run_plan(&path, &model);
-    let projector: Vec<String> = model.calls.borrow().iter().filter(|(_, prompt)| prompt.starts_with(PROJECTOR_OPENING)).map(|(_, prompt)| prompt.clone()).collect();
-    let with: Vec<&String> = projector.iter().filter(|prompt| prompt.contains("GameCult/Lodur: merged \"Reflex: the knee bends first\"")).collect();
-    assert!(!with.is_empty() && with.len() < projector.len(), "{} of {}", with.len(), projector.len());
-    assert!(with.iter().all(|prompt| !prompt.contains("Libby Test")), "only his packets carry his domain");
+    let calls = model.calls.borrow();
+    assert!(calls.iter().filter(|(_, prompt)| prompt.starts_with(PROJECTOR_OPENING)).all(|(_, prompt)| !prompt.contains("Reflex")), "the Projector gets nothing of it");
+    let persona: Vec<&String> = calls.iter().map(|(_, prompt)| prompt).filter(|prompt| !prompt.starts_with(PROJECTOR_OPENING) && !prompt.starts_with(crate::projection::interpret::SPEECH_OPENING)).collect();
+    let with: Vec<&&String> = persona.iter().filter(|prompt| prompt.contains("GameCult/Lodur: merged \"Reflex: the knee bends first\"")).collect();
+    assert!(!with.is_empty() && with.len() < persona.len(), "{} of {}", with.len(), persona.len());
+    assert!(with.iter().all(|prompt| prompt.contains("Who you are:\nTobiah")), "only his view carries his domain");
 }
 
 /// B4: the report shows what is verified: her open promises as her packet showed them, the state proposed, and what the
@@ -694,7 +696,7 @@ says = "good afternoon, everyone"
 fn b4_a_turns_details_show_her_promises_the_proposals_and_the_commit() {
     let turn = json!({
         "report": {
-            "packet": { "context": "What came of his last turn:\n- x.\nHis open promises:\n- to Meta, 2 h ago, in #minds:gamecult.org, his promise: \"I'll send the render tonight.\". He has no way to do it yet.\nHere and now:\n- now: Friday" },
+            "packet": { "in_view": "His open promises:\n- to Meta, 2 h ago, in #minds:gamecult.org, his promise: \"I'll send the render tonight.\". He has no way to do it yet.\n\nHis domain, as he looks at it now:" },
             "renders": [{ "interpreter": { "state": [{ "kind": "promise_close", "promise": "c1", "how": "withdrawn", "evidence": { "draft": 1 } }] } }]
         },
         "committed": {

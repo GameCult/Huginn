@@ -397,6 +397,8 @@ pub(crate) fn floor_minute(at: DateTime<Utc>) -> DateTime<Utc> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Digest {
     pub(crate) since: DateTime<Utc>,
+    /// Her last wake: what came after it is new to her.
+    pub(crate) last_look: Option<DateTime<Utc>>,
     pub(crate) now: DateTime<Utc>,
     pub(crate) items: Vec<Item>,
 }
@@ -415,7 +417,7 @@ fn by(who: Who, names: &Names) -> String {
 
 /// Every ruling admitted and every pull request merged from `since` to `now`, one item each, newest first, each whole:
 /// `- lodur: ruled by Meta and Nibu: "…"` and `- GameCult/AquaSynth: merged "…", opened by aqua`. Nothing is counted.
-pub(crate) fn digest(facts: &DomainFacts, since: DateTime<Utc>, now: DateTime<Utc>, names: &Names) -> Digest {
+pub(crate) fn digest(facts: &DomainFacts, since: DateTime<Utc>, last_look: Option<DateTime<Utc>>, now: DateTime<Utc>, names: &Names) -> Digest {
     let since = floor_minute(since);
     let within = |at: DateTime<Utc>| since <= at && at <= now;
     let mut items: Vec<Item> = Vec::new();
@@ -433,7 +435,7 @@ pub(crate) fn digest(facts: &DomainFacts, since: DateTime<Utc>, now: DateTime<Ut
     }
     // Newest first; a tie keeps the order read.
     items.sort_by_key(|item| std::cmp::Reverse(item.at));
-    Digest { since, now, items }
+    Digest { since, last_look, now, items }
 }
 
 #[cfg(test)]
