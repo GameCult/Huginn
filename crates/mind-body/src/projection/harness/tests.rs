@@ -507,3 +507,17 @@ fn k24_the_reply_after_a_read_gets_her_whole_budget_and_a_cut_draft_is_not_hers(
     let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] })).unwrap().lines(crate::projection::select::forms(&control()));
     assert!(!told.iter().any(|line| line.contains("finished writing")), "{told:?}");
 }
+
+/// Soul at F.1 (72 calls reported, 76 made): every call of a reading wake is in the usage totals, the continuations and
+/// the earlier Interpreter calls too.
+#[test]
+fn k24_every_call_of_a_reading_wake_is_counted() {
+    let fixture = reading_room("quiet-beat.toml");
+    let model = Scripted::new(|prompt| if prompt.contains("LOOP-READ") { "So the knee goes first.".into() } else { "I want to see what changed in GameCult/Lodur#12.".into() }).interpreting(|prompt| {
+        let read = if prompt.contains("Earlier in his moment") { Value::Null } else { json!({ "kind": "repo", "target": "GameCult/Lodur#12", "quote": "I want to see what changed" }) };
+        json!({ "say": [], "gaps": [], "read": read }).to_string()
+    });
+    let report = wake_of(&fixture, &model);
+    let counted: u64 = usage_total(std::slice::from_ref(&report)).values().map(|row| row["calls"]).sum();
+    assert_eq!((counted, model.calls.borrow().len()), (5, 5), "projector, persona, interpreter, continuation, interpreter");
+}

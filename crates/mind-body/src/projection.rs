@@ -413,7 +413,8 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
         }
     };
     let mut prose = cap_words(&first.answer.text, tuning.persona.words);
-    let mut usage = vec![json!(first.answer.usage)];
+    // Each continuation's call, its usage under `usage` so the report's totals count it (Soul: 72 of 76 calls counted).
+    let mut continuations: Vec<Value> = Vec::new();
     render["persona"] = json!({ "words": words(&prose), "cut_at_budget": words(&first.answer.text) > tuning.persona.words, "usage": first.answer.usage, "prose": prose });
     if through != Through::Interpreter {
         return render;
@@ -465,7 +466,7 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
         };
         let segment = cap_words(&continued.answer.text, tuning.persona.words);
         cut = words(&continued.answer.text) > tuning.persona.words;
-        usage.push(json!(continued.answer.usage));
+        continuations.push(json!({ "usage": continued.answer.usage, "words": words(&segment), "cut_at_budget": cut }));
         turns.push(Turn::Assistant { text: segment.clone(), states: continued.states });
         before = format!("{before}{}\n\n{bridge}\n\n", &prose[from..]);
         prose = format!("{prose}\n\n{segment}");
@@ -501,8 +502,8 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
     }
     render["persona"]["prose"] = json!(prose);
     render["persona"]["words"] = json!(words(&prose));
-    render["persona"]["segments"] = json!(usage.len());
-    render["persona"]["usage_by_segment"] = json!(usage);
+    render["persona"]["segments"] = json!(1 + continuations.len());
+    render["persona"]["continuations"] = json!(continuations);
     render["interpreter"] = decision;
     render
 }

@@ -534,6 +534,12 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
     if let Some(reads) = wake.earlier.map(|earlier| earlier["reads"].clone()).filter(Value::is_array) {
         decision["reads"] = reads;
     }
+    // The earlier calls of this wake, each with its usage, so the report's totals count every call (Soul: 72 of 76).
+    if let Some(before) = wake.earlier {
+        let mut calls = before["earlier_calls"].as_array().cloned().unwrap_or_default();
+        calls.push(json!({ "usage": before["usage"] }));
+        decision["earlier_calls"] = json!(calls);
+    }
     if let Some(open) = found.unfinished {
         decision["unfinished"] = json!(prose[open + DRAFT_OPEN.len()..].trim());
     }
