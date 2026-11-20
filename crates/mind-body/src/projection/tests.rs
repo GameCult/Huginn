@@ -8,7 +8,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-use super::narrate::{INSTRUCTIONS, MAX_OUTPUT_TOKENS, PROJECTOR_FRAME};
+use super::narrate::{INSTRUCTIONS, MAX_OUTPUT_TOKENS, PROJECTOR_OPENING};
 use super::select::{Lens, Overflow, Pool};
 use super::tuning::Tuning;
 use super::*;
@@ -861,7 +861,7 @@ impl Recorded {
 impl Model for Recorded {
     fn ask(&self, request_id: &str, model: &str, prompt: &str, _schema: Option<&str>) -> std::result::Result<Answer, Failed> {
         self.calls.borrow_mut().push((request_id.to_owned(), model.to_owned(), prompt.to_owned()));
-        let text = if prompt.starts_with(PROJECTOR_FRAME) { (self.narration)(prompt) } else { (self.judge)(prompt) };
+        let text = if prompt.starts_with(PROJECTOR_OPENING) { (self.narration)(prompt) } else { (self.judge)(prompt) };
         let usage = Spent { model: model.to_owned(), input_tokens: prompt.len() as u64, output_tokens: text.len() as u64, cache_read_tokens: 7, cache_write_tokens: 3, reasoning_tokens: None };
         Ok(Answer { text, usage: Some(usage) })
     }
@@ -1501,7 +1501,7 @@ fn a_failed_call_keeps_the_report_and_its_usage() {
             match self.0.get() {
                 3 => Err(Failed { reason: "the model's turn ended early: MaxOutputTokens".into(), usage }),
                 5 => Err(Failed { reason: "the connector did not answer".into(), usage: None }),
-                _ => Ok(Answer { text: if prompt.starts_with(PROJECTOR_FRAME) { "I am here. The room is quiet.".into() } else { "A".into() }, usage }),
+                _ => Ok(Answer { text: if prompt.starts_with(PROJECTOR_OPENING) { "I am here. The room is quiet.".into() } else { "A".into() }, usage }),
             }
         }
     }
@@ -1653,15 +1653,15 @@ fn every_person_the_packet_names_from_the_room_has_pronouns_and_an_unknown_one_i
 fn the_projector_frame_is_huginns_lived_frame_and_carries_no_ghostlight_membrane() {
     let packet = packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1);
     let prompt = narrate::projector_prompt(&packet, &Tuning::default());
-    assert!(prompt.starts_with(PROJECTOR_FRAME), "{prompt}");
+    assert!(prompt.starts_with(PROJECTOR_OPENING), "{prompt}");
     assert!(!prompt.contains("membrane") && !prompt.contains(ghostlight_persona_projection::MEMBRANE_SCHEMA), "no Ghostlight projector membrane marker: {prompt}");
     for dropped in ["no temperament", "No metaphor", "no atmosphere", "Say only what changes the decision", "thin stream"] {
         assert!(!prompt.contains(dropped), "dropped from Ghostlight's frame (map 16.3): {dropped}");
     }
     // Self's frame gaps after Soul's K1-K3 pass: Ghostlight's unknown-plainly and no-recap rules, focus, no options, no
     // invented acts or lines, and the sketch of who she is as material too.
-    for added in ["say plainly what is unknown rather than filling it", "Do not recap", "Render the two or three notes this moment touches and leave the rest.", "Do not weigh options, list what they might say or do, or steer toward a decision: end where the moment is, not on a resolution.", "no act or event of their own (nothing they did, drafted, sent or decided) and no line anyone said that is not below", "How their words run is the stream's idiom, never its material"] {
-        assert!(PROJECTOR_FRAME.contains(added), "{added}");
+    for added in ["say plainly what is unknown rather than filling it", "Do not recap", "Render the two or three notes this moment touches and leave the rest.", "Do not weigh options, list what she might say or do, or steer toward a decision: end where the moment is, not on a resolution.", "no act or event of her own (nothing she did, drafted, sent or decided) and no line anyone said that is not below", "How her words run is the stream's idiom, never its material"] {
+        assert!(narrate::projector_frame(packet.forms).contains(added), "{added}");
     }
     let guidance = Tuning::default().projector.guidance;
     assert!(!guidance.contains("weigh options"), "the frame owns it; the guidance does not repeat it");
@@ -1669,9 +1669,9 @@ fn the_projector_frame_is_huginns_lived_frame_and_carries_no_ghostlight_membrane
         assert!(prompt.contains(kept), "{kept}");
     }
     let at = |part: &str| prompt.find(part).unwrap_or_else(|| panic!("{part} in {prompt}"));
-    let order = ["How her words run:\n", "Guidance:\n", "Begin from ", "Who they are:\n", "Here and now:\n", "People here, as she holds them:\n", "Notes about her, set down at another time:\n", "What reaches them:\n", "Use at most "];
+    let order = ["How her words run:\n", "Guidance:\n", "Begin from ", "Who she is:\n", "Here and now:\n", "People here, as she holds them:\n", "Notes about her, set down at another time:\n", "What reaches her:\n", "Use at most "];
     assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])), "the frame, the voice, the guidance, the lens, the name, the sections, the stimulus, the budget: {prompt}");
-    assert!(!PROJECTOR_FRAME.contains("manner"), "the heading carries what the manner sentence said");
+    assert!(!narrate::projector_frame(packet.forms).contains("manner"), "the heading carries what the manner sentence said");
     assert!(!prompt.contains("Notes on their present"), "the sections carry their own headings: {prompt}");
 }
 
@@ -1683,7 +1683,7 @@ fn her_voice_reaches_the_projector_and_no_other_stage() {
     let tuning = Tuning::default();
     let projector = narrate::projector_prompt(&packet, &tuning);
     // Under its own heading, after the frame and before the guidance: the stream's idiom, not who she is (map 16.19.3).
-    assert!(projector.contains("\n\nHow her words run:\nSpeaks in quartz-sentinel cadences.\n\nGuidance:\n") && projector.contains("Who they are:\nEureka (she/her)\n"), "{projector}");
+    assert!(projector.contains("\n\nHow her words run:\nSpeaks in quartz-sentinel cadences.\n\nGuidance:\n") && projector.contains("Who she is:\nEureka (she/her)\n"), "{projector}");
     assert_eq!(projector.matches("quartz-sentinel").count(), 1, "{projector}");
     let mut quiet = packet.clone();
     quiet.voice = String::new();
@@ -1714,6 +1714,51 @@ fn the_projector_is_told_not_to_retell_not_to_offer_options_and_not_to_owe() {
     assert!(persona.contains(&format!("Voice and setting guidance:\n{form}\n\nContinue her inner stream")), "{persona}");
     assert!(form.contains("between <typed> and </typed>") && form.contains("never leaves her"), "{form}");
     assert!(!persona.contains("quotation marks") && !persona.contains("@"), "no other speech convention: the Interpreter decides what is sent");
+}
+
+/// Whether a text calls someone "she" or "her", as a word.
+fn says_she(text: &str) -> bool {
+    text.split(|c: char| !c.is_alphabetic()).any(|word| word.eq_ignore_ascii_case("she") || word.eq_ignore_ascii_case("her") || word.eq_ignore_ascii_case("hers") || word.eq_ignore_ascii_case("herself"))
+}
+
+#[test]
+fn every_frame_and_default_guidance_speaks_of_him_or_them_in_their_own_pronouns() {
+    let tuning = Tuning::default();
+    for (pronouns, theirs) in [("he/him", "his"), ("they/them (any pronouns)", "their")] {
+        let mut state = json!({ "publicName": "Heimdall", "presentation": { "pronouns": pronouns } });
+        state["affect"] = state_value_affect();
+        let packet = packet_of(TurnKind::Chat, &state, &chat_room(), &History::default(), 1);
+        let her = packet.forms;
+        // Code's frames and the default guidances, in each of the three prompts: none holds "she" or "her" for him.
+        let parts = [
+            ("the Projector's frame", narrate::projector_frame(her)),
+            ("the Projector's guidance", select::voiced(&tuning.projector.guidance, her)),
+            ("the speech form", narrate::persona_speech_form(her)),
+            ("the Persona's guidance", select::voiced(&tuning.persona.guidance, her)),
+            ("the Interpreter's guidance", select::voiced(&tuning.interpreter.guidance, her)),
+        ];
+        for (part, text) in &parts {
+            assert!(!says_she(text) && !text.contains('{'), "{pronouns}: {part} says she or keeps a placeholder: {text}");
+        }
+        assert!(parts[0].1.contains(&format!("in {theirs} own thought")) && parts[3].1.starts_with(&format!("Continue {theirs} inner stream")), "{pronouns}");
+        // The prompts' own headings follow the same owner.
+        let projector = narrate::projector_prompt(&packet, &tuning);
+        assert!(projector.contains(&format!("\n\nWhat reaches {}:\n", her.obj)) && projector.contains(&format!("\n\nWho {} {}:\nHeimdall", her.subj, her.be)), "{projector}");
+        let speech = interpret::speech_prompt(&packet, "x", "y", &tuning);
+        assert!(speech.contains(&format!("{} prose:\ny", select::capitalized(her.poss))), "{speech}");
+    }
+    // A tuning's guidance written with placeholders renders per Mind.
+    let mut written = Tuning::default();
+    written.projector.guidance = "{cap_subj} {be} here; {poss} room is quiet, and nobody asks {obj} anything.".into();
+    for (pronouns, rendered) in [("she/her", "She is here; her room is quiet, and nobody asks her anything."), ("he/him", "He is here; his room is quiet, and nobody asks him anything."), ("any", "They are here; their room is quiet, and nobody asks them anything.")] {
+        let packet = packet_of(TurnKind::Beat, &json!({ "publicName": "M", "presentation": { "pronouns": pronouns } }), &Room::default(), &History::default(), 1);
+        assert!(narrate::projector_prompt(&packet, &written).contains(&format!("Guidance:\n{rendered}\n")), "{pronouns}");
+    }
+}
+
+/// The bonds of `state()`, so a packet shows people here.
+fn state_value_affect() -> Value {
+    json!({ "socialBonds": state()["affect"]["socialBonds"].clone() })
 }
 
 #[test]

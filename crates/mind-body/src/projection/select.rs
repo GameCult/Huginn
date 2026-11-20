@@ -76,6 +76,14 @@ pub(crate) fn forms(state: &Value) -> Forms {
     }
 }
 
+/// A text in her pronouns (map 16.19.7): the tuning's guidance names her by the fields of `Forms` in braces (`{subj}`,
+/// `{obj}`, `{poss}`; `{cap_subj}` and `{cap_poss}` to begin a sentence; `{be}`, `{has}` and `{s}` where a verb agrees),
+/// and code fills them, so one file serves every Mind and none is called "she" who is not.
+pub(crate) fn voiced(text: &str, her: Forms) -> String {
+    let cap_poss = capitalized(her.poss);
+    [("{subj}", her.subj), ("{cap_subj}", her.cap_subj), ("{obj}", her.obj), ("{poss}", her.poss), ("{cap_poss}", cap_poss.as_str()), ("{be}", her.be), ("{has}", her.has), ("{s}", her.s)].iter().fold(text.to_owned(), |text, &(mark, word)| text.replace(mark, word))
+}
+
 /// What kind of turn the packet is for. The stimulus and nothing else differs between them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

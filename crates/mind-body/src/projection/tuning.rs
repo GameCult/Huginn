@@ -21,11 +21,11 @@ pub const TUNING_FILE: &str = "persona-tuning.toml";
 
 /// The Persona stage's setting (map section 2): she continues the Projector's paragraph, her interior. It is not a reply
 /// to the room. How she sets down words she would type is code's form, not this (`narrate::persona_speech_form`, map
-/// 16.19.1).
-const PERSONA_GUIDANCE: &str = "Continue her inner stream where the paragraph leaves off: her own next thoughts, in the first person, in her own words. This is not a message to the room. In a busy room most moments pass with nothing said.";
+/// 16.19.1). Every default guidance names her by `Forms` placeholders (`select::voiced`, map 16.19.7).
+const PERSONA_GUIDANCE: &str = "Continue {poss} inner stream where the paragraph leaves off: {poss} own next thoughts, in the first person, in {poss} own words. This is not a message to the room. In a busy room most moments pass with nothing said.";
 
 /// The setting the Projector renders for. No task: in the Persona-only shape nothing is work she owes.
-const GUIDANCE: &str = "This person is a Mind of the GameCult swarm. She lives in its chat rooms among the operator, the other Minds and whoever drops by. Render the moment as she lives it: who is here and how they sit with her, what she carries, what she wants. What was said reaches her word for word after this stream, so never retell or summarise it: render what it stirs in her and what she makes of the people who said it. Render the conversation as it stands. Leave out whatever the context does not carry: an absence is not part of her moment. Use each person's pronouns as given.";
+const GUIDANCE: &str = "This person is a Mind of the GameCult swarm. {cap_subj} live{s} in its chat rooms among the operator, the other Minds and whoever drops by. Render the moment as {subj} live{s} it: who is here and how they sit with {obj}, what {subj} hold{s}, what {subj} want{s}. What was said reaches {obj} word for word after this stream, so never retell or summarise it: render what it stirs in {obj} and what {subj} make{s} of the people who said it. Render the conversation as it stands. Leave out whatever the context does not carry: an absence is not part of {poss} moment. Use each person's pronouns as given.";
 
 
 /// The least `here_bytes` may be: the heading, the hour and the longest mood line always fit.
@@ -190,7 +190,7 @@ impl Default for ProjectorTuning {
 }
 
 /// What counts as her choosing to send a draft now (map 16.7): the experiment's lever over when a draft is said.
-const INTERPRETER_GUIDANCE: &str = "A draft is speech only when her prose shows her choosing to send it now. Wondering whether to speak, deciding to wait or stay quiet, or saying that she says nothing, is not speech. An empty say list is the usual answer in a busy room.";
+const INTERPRETER_GUIDANCE: &str = "A draft is speech only when {poss} prose shows {obj} choosing to send it now. Wondering whether to speak, deciding to wait or stay quiet, or saying that {subj} say{s} nothing, is not speech. An empty say list is the usual answer in a busy room.";
 
 /// The Interpreter's speech call: its model and its guidance. The speech frame is code (`interpret`): the room and private
 /// rules, attribution, choosing among her drafts and never writing her words, the contract and the gap kinds are not knobs.

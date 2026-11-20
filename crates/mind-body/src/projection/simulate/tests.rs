@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::*;
 use crate::projection::harness::tests::{Scripted, control};
 use serde_json::json;
-use crate::projection::narrate::PROJECTOR_FRAME;
+use crate::projection::narrate::PROJECTOR_OPENING;
 use crate::projection::{Answer, Failed, Model, Spent};
 
 const TOBIAH: &str = "@eureka:gamecult.org";
@@ -211,7 +211,7 @@ struct FailingPersona;
 
 impl Model for FailingPersona {
     fn ask(&self, _request_id: &str, model: &str, prompt: &str, _schema: Option<&str>) -> std::result::Result<Answer, Failed> {
-        if prompt.starts_with(PROJECTOR_FRAME) {
+        if prompt.starts_with(PROJECTOR_OPENING) {
             Ok(Answer { text: "The room is slow.".into(), usage: None })
         } else {
             Err(Failed { reason: "the provider failed the call: Overloaded".into(), usage: Some(Spent { model: model.into(), input_tokens: 5, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: None }) })

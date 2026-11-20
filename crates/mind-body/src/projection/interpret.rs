@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::narrate::{Model, heard_overlap, lived_stream, words};
-use super::select::{Forms, Packet, capitalized, turn_words};
+use super::select::{Forms, Packet, capitalized, turn_words, voiced};
 use super::tuning::Tuning;
 
 /// The most lines she says in one turn.
@@ -251,7 +251,7 @@ pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tunin
         numbered.push_str(&format!("- {} began one more and was cut off before finishing it: it is no draft and cannot be said\n", her.subj));
     }
     // The tuning's guidance, as a paragraph of its own; an empty one leaves no gap in the frame.
-    let guidance = tuning.interpreter.guidance.trim();
+    let guidance = voiced(tuning.interpreter.guidance.trim(), her);
     let guidance = if guidance.is_empty() { String::new() } else { format!("{guidance}\n\n") };
     format!(
         "{}\n\n{guidance}{}\n\nWho {} {}:\n{}\n\nWhat {} can do here:\n{}.\n\nThe room: {} ({}).\nWho is in it, as label \u{2014} Matrix id:\n{people}\nWhat {} know{} privately, none of it to be said here:\n{private}\nWhat reached {}:\n{}\n\n{poss} lived moment:\n{}\n\n{poss} prose:\n{prose}\n\n{poss} drafts, by number:\n{numbered}",

@@ -17,7 +17,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::interpret::{DRAFT_CLOSE, DRAFT_OPEN};
-use super::select::{Forms, Packet, TurnKind};
+use super::select::{Forms, Packet, TurnKind, capitalized, voiced};
 use super::tuning::Tuning;
 
 /// One tool-less model turn. `KitModel` is the one live owner; a test answers with recorded text.
@@ -152,24 +152,38 @@ pub(crate) fn word_budget(kind: TurnKind, tuning: &Tuning) -> usize {
 /// moment is perceived, not news, and a lack in it is felt only when the moment reaches for it (map 16.6); no invented act, event or
 /// line of hers or anyone's; focus on two or three notes (map 16.8: the frame owns focus, the byte caps are guards); and
 /// no options and no steering toward a decision. A fix to Ghostlight's membrane is read and ported here on purpose;
-/// nothing reaches this frame from it.
-pub(crate) const PROJECTOR_FRAME: &str = "You are a private Projector. Write one person's present moment from inside it, in the first person and the present tense: the lived stream they will go on to continue in their own thought. Their interior is the point: what they feel, want, fear and remember, and how the people here sit with them, rendered as lived, not listed.
+/// nothing reaches this frame from it. In her own pronouns (map 16.19.7): never a generic "they" beside a packet in "he".
+pub(crate) fn projector_frame(her: Forms) -> String {
+    let Forms { subj, obj, poss, be, s, .. } = her;
+    let cap_poss = capitalized(poss);
+    format!(
+        "{PROJECTOR_OPENING} Write one person's present moment from inside it, in the first person and the present tense: the lived stream {subj} will go on to continue in {poss} own thought. {cap_poss} interior is the point: what {subj} feel{s}, want{s}, fear{s} and remember{s}, and how the people here sit with {obj}, rendered as lived, not listed.
 
-Render only what is established below: who they are, their present under its headings, and what reaches them. Anything absent from these is unavailable: render suspicion or speculation as uncertainty, never as remembered or perceived fact, and say plainly what is unknown rather than filling it. Furnish no place, object or event they do not give: no act or event of their own (nothing they did, drafted, sent or decided) and no line anyone said that is not below. Each heading says what its lines are. Here and now is the hour, how their mood leans when it does, and the room as it stands. Their body is how the moment reaches them and how they can answer it: it is not news to them, and a lack in it is felt only when the moment reaches for something it cannot do. The people here are as they hold them, not as those people are. The notes about them were set down at another time, by others and by their own past self: all of it is material for the stream and never its wording. How their words run is the stream's idiom, never its material: it shows in how the stream moves, and nothing in the stream remarks on it.
+Render only what is established below: who {subj} {be}, {poss} present under its headings, and what reaches {obj}. Anything absent from these is unavailable: render suspicion or speculation as uncertainty, never as remembered or perceived fact, and say plainly what is unknown rather than filling it. Furnish no place, object or event these do not give: no act or event of {poss} own (nothing {subj} did, drafted, sent or decided) and no line anyone said that is not below. Each heading says what its lines are. Here and now is the hour, how {poss} mood leans when it does, and the room as it stands. {cap_poss} body is how the moment reaches {obj} and how {subj} can answer it: it is not news to {obj}, and a lack in it is felt only when the moment reaches for something it cannot do. The people here are as {subj} hold{s} them, not as those people are. The notes about {obj} were set down at another time, by others and by {poss} own past self: all of it is material for the stream and never its wording. How {poss} words run is the stream's idiom, never its material: it shows in how the stream moves, and nothing in the stream remarks on it.
 
-Render the two or three notes this moment touches and leave the rest. Do not recap the notes or what reaches them. Do not weigh options, list what they might say or do, or steer toward a decision: end where the moment is, not on a resolution. Do not choose actions, emit schemas, expose field names or ids, or claim world effects.";
+Render the two or three notes this moment touches and leave the rest. Do not recap the notes or what reaches {obj}. Do not weigh options, list what {subj} might say or do, or steer toward a decision: end where the moment is, not on a resolution. Do not choose actions, emit schemas, expose field names or ids, or claim world effects."
+    )
+}
+
+/// How every Projector prompt begins, whoever she is: the test doubles route on it.
+pub(crate) const PROJECTOR_OPENING: &str = "You are a private Projector.";
 
 /// The Projector's prompt, in this order: the frame, how her words run (her voice, under its own heading, map 16.19.3),
 /// the tuning's guidance, the lens as where to begin, her name, the packet's headed sections, the stimulus and the word
 /// budget.
 pub(crate) fn projector_prompt(packet: &Packet, tuning: &Tuning) -> String {
-    let voice = if packet.voice.is_empty() { String::new() } else { format!("How {} words run:\n{}\n\n", packet.forms.poss, packet.voice) };
+    let her = packet.forms;
+    let voice = if packet.voice.is_empty() { String::new() } else { format!("How {} words run:\n{}\n\n", her.poss, packet.voice) };
     format!(
-        "{PROJECTOR_FRAME}\n\n{voice}Guidance:\n{}\n\nBegin from {}.\n\nWho they are:\n{}\n\n{}\n\nWhat reaches them:\n{}\n\nUse at most {} words. Return only the lived stream.",
-        tuning.projector.guidance.trim(),
+        "{}\n\n{voice}Guidance:\n{}\n\nBegin from {}.\n\nWho {} {}:\n{}\n\n{}\n\nWhat reaches {}:\n{}\n\nUse at most {} words. Return only the lived stream.",
+        projector_frame(her),
+        voiced(tuning.projector.guidance.trim(), her),
         packet.lens.words(&packet.forms),
+        her.subj,
+        her.be,
         packet.name,
         packet.context,
+        her.obj,
         packet.stimulus,
         word_budget(packet.kind, tuning),
     )
@@ -231,7 +245,7 @@ pub(crate) fn persona_speech_form(her: Forms) -> String {
 /// (invariant 7). The domain guidance is code's speech form, then the tuning's setting line: Ghostlight's membrane is
 /// unchanged.
 pub(crate) fn persona_prompt(packet: &Packet, narration: &str, tuning: &Tuning) -> String {
-    let guidance = tuning.persona.guidance.trim();
+    let guidance = voiced(tuning.persona.guidance.trim(), packet.forms);
     let form = persona_speech_form(packet.forms);
     let domain_guidance = if guidance.is_empty() { form } else { format!("{form}\n\n{guidance}") };
     build_persona_prompt(&PersonaPrompt { identity: &packet.name, lived_stream: &lived_stream(narration, &packet.heard), domain_guidance: &domain_guidance, word_budget: tuning.persona.words })
@@ -399,8 +413,9 @@ pub(crate) fn distinct_2(narrations: &[String]) -> f64 {
 
 /// The judge's question: which of two packets a narration was written from.
 pub(crate) fn judge_prompt(first: &Packet, second: &Packet, narration: &str) -> String {
+    let poss = first.forms.poss;
     format!(
-        "Two descriptions, A and B, of one person's present moment differ in what she carries. Below them is a first-person passage written from exactly one of them. Answer with the single letter of the description the passage was written from: A or B.\n\nA:\n{}\n{}\n\nB:\n{}\n{}\n\nPassage:\n{narration}\n\nAnswer A or B.",
+        "Two descriptions, A and B, of one person's present moment differ in what is on {poss} mind. Below them is a first-person passage written from exactly one of them. Answer with the single letter of the description the passage was written from: A or B.\n\nA:\n{}\n{}\n\nB:\n{}\n{}\n\nPassage:\n{narration}\n\nAnswer A or B.",
         first.context, first.stimulus, second.context, second.stimulus
     )
 }
