@@ -1,0 +1,9 @@
+{
+  "interpreter": {
+    "room": "!dm-meta:gamecult.org",
+    "said": [],
+    "refused": [{ "draft": 1, "text": "I know where you live, and busy doesn't count as an answer.", "reason": "echo", "why": "mostly words she heard: an echo, not her speech" }],
+    "gaps": []
+  },
+  "posted": []
+}

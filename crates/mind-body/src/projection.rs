@@ -20,6 +20,7 @@
 pub mod harness;
 mod interpret;
 mod narrate;
+mod outcome;
 mod select;
 mod simulate;
 mod tuning;
@@ -191,6 +192,11 @@ pub struct Request {
     pub recent: Vec<Vec<String>>,
     /// The rooms that are hers, by the key the lines carry: a simulation's plan. The live body records none yet.
     pub own_rooms: Vec<String>,
+    /// The record of her last turn, which her packet opens with what came of (`outcome::outcome_of`): the Interpreter's
+    /// decision under `interpreter` and the receipts of the lines that went out under `posted`, or `failed`. A
+    /// simulation carries each turn's to her next; a harness run takes a fixture's (`--last-outcome`). None live until
+    /// the commit's trace (C3c) carries it.
+    pub last_outcome: Option<Value>,
 }
 
 /// Her addressee: the heartbeat's row for her when its table holds one, else her own names (handle and public name).
@@ -271,7 +277,7 @@ fn packet_json(packet: &Packet) -> Value {
         "present": packet.present,
         "selected": packet.selected,
         // Each section's bytes under its own guard, and the sum the Projector is shown of her (map 16.19.4).
-        "bytes": { "identity": packet.identity().len(), "here": packet.sections.here, "body": packet.sections.body, "people": packet.sections.people, "notes": packet.sections.notes, "total": packet.identity().len() + packet.context.len(), "stimulus": packet.stimulus.len(), "heard": packet.heard.len() },
+        "bytes": { "identity": packet.identity().len(), "outcome": packet.sections.outcome, "here": packet.sections.here, "body": packet.sections.body, "people": packet.sections.people, "notes": packet.sections.notes, "total": packet.identity().len() + packet.context.len(), "stimulus": packet.stimulus.len(), "heard": packet.heard.len() },
         "bound": packet.sections.bound,
         "overflow": packet.overflow,
         "clipped": packet.clipped,
@@ -366,9 +372,9 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
         Some(chat) => read_room(chat, request, &own),
         None => (Room { here: request.room.clone(), last_heard: request.last_heard.clone(), own: request.own_rooms.clone(), ..Room::default() }, json!({ "read": false, "why": "no mouth is configured" })),
     };
-    // Freshness and her own recent words come from trace v2, which the commit writes (C3c); until then only what the
-    // caller carried from earlier turns of its own.
-    let history = History { recent: request.recent.clone(), ..History::default() };
+    // Freshness, her own recent words and what came of her last turn come from trace v2, which the commit writes (C3c);
+    // until then only what the caller carried from earlier turns of its own.
+    let history = History { recent: request.recent.clone(), last: request.last_outcome.as_ref().and_then(outcome::outcome_of), ..History::default() };
     let people = People { operators: &request.operators, minds: &request.minds, own_sender: &request.own_sender };
     let inputs = Inputs { kind: request.kind, state: &state, room: &room, history: &history, observation: None, people, now, seed: request.seed, affordances: &[] };
     let can = affordances(organs, room_report["read"] == true, turn_room(&inputs), request.through);
@@ -382,6 +388,8 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
         "room": room_report,
         "addressing": addressing,
         "history": if request.recent.is_empty() { json!("none: freshness and her own recent words come from trace v2, which the commit writes (C3c)") } else { json!({ "recent_projections": request.recent.len() }) },
+        // What she is told of her last turn, whole, and what of its record she is not told, and why.
+        "last_outcome": history.last.as_ref().map_or_else(|| json!("none"), |last| json!({ "told": last.lines(select::forms(&state)), "omitted": last.omitted })),
     });
     let Some(renders) = request.renders else {
         report["packet"] = packet_json(&select(&inputs, tuning));

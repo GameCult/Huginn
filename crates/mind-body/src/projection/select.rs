@@ -4,7 +4,8 @@
 //! The Projector shows her self and her room: her persona state and what the mouth showed. Her Mind is not read
 //! here; reaching into it is the Interpreter's, through its read tools, when wondering leads to reading.
 //!
-//! Every packet carries its fixed slots: identity, the hour, her mood when it leans, her body (`body_lines`: her senses
+//! Every packet carries its fixed slots: what came of her last turn when there is one (`outcome`, first), identity, the
+//! hour, her mood when it leans, her body (`body_lines`: her senses
 //! and actuators from `embodiment`, and what this turn can do from `Affordance`), a bond line for each person
 //! present, the group state (who has been talking to whom, `group_line`), and the stimulus. The rest comes from her
 //! state's pools. The context is rendered in headed sections (`Section`), each saying what kind of text its lines are,
@@ -33,6 +34,7 @@ use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::Affordance;
+use super::outcome::Outcome;
 use super::tuning::{LensWeights, Tuning};
 use crate::address::localpart;
 
@@ -52,6 +54,8 @@ const NAME_BYTES: usize = 80;
 const ALSO_HERE_BYTES: usize = 300;
 /// A body entry the guard would cut to this many bytes or fewer says nothing, and is left out.
 const BODY_ENTRY_MIN: usize = 40;
+/// The fewest bytes of her words an outcome line past its guard keeps: less says nothing, and the line is left out.
+const OUTCOME_QUOTE_MIN: usize = 40;
 
 /// Her pronouns as the packet speaks of her (from `presentation.pronouns`: he, she, or they for anything else, "any"
 /// included), with the verb forms that agree with them.
@@ -149,14 +153,17 @@ pub(crate) struct Said {
     pub at: DateTime<Utc>,
 }
 
-/// What earlier turns left: the ids each of the last projections selected, oldest first, what she said, and her state
-/// at her last turn (movement is measured against it). The commit's trace v2 (C3c) is its source; until then it is
-/// empty.
+/// What earlier turns left: the ids each of the last projections selected, oldest first, what she said, her state at her
+/// last turn (movement is measured against it), and what came of her last turn (`outcome`, from its record). The commit's
+/// trace v2 (C3c) is its source; until then only what a caller carried: the simulation's earlier turns, a harness
+/// fixture's record.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct History {
     pub recent: Vec<Vec<String>>,
+    /// Each line's `id` is the event its receipt named, the one the outcome's `posted` carries.
     pub said: Vec<Said>,
     pub previous: Option<Value>,
+    pub last: Option<Outcome>,
 }
 
 /// Who the people of a room are to her.
@@ -613,7 +620,9 @@ fn candidates(inputs: &Inputs, tuning: &Tuning, present: &BTreeSet<String>, touc
         push(id, Pool::Value, Scope::Plain, &one_line(text(value, &["summary"])), &line, number(value, &["priority"]).unwrap_or(SALIENCE_UNSTATED), relevance, TOUCH_ELSE, 1.0);
     }
 
-    for said in &inputs.history.said {
+    // Her last turn's lines are the outcome's to show, not this pool's.
+    let last_posted = |said: &&Said| inputs.history.last.as_ref().is_none_or(|last| !last.posted.iter().any(|posted| posted.event == said.id));
+    for said in inputs.history.said.iter().filter(last_posted) {
         let touch = if Some(said.room.as_str()) == here { TOUCH_ROOM } else { TOUCH_ELSE };
         // What she said in a direct message is private about its partner: shown only there, still only the two of them.
         let partner = direct(inputs, &said.room).then(|| Concerns::Partner(said.room.clone()));
@@ -1332,6 +1341,8 @@ fn body_lines(state: &Value, can: &[Affordance], her: Forms, body_bytes: usize) 
 /// text its lines are; the Projector's frame says once what the headings mean.
 #[derive(Clone, Copy)]
 enum Section {
+    /// What came of her last turn (`outcome`, map 16.16): first, so she meets it before anything else.
+    Outcome,
     /// The hour, her mood, the room as it stands.
     Here,
     /// Her senses and actuators, and what this turn can do: how the moment reaches her and how she can answer.
@@ -1345,6 +1356,7 @@ enum Section {
 impl Section {
     fn heading(self, her: Forms) -> String {
         match self {
+            Self::Outcome => format!("What came of {} last turn:", her.poss),
             Self::Here => "Here and now:".into(),
             Self::Body => format!("{} body:", capitalized(her.poss)),
             Self::People => format!("People here, as {} hold{} them:", her.subj, her.s),
@@ -1359,15 +1371,18 @@ const BOND_HEAD_BYTES: usize = 80;
 
 /// The guard of each section, in `Section` order (map 16.19.4, I16.8): the tuning's, and the people's derived from the
 /// bonds a packet shows in full. No section's guard is another's, so no section's content can displace another's.
-fn guards(tuning: &Tuning) -> [usize; 4] {
+fn guards(tuning: &Tuning) -> [usize; SECTIONS] {
     let select = &tuning.select;
-    [select.here_bytes, select.body_bytes, select.people_full.saturating_mul(select.bond_summary_bytes.saturating_add(BOND_HEAD_BYTES)), select.notes_bytes]
+    [select.outcome_bytes, select.here_bytes, select.body_bytes, select.people_full.saturating_mul(select.bond_summary_bytes.saturating_add(BOND_HEAD_BYTES)), select.notes_bytes]
 }
+
+const SECTIONS: usize = 5;
 
 /// The bytes each section of the context took as rendered, its heading included, and the sections whose guard refused a
 /// line: what `--select-only` reports.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct Sections {
+    pub outcome: usize,
     pub here: usize,
     pub body: usize,
     pub people: usize,
@@ -1378,22 +1393,32 @@ pub(crate) struct Sections {
 /// The context in headed sections, each under its own guard, which counts its heading with its lines. A heading with no
 /// lines is left out.
 struct Context {
-    sections: [(String, Vec<String>); 4],
-    guards: [usize; 4],
+    sections: [(String, Vec<String>); SECTIONS],
+    guards: [usize; SECTIONS],
     /// Each section's rendered bytes plus one: its heading and each line count their newlines.
-    used: [usize; 4],
+    used: [usize; SECTIONS],
     /// Whether a section's guard refused a line.
-    bound: [bool; 4],
+    bound: [bool; SECTIONS],
 }
 
 impl Context {
-    fn new(guards: [usize; 4], her: Forms) -> Self {
-        Self { sections: [Section::Here, Section::Body, Section::People, Section::Notes].map(|section| (section.heading(her), Vec::new())), guards, used: [0; 4], bound: [false; 4] }
+    fn new(guards: [usize; SECTIONS], her: Forms) -> Self {
+        Self { sections: [Section::Outcome, Section::Here, Section::Body, Section::People, Section::Notes].map(|section| (section.heading(her), Vec::new())), guards, used: [0; SECTIONS], bound: [false; SECTIONS] }
     }
 
     fn cost(&self, section: Section, line: &str) -> usize {
         let (heading, lines) = &self.sections[section as usize];
         line.len() + 1 + if lines.is_empty() { heading.len() + 1 } else { 0 }
+    }
+
+    /// The bytes a section's guard has left.
+    fn room(&self, section: Section) -> usize {
+        (self.guards[section as usize] + 1).saturating_sub(self.used[section as usize])
+    }
+
+    /// How far a line is past its section's guard: 0 when it fits.
+    fn over(&self, section: Section, line: &str) -> usize {
+        self.cost(section, line).saturating_sub(self.room(section))
     }
 
     /// Adds a line whether or not it fits: only the hour and the mood, which the floor of `here_bytes` leaves room for,
@@ -1405,7 +1430,7 @@ impl Context {
 
     /// Adds a line if it fits its section's guard; a line that would pass it is refused whole, and the section is bound.
     fn push(&mut self, section: Section, line: String) -> bool {
-        let fits = self.used[section as usize] + self.cost(section, &line) <= self.guards[section as usize] + 1;
+        let fits = self.over(section, &line) == 0;
         if fits {
             self.force(section, line);
         } else {
@@ -1420,8 +1445,8 @@ impl Context {
 
     fn sizes(&self) -> Sections {
         let bytes = |section: Section| self.used[section as usize].saturating_sub(1);
-        let names = ["here", "body", "people", "notes"];
-        Sections { here: bytes(Section::Here), body: bytes(Section::Body), people: bytes(Section::People), notes: bytes(Section::Notes), bound: names.into_iter().zip(self.bound).filter_map(|(name, bound)| bound.then_some(name)).collect() }
+        let names = ["outcome", "here", "body", "people", "notes"];
+        Sections { outcome: bytes(Section::Outcome), here: bytes(Section::Here), body: bytes(Section::Body), people: bytes(Section::People), notes: bytes(Section::Notes), bound: names.into_iter().zip(self.bound).filter_map(|(name, bound)| bound.then_some(name)).collect() }
     }
 }
 
@@ -1441,6 +1466,27 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     // the notes.
     let her = forms(inputs.state);
     let mut context = Context::new(guards(tuning), her);
+    // What came of her last turn, first and under its own guard, so nothing else can crowd it out. A line past the guard
+    // keeps its sentence and has its quote clipped, leaving each later line room for its sentence and the least quote:
+    // she is told every part, shortened when it must be.
+    if let Some(outcome) = &inputs.history.last {
+        let least: Vec<usize> = (0..outcome.len()).map(|at| outcome.line(at, her, OUTCOME_QUOTE_MIN).len() + 1).collect();
+        for at in 0..outcome.len() {
+            let reserve: usize = least[at + 1..].iter().sum();
+            let past = |context: &Context, line: &str| (context.cost(Section::Outcome, line) + reserve).saturating_sub(context.room(Section::Outcome));
+            let mut line = outcome.line(at, her, usize::MAX);
+            let mut quote_max = line.len();
+            while past(&context, &line) > 0 && quote_max > OUTCOME_QUOTE_MIN {
+                quote_max = quote_max.saturating_sub(past(&context, &line)).max(OUTCOME_QUOTE_MIN);
+                line = outcome.line(at, her, quote_max);
+                context.bound[Section::Outcome as usize] = true;
+                if !clipped.iter().any(|id| id == "(outcome)") {
+                    clipped.push("(outcome)".to_owned());
+                }
+            }
+            context.push(Section::Outcome, line);
+        }
+    }
     let present = present_people(inputs, tuning);
     let present_ids: BTreeSet<String> = present.iter().map(|(id, _)| id.clone()).collect();
     let bonds = items(inputs.state, &["affect", "socialBonds"]);

@@ -1,0 +1,9 @@
+{
+  "interpreter": {
+    "room": "!dm-meta:gamecult.org",
+    "said": [{ "room": "!dm-meta:gamecult.org", "text": "Missed you too. I'll send the render tonight.", "mentions": [], "reply_to": null, "rests_on": { "draft": 1, "start_byte": 9, "end_byte": 54 } }],
+    "refused": [],
+    "gaps": []
+  },
+  "posted": [{ "event": "$posted-1", "room": "!dm-meta:gamecult.org", "text": "Missed you too. I'll send the render tonight." }]
+}

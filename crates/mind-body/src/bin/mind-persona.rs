@@ -14,11 +14,12 @@
 //! to it.
 //!
 //! `mind-persona project --instance <slug> [--endpoint rudp://<ip>:<port>] [--kind chat|beat|reflection] [--in <room>]
-//! [--room <fixture.toml>] [--seed N] [--state <file>] [--select-only | --renders K [--through projector|persona|interpreter]
-//! [--judge <state-file>]]` is the experiment tool over the Projector and the Persona stage
-//! (`mind_body::projection::project`): it prints, as JSON, the packet the Select stage builds from her stored state (or
-//! `--state`, checked as a put checks its content, rules P1 to P3; P4 and P5 compare it with the stored document and are
-//! not checked), and with `--renders` the Projector's narrations of K successive turns;
+//! [--room <fixture.toml>] [--seed N] [--state <file>] [--last-outcome <record.json>] [--select-only | --renders K
+//! [--through projector|persona|interpreter] [--judge <state-file>]]` is the experiment tool over the Projector and the
+//! Persona stage (`mind_body::projection::project`): it prints, as JSON, the packet the Select stage builds from her stored
+//! state (or `--state`, checked as a put checks its content, rules P1 to P3; P4 and P5 compare it with the stored document
+//! and are not checked), opened by what came of the turn `--last-outcome` records, and with `--renders` the Projector's
+//! narrations of K successive turns;
 //! `--through persona` adds her prose and `--through interpreter` what the Interpreter decides she says; `--judge` renders a second state too and asks
 //! the model which narration came from which. It writes nothing and reads no brake.
 //!
@@ -53,7 +54,7 @@ use mind_body::projection::harness::{Fixture, Harness, batch, fixture_request, s
 use mind_body::projection::{HuginnPersonaSource, KitModel, Model, MouthReader, Organs as ProjectOrgans, PersonaSource, Request as ProjectRequest, TUNING_FILE, TUNING_ROOT, Through, TurnKind, connector_key, project};
 
 const USAGE: &str = "usage: mind-persona --instance <slug> [--endpoint rudp://<ip>:<port>] [--rooms a,b] [--operator id[,id]] [--minds id[,id]] [--self-sender id]";
-const PROJECT_USAGE: &str = "usage: mind-persona project --instance <slug> [--endpoint rudp://<ip>:<port>] [--kind chat|beat|reflection] [--in <room>] [--room <fixture.toml>] [--seed N] [--state <file>] [--select-only | --renders K [--through projector|persona|interpreter] [--judge <state-file>]] | (--batch <plan> | --simulate <plan>) --out <report.md>";
+const PROJECT_USAGE: &str = "usage: mind-persona project --instance <slug> [--endpoint rudp://<ip>:<port>] [--kind chat|beat|reflection] [--in <room>] [--room <fixture.toml>] [--seed N] [--state <file>] [--last-outcome <record.json>] [--select-only | --renders K [--through projector|persona|interpreter] [--judge <state-file>]] | (--batch <plan> | --simulate <plan>) --out <report.md>";
 /// How long one call to the mind may take.
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// How long the mouth may take to answer one read.
@@ -87,6 +88,12 @@ fn credential(name: &str) -> Result<String> {
     std::fs::read_to_string(required(name)?).with_context(|| format!("the file named by {name} could not be read"))
 }
 
+/// A turn record from a file (`--last-outcome`): JSON, the shape `project` reads what came of her last turn from.
+fn record_file(path: &Path) -> Result<serde_json::Value> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("{} could not be read", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("{} is not JSON", path.display()))
+}
+
 /// The credentials directory systemd hands the unit; its absence names the variable.
 #[allow(clippy::disallowed_methods, reason = "the binary reads its own environment, and hands it to the library")]
 fn credentials_directory() -> Result<PathBuf> {
@@ -95,7 +102,7 @@ fn credentials_directory() -> Result<PathBuf> {
 
 fn run_project(args: &[String]) -> Result<String> {
     let (mut kind, mut here, mut fixture, mut seed, mut state, mut renders, mut select_only, mut judge, mut through) = (None, None, None, None, None, None, false, None, Through::Projector);
-    let (mut batch_plan, mut simulate_plan, mut out, mut rest) = (None, None, None, Vec::new());
+    let (mut batch_plan, mut simulate_plan, mut out, mut last_outcome, mut rest) = (None, None, None, None, Vec::new());
     let mut given = args.iter();
     while let Some(flag) = given.next() {
         let mut value = || given.next().cloned().ok_or_else(|| anyhow!("{PROJECT_USAGE}"));
@@ -112,6 +119,7 @@ fn run_project(args: &[String]) -> Result<String> {
             "--room" => fixture = Some(Fixture::load(Path::new(&value()?))?),
             "--seed" => seed = Some(value()?.parse::<u64>().map_err(|_| anyhow!("{PROJECT_USAGE}"))?),
             "--state" => state = Some(value()?),
+            "--last-outcome" => last_outcome = Some(value()?),
             "--renders" => renders = Some(value()?.parse::<usize>().ok().filter(|k| *k > 0).ok_or_else(|| anyhow!("{PROJECT_USAGE}"))?),
             "--judge" => judge = Some(value()?),
             "--through" => {
@@ -134,7 +142,7 @@ fn run_project(args: &[String]) -> Result<String> {
     // A plan carries its own states, rooms, seeds and stage; a fixture carries its own kind and room.
     if (select_only && (renders.is_some() || judge.is_some() || through != Through::Projector))
         || (batch_plan.is_some() && simulate_plan.is_some())
-        || (planned && (out.is_none() || fixture.is_some() || state.is_some() || kind.is_some() || here.is_some() || seed.is_some() || renders.is_some() || judge.is_some() || select_only || through != Through::Projector))
+        || (planned && (out.is_none() || fixture.is_some() || state.is_some() || last_outcome.is_some() || kind.is_some() || here.is_some() || seed.is_some() || renders.is_some() || judge.is_some() || select_only || through != Through::Projector))
         || (!planned && out.is_some())
         || (fixture.is_some() && (kind.is_some() || here.is_some()))
     {
@@ -163,11 +171,12 @@ fn run_project(args: &[String]) -> Result<String> {
     }
     let state = state.map(|path| state_file(Path::new(&path), &instance.0)).transpose()?;
     let judge = judge.map(|path| state_file(Path::new(&path), &instance.0)).transpose()?;
+    let last_outcome = last_outcome.map(|path| record_file(Path::new(&path))).transpose()?;
     let seed_now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
     if let Some(fixture) = &fixture {
         // The fixture is the room, the clock and who is who: no mouth, no heartbeat table, no persona.env.
         let organs = ProjectOrgans { persona: harness.persona, chat: Some(fixture), addressing: fixture.addressee(), model: harness.model };
-        let request = ProjectRequest { judge_against: judge, ..fixture_request(&harness, fixture, state, seed.unwrap_or(seed_now), renders, through) };
+        let request = ProjectRequest { judge_against: judge, last_outcome, ..fixture_request(&harness, fixture, state, seed.unwrap_or(seed_now), renders, through) };
         return Ok(serde_json::to_string_pretty(&project(&organs, &request, fixture.now)?)?);
     }
     let chat = match (setting("BIFROST_CHAT_ENDPOINT"), setting("BIFROST_CHAT_KEY_FILE")) {
@@ -200,6 +209,7 @@ fn run_project(args: &[String]) -> Result<String> {
         last_heard: vec![],
         recent: vec![],
         own_rooms: vec![],
+        last_outcome,
     };
     let report = project(&organs, &request, chrono::Utc::now())?;
     let addressing = &report["addressing"];

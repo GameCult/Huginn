@@ -141,9 +141,43 @@ pub(crate) fn drafts(prose: &str) -> Drafts {
     found
 }
 
+/// Why code held back a draft she had cited, typed: what she is told next turn (`outcome`) is keyed by it, never by text
+/// (map 16.16). `why` is its words for the report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Refusal {
+    /// The turn has no room, so nothing is said in one.
+    NoRoom,
+    /// The number names no draft she set down: the Interpreter's error, nothing of hers.
+    NoDraft,
+    /// The draft already went somewhere this turn.
+    Used,
+    /// Mostly the words she had just heard.
+    Echo,
+    /// Past the lines one turn may say.
+    OverLines,
+}
+
+impl Refusal {
+    fn why(self) -> &'static str {
+        match self {
+            Self::NoRoom => "the turn has no room to speak in",
+            Self::NoDraft => "it names no draft she set down",
+            Self::Used => "one draft goes one place: it was already used",
+            Self::Echo => "mostly words she heard: an echo, not her speech",
+            Self::OverLines => "past the lines one turn may say",
+        }
+    }
+}
+
+/// A refused act in the report: the draft, its words when it names one, and the typed reason with its words.
+fn refused(draft: Option<&Draft>, cited: Option<i64>, reason: Refusal) -> Value {
+    json!({ "draft": draft.map_or_else(|| json!(cited), |draft| json!(draft.n)), "text": draft.map(|draft| draft.text.as_str()), "reason": reason, "why": reason.why() })
+}
+
 /// What a gap is (map 16.16, 16.19): words she meant and did not send now, and why. Typed by code from the model's
 /// `kind`; a kind the contract does not name is kept as `Unresolved` and reported, never dropped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum GapKind {
     /// She drafted something she might say, and has not chosen to.
@@ -298,30 +332,30 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
         decision["unfinished"] = json!(prose[open + DRAFT_OPEN.len()..].trim());
     }
     let Some(room) = packet.room.clone() else {
-        decision["refused"] = json!([{ "why": "the turn has no room to speak in" }]);
+        decision["refused"] = json!([{ "reason": Refusal::NoRoom, "why": Refusal::NoRoom.why() }]);
         return decision;
     };
     let shown = |id: &str| packet.people.iter().any(|(_, person)| person == id);
     let mut said: Vec<Value> = Vec::new();
-    let mut refused = Vec::new();
+    let mut refusals = Vec::new();
     let mut used: Vec<usize> = Vec::new();
     for line in parsed.say {
         let Some(draft) = line.draft.and_then(|n| found.numbered(n)) else {
-            refused.push(json!({ "draft": line.draft, "why": "it names no draft she set down" }));
+            refusals.push(refused(None, line.draft, Refusal::NoDraft));
             continue;
         };
-        let why = if used.contains(&draft.n) {
-            Some("one draft goes one place: it was already used")
+        let reason = if used.contains(&draft.n) {
+            Some(Refusal::Used)
         } else if echo(&draft.text, &packet.bodies) {
-            Some("mostly words she heard: an echo, not her speech")
+            Some(Refusal::Echo)
         } else if said.len() >= MAX_LINES {
-            Some("past the lines one turn may say")
+            Some(Refusal::OverLines)
         } else {
             None
         };
         used.push(draft.n);
-        if let Some(why) = why {
-            refused.push(json!({ "draft": draft.n, "text": draft.text, "why": why }));
+        if let Some(reason) = reason {
+            refusals.push(refused(Some(draft), None, reason));
             continue;
         }
         let (mentions, unknown): (Vec<String>, Vec<String>) = line.mentions.into_iter().partition(|id| shown(id));
@@ -335,9 +369,9 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
     decision["room"] = json!(room);
     decision["room_kind"] = json!(packet.room_kind);
     decision["said"] = json!(said);
-    decision["refused"] = json!(refused);
+    decision["refused"] = json!(refusals);
     decision
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

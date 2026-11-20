@@ -1,0 +1,9 @@
+{
+  "interpreter": {
+    "room": "!dm-meta:gamecult.org",
+    "said": [],
+    "refused": [],
+    "gaps": [{ "kind": "missing_affordance", "from": "thought", "words": "I want to show her the render, not describe it.", "start_byte": 0, "end_byte": 48, "detail": "no way to attach a file" }]
+  },
+  "posted": []
+}

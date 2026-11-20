@@ -119,10 +119,10 @@ fn within_guards(packet: &Packet, tuning: &Tuning) {
     let select = &tuning.select;
     let sections = &packet.sections;
     assert!(packet.identity().len() <= select.identity_bytes, "identity {}", packet.identity().len());
-    for (name, bytes, guard) in [("here", sections.here, select.here_bytes), ("body", sections.body, select.body_bytes), ("people", sections.people, select.people_full * (select.bond_summary_bytes + 80)), ("notes", sections.notes, select.notes_bytes)] {
+    for (name, bytes, guard) in [("outcome", sections.outcome, select.outcome_bytes), ("here", sections.here, select.here_bytes), ("body", sections.body, select.body_bytes), ("people", sections.people, select.people_full * (select.bond_summary_bytes + 80)), ("notes", sections.notes, select.notes_bytes)] {
         assert!(bytes <= guard, "{name}: {bytes} bytes over its guard of {guard}:\n{}", packet.context);
     }
-    let shown: Vec<usize> = [sections.here, sections.body, sections.people, sections.notes].into_iter().filter(|bytes| *bytes > 0).collect();
+    let shown: Vec<usize> = [sections.outcome, sections.here, sections.body, sections.people, sections.notes].into_iter().filter(|bytes| *bytes > 0).collect();
     assert_eq!(shown.iter().sum::<usize>() + shown.len().saturating_sub(1), packet.context.len(), "the reported bytes are the rendered ones");
 }
 
@@ -936,7 +936,7 @@ impl PersonaSource for Stored {
 }
 
 fn request(dir: &std::path::Path, renders: Option<usize>, judge_against: Option<Value>) -> Request {
-    Request { instance: INSTANCE.into(), kind: TurnKind::Chat, state: None, room: Some("#swarm:gamecult.org".into()), seed: 5, renders, judge_against, operators: operators(), minds: minds(), own_sender: OWN.into(), tuning: dir.join(TUNING_FILE), through: Through::Projector, last_heard: vec![], recent: vec![], own_rooms: vec![] }
+    Request { instance: INSTANCE.into(), kind: TurnKind::Chat, state: None, room: Some("#swarm:gamecult.org".into()), seed: 5, renders, judge_against, operators: operators(), minds: minds(), own_sender: OWN.into(), tuning: dir.join(TUNING_FILE), through: Through::Projector, last_heard: vec![], recent: vec![], own_rooms: vec![], last_outcome: None }
 }
 
 #[test]
@@ -1360,7 +1360,7 @@ fn select_only_reports_each_sections_bytes_the_total_and_what_bound() {
     let report = project(&Organs { persona: Some(&stored), chat: Some(&chat), addressing: None, model: None }, &request(dir.path(), None, None), now()).unwrap();
     let bytes = &report["packet"]["bytes"];
     let context = report["packet"]["context"].as_str().unwrap();
-    for section in ["identity", "here", "body", "people", "notes", "total", "stimulus", "heard"] {
+    for section in ["identity", "outcome", "here", "body", "people", "notes", "total", "stimulus", "heard"] {
         assert!(bytes[section].is_u64(), "{section}: {bytes}");
     }
     assert_eq!(bytes["total"].as_u64().unwrap() as usize, bytes["identity"].as_u64().unwrap() as usize + context.len(), "{bytes}");
@@ -1420,6 +1420,7 @@ fn every_range_is_validated_on_its_own() {
     refused(&|t| t.select.memory_tau_h = f64::NAN, "select.memory_tau_h");
     refused(&|t| t.select.here_bytes = tuning::HERE_ROOM_MIN - 1, "select.here_bytes");
     refused(&|t| t.select.body_bytes = tuning::BODY_ROOM_MIN - 1, "select.body_bytes");
+    refused(&|t| t.select.outcome_bytes = tuning::OUTCOME_ROOM_MIN - 1, "select.outcome_bytes");
     refused(&|t| t.select.identity_bytes = usize::MAX, "select.identity_bytes");
     refused(&|t| t.select.notes_bytes = 32 * 1024 + 1, "select.notes_bytes");
     refused(&|t| t.lens.wondering = -1.0, "lens");
@@ -1435,6 +1436,7 @@ fn every_range_is_validated_on_its_own() {
     // Each guard at its floor, and no guard measured against another's: a large identity beside small sections is fine.
     edge.select.body_bytes = tuning::BODY_ROOM_MIN;
     edge.select.here_bytes = tuning::HERE_ROOM_MIN;
+    edge.select.outcome_bytes = tuning::OUTCOME_ROOM_MIN;
     edge.select.identity_bytes = 32 * 1024;
     edge.select.notes_bytes = 1;
     edge.select.temperature = 0.01;
@@ -1913,6 +1915,66 @@ fn what_she_said_in_a_direct_message_stays_in_it() {
     assert!(shown(&with_deru), "in its own direct message");
     let public = History { said: vec![said("#swarm:gamecult.org")], ..History::default() };
     assert!((1..=60).any(|seed| packet_of(TurnKind::Chat, &state(), &chat_room(), &public, seed).context.contains("SAIDDM")), "a public line is shared");
+}
+
+/// A record of her last turn: one line that went out in #swarm, and a reach for what her body cannot do.
+fn last_turn(said: &str) -> Value {
+    json!({
+        "interpreter": { "room": "#swarm:gamecult.org", "said": [{ "room": "#swarm:gamecult.org", "text": said }], "refused": [], "gaps": [{ "kind": "missing_affordance", "from": "thought", "words": "I want to hear the kettle for myself." }] },
+        "posted": [{ "event": "said-last", "room": "#swarm:gamecult.org", "text": said }],
+    })
+}
+
+fn with_last(record: &Value) -> History {
+    History { last: outcome::outcome_of(record), ..History::default() }
+}
+
+#[test]
+fn what_came_of_her_last_turn_opens_the_packet_under_its_own_guard() {
+    let packet = packet_of(TurnKind::Chat, &state(), &chat_room(), &with_last(&last_turn("Sending the file now.")), 1);
+    assert!(
+        packet.context.starts_with("What came of her last turn:\n- She said in #swarm:gamecult.org: \"Sending the file now.\"\n- She reached for this; there is no way to do it from a chat turn yet; it is recorded as a request. In her thought: \"I want to hear the kettle for myself.\"\nHere and now:\n"),
+        "{}",
+        packet.context
+    );
+    within_guards(&packet, &Tuning::default());
+    // Every other section at its floor, the notes at one byte: what came of her last turn is not crowded out.
+    let mut tight = Tuning::default();
+    (tight.select.here_bytes, tight.select.body_bytes, tight.select.notes_bytes, tight.select.bond_summary_bytes) = (tuning::HERE_ROOM_MIN, tuning::BODY_ROOM_MIN, 1, 1);
+    let tight_packet = packet_tuned(TurnKind::Chat, &state(), &chat_room(), &with_last(&last_turn("Sending the file now.")), 1, &tight);
+    assert!(tight_packet.context.starts_with(&packet.context[..packet.context.find("Here and now:").unwrap()]), "{}", tight_packet.context);
+    // A line past its guard keeps its sentence, its quote clipped to the room left, and is reported.
+    let long = packet_of(TurnKind::Chat, &state(), &chat_room(), &with_last(&last_turn(&"word ".repeat(400))), 1);
+    let first = long.context.lines().nth(1).unwrap();
+    assert!(first.starts_with("- She said in #swarm:gamecult.org: \"word word") && first.ends_with("…\""), "{first}");
+    assert!(long.context.lines().nth(2).unwrap().starts_with("- She reached for this;"), "the long line leaves the next its room: {}", long.context);
+    assert!(long.clipped.contains(&"(outcome)".to_owned()) && long.sections.bound.contains(&"outcome"), "{:?} {:?}", long.clipped, long.sections.bound);
+    within_guards(&long, &Tuning::default());
+}
+
+#[test]
+fn a_chosen_silence_opens_no_section_and_no_record_none() {
+    let silence = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [], "refused": [], "gaps": [] }, "posted": [] });
+    for history in [with_last(&silence), History::default()] {
+        let packet = packet_of(TurnKind::Chat, &state(), &chat_room(), &history, 1);
+        assert!(packet.context.starts_with("Here and now:\n"), "{}", packet.context);
+    }
+}
+
+#[test]
+fn her_last_turns_line_is_the_outcomes_and_not_the_said_pools() {
+    let said = super::select::Said { id: "said-last".into(), room: "#swarm:gamecult.org".into(), text: "SAIDLAST the file is coming.".into(), at: now() - chrono::Duration::minutes(5) };
+    let pooled = |history: &History| (1..=60).any(|seed| packet_of(TurnKind::Chat, &state(), &chat_room(), history, seed).selected.iter().any(|pick| pick.id == "said-last"));
+    assert!(pooled(&History { said: vec![said.clone()], ..History::default() }), "a line of hers is in the pool");
+    assert!(!pooled(&History { said: vec![said], ..with_last(&last_turn("SAIDLAST the file is coming.")) }), "her last turn's line is the outcome's to show");
+}
+
+#[test]
+fn the_frame_says_once_what_the_outcome_is_in_her_own_pronouns() {
+    for (pronouns, sentence) in [("she/her", "What came of her last turn is what came of what she last meant to do, which she is only now finding out"), ("he/him", "What came of his last turn is what came of what he last meant to do, which he is only now finding out"), ("any", "which they are only now finding out: whenever something they meant did not happen, the stream begins from it, as they notice it, never as a list")] {
+        let frame = narrate::projector_frame(select::forms(&json!({ "presentation": { "pronouns": pronouns } })));
+        assert_eq!(frame.matches(sentence).count(), 1, "{pronouns}: {frame}");
+    }
 }
 
 #[test]

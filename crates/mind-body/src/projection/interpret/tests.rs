@@ -38,7 +38,7 @@ fn heimdall() -> Value {
 
 /// Soul's round: Nibu said the economy is the least built part, and Meta greeted Nibu; this is Heimdall's turn. Void is
 /// a Mind of the swarm who said nothing.
-fn packet() -> Packet {
+pub(crate) fn packet() -> Packet {
     let room = Room {
         messages: vec![
             line(MINDS, NIBU, "Nibu", "v0.2.0 is tagged and the economy is still the least built part. I think this looks okay to ship.", false),
@@ -51,7 +51,7 @@ fn packet() -> Packet {
 }
 
 /// The decision when the recorded Interpreter answers exactly `answer`.
-fn answered(packet: &Packet, prose: &str, answer: Value) -> Value {
+pub(crate) fn answered(packet: &Packet, prose: &str, answer: Value) -> Value {
     let reply = answer.to_string();
     let model = Scripted::new(|_| String::new()).interpreting(move |_| reply.clone());
     decide(&model, "test", packet, "The room is warm.", prose, &Tuning::default())

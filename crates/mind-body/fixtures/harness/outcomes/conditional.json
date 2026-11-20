@@ -1,0 +1,9 @@
+{
+  "interpreter": {
+    "room": "!dm-meta:gamecult.org",
+    "said": [],
+    "refused": [],
+    "gaps": [{ "kind": "conditional", "from": "draft", "draft": 1, "words": "Honestly? Tired. Good tired, mostly.", "detail": "only if she asks again" }]
+  },
+  "posted": []
+}

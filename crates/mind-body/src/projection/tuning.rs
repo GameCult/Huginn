@@ -30,6 +30,8 @@ const GUIDANCE: &str = "This person is a Mind of the GameCult swarm. {cap_subj} 
 
 /// The least `here_bytes` may be: the heading, the hour and the longest mood line always fit.
 pub(crate) const HERE_ROOM_MIN: usize = 256;
+/// The least `outcome_bytes` may be: the heading and the longest line without her words (a failed turn's) always fit.
+pub(crate) const OUTCOME_ROOM_MIN: usize = 256;
 /// The least `body_bytes` may be: the body heading, the longest turn line (`select::turn_words`) and one entry at the
 /// standard's upper target always fit.
 pub(crate) const BODY_ROOM_MIN: usize = 768;
@@ -126,6 +128,8 @@ pub struct SelectTuning {
     /// Here and now, in bytes, heading included: the hour and the mood always; then, while they fit, the pronouns, the
     /// conversation (`group_bytes`) and the names of the people present without a bond line.
     pub here_bytes: usize,
+    /// What came of her last turn, in bytes, heading included: taken first, under its own guard (map 16.16).
+    pub outcome_bytes: usize,
     pub stimulus_bytes: usize,
     /// What was said to her, verbatim, for the Persona stage.
     pub heard_bytes: usize,
@@ -221,6 +225,7 @@ impl Default for SelectTuning {
             inclusion_score: 0.5,
             notes_bytes: 5120,
             here_bytes: 768,
+            outcome_bytes: 800,
             stimulus_bytes: 1500,
             heard_bytes: 1500,
             addressed_bytes: 8 * 1024,
@@ -302,6 +307,7 @@ impl Tuning {
         for (name, bytes) in [
             ("select.notes_bytes", select.notes_bytes),
             ("select.here_bytes", select.here_bytes),
+            ("select.outcome_bytes", select.outcome_bytes),
             ("select.stimulus_bytes", select.stimulus_bytes),
             ("select.heard_bytes", select.heard_bytes),
             ("select.identity_bytes", select.identity_bytes),
@@ -331,6 +337,9 @@ impl Tuning {
         }
         if select.here_bytes < HERE_ROOM_MIN {
             bail!("select.here_bytes must be at least {HERE_ROOM_MIN}, not {}: the hour and the mood always fit", select.here_bytes);
+        }
+        if select.outcome_bytes < OUTCOME_ROOM_MIN {
+            bail!("select.outcome_bytes must be at least {OUTCOME_ROOM_MIN}, not {}: what came of her last turn always has room", select.outcome_bytes);
         }
         let lens = &self.lens;
         let weights = [lens.body_and_hour, lens.person_present, lens.unresolved_want, lens.memory_surfacing, lens.wondering];

@@ -299,3 +299,24 @@ fn the_third_to_eighth_responder_sees_a_covered_question_and_no_duty() {
     let golden = include_str!("../../../fixtures/harness/golden-chorus.txt").replace("\r\n", "\n");
     assert_eq!(rendered, golden, "the chorus's group state moved; if deliberately, the new golden file is:\n{rendered}");
 }
+
+#[test]
+fn soul_k9_each_outcome_fixture_opens_the_packet_with_his_words_verbatim() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = room("operator-warm.toml");
+    for (file, told) in [
+        ("posted.json", "- He said in !dm-meta:gamecult.org: \"Missed you too. I'll send the render tonight.\""),
+        ("refused.json", "so they did not go out as his own. He wrote: \"I know where you live, and busy doesn't count as an answer.\""),
+        ("conditional.json", "- He wrote words for !dm-meta:gamecult.org and did not say them. He wrote: \"Honestly? Tired. Good tired, mostly.\""),
+        ("missing-affordance.json", "it is recorded as a request. In his thought: \"I want to show her the render, not describe it.\""),
+    ] {
+        let record: Value = serde_json::from_str(&std::fs::read_to_string(fixtures().join("outcomes").join(file)).unwrap()).unwrap();
+        let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: None };
+        let request = Request { last_outcome: Some(record), ..fixture_request(&harness(dir.path(), None, None), &fixture, Some(control()), 1, None, Through::Projector) };
+        let report = project(&organs, &request, fixture.now).unwrap();
+        let context = report["packet"]["context"].as_str().unwrap();
+        let first = context.split("\nHere and now:\n").next().unwrap();
+        assert!(first.starts_with("What came of his last turn:\n") && first.contains(told), "{file}: {context}");
+        assert_eq!(report["last_outcome"]["omitted"], json!([]), "{file}");
+    }
+}

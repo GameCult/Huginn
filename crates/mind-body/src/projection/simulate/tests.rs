@@ -415,3 +415,54 @@ fn soul_f5_three_rooms_open_at_once_take_three_rounds_not_one() {
         }
     }
 }
+
+/// Tobiah speaks a numbered line each turn and reaches, in his thought, for a numbered shape his body cannot render;
+/// the recorded Interpreter sends the line and records the reach as a gap. Libby answers each time.
+fn reaching() -> Scripted {
+    let turn = std::cell::Cell::new(0usize);
+    Scripted::new(move |prompt| {
+        if !is_tobiah(prompt) {
+            return "<typed>mm</typed>".into();
+        }
+        turn.set(turn.get() + 1);
+        format!("<typed>line {}</typed> I want to see shape number {} right now.", turn.get(), turn.get())
+    })
+    .interpreting(|prompt| {
+        if !prompt.contains("Who he is:\nTobiah") {
+            return crate::projection::harness::tests::drafted_lines(prompt);
+        }
+        let start = prompt.rfind("I want to see shape number").unwrap();
+        let quote = &prompt[start..=start + prompt[start..].find('.').unwrap()];
+        json!({ "say": [{ "draft": 1, "mentions": [], "reply_to": null }], "gaps": [{ "kind": "missing_affordance", "draft": null, "quote": quote, "detail": "" }] }).to_string()
+    })
+}
+
+#[test]
+fn soul_k9_each_turn_opens_with_what_came_of_her_last_and_only_her_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = reaching();
+    let (_, run) = run_plan(&plan(dir.path(), "\"all_messages\"", 6, ""), &model);
+    let projected: Vec<String> = model.calls.borrow().iter().map(|(_, prompt)| prompt.clone()).filter(|prompt| prompt.starts_with(PROJECTOR_OPENING) && prompt.contains("Who he is:\nTobiah")).take(3).collect();
+    assert_eq!(projected.len(), 3, "{}", run["turns"]);
+    assert!(!projected[0].contains("What came of his last turn:"), "a first turn has no last: {}", projected[0]);
+    for (at, prompt) in projected.iter().enumerate().skip(1) {
+        let (last, other) = (at, if at == 1 { 2 } else { 1 });
+        assert!(prompt.contains(&format!("What came of his last turn:\n- He said in #minds:gamecult.org: \"line {last}\"\n- He reached for this;")), "turn {}: {prompt}", at + 1);
+        assert!(prompt.contains(&format!("In his thought: \"I want to see shape number {last} right now.\"")), "turn {}: {prompt}", at + 1);
+        assert!(!prompt.contains(&format!("shape number {other}")), "turn {} carries only his last turn's: {prompt}", at + 1);
+    }
+    // The run's report shows what he was told.
+    let tobiah: Vec<&Value> = run["turns"].as_array().unwrap().iter().filter(|turn| turn["persona"] == "Tobiah").collect();
+    assert_eq!(tobiah[1]["report"]["last_outcome"]["told"].as_array().unwrap().len(), 2, "{}", tobiah[1]["report"]["last_outcome"]);
+}
+
+#[test]
+fn soul_k9_a_failed_turn_is_told_as_a_failure_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, run) = run_plan(&plan(dir.path(), "\"ruled\"", 3, "beat_s = 120"), &FailingPersona);
+    let later: Vec<&Value> = run["turns"].as_array().unwrap().iter().filter(|turn| turn["round"].as_u64() > Some(1)).collect();
+    assert!(!later.is_empty(), "{}", run["turns"]);
+    for turn in later {
+        assert_eq!(turn["report"]["last_outcome"]["told"], json!(["- Nothing came of his last moment: it broke off before anything happened, not by his choice."]), "{turn}");
+    }
+}

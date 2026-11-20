@@ -12,6 +12,10 @@
 //! her again next round: no line is seen without a turn that read it. The turns of a round go in an order drawn from
 //! the seed, each against the room as it stands at that turn.
 //!
+//! What came of each of her turns opens her next packet (map 16.16): the simulator keeps each turn's record as the commit's
+//! trace will (the Interpreter's decision and the lines the room appended for her), and passes it as her next turn's
+//! `last_outcome`; a failed turn's record is a failure.
+//!
 //! Her state does not move during a run: the Interpreter (C3b) and the commit (C3c) are not built. `state_after_turn`
 //! is the seam where they will. An explicit addressee (the Interpreter naming whom she speaks to) cannot be simulated
 //! until then either: a spoken line addresses another persona only by the names in its text.
@@ -344,6 +348,8 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
     let mut last_turn: Vec<Option<DateTime<Utc>>> = vec![None; members.len()];
     let mut last_beat = plan.start;
     let mut recent: Vec<Vec<Vec<String>>> = vec![Vec::new(); members.len()];
+    // Each persona's last turn's record, as the commit's trace will hold it: what came of it opens her next packet.
+    let mut last: Vec<Option<Value>> = vec![None; members.len()];
     let mut turns = Vec::new();
     let mut counter = 0u64;
     for round in 1..=plan.rounds {
@@ -399,6 +405,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
                 last_heard: vec![],
                 recent: recent[at].clone(),
                 own_rooms: member.entry.own_rooms.clone(),
+                last_outcome: last[at].take(),
             };
             let view = View { lines: &lines, viewer: &id, rooms: &member.rooms, seen: &seen[at] };
             let names = Names(&member.addressee);
@@ -417,6 +424,8 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
             let said: Vec<Value> = if failed.is_some() { vec![] } else { render["interpreter"]["said"].as_array().cloned().unwrap_or_default() };
             let cause = cause_word(why.as_ref().map(|why| why.cause));
             let mut spoken: Vec<String> = Vec::new();
+            // The room's receipts: each line it appended, by its index, which serves as its event.
+            let mut posted: Vec<Value> = Vec::new();
             for (offset, decided) in said.iter().enumerate() {
                 let room = decided["room"].as_str().unwrap_or(&here).to_owned();
                 let says = decided["text"].as_str().unwrap_or_default().to_owned();
@@ -424,11 +433,16 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
                 let reply_to = decided["reply_to"].as_str().and_then(|person| lines.iter().rposition(|line| line.from == person && line.room == room));
                 let at_ms = u64::try_from(now.timestamp_millis()).unwrap_or_default() + offset as u64;
                 let to = if room == here { dm_to.clone() } else { None };
+                posted.push(json!({ "event": lines.len().to_string(), "room": room, "text": says }));
                 lines.push(Line { from: id.clone(), name: member.entry.name.clone(), room, at_ms, says: says.clone(), mentions, dm_to: to, follow_up: false, reply_to, new: false });
                 rounds_of.push(round);
                 causes.push(Some(cause));
                 spoken.push(says);
             }
+            last[at] = Some(match &failed {
+                Some(failed) => json!({ "failed": failed }),
+                None => json!({ "interpreter": render["interpreter"], "posted": posted }),
+            });
             let line = (!spoken.is_empty()).then(|| spoken.join(" / "));
             let outcome = if failed.is_some() { "failed" } else if line.is_some() { "spoke" } else { "silent" };
             let (how, by) = why.map_or((None, vec![]), |why| (why.how, why.by));
@@ -613,6 +627,7 @@ fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: O
     let mut out = String::new();
     let _ = writeln!(out, "# Swarm simulation\n");
     let _ = writeln!(out, "> **State does not evolve during a run.** The Interpreter (C3b) and the commit (C3c) are not built, so every persona starts each turn from the state the plan gave her. `state_after_turn` in `projection/simulate.rs` is the seam where they will move it between rounds. Freshness carries over: each persona's earlier packets in the run count against repeating an item.\n");
+    let _ = writeln!(out, "> **What came of her last turn opens her next packet.** Each persona's turn record (the Interpreter's decision and the lines the room appended for her) is carried to her next turn, as the commit's trace will carry it live; a turn's details show what she was told of it.\n");
     let _ = writeln!(out, "> **Speech is the Interpreter's.** What she says is decided from her prose by the Interpreter's speech step (C3b, one tool-less structured call), held by code to her prose: each line rests on a verbatim span of it, in a room she may speak in, and is never someone else's words. Its structured mentions and reply target are the only explicit addressees; an `@` in the text tags no one.\n");
     let _ = writeln!(out, "- plan: `{}`", plan_path.display());
     let _ = writeln!(out, "- cast: {}", members.iter().map(|member| format!("{} (`{}`, `{}`, names from {})", member.entry.name, member.entry.id, member.entry.state.display(), member.names_from)).collect::<Vec<_>>().join(", "));
@@ -685,6 +700,9 @@ fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: O
             if let Some(error) = report.get("error") {
                 let _ = writeln!(out, "**failed:** {}\n", error.as_str().unwrap_or_default());
             } else {
+                if let Some(told) = report["last_outcome"]["told"].as_array().filter(|told| !told.is_empty()) {
+                    let _ = writeln!(out, "What came of her last turn:\n\n````text\n{}\n````\n", told.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"));
+                }
                 let _ = writeln!(out, "Stimulus:\n\n````text\n{}\n````\n", report["packet"]["stimulus"].as_str().unwrap_or_default());
                 turn_markdown(&mut out, &report["renders"][0]);
             }
