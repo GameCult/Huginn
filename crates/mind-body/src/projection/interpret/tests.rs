@@ -594,9 +594,21 @@ fn k18_a_refused_act_does_not_use_up_its_draft_and_is_told() {
     assert_eq!((refusals(&decision), decision["suggestions"][0]["text"].as_str()), (vec![("amend".to_owned(), "not_amendable".to_owned())], Some("Couldn't send it after all.")), "{decision}");
     let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] })).unwrap().lines(packet().forms);
     assert!(told.iter().any(|line| line.starts_with("- Nothing changed, and nothing reached #minds:gamecult.org:")) && told.iter().any(|line| line.starts_with("- He left Self a note:")), "{told:?}");
-    // An echo-refused line leaves its draft free for a note too.
-    let echoed = answered(&packet(), "<typed>The economy is still the least-built part!</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [], "suggest": [{ "kind": "feedback", "draft": 1, "about": NIBU, "private": false }] }));
-    assert_eq!((refusals(&echoed), echoed["suggestions"].as_array().unwrap().len()), (vec![("say".to_owned(), "echo".to_owned())], 1), "{echoed}");
+}
+
+/// Soul's probe at 0cfc386: a draft refused as an echo was then left as her idea note. A note runs the echo check as a
+/// line and an addition do, whatever its kind.
+#[test]
+fn an_echo_is_no_note_either() {
+    let echo = "v0.2.0 is tagged and the economy is still the least built part. I think this looks okay to ship.";
+    for kind in ["idea", "feedback"] {
+        let about = if kind == "feedback" { json!(NIBU) } else { Value::Null };
+        let decision = answered(&packet(), &format!("<typed>{echo}</typed>"), json!({ "say": [{ "draft": 1 }], "gaps": [], "suggest": [{ "kind": kind, "draft": 1, "about": about, "private": false }] }));
+        assert_eq!((refusals(&decision), decision["suggestions"].as_array().unwrap().len()), (vec![("say".to_owned(), "echo".to_owned()), ("suggest".to_owned(), "echo".to_owned())], 0), "{kind}: {decision}");
+    }
+    // A note of her own words is still left.
+    let own = answered(&packet(), "<typed>The economy wants a pass before we ship.</typed>", json!({ "say": [], "gaps": [], "suggest": [{ "kind": "idea", "draft": 1, "about": null, "private": false }] }));
+    assert_eq!(own["suggestions"].as_array().unwrap().len(), 1, "{own}");
 }
 
 #[test]

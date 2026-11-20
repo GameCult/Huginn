@@ -492,8 +492,8 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
             (reason, _) => refusals.push(refused(Act::Amend, Some(draft), None, reason.unwrap_or(Refusal::NotAmendable))),
         }
     }
-    // A note to Self (map 16.18): one whole draft, at most one a turn, refused when the Interpreter judges it carries
-    // something private. It is recorded in the turn's record and nowhere else; nothing here writes her Mind.
+    // A note to Self (map 16.18): one whole draft, at most one a turn, refused as an echo as a line is, and when the
+    // Interpreter judges it carries something private. It is recorded in the turn's record and nowhere else; nothing here writes her Mind.
     let mut suggestions: Vec<Value> = Vec::new();
     for proposed in parsed.suggest {
         let Some(draft) = proposed.draft.and_then(|n| found.numbered(n)) else {
@@ -502,6 +502,8 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
         };
         let reason = if used.contains(&draft.n) {
             Some(Refusal::Used)
+        } else if echo(&draft.text, &packet.bodies) {
+            Some(Refusal::Echo)
         } else if !suggestions.is_empty() {
             Some(Refusal::SecondNote)
         } else if proposed.private != Some(false) {
