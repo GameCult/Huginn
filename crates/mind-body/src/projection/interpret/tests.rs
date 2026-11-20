@@ -387,7 +387,7 @@ fn the_guidance_knob_changes_only_the_guidance_and_the_frame_still_binds() {
     }
     tuning.interpreter.guidance = "  ".into();
     let bare = speech_prompt(&packet(), "x", "y", &tuning);
-    assert!(bare.contains("to pass on.\n\nHe speaks only in this room."), "an empty guidance leaves no hole: {bare}");
+    assert!(bare.contains("above his own words.\n\nHe speaks only in this room."), "an empty guidance leaves no hole: {bare}");
 }
 
 #[test]

@@ -1841,7 +1841,7 @@ fn the_packet_speaks_of_her_in_her_own_pronouns() {
     let mut him = state();
     him["presentation"]["pronouns"] = json!("he/him");
     let packet = packet_of(TurnKind::Chat, &him, &chat_room(), &History::default(), 1);
-    assert!(packet.stimulus.starts_with("Said to him:") && packet.context.contains("Libby with him"), "{}\n{}", packet.stimulus, packet.context);
+    assert!(packet.stimulus.starts_with("Said to him:") && packet.context.contains("Libby has been talking with him"), "{}\n{}", packet.stimulus, packet.context);
     let beat = packet_of(TurnKind::Beat, &him, &Room::default(), &History::default(), 1);
     assert!(beat.stimulus.starts_with("Nothing addressed him."), "{}", beat.stimulus);
     let mut them = state();
