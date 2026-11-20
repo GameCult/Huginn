@@ -117,7 +117,7 @@ fn the_localpart_is_the_name_between_the_at_and_the_colon() {
 fn only_a_message_can_address_and_the_mouths_basis_stands_for_the_polling_mind_alone() {
     let nibu = steward("GameCult/Thing", &[]);
     let with = |basis, form, text: &str, mentions: &[&str]| ChatDelivery { basis, form, ..said(text, mentions) };
-    for basis in [Basis::Direct, Basis::Tag, Basis::Reply] {
+    for basis in [Basis::Direct, Basis::Tag, Basis::Reply, Basis::FollowUp] {
         assert!(is_for(&nibu, &with(Some(basis), Form::Message, "nothing named", &[])), "{basis:?}");
         assert!(!addresses(&nibu, &with(Some(basis), Form::Message, "nothing named", &[])), "a basis is a fact about the Persona that polled, not about every Mind: {basis:?}");
         assert!(!is_for(&nibu, &with(Some(basis), Form::Notice, "nothing named", &[])), "a notice is for no one: {basis:?}");
@@ -137,4 +137,40 @@ fn a_direct_message_is_for_her_whatever_the_basis() {
     assert!(is_for(&nibu, &dm), "an old mouth sends no basis; the DM is hers");
     assert!(!is_for(&nibu, &ChatDelivery { form: Form::Notice, ..dm.clone() }));
     assert!(!is_for(&nibu, &ChatDelivery { form: Form::Edit, ..dm }));
+}
+
+#[test]
+fn a_name_glued_to_a_word_is_not_her_name_and_every_other_boundary_is() {
+    // Soul's forms (third pass on C3a): every one names her except the six glued to a word.
+    let eureka = Addressee::new("@eureka:chat", ["eureka", "Eureka"]);
+    let glued = ["Eurekas idea", "Eurekaさん", "ÉEureka", "Eureka-chan", "/var/lib/mind-eureka/x", "mind-eureka"];
+    let forms = [
+        "Eureka, are you there", "Eureka: look", "eureka?", "Eureka!", "Eureka.", "Eureka's turn", "Eureka’s turn", "Eurekas idea", "the Eureka's", "ask eureka about it",
+        "thanks eureka", "eureka", "Eureka\n", "`eureka`", "**Eureka**", "*Eureka*", "_Eureka_", "__Eureka__", "~~Eureka~~", "[Eureka](https://matrix.to/#/@eureka:gamecult.org)",
+        "https://matrix.to/#/@eureka:gamecult.org hi", "@eureka:gamecult.org hi", "@eureka hi", "<@eureka>", "(Eureka)", "\"Eureka\"", "«Eureka»", "—Eureka—", "Eureka—can you",
+        "Eureka--can you", "Eureka - can you", "Eureka/Libby, can you two", "Libby/Eureka can you", "Eureka/Nibu", "ok...Eureka?", "ok… Eureka?", "Hmm.Eureka?", "Eureka.Can you",
+        "Eureka...", "Eureka…", "#eureka", "Eurekaさん", "エウレカ Eureka", "Eureka、", "Eureka。", "ÉEureka", "Eureka-chan", "Eureka_bot", "Eureka\\", "\\Eureka",
+        "Eureka:\n> quoted", "> Eureka hi", "Eureka;", "Eureka'", "'Eureka'", "Eureka(?)", "Eureka+Libby", "Eureka&Libby", "Eureka|Libby", "Eureka=", "Eureka.  ",
+        "/var/lib/mind-eureka/x", "eureka.cc", "eureka_state", "mind-eureka", "eureka.gamecult.org", "https://eureka.gamecult.org/forge", "C:\\eureka\\x", "Eureka.rs",
+    ];
+    assert_eq!(forms.len(), 69, "Soul's whole list");
+    for form in forms {
+        assert_eq!(addresses(&eureka, &said(form, &[])), !glued.contains(&form), "{form:?}");
+    }
+    // Each side of the rule on its own: a hyphen joins only with a letter or digit beyond it, before and after.
+    for (text, names) in [("x-eureka", false), ("eureka-x", false), ("--eureka", true), ("eureka--", true), ("x--eureka", true), ("eureka--x", true), ("-eureka", true), ("eureka-", true), (".eureka", true), ("eureka.x", true), ("x.eureka", true)] {
+        assert_eq!(addresses(&eureka, &said(text, &[])), names, "{text:?}");
+    }
+}
+
+#[test]
+fn a_project_name_holds_at_every_boundary_but_a_glued_one() {
+    for repo in ["GameCult/Huginn", "GameCult/CultLib", "GameCult/gamecult-ops", "GameCult/cultcache-rs"] {
+        let steward = steward(repo, &[]);
+        let short = repo.split_once('/').unwrap().1;
+        for text in [format!("{repo} PR #76"), format!("{short}/main is red"), format!("_{short}_ is down"), format!("see {short}--now"), format!("{short}.toml"), format!("{short}'s build")] {
+            assert!(addresses(&steward, &said(&text, &[])), "{text:?}");
+        }
+        assert!(!addresses(&steward, &said(&format!("mind-{short}"), &[])), "{short} glued by a hyphen");
+    }
 }

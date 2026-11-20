@@ -1145,12 +1145,12 @@ fn schema_prints_the_published_files() {
     let names = run(&[], &["schema"], None);
     assert_eq!(names.code, 0);
     let names: Vec<&str> = names.out.lines().collect();
-    assert_eq!(names.len(), 22, "{names:?}");
+    assert_eq!(names.len(), 23, "{names:?}");
     assert_eq!(names[0], "campaign");
     assert_eq!(names[14], "pulse");
     assert_eq!(names[15], "memory");
     assert_eq!((names[16], names[17]), ("research", "idea"));
-    assert_eq!((names[18], names[19], names[20], names[21]), ("reply", "thought", "desk_answer", "selection"));
+    assert_eq!((names[18], names[19], names[20], names[21], names[22]), ("reply", "thought", "desk_answer", "desk_listing", "selection"));
     for kind in PipelineKind::ALL {
         assert!(names.contains(&kind.name()), "{}", kind.name());
     }
@@ -2997,6 +2997,26 @@ fn chat_search_prints_cited_messages_and_sends_its_selectors() {
     let texts: Vec<&str> = query.texts.iter().map(|text| text.0.as_str()).collect();
     let rooms: Vec<&str> = query.rooms.iter().map(|room| room.0.as_str()).collect();
     assert_eq!((texts, rooms, query.after_ms, query.before_ms, query.top_k), (vec!["a", "b"], vec!["!x:y", "#z:y"], Some(1_700_000_000_000), Some(1_700_000_060_000), 3));
+
+    // A truncated listing is continued by `--after` only inside one room; across rooms the spans overlap and an instant loses chunks.
+    let hit = |end| huginn_mind::ChatHit {
+        room_id: "!r:y".into(),
+        room_alias: None,
+        first_event_id: "$a".into(),
+        last_event_id: "$b".into(),
+        ts_start_ms: 1_700_000_000_000,
+        ts_end_ms: end,
+        score: None,
+        messages: vec![],
+    };
+    let cut_short = HuginnMindResponse::Chat(huginn_mind::ChatHits { indexed_under: huginn_mind::SourceModel { name: "m".into(), digest: "d".into() }, truncated: true, hits: vec![hit(1_700_000_060_000)] });
+    let (listing, _) = replying("search_chat", cut_short);
+    let one = at(listing.addr, &["chat", "search", "--room", "!r:y"], None);
+    assert!(one.out.contains("continue with --after 2023-11-14T22:14:20.001Z"), "{}", one.out);
+    for rooms in [&["chat", "search"][..], &["chat", "search", "--room", "!r:y", "--room", "!s:y"]] {
+        let many = at(listing.addr, rooms, None);
+        assert!(many.out.contains("--after cannot continue a listing of several rooms") && !many.out.contains("continue with --after"), "{rooms:?}: {}", many.out);
+    }
 
     assert_ne!(at(spy.addr, &["chat", "search", "--after", "yesterday"], None).code, 0);
     assert!(seen.lock().unwrap().is_empty(), "a bad instant never left the CLI");

@@ -1,15 +1,12 @@
 //! The `mind-persona` binary as the unit runs it: arguments `--instance`, the rest
-//! from `persona.env` and the credential files. The control root is a constant
-//! that does not exist where this runs, so a start that is configured right ends
-//! dead at the gate (exit 0) before any transport is touched; a start configured
-//! wrong ends 2 and names the setting, never a value.
+//! from `persona.env`. The control root is a constant that does not exist where
+//! this runs, so a start that is configured right ends dead at the gate (exit 0);
+//! a start configured wrong ends 2 and names the setting, never a value.
 
 use std::path::Path;
 use std::process::{Command, Output};
 
 fn run(dir: &Path, drop: &[&str], extra: &[(&str, &str)], args: &[&str]) -> Output {
-    std::fs::write(dir.join("chat-key"), "chat-secret-text\n").unwrap();
-    let key = |name: &str| dir.join(name).to_string_lossy().into_owned();
     let mut env = vec![
         ("HUGINN_ENDPOINT", "rudp://127.0.0.1:9".to_string()),
         ("STATE_DIRECTORY", dir.to_string_lossy().into_owned()),
@@ -18,11 +15,6 @@ fn run(dir: &Path, drop: &[&str], extra: &[(&str, &str)], args: &[&str]) -> Outp
         ("MIND_PERSONA_MINDS", "@eureka:chat,@libby:chat".to_string()),
         ("MIND_PERSONA_SELF_SENDER", "@eureka:chat".to_string()),
         ("MIND_PERSONA_MODEL", "claude-test-model".to_string()),
-        ("MIND_PERSONA_RUN_CAP_S", "14400".to_string()),
-        ("RUNTIME_DIRECTORY", dir.join("runtime").to_string_lossy().into_owned()),
-        ("CLAUDE_LEASE_SOCKET", key("lease.sock")),
-        ("BIFROST_CHAT_ENDPOINT", "rudp://127.0.0.1:17884".to_string()),
-        ("BIFROST_CHAT_KEY_FILE", key("chat-key")),
     ];
     env.retain(|(name, _)| !drop.contains(name) && !extra.iter().any(|(set, _)| set == name));
     env.extend(extra.iter().map(|(name, value)| (*name, (*value).to_string())));
@@ -45,33 +37,20 @@ fn a_unit_configured_from_its_environment_alone_reaches_the_gate_and_ends_dead()
 }
 
 #[test]
-fn a_flag_overrides_the_environment() {
-    let dir = tempfile::tempdir().unwrap();
-    // The rooms flag replaces the rooms the environment names.
-    let flagged = run(dir.path(), &[], &[], &["--instance", "eureka", "--rooms", "#swarm:chat"]);
-    assert_eq!(flagged.status.code(), Some(0), "{}", text(&flagged.stderr));
-}
-
-#[test]
 fn a_setting_that_is_missing_or_wrong_ends_two_naming_the_setting_and_no_value() {
     let dir = tempfile::tempdir().unwrap();
-    let cases: [Case; 9] = [
+    let cases: [Case; 4] = [
         (&["MIND_PERSONA_ROOMS"], &[], "usage"),
         (&["MIND_PERSONA_MINDS"], &[], "usage"),
         (&["MIND_PERSONA_MODEL"], &[], "MIND_PERSONA_MODEL"),
-        (&["MIND_PERSONA_RUN_CAP_S"], &[], "MIND_PERSONA_RUN_CAP_S"),
-        (&[], &[("MIND_PERSONA_RUN_CAP_S", "0")], "MIND_PERSONA_RUN_CAP_S"),
-        (&["RUNTIME_DIRECTORY"], &[], "RUNTIME_DIRECTORY"),
-        (&["CLAUDE_LEASE_SOCKET"], &[], "CLAUDE_LEASE_SOCKET"),
-        (&[], &[("BIFROST_CHAT_ENDPOINT", "127.0.0.1:17884")], "BIFROST_CHAT_ENDPOINT"),
-        (&[], &[("BIFROST_CHAT_KEY_FILE", "/nonexistent/chat-key")], "BIFROST_CHAT_KEY_FILE"),
+        (&[], &[("HUGINN_ENDPOINT", "canary-endpoint")], "endpoint"),
     ];
     for (drop, extra, names) in cases {
         let output = run(dir.path(), drop, extra, &["--instance", "eureka"]);
         let stderr = text(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{drop:?} {extra:?}: {stderr}");
         assert!(stderr.contains(names), "{drop:?} {extra:?}: {stderr}");
-        assert!(!stderr.contains("secret-text") && !stderr.contains("127.0.0.1:17884") && !stderr.contains("/nonexistent/chat-key"), "no value is echoed: {stderr}");
+        assert!(!stderr.contains("canary-endpoint") && !stderr.contains("#ops:chat"), "no value is echoed: {stderr}");
     }
 }
 
@@ -84,14 +63,36 @@ fn the_retired_max_turns_flag_is_refused_and_its_value_is_not_echoed() {
     assert!(stderr.contains("usage") && !stderr.contains("canary-turns"), "{stderr}");
 }
 
-/// The reply-link setting is the mouth's own rule: exactly `1` is on, anything else is off, and none of it ends the unit or reaches a message.
+/// The harness's read-only proof at the binary: with a room fixture and a state file, `project` runs with no persona.env,
+/// no mouth and the daemon's endpoint unreachable, and never needs them.
 #[test]
-fn a_v4_setting_other_than_exactly_1_is_off() {
+fn project_over_a_room_fixture_and_a_state_file_needs_no_daemon_and_no_mouth() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/harness");
+    let room = fixtures.join("rooms/mind-teases.toml");
+    let state = fixtures.join("states/control.json");
+    let args = ["project", "--instance", "eureka", "--room", room.to_str().unwrap(), "--state", state.to_str().unwrap(), "--select-only"];
+    // Nothing listens on the discard port: a read of her stored state would fail the run.
+    let output = Command::new(env!("CARGO_BIN_EXE_mind-persona")).args(args).env_clear().env("HUGINN_ENDPOINT", "rudp://127.0.0.1:9").env("MIND_PERSONA_TUNING", "/nonexistent/persona-tuning.toml").output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!((report["state"].as_str(), report["persona_receipt"].is_null()), (Some("given"), true), "{report}");
+    assert!(report["packet"]["identity"].as_str().unwrap().starts_with("Tobiah Fenn"), "{report}");
+    assert!(report["packet"]["stimulus"].as_str().unwrap().contains("Said to him"), "Kiko's tagged reply is for him, in his own pronouns: {report}");
+    // Without any endpoint at all it runs the same.
+    let output = Command::new(env!("CARGO_BIN_EXE_mind-persona")).args(args).env_clear().env("MIND_PERSONA_TUNING", "/nonexistent/persona-tuning.toml").output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+}
+
+#[test]
+fn a_state_file_a_put_would_refuse_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    for value in ["", "0", "true", "yes", " 1", "canary-v4"] {
-        let output = run(dir.path(), &[], &[("BIFROST_CHAT_PENDING_V4", value)], &["--instance", "eureka"]);
-        assert_eq!(output.status.code(), Some(0), "{value:?}: {}", text(&output.stderr));
-        assert!(!text(&output.stderr).contains("canary-v4") && !text(&output.stdout).contains("canary-v4"));
-    }
-    assert_eq!(run(dir.path(), &[], &[("BIFROST_CHAT_PENDING_V4", "1")], &["--instance", "eureka"]).status.code(), Some(0));
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/harness");
+    let mut state: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(fixtures.join("states/control.json")).unwrap()).unwrap();
+    state["personaId"] = "libby".into();
+    let file = dir.path().join("foreign.json");
+    std::fs::write(&file, state.to_string()).unwrap();
+    let room = fixtures.join("rooms/quiet-beat.toml");
+    let output = Command::new(env!("CARGO_BIN_EXE_mind-persona")).args(["project", "--instance", "eureka", "--room", room.to_str().unwrap(), "--state", file.to_str().unwrap(), "--select-only"]).env_clear().output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(text(&output.stderr).contains("refused by a put"), "{}", text(&output.stderr));
 }

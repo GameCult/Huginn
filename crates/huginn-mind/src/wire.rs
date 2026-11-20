@@ -286,8 +286,9 @@ pub const CHAT_ROOMS_MAX: usize = 16;
 /// [after, before]. `texts` (none to `SOURCE_TEXTS_MAX`) is the meaning match,
 /// several fused as in a source search; with none the search is a listing:
 /// chunks oldest first, at most `top_k`, `ChatHits.truncated` saying more
-/// exist, and the caller narrows with `after_ms` = the last hit's
-/// `ts_end_ms + 1`.
+/// exist. Within one room the caller narrows with `after_ms` = the last hit's
+/// `ts_end_ms + 1`; across rooms spans overlap and that loses chunks, so list
+/// one room at a time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ChatQuery {
     pub texts: Vec<Line>,
@@ -426,6 +427,28 @@ impl HuginnMindRequest {
             Self::ChatWindow { .. } => "chat_window",
             Self::StewardedActivity { .. } => "stewarded_activity",
             Self::RootsTouched { .. } => "roots_touched",
+        }
+    }
+
+    /// Whether the persona door answers this request. The persona door is the
+    /// daemon's second listener, the only one a Persona's uid can reach: it
+    /// serves the mind's reads and her own persona document, and refuses
+    /// every write to the mind (`MindRefusal::NotThisDoor`). The match has no
+    /// wildcard, so a new request does not compile until it is classified
+    /// here.
+    pub fn reaches_persona_door(&self) -> bool {
+        match self {
+            Self::Whoami
+            | Self::View { .. }
+            | Self::Query { .. }
+            | Self::PersonaGet { .. }
+            | Self::PersonaPut { .. }
+            | Self::SearchSources { .. }
+            | Self::SearchChat { .. }
+            | Self::ChatWindow { .. }
+            | Self::StewardedActivity { .. }
+            | Self::RootsTouched { .. } => true,
+            Self::Admit(_) => false,
         }
     }
 
@@ -632,6 +655,7 @@ mod tests {
                 scores: Some(vec![0.5]),
             }),
             HuginnMindResponse::Refused(refusal),
+            HuginnMindResponse::Refused(MindRefusal::NotThisDoor),
             HuginnMindResponse::Persona(None),
             HuginnMindResponse::Persona(Some(PersonaStateView {
                 value: serde_json::json!({ "personaId": INSTANCE }),
