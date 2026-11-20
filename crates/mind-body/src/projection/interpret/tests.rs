@@ -722,3 +722,11 @@ fn k21_a_promise_is_four_words_or_more_found_case_blind_and_an_addition_carries_
     let prompt = speech_prompt(&amendable_packet(), "x", "y", &Tuning::default());
     assert!(prompt.contains("and what it promises, as a line's `promise`") && SPEECH_SCHEMA.contains(r#""required":["target","draft","promise"]"#), "{prompt}");
 }
+
+/// B1: the Interpreter is told that telling the person she cannot do it is a withdrawal, the close of a blocked promise.
+#[test]
+fn b1_the_frame_names_telling_the_person_she_cannot_as_a_withdrawal() {
+    let prompt = speech_prompt(&packet(), "x", "y", &Tuning::default());
+    assert!(prompt.contains("withdrawn, citing the draft in which he takes it back to the person he promised, or tells them he cannot do it;"), "{prompt}");
+    assert!(prompt.contains("A promise he has no way to do is never kept by him: telling the person he promised that he cannot do it withdraws it, and they can release it."), "{prompt}");
+}

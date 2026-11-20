@@ -147,3 +147,15 @@ fn each_kind_accepts_only_its_rows_evidence() {
     assert_eq!(reasons(&applied), vec![json!("evidence_not_accepted"), json!("evidence_not_accepted"), json!("evidence_not_accepted"), json!("no_such_read"), json!("not_a_proposal")]);
     assert_eq!((state["commitments"].as_array().map(Vec::len), state["commitments"][0]["status"].as_str()), (Some(1), Some("open")));
 }
+
+/// B1: telling the person she cannot do it withdraws a blocked promise: a line that went out to them, citing the draft.
+#[test]
+fn b1_telling_the_person_she_cannot_do_it_withdraws_a_blocked_promise() {
+    let mut told = record(json!([close(How::Withdrawn, Evidence::Draft(2))]), shown("blocked"), true);
+    told["interpreter"]["said"] = json!([{ "room": MINDS, "text": "Meta, I can't send it after all.", "mentions": [META], "rests_on": { "draft": 2 } }]);
+    told["posted"] = json!([{ "event": "8", "room": MINDS, "text": "Meta, I can't send it after all." }]);
+    let (state, applied) = apply(&holding("blocked"), &told, PROSE, "r1-t2", now());
+    let entry = &state["commitments"][0];
+    assert_eq!((entry["status"].as_str(), entry["closedBy"].clone()), (Some("withdrawn"), json!({ "act": "said", "event": "8", "words": "Meta, I can't send it after all." })), "{applied:?}");
+    assert_eq!(applied.closed[0]["how"], "withdrawn");
+}

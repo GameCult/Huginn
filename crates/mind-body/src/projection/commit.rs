@@ -47,7 +47,8 @@ pub(crate) enum Evidence {
 pub(crate) enum How {
     /// She did it.
     Kept,
-    /// She took it back, in a line or an addition that reached the person.
+    /// She took it back, in a line or an addition that reached the person; telling the person she cannot do it is taking
+    /// it back, the usual close of a blocked promise.
     Withdrawn,
     /// The person she promised let her off it (`persona-promise-release-by-interpreter`).
     Released,
@@ -98,6 +99,13 @@ pub(crate) enum Refusal {
 }
 
 /// Which evidence each kind accepts: the table of map 16.22.7, one row per kind (and per close).
+///
+/// | proposal | evidence | needs | bound |
+/// |---|---|---|---|
+/// | `promise_open` | `Draft` | the line went out | one entry per person and words |
+/// | `promise_close` kept | `Draft`, `Read` | the act succeeded | not a blocked entry |
+/// | `promise_close` withdrawn | `Draft` | the line went out | a blocked entry too: a line telling the person she cannot do it |
+/// | `promise_close` released | `Heard` | — | from the person promised, after the promise |
 fn accepts(proposal: &Proposal, evidence: &Evidence) -> bool {
     matches!(
         (proposal, evidence),
