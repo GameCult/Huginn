@@ -2629,3 +2629,19 @@ fn k23_her_domain_is_a_section_under_its_own_guard_with_ids_for_the_interpreter_
     let quiet = packet_with_domain(&[], &tuning);
     assert!(!quiet.context.contains("domain lately") && !interpret::speech_prompt(&quiet, "x", "y", &tuning).contains("domain lately"), "{}", quiet.context);
 }
+
+/// B2: her own posted lines are never what she was sent. A promise of hers whose words stand in the room as her own line
+/// is shown, not withheld; someone else's words in the room still withhold a quote that repeats them (I16.7).
+#[test]
+fn b2_her_own_lines_never_withhold_her_promise_words() {
+    let mut room = chat_room();
+    room.messages.push(message("#swarm:gamecult.org", OWN, "Eureka", "Meta, I'll send the render tonight, part 0.", 30, false));
+    let packet = packet_of(TurnKind::Chat, &promising(1), &room, &History::default(), 1);
+    assert!(packet.context.contains("her promise: \"I'll send the render tonight, part 0.\"."), "{}", packet.context);
+    assert!(!packet.bodies.iter().any(|body| body.contains("part 0")), "{:?}", packet.bodies);
+    // Kiko saying the same words withholds them: others' words stay guarded.
+    let mut echoed = chat_room();
+    echoed.messages.push(message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "she said she'll send the render tonight, part 0.", 1, false));
+    let packet = packet_of(TurnKind::Chat, &promising(1), &echoed, &History::default(), 1);
+    assert!(packet.context.contains("her promise: (her words, not shown here)."), "{}", packet.context);
+}
