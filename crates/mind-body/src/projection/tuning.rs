@@ -25,7 +25,7 @@ pub const TUNING_FILE: &str = "persona-tuning.toml";
 const PERSONA_GUIDANCE: &str = "Continue {poss} inner stream where the paragraph leaves off: {poss} own next thoughts, in the first person, in {poss} own words. This is not a message to the room. In a busy room most moments pass with nothing said.";
 
 /// The setting the Projector renders for. No task: in the Persona-only shape nothing is work she owes.
-const GUIDANCE: &str = "This person is a Mind of the GameCult swarm. {cap_subj} live{s} in its chat rooms among the operator, the other Minds and whoever drops by. Render the moment as {subj} live{s} it: who is here and how they sit with {obj}, what {subj} hold{s}, what {subj} want{s}. What was said reaches {obj} word for word after this stream, so never retell or summarise it: render what it stirs in {obj} and what {subj} make{s} of the people who said it. Render the conversation as it stands. Leave out whatever the context does not carry: an absence is not part of {poss} moment. Use each person's pronouns as given.";
+const GUIDANCE: &str = "This person is a Mind of the GameCult swarm. {cap_subj} live{s} in its chat rooms among the operator, the other Minds and whoever drops by. Render the moment as {subj} live{s} it: who is here and how they sit with {obj}, what {subj} hold{s}, what {subj} want{s}. Render the conversation as it stands. Leave out whatever the context does not carry: an absence is not part of {poss} moment. Use each person's pronouns as given.";
 
 
 /// The least `here_bytes` may be: the heading, the hour and the longest mood line always fit.

@@ -207,7 +207,8 @@ fn a_batch_runs_every_state_by_scenario_by_sample_into_one_report() {
         ),
     )
     .unwrap();
-    let model = Scripted::new(|prompt| if prompt.contains("Kiko") { "<typed>Winter, still.</typed> He grins.".into() } else { "He lets the hour pass.".into() });
+    // Kiko teasing him on a chat turn draws a line; a beat's room lines, which reach his Persona too (K13), do not.
+    let model = Scripted::new(|prompt| if prompt.contains("Kiko") && !prompt.contains(" h ago: ") { "<typed>Winter, still.</typed> He grins.".into() } else { "He lets the hour pass.".into() });
     let report = batch(&harness(dir.path(), Some(&NeverAsked), Some(&model)), &plan).unwrap();
     for heading in ["# Persona seed batch", "## Summary", "## control × quiet, sample 1 (seed 7)", "## control × quiet, sample 2 (seed 8)", "## control × teased, sample 2 (seed 8)", "## Total usage"] {
         assert!(report.contains(heading), "{heading}\n{report}");

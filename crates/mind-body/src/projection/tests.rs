@@ -560,7 +560,8 @@ fn a_beat_says_nothing_addressed_her_and_when_each_bond_was_last_heard() {
     assert!(packet.stimulus.starts_with("Nothing addressed her."), "{}", packet.stimulus);
     assert!(packet.stimulus.contains("- last heard from Libby 3 h ago") && packet.stimulus.contains("- last heard from Meta, the operator 1 h ago") && packet.stimulus.contains("- nothing from Kiko in her rooms lately"), "{}", packet.stimulus);
     assert_eq!(packet.present, ["Meta, the operator", "Libby"]);
-    assert!(packet.heard.is_empty(), "a beat hears nothing");
+    assert_eq!(packet.heard, "Libby, in #swarm:gamecult.org, 3 h ago: \"lunch?\"\nMeta, the operator, in #swarm:gamecult.org, 1 h ago: \"back later\"", "a beat's room lines are the Persona's, verbatim (map 16.19.2)");
+    assert!(packet.arrival.starts_with("Nothing addressed her.") && !packet.arrival.contains("lunch?"), "the Projector sees whom she last heard from, never the words: {}", packet.arrival);
     let long = Room { tail: (0..6).map(|at| message("#swarm:gamecult.org", "@kiko:gamecult.org", "", &"pipeline ".repeat(200), 60 - at, false)).collect(), ..Room::default() };
     let packet = packet_of(TurnKind::Beat, &state(), &long, &History::default(), 1);
     assert!(packet.stimulus.len() <= 1500 && packet.stimulus.contains("- last heard from Kiko 0 h ago") && packet.stimulus.contains("- nothing from Libby in her rooms lately"), "long room lines never crowd out the relatedness cue: {}", packet.stimulus);
@@ -1714,7 +1715,7 @@ fn the_projector_is_told_not_to_retell_not_to_offer_options_and_not_to_owe() {
     for absent in ["no task is waiting", "owed", "debt"] {
         assert!(!prompt.contains(absent), "the guidance names no duty, even to deny one: {absent}");
     }
-    for rule in ["never retell or summarise it", "Do not weigh options", "an absence is not part of her moment", "pronouns"] {
+    for rule in ["neither quotes, guesses nor answers them", "Do not weigh options", "an absence is not part of her moment", "pronouns"] {
         assert!(prompt.contains(rule), "{rule}");
     }
     let persona = narrate::persona_prompt(&packet, "The room is warm.", &Tuning::default());
@@ -1990,6 +1991,27 @@ fn what_she_may_add_to_is_her_last_turns_lines_and_the_said_lines_shown_in_this_
     assert_eq!(packet.amendable, [amendable("a1", "ev-here", "I'll send it."), amendable("a2", "said-older", "SAIDOLDER the pipeline is fine.")]);
     assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("- a1 "), "the Projector never sees the ids");
     assert_eq!(packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1).amendable, []);
+}
+
+#[test]
+fn soul_k13_the_projector_sees_who_said_something_and_never_the_words() {
+    const SENTINEL: &str = "QUARTZ-HERON-SENTINEL";
+    let chat = Room { messages: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", &format!("Eureka, {SENTINEL} is back."), 3, true), message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", &format!("{SENTINEL} again."), 1, false)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
+    let beat = Room { tail: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "", &format!("{SENTINEL} at noon?"), 90, false)], ..Room::default() };
+    let tuning = Tuning::default();
+    for (kind, room) in [(TurnKind::Chat, &chat), (TurnKind::Beat, &beat)] {
+        let packet = packet_of(kind, &state(), room, &History::default(), 1);
+        let projector = narrate::projector_prompt(&packet, &tuning);
+        let judge = narrate::judge_prompt(&packet, &packet, "x");
+        assert!(!projector.contains(SENTINEL) && !judge.contains(SENTINEL), "{kind:?}: the words reached the Projector or the judge: {projector}");
+        let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
+        let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning);
+        assert!(persona.contains(SENTINEL) && speech.contains(SENTINEL), "{kind:?}: the Persona and the Interpreter read the words verbatim: {persona}");
+    }
+    let packet = packet_of(TurnKind::Chat, &state(), &chat, &History::default(), 1);
+    assert_eq!(packet.arrival, "- Libby said something to her in #swarm:gamecult.org, 3 min ago\n- 1 more line in #swarm:gamecult.org, from Kiko\nThe words are not in front of her yet: they reach her after this moment.");
+    assert!(narrate::projector_frame(packet.forms).contains("those words are not in front of her yet and reach her only after this stream"));
+    assert!(!tuning.projector.guidance.contains("retell"), "the retelling sentence is dead: the Projector never sees the words");
 }
 
 #[test]

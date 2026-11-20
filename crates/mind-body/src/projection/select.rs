@@ -265,8 +265,13 @@ pub(crate) struct Packet {
     pub context: String,
     /// What each section of the context took, and which guards bound.
     pub sections: Sections,
+    /// What reached her as typed lines, the words quoted: the Interpreter's and the report's, never the Projector's.
     pub stimulus: String,
-    /// What was said to her, verbatim, rendered by code for the Persona stage.
+    /// What reached her as the Projector is shown it (map 16.19.2, I16.7): who said something to her, where and when, never
+    /// the words; on a beat, whom she last heard from.
+    pub arrival: String,
+    /// What was said to her, verbatim, rendered by code for the Persona stage: a chat turn's messages, a beat's recent
+    /// room lines.
     pub heard: String,
     /// Bytes the messages to her took past the stimulus and heard caps: verbatim beats the cap.
     pub overflow: Overflow,
@@ -883,6 +888,20 @@ fn hours(now: DateTime<Utc>, at_ms: u64) -> i64 {
 /// rooms in what is left. Every line is refused whole that would pass the cap.
 fn beat_stimulus(inputs: &Inputs, tuning: &Tuning) -> String {
     let cap = tuning.select.stimulus_bytes;
+    let mut out = Lines { out: beat_contacts(inputs, tuning), cap };
+    let her = forms(inputs.state);
+    let lines: Vec<String> = beat_tail(inputs, tuning).iter().map(|line| format!("- {} in {}, {} h ago: {}", name_of(line, inputs), line.room, hours(inputs.now, line.at_ms), spoken(&clip(&line.text, tuning.select.item_bytes / 2)))).collect();
+    let section = newest_section(&format!("Lately in {} rooms:", her.poss), &lines, cap.saturating_sub(out.out.len() + 2));
+    if !section.is_empty() && out.push("") {
+        out.push(&section);
+    }
+    out.out
+}
+
+/// What reaches a beat's Projector (map 16.19.2): that nothing addressed her, and when she last heard from each person she
+/// is bound to. The room's recent lines are the Persona's (`beat_heard`), verbatim.
+fn beat_contacts(inputs: &Inputs, tuning: &Tuning) -> String {
+    let cap = tuning.select.stimulus_bytes;
     let mut contacts: Vec<(Option<u64>, String)> = Vec::new();
     for bond in items(inputs.state, &["affect", "socialBonds"]).iter().filter(|bond| live(bond) && text(bond, &["object", "kind"]) == "person") {
         let person = inputs.people.person_of(text(bond, &["object", "id"]));
@@ -909,12 +928,49 @@ fn beat_stimulus(inputs: &Inputs, tuning: &Tuning) -> String {
     if left_out > 0 {
         out.push(&format!("({left_out} more people {} {} bound to not shown)", her.subj, her.be));
     }
-    let lines: Vec<String> = beat_tail(inputs, tuning).iter().map(|line| format!("- {} in {}, {} h ago: {}", name_of(line, inputs), line.room, hours(inputs.now, line.at_ms), spoken(&clip(&line.text, tuning.select.item_bytes / 2)))).collect();
-    let section = newest_section(&format!("Lately in {} rooms:", her.poss), &lines, cap.saturating_sub(out.out.len() + 2));
-    if !section.is_empty() && out.push("") {
-        out.push(&section);
-    }
     out.out
+}
+
+/// A beat's recent room lines as the Persona reads them, after the stream: the speaker, the room and when, then the words
+/// verbatim, newest kept within `heard_bytes`.
+fn beat_heard(inputs: &Inputs, tuning: &Tuning) -> String {
+    let lines: Vec<String> = beat_tail(inputs, tuning).iter().map(|line| format!("{}, in {}, {} h ago: {}", name_of(line, inputs), line.room, hours(inputs.now, line.at_ms), spoken(&line.text))).collect();
+    newest_that_fit(&lines, tuning.select.heard_bytes).0.join("\n")
+}
+
+/// What reaches a chat turn's Projector (map 16.19.2, I16.7): who said something to her, where and how long ago, and how
+/// many others spoke where, never what was said. The words reach her verbatim at the Persona step, after the stream, and
+/// the arrival says so, so the Projector neither quotes, guesses nor answers them.
+fn chat_arrival(inputs: &Inputs, tuning: &Tuning) -> String {
+    let messages: Vec<&RoomLine> = inputs.room.messages.iter().filter(|line| line.sender != inputs.people.own_sender).collect();
+    if messages.is_empty() {
+        return "Nothing new was said.".into();
+    }
+    let her = forms(inputs.state);
+    let (to_her, others): (Vec<&RoomLine>, Vec<&RoomLine>) = messages.into_iter().partition(|line| line.to_her);
+    let mut lines: Vec<String> = to_her.iter().map(|line| format!("- {} said something to {} in {}, {} min ago", name_of(line, inputs), her.obj, line.room, minutes(inputs.now, line.at_ms))).collect();
+    let mut rooms: Vec<(&str, Vec<String>, usize)> = Vec::new();
+    for line in others {
+        let name = name_of(line, inputs);
+        match rooms.iter_mut().find(|(room, ..)| *room == line.room) {
+            Some((_, names, count)) => {
+                *count += 1;
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            None => rooms.push((&line.room, vec![name], 1)),
+        }
+    }
+    lines.extend(rooms.into_iter().map(|(room, names, count)| format!("- {count} {} in {room}, from {}", if count == 1 { "more line" } else { "more lines" }, names.join("; "))));
+    let note = format!("The words are not in front of {} yet: they reach {} after this moment.", her.obj, her.obj);
+    let (kept, dropped) = newest_that_fit(&lines, tuning.select.stimulus_bytes.saturating_sub(note.len() + 40));
+    let mut out = kept;
+    if dropped > 0 {
+        out.insert(0, format!("({dropped} earlier not shown)"));
+    }
+    out.push(note);
+    out.join("\n")
 }
 
 /// The tail lines a beat's stimulus quotes: the newest `beat_tail_lines` of others'.
@@ -1476,9 +1532,16 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let mut clipped: Vec<String> = if identity_clipped { vec!["(identity)".to_owned()] } else { Vec::new() };
     let (stimulus, heard, overflow) = match inputs.kind {
         TurnKind::Chat => chat_stimulus(inputs, tuning),
-        TurnKind::Beat => (beat_stimulus(inputs, tuning), String::new(), Overflow::default()),
+        TurnKind::Beat => (beat_stimulus(inputs, tuning), beat_heard(inputs, tuning), Overflow::default()),
         TurnKind::FollowUp => (clip(&format!("{} just found: {}", forms(inputs.state).cap_subj, inputs.observation.unwrap_or("nothing")), tuning.select.stimulus_bytes), String::new(), Overflow::default()),
         TurnKind::Reflection => (reflection_stimulus(inputs, tuning), String::new(), Overflow::default()),
+    };
+    // The Projector's view of what reached her: never the words said to her (I16.7). A follow-up's finding and a
+    // reflection's stock-take are no one's speech, and stay.
+    let arrival = match inputs.kind {
+        TurnKind::Chat => chat_arrival(inputs, tuning),
+        TurnKind::Beat => beat_contacts(inputs, tuning),
+        TurnKind::FollowUp | TurnKind::Reflection => stimulus.clone(),
     };
 
     // Each section under its own guard: here and now, the hour and the mood always, then the pronouns, the conversation
@@ -1603,5 +1666,5 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         TurnKind::FollowUp | TurnKind::Reflection => Vec::new(),
     };
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections: context.sizes(), stimulus, heard, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections: context.sizes(), stimulus, heard, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, arrival }
 }
