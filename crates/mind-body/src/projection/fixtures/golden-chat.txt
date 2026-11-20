@@ -12,8 +12,8 @@ Here and now:
 Her body:
 - this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own; nothing she does here builds, changes or ships anything.
 People here, as she holds them:
-- bond [bond-kiko] Kiko — sparring partner: fair trust, heavy friction. Kiko pokes her to stop massaging the pipeline.
 - bond [bond-libby] Libby — collaborator: fair trust, a little friction. Libby holds the sounds and teases her about the pipeline. Just now Libby turned to her, here.
+- bond [bond-kiko] Kiko — sparring partner: fair trust, heavy friction. Kiko pokes her to stop massaging the pipeline.
 Notes about her, set down at another time:
 - memory [libby-sounds]: Libby laughed at the door fix.
 - memory [dm-secret]: she knows privately: Deru told her about the move, privately.
@@ -56,8 +56,8 @@ Here and now:
 Her body:
 - this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own; nothing she does here builds, changes or ships anything.
 People here, as she holds them:
-- bond [bond-kiko] Kiko — sparring partner: fair trust, heavy friction. Kiko pokes her to stop massaging the pipeline.
 - bond [bond-libby] Libby — collaborator: fair trust, a little friction. Libby holds the sounds and teases her about the pipeline. Just now Libby turned to her, here.
+- bond [bond-kiko] Kiko — sparring partner: fair trust, heavy friction. Kiko pokes her to stop massaging the pipeline.
 Notes about her, set down at another time:
 - memory [libby-sounds]: Libby laughed at the door fix.
 - memory [dm-secret]: she knows privately: Deru told her about the move, privately.

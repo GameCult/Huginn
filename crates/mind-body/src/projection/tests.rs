@@ -1344,16 +1344,21 @@ fn no_section_crowds_another() {
         assert!(packet.context.contains("- bond [bond-libby]") && packet.context.contains("- bond [bond-kiko]") && !packet.sections.bound.contains(&"people"), "two bonds at the summary guard fit the people's guard, heading and all (Soul): {}", packet.context);
         within_guards(&packet, &Tuning::default());
     }
-    // A bond line that does not fit the people's guard names the person under here and now instead.
-    // Libby's bond carries a label and a kind at their full 80 bytes, so her line's head passes what the guard allows a
-    // head, past the room the act of turning to her leaves unused (map 16.21); she is named with that act instead.
+    // A bond line that does not fit the people's guard names the person under here and now instead. Both turn to her,
+    // each bond with a label and a kind at their full 80 bytes, so each line's head passes what the guard allows a head;
+    // whoever turned to her is placed first for a bond line (map 16.21), so Kiko, the newer, takes the room, and Libby is
+    // named with the act instead.
     let mut tuning = Tuning::default();
     tuning.select.bond_summary_bytes = 20;
     let mut wide = rich.clone();
     let long = "L".repeat(80);
-    wide["affect"]["socialBonds"][0]["customRelationshipKind"] = json!("k".repeat(80));
-    wide["affect"]["socialBonds"][0]["object"]["label"] = json!(long);
-    let packet = packet_tuned(TurnKind::Chat, &wide, &chat_room(), &History::default(), 1, &tuning);
+    for (at, label) in [(0, long.clone()), (1, "K".repeat(80))] {
+        wide["affect"]["socialBonds"][at]["customRelationshipKind"] = json!("k".repeat(80));
+        wide["affect"]["socialBonds"][at]["object"]["label"] = json!(label);
+    }
+    let mut both = chat_room();
+    both.messages[1].to_her = true;
+    let packet = packet_tuned(TurnKind::Chat, &wide, &both, &History::default(), 1, &tuning);
     assert!(packet.context.contains("- bond [bond-kiko]") && !packet.context.contains("- bond [bond-libby]") && packet.context.contains(&format!("- also here: {long}, who turned to her just now")), "{}", packet.context);
     assert_eq!(packet.sections.bound, ["people"], "the people's guard bound, and only it");
     within_guards(&packet, &tuning);
@@ -2269,4 +2274,33 @@ fn soul_f7_a_value_carrying_a_mark_is_refused_not_rendered() {
         assert_eq!(lines_with(&marked, &room, TurnKind::Chat, "SECRETVALUE"), None);
     }
     assert!(lines_with(&marked, &chat_room(), TurnKind::Chat, "Coherence").is_some(), "an unmarked value still renders");
+}
+
+/// Soul at 964ee50: an unbonded person who turned to her among six or more others lost the arrival (the also-here line
+/// was refused whole) and dropped out of the conversation line (clipped, or out of its window). The arrival and the
+/// person's place on the conversation line come before the other names and the pronouns (map 16.21).
+#[test]
+fn the_arrival_survives_a_busy_room() {
+    const SW: &str = "#swarm:gamecult.org";
+    let tuning = Tuning::default();
+    for others in [6usize, 14] {
+        for (order, deru_ago) in [("oldest", 30i64), ("newest", 0)] {
+            let mut messages: Vec<RoomLine> = (0..others).map(|at| message(SW, &format!("@p{at}:gamecult.org"), &format!("Person{at}"), "chatter in the room here", 20 - at as i64, false)).collect();
+            messages.push(message(SW, "@deru:gamecult.org", "Deru", "Eureka, you?", deru_ago, true));
+            let room = Room { messages, here: Some(SW.into()), ..Room::default() };
+            let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
+            within_guards(&packet, &tuning);
+            let case = format!("{others} others, Deru {order}");
+            assert!(packet.context.contains("- also here: \"Deru\" (@deru:gamecult.org), who turned to her just now"), "{case}: {}", packet.context);
+            assert!(packet.context.contains("\n- the conversation: Lately \"Deru\" (@deru:gamecult.org) with her"), "{case}: {}", packet.context);
+            assert!(packet.context.contains("\n- pronouns: "), "{case}: the pronouns are clipped, not dropped: {}", packet.context);
+        }
+    }
+    // A bonded person who turned to her is placed first for a bond line, ahead of the bonded people talking after.
+    let mut messages = vec![message(SW, "@libby:gamecult.org", "Libby", "Eureka, the kettle?", 30, true)];
+    messages.extend([message(SW, "@kiko:gamecult.org", "Kiko", "chatter", 10, false), message(SW, OPERATOR, "Meta", "chatter", 5, false)]);
+    messages.extend((0..14).map(|at| message(SW, &format!("@p{at}:gamecult.org"), &format!("Person{at}"), "chatter in the room here", 4, false)));
+    let packet = packet_of(TurnKind::Chat, &state(), &Room { messages, here: Some(SW.into()), ..Room::default() }, &History::default(), 1);
+    within_guards(&packet, &tuning);
+    assert!(packet.context.contains("- bond [bond-libby] Libby") && packet.context.contains(" Just now Libby turned to her, here.") && packet.context.contains("\n- the conversation: Lately Libby with her"), "{}", packet.context);
 }
