@@ -2120,7 +2120,13 @@ fn k15_the_speaking_cues_reach_the_persona_and_the_interpreter_and_never_the_pro
         }
         let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
         let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning);
-        assert!(persona.contains(&format!("The room is warm.\n\nThe room: {}", packet.speaking)), "{kind:?}: at the head of what she reads after the stream: {persona}");
+        // A beat's cues head what she reads after the stream; on a chat turn someone turned to her, the stream ends on the
+        // arrival, so the bridged lines come first and the cues last (map 16.21).
+        let cued = match kind {
+            TurnKind::Chat => format!("The room is warm.\n\n{}\n\nThe room: {}", packet.bridged, packet.speaking),
+            _ => format!("The room is warm.\n\nThe room: {}", packet.speaking),
+        };
+        assert!(persona.contains(&cued), "{kind:?}: {persona}");
         assert!(speech.contains(&format!("({}).\nThe conversation: {}\nWho is in it", packet.room_kind.words(), packet.speaking)), "{kind:?}: beside the room: {speech}");
     }
     // The room line stays the Projector's: who has been talking with whom.
@@ -2303,4 +2309,111 @@ fn the_arrival_survives_a_busy_room() {
     let packet = packet_of(TurnKind::Chat, &state(), &Room { messages, here: Some(SW.into()), ..Room::default() }, &History::default(), 1);
     within_guards(&packet, &tuning);
     assert!(packet.context.contains("- bond [bond-libby] Libby") && packet.context.contains(" Just now Libby turned to her, here.") && packet.context.contains("\n- the conversation: Lately Libby with her"), "{}", packet.context);
+}
+
+/// Map 16.21: what the Persona reads after the stream opens on the arrival the stream ended on. A bonded sender: the
+/// bridge names them as their bond line does, their words follow it, the others' new lines and the speech cues after.
+#[test]
+fn k22_the_persona_reads_a_bonded_senders_words_as_the_arrival() {
+    let room = Room {
+        messages: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", "Eureka, are you around?", 2, true), message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "hi", 1, false)],
+        here: Some("#swarm:gamecult.org".into()),
+        ..Room::default()
+    };
+    let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
+    let read = narrate::read_after(&packet);
+    assert_eq!(
+        read,
+        "Then she reads what Meta, the operator wrote to her, here, just now:\nMeta, the operator, in #swarm:gamecult.org: \"Eureka, are you around?\"\n\nAlso just now:\nKiko, in #swarm:gamecult.org: \"hi\"\n\nThe room: Meta, the operator is waiting on her. Meta, the operator last spoke 2 min ago."
+    );
+    let persona = narrate::persona_prompt(&packet, "Meta turned to her, here, just now.", &Tuning::default());
+    assert!(persona.contains(&format!("Meta turned to her, here, just now.\n\n{read}")), "{persona}");
+    // The Interpreter's stream is as it was: no bridge.
+    let speech = interpret::speech_prompt(&packet, "Meta turned to her, here, just now.", "y", &Tuning::default());
+    assert!(!speech.contains("Then she reads") && speech.contains(&packet.heard), "{speech}");
+}
+
+/// An unbonded sender: the bridge names them as the also-here line does, display name and id.
+#[test]
+fn k22_the_persona_reads_an_unbonded_senders_words_as_the_arrival() {
+    let room = Room { messages: vec![message("#swarm:gamecult.org", "@deru:gamecult.org", "Deru", "Eureka, quick one", 2, true)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
+    let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
+    assert_eq!(
+        narrate::read_after(&packet),
+        format!(
+            "Then she reads what \"Deru\" (@deru:gamecult.org) wrote to her, here, just now:\n\"Deru\" (@deru:gamecult.org), in #swarm:gamecult.org: \"Eureka, quick one\"\n\nThe room: {}",
+            packet.speaking
+        )
+    );
+}
+
+/// The bridge's who and where are the arrival's: the same name and place as the act on the person's own line, for a
+/// bonded and an unbonded sender, here and in another room.
+#[test]
+fn k22_the_bridge_names_who_and_where_as_the_arrival_does() {
+    const SW: &str = "#swarm:gamecult.org";
+    const LAB: &str = "#lab:gamecult.org";
+    for (sender, display, name, bonded) in [(OPERATOR, "Meta", "Meta, the operator".to_owned(), true), ("@deru:gamecult.org", "Deru", "\"Deru\" (@deru:gamecult.org)".to_owned(), false)] {
+        for (room, place) in [(SW, "here".to_owned()), (LAB, format!("in {LAB}"))] {
+            let here = Room { messages: vec![message(room, sender, display, "Eureka, a word", 2, true)], here: Some(SW.into()), ..Room::default() };
+            let packet = packet_of(TurnKind::Chat, &state(), &here, &History::default(), 1);
+            let arrival = match (bonded, place.as_str()) {
+                (true, _) => format!(" Just now {name} turned to her, {place}."),
+                (false, "here") => format!("{name}, who turned to her just now"),
+                (false, _) => format!("{name}, who turned to her just now, {place}"),
+            };
+            assert!(packet.context.contains(&arrival), "{name} {place}: {}", packet.context);
+            assert!(packet.bridged.starts_with(&format!("Then she reads what {name} wrote to her, {place}, just now:\n")), "{name} {place}: {}", packet.bridged);
+        }
+    }
+}
+
+/// Two senders: one bridge each, in the order their first line came, each followed by that person's lines alone.
+#[test]
+fn k22_each_sender_gets_a_bridge_of_their_own() {
+    const SW: &str = "#swarm:gamecult.org";
+    let room = Room {
+        messages: vec![
+            message(SW, OPERATOR, "Meta", "Eureka, are you around?", 3, true),
+            message(SW, "@deru:gamecult.org", "Deru", "Eureka, quick one", 2, true),
+            message(SW, OPERATOR, "Meta", "Also the door.", 1, true),
+        ],
+        here: Some(SW.into()),
+        ..Room::default()
+    };
+    let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
+    assert!(
+        packet.bridged.starts_with(
+            "Then she reads what Meta, the operator wrote to her, here, just now:\nMeta, the operator, in #swarm:gamecult.org: \"Eureka, are you around?\"\nMeta, the operator, in #swarm:gamecult.org: \"Also the door.\"\n\nThen she reads what \"Deru\" (@deru:gamecult.org) wrote to her, here, just now:\n\"Deru\" (@deru:gamecult.org), in #swarm:gamecult.org: \"Eureka, quick one\""
+        ),
+        "{}",
+        packet.bridged
+    );
+    for line in packet.heard.lines() {
+        assert!(packet.bridged.contains(line), "every heard line is read: {line}");
+    }
+}
+
+/// No arrival, no bridge: a beat, and a chat turn no one turned to her, read as they did, the cues first.
+#[test]
+fn k22_a_turn_without_an_arrival_reads_as_it_did() {
+    let minds = Room { tail: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "", "lunch?", 90, false), message("#swarm:gamecult.org", "@kiko:gamecult.org", "", "later", 80, false)], ..Room::default() };
+    let beat = packet_of(TurnKind::Beat, &state(), &minds, &History::default(), 1);
+    assert!(beat.bridged.is_empty() && !beat.speaking.is_empty() && !beat.heard.is_empty());
+    assert_eq!(narrate::read_after(&beat), format!("The room: {}\n{}", beat.speaking, beat.heard));
+    let chatter = Room { messages: vec![message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "hi all", 1, false)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
+    let chat = packet_of(TurnKind::Chat, &state(), &chatter, &History::default(), 1);
+    assert!(chat.bridged.is_empty() && !chat.heard.is_empty(), "{}", chat.bridged);
+}
+
+/// The bridge in her pronouns (16.19.7).
+#[test]
+fn k22_the_bridge_is_in_her_pronouns() {
+    for (pronouns, bridge) in [
+        ("she/her", "Then she reads what Meta wrote to her, here, just now:"),
+        ("he/him", "Then he reads what Meta wrote to him, here, just now:"),
+        ("they/them", "Then they read what Meta wrote to them, here, just now:"),
+    ] {
+        assert_eq!(select::bridge(select::forms(&json!({ "presentation": { "pronouns": pronouns } })), "Meta", "here"), bridge);
+    }
 }

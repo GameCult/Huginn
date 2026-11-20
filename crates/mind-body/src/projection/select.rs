@@ -281,6 +281,11 @@ pub(crate) struct Packet {
     /// What was said to her, verbatim, rendered by code for the Persona stage: a chat turn's messages, a beat's recent
     /// room lines.
     pub heard: String,
+    /// On a chat turn someone turned to her: what she reads after the stream in place of `heard`, the Persona's alone.
+    /// For each person who turned to her, a bridge that picks up the arrival in its own terms (`bridge`), then their new
+    /// lines, verbatim; then the others' new lines, then the room's earlier lines. The same lines as `heard`, from the
+    /// same selection. Empty on every other turn.
+    pub bridged: String,
     /// Bytes the messages to her took past the stimulus and heard caps: verbatim beats the cap.
     pub overflow: Overflow,
     pub present: Vec<String>,
@@ -783,13 +788,25 @@ impl Addressed<'_> {
     fn lines(&self, obj: &str, render: impl Fn(&RoomLine, &str) -> String) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
         if self.left_out > 0 {
-            lines.push(format!("({} more said to {obj}, not shown)", self.left_out));
+            lines.push(self.not_shown(obj));
         }
-        lines.extend(self.shown.iter().map(|(line, cut)| match cut {
-            None => render(line, &spoken(&line.text)),
-            Some(cut) => render(line, &format!("{} [… {} bytes more]", spoken(&line.text[..*cut]), line.text.len() - cut)),
-        }));
+        lines.extend(self.each(render).into_iter().map(|(_, line)| line));
         lines
+    }
+
+    /// Each message shown, chronological, with its rendered line.
+    fn each(&self, render: impl Fn(&RoomLine, &str) -> String) -> Vec<(&RoomLine, String)> {
+        self.shown
+            .iter()
+            .map(|(line, cut)| match cut {
+                None => (*line, render(line, &spoken(&line.text))),
+                Some(cut) => (*line, render(line, &format!("{} [… {} bytes more]", spoken(&line.text[..*cut]), line.text.len() - cut))),
+            })
+            .collect()
+    }
+
+    fn not_shown(&self, obj: &str) -> String {
+        format!("({} more said to {obj}, not shown)", self.left_out)
     }
 }
 
@@ -820,11 +837,13 @@ fn said_to_her<'a>(to_her: &[&'a RoomLine], render: impl Fn(&RoomLine, &str) -> 
     Addressed { shown, left_out, clipped }
 }
 
-/// A chat turn's stimulus, what she heard, the overflow, and the bodies of the earlier lines from others it shows her.
-fn chat_stimulus(inputs: &Inputs, tuning: &Tuning) -> (String, String, Overflow, Vec<String>) {
+/// A chat turn's stimulus, what she heard, the same bridged for the Persona (`Packet::bridged`), the overflow, and the
+/// bodies of the earlier lines from others it shows her. `present` and `turned` are the packet's people present and who
+/// turned to her (`turned_to_her`): the arrival's who and where, which each bridge renders.
+fn chat_stimulus(inputs: &Inputs, tuning: &Tuning, present: &[(String, String)], turned: &[(String, String)]) -> (String, String, String, Overflow, Vec<String>) {
     let messages: Vec<&RoomLine> = inputs.room.messages.iter().filter(|line| line.sender != inputs.people.own_sender).collect();
     if messages.is_empty() {
-        return ("Nothing new was said.".into(), String::new(), Overflow::default(), Vec::new());
+        return ("Nothing new was said.".into(), String::new(), String::new(), Overflow::default(), Vec::new());
     }
     let (to_her, others): (Vec<&RoomLine>, Vec<&RoomLine>) = messages.into_iter().partition(|line| line.to_her);
     let typed = |line: &RoomLine, body: &str| format!("- {} in {}: {body}", name_of(line, inputs), line.room);
@@ -863,12 +882,12 @@ fn chat_stimulus(inputs: &Inputs, tuning: &Tuning) -> (String, String, Overflow,
     let mut heard_text = heard_to_her.join("\n");
     let others_heard: Vec<String> = others.iter().map(|line| heard(line, &spoken(&line.text))).collect();
     let heard_left = tuning.select.heard_bytes.saturating_sub(heard_text.len() + 1);
-    let (kept, _) = newest_that_fit(&others_heard, heard_left);
-    for line in kept {
+    let (others_kept, _) = newest_that_fit(&others_heard, heard_left);
+    for line in &others_kept {
         if !heard_text.is_empty() {
             heard_text.push('\n');
         }
-        heard_text.push_str(&line);
+        heard_text.push_str(line);
     }
     // The conversation as it is on screen (map 16.20.3): the room's lines before the new ones, verbatim, newest kept in
     // what `heard_bytes` leaves, then the new ones as above. The Persona's and the Interpreter's, never the Projector's
@@ -876,6 +895,7 @@ fn chat_stimulus(inputs: &Inputs, tuning: &Tuning) -> (String, String, Overflow,
     // messages (`Packet::bodies`).
     let earlier = earlier_lines(inputs);
     let mut earlier_bodies = Vec::new();
+    let mut earlier_block = String::new();
     if !earlier.is_empty() {
         let (room, just) = (turn_room(inputs).unwrap_or_default(), "Just now:");
         let heading = format!("Earlier in {room}:");
@@ -883,12 +903,48 @@ fn chat_stimulus(inputs: &Inputs, tuning: &Tuning) -> (String, String, Overflow,
         let rendered: Vec<String> = earlier.iter().map(|(line, _)| line.clone()).collect();
         let (kept, dropped) = newest_that_fit(&rendered, left);
         if !kept.is_empty() {
-            heard_text = format!("{heading}\n{}\n{just}\n{heard_text}", kept.join("\n"));
+            earlier_block = format!("{heading}\n{}", kept.join("\n"));
+            heard_text = format!("{earlier_block}\n{just}\n{heard_text}");
             earlier_bodies = earlier[dropped..].iter().filter(|(_, line)| line.sender != inputs.people.own_sender).map(|(_, line)| line.text.clone()).collect();
         }
     }
+    // The Persona's (map 16.21): the stream ends on the arrival, so what she reads next opens on it. Each person who
+    // turned to her, in the order their first shown line came, gets a bridge in the arrival's own who and where, then
+    // their new lines; the others' new lines after; the room's earlier lines last, as she would glance back up the
+    // screen. The same selection as `heard`, so no line is in one and not the other.
+    let shown = addressed.each(heard);
+    let mut people: Vec<String> = Vec::new();
+    for (line, _) in &shown {
+        let person = inputs.people.person_of(&line.sender);
+        if !people.contains(&person) {
+            people.push(person);
+        }
+    }
+    let her = forms(inputs.state);
+    let mut blocks: Vec<String> = Vec::new();
+    for person in &people {
+        let mut block: Vec<String> = Vec::new();
+        let name = present.iter().find(|(id, _)| id == person).map(|(_, name)| name.as_str());
+        let place = turned.iter().find(|(id, _)| id == person).map(|(_, place)| place.as_str());
+        if let (Some(name), Some(place)) = (name, place) {
+            block.push(bridge(her, name, place));
+        }
+        block.extend(shown.iter().filter(|(line, _)| inputs.people.person_of(&line.sender) == *person).map(|(_, text)| text.clone()));
+        blocks.push(block.join("\n"));
+    }
+    if let Some(last) = blocks.last_mut().filter(|_| left_out > 0) {
+        last.push('\n');
+        last.push_str(&addressed.not_shown(obj));
+    }
+    if !blocks.is_empty() && !others_kept.is_empty() {
+        blocks.push(format!("Also just now:\n{}", others_kept.join("\n")));
+    }
+    if !blocks.is_empty() && !earlier_block.is_empty() {
+        blocks.push(earlier_block);
+    }
+    let bridged = blocks.join("\n\n");
     let overflow = Overflow { stimulus: stimulus.len().saturating_sub(tuning.select.stimulus_bytes), heard: heard_text.len().saturating_sub(tuning.select.heard_bytes), said_to_her_not_shown: left_out, clipped_bytes: clipped };
-    (stimulus, heard_text, overflow, earlier_bodies)
+    (stimulus, heard_text, bridged, overflow, earlier_bodies)
 }
 
 /// The turn room's lines before this turn's new messages, oldest first, as the Persona reads them: who (her own lines by
@@ -1071,6 +1127,13 @@ fn bond_line(bond: &Value, name: &str, tuning: &Tuning, scope: Scope, her: Forms
         let _ = write!(line, "{}Just now {name} turned to {}, {place}.", if line.ends_with('.') { " " } else { ". " }, her.obj);
     }
     line
+}
+
+/// What opens the Persona's reading of one person's new lines to her (map 16.21): the arrival picked up in its own
+/// terms, the person's name and where as the packet's arrival names them (`turned_to_her`, the act on their own line),
+/// and "just now", so the lines read as the very thing the narration's arrival brought. In her pronouns (16.19.7).
+pub(crate) fn bridge(her: Forms, name: &str, place: &str) -> String {
+    format!("Then {} read{} what {name} wrote to {}, {place}, just now:", her.subj, her.s, her.obj)
 }
 
 impl Packet {
@@ -1590,11 +1653,15 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let mut draw = Draw(inputs.seed);
     let (name, voice, identity_clipped) = identity_of(inputs.state, tuning);
     let mut clipped: Vec<String> = if identity_clipped { vec!["(identity)".to_owned()] } else { Vec::new() };
-    let (stimulus, heard, overflow, earlier_bodies) = match inputs.kind {
-        TurnKind::Chat => chat_stimulus(inputs, tuning),
-        TurnKind::Beat => (beat_stimulus(inputs, tuning), beat_heard(inputs, tuning), Overflow::default(), Vec::new()),
-        TurnKind::FollowUp => (clip(&format!("{} just found: {}", forms(inputs.state).cap_subj, inputs.observation.unwrap_or("nothing")), tuning.select.stimulus_bytes), String::new(), Overflow::default(), Vec::new()),
-        TurnKind::Reflection => (reflection_stimulus(inputs, tuning), String::new(), Overflow::default(), Vec::new()),
+    // Who is present and who turned to her: the arrival on their own lines, and the bridges to their words, from one
+    // reading, so the two never disagree (map 16.21).
+    let present = present_people(inputs, tuning);
+    let turned = turned_to_her(inputs);
+    let (stimulus, heard, bridged, overflow, earlier_bodies) = match inputs.kind {
+        TurnKind::Chat => chat_stimulus(inputs, tuning, &present, &turned),
+        TurnKind::Beat => (beat_stimulus(inputs, tuning), beat_heard(inputs, tuning), String::new(), Overflow::default(), Vec::new()),
+        TurnKind::FollowUp => (clip(&format!("{} just found: {}", forms(inputs.state).cap_subj, inputs.observation.unwrap_or("nothing")), tuning.select.stimulus_bytes), String::new(), String::new(), Overflow::default(), Vec::new()),
+        TurnKind::Reflection => (reflection_stimulus(inputs, tuning), String::new(), String::new(), Overflow::default(), Vec::new()),
     };
     // What reaches her on a turn no one spoke to her, as the Projector is shown it: never the words said to her (I16.7).
     // A follow-up's finding and a reflection's stock-take are no one's speech, and stay. A chat turn's is room state.
@@ -1647,7 +1714,6 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
             unshown = (shown..outcome.len()).map(|at| outcome.line(at, her, usize::MAX, &bodies)).collect();
         }
     }
-    let present = present_people(inputs, tuning);
     let present_ids: BTreeSet<String> = present.iter().map(|(id, _)| id.clone()).collect();
     let bonds = items(inputs.state, &["affect", "socialBonds"]);
     context.force(Section::Here, format!("- now: {}", inputs.now.format("%A %-d %B, %H:%M UTC")));
@@ -1665,7 +1731,6 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let mut named = Vec::new();
     let mut private = Vec::new();
     let mut full = 0;
-    let turned = turned_to_her(inputs);
     // Whoever turned to her this turn is placed first, so a bond line's room goes to them before anyone else present.
     let arrived = |id: &String| turned.iter().any(|(person, _)| person == id);
     let order = present.iter().filter(|(id, _)| arrived(id)).chain(present.iter().filter(|(id, _)| !arrived(id)));
@@ -1775,5 +1840,5 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         .map(|(at, (event, room, text))| Amendable { id: format!("a{}", at + 1), event: event.clone(), room: room.clone(), text: text.clone() })
         .collect();
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections: context.sizes(), stimulus, heard, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections: context.sizes(), stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
 }

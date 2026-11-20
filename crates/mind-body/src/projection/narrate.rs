@@ -232,9 +232,13 @@ pub(crate) fn lived_stream(narration: &str, heard: &str) -> String {
     if heard.trim().is_empty() { narration.to_owned() } else { format!("{narration}\n\n{heard}") }
 }
 
-/// What the Persona reads after the stream: the conversation's speech cues first (`The room: …`, map 16.20.2), so she
-/// drafts or stays silent knowing who is waiting, then what was said, verbatim.
+/// What the Persona reads after the stream. When someone turned to her, the stream ends on that arrival, so this opens
+/// on it: the bridged lines (`Packet::bridged`), then the conversation's speech cues (`The room: …`, map 16.20.2) last,
+/// where she drafts or stays silent knowing who is waiting. Otherwise the cues first, then what was said, verbatim.
 pub(crate) fn read_after(packet: &Packet) -> String {
+    if !packet.bridged.is_empty() {
+        return if packet.speaking.is_empty() { packet.bridged.clone() } else { format!("{}\n\nThe room: {}", packet.bridged, packet.speaking) };
+    }
     match (packet.speaking.is_empty(), packet.heard.trim().is_empty()) {
         (true, _) => packet.heard.clone(),
         (false, true) => format!("The room: {}", packet.speaking),
