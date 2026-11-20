@@ -267,6 +267,40 @@ fn a_quote_that_is_mostly_words_she_was_sent_this_turn_is_not_shown_to_the_proje
     let said = "QUARTZ-HERON-SENTINEL is back at the door.";
     let outcome = outcome_of(&record(&format!("<typed>{said}</typed>"), json!({ "say": [{ "draft": 1 }], "gaps": [] }), &[said])).unwrap();
     let her = packet().forms;
-    assert_eq!(outcome.line(0, her, usize::MAX, &["Heimdall, QUARTZ-HERON-SENTINEL is back at the door.".to_owned()]), "- #minds:gamecult.org has, from him: (words that repeat what he had been sent).");
+    assert_eq!(outcome.line(0, her, usize::MAX, &["Heimdall, QUARTZ-HERON-SENTINEL is back at the door.".to_owned()]), "- #minds:gamecult.org has, from him: (his words, not shown here).");
     assert_eq!(outcome.line(0, her, usize::MAX, &["Something else entirely, said today.".to_owned()]), format!("- #minds:gamecult.org has, from him: {}.", spoken(said)), "his own words are shown");
+}
+
+/// Soul's oposted case at 964ee50: Meta quoted his own posted promise back to him ("the render! tonight-tonight?"), the
+/// guard withheld the quote, and the placeholder told him his own line had repeated what he had been sent, which he
+/// then confessed as an echo. The placeholder says the words are his and are not shown, nothing of where they came
+/// from; a withheld promise is still told as a promise he can add to; short quotes are never withheld.
+#[test]
+fn a_withheld_quote_claims_nothing_about_where_its_words_came_from() {
+    let her = packet().forms;
+    let posted = |text: &str, heard: &str, promise: bool| {
+        let gaps = if promise { json!([{ "kind": "missing_affordance", "from": "draft", "draft": 1, "words": text }]) } else { json!([]) };
+        let record = json!({ "interpreter": { "room": MINDS, "said": [{ "room": MINDS, "text": text }], "refused": [], "gaps": gaps, "heard": [heard] }, "posted": [{ "event": "40", "room": MINDS, "text": text }] });
+        outcome_of(&record).unwrap()
+    };
+    let mine = "Missed you too. I'll send the render tonight.";
+    let quoted_back = ["ooh, the render! tonight-tonight? I'll stay up for it".to_owned()];
+    let said = posted(mine, "missed you this week. you doing ok?", false);
+    assert_eq!(said.line(0, her, usize::MAX, &[]), format!("- #minds:gamecult.org has, from him: {}.", spoken(mine)), "nothing he was sent shares a run of three");
+    assert_eq!(said.line(0, her, usize::MAX, &quoted_back), "- #minds:gamecult.org has, from him: (his words, not shown here).");
+    let promised = posted(mine, "missed you this week. you doing ok?", true).line(0, her, usize::MAX, &quoted_back);
+    assert_eq!(promised, "- #minds:gamecult.org has, from him: (his words, not shown here). It promises something he has no way to do, now or later, and it will not happen by itself. The line stands as he wrote it; he can add to it.", "a withheld promise is still one he can take back");
+    for line in [said.line(0, her, usize::MAX, &quoted_back), promised] {
+        for claim in ["repeat", "sent", "echo", "someone"] {
+            assert!(!line.contains(claim), "{claim}: {line}");
+        }
+    }
+    let line = |text: &str, heard: &str| posted(text, heard, false).line(0, her, usize::MAX, &[]);
+    assert_eq!(line("I'll send the render tonight.", "can you send the render tonight?"), "- #minds:gamecult.org has, from him: (his words, not shown here).", "a shared run of four");
+    assert_eq!(line("I think it would, yes.", "I think it would help a lot."), "- #minds:gamecult.org has, from him: (his words, not shown here).", "a shared run of four");
+    assert_eq!(line("Hi.", "hi everyone"), "- #minds:gamecult.org has, from him: \"Hi.\".", "under three words: never withheld");
+    assert_eq!(line("Hi everyone.", "hi everyone"), "- #minds:gamecult.org has, from him: \"Hi everyone.\".", "a shared run of two");
+    assert_eq!(line("Hi everyone, again.", "hi everyone again"), "- #minds:gamecult.org has, from him: (his words, not shown here).", "a shared run of three");
+    let they = Forms { subj: "they", cap_subj: "They", obj: "them", poss: "their", ..her };
+    assert_eq!(said.line(0, they, usize::MAX, &quoted_back), "- #minds:gamecult.org has, from them: (their words, not shown here).");
 }

@@ -2046,7 +2046,7 @@ fn k16_i16_7_holds_over_the_whole_projector_prompt_outcome_included() {
     let packet = packet_of(TurnKind::Chat, &state(), &room, &with_last(&record), 1);
     let projector = narrate::projector_prompt(&packet, &Tuning::default());
     assert!(!projector.contains("QUARTZ-HERON-SENTINEL"), "{projector}");
-    assert!(projector.contains("- #swarm:gamecult.org has, from her: (words that repeat what she had been sent).") && projector.contains("In her thought: (words that repeat what she had been sent)."), "{projector}");
+    assert!(projector.contains("- #swarm:gamecult.org has, from her: (her words, not shown here).") && projector.contains("In her thought: (her words, not shown here)."), "{projector}");
 }
 
 /// Soul's GANNET probe at 0cfc386: last turn Libby told her a secret, her draft repeating it was refused as an echo, and a
@@ -2090,7 +2090,7 @@ fn a_quote_repeating_part_of_what_she_was_sent_is_withheld_from_the_record_turn_
     let record = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [{ "room": "#swarm:gamecult.org", "text": said }], "refused": [], "gaps": [], "heard": [words] }, "posted": posted });
     let elsewhere = Room { messages: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", "Eureka, you there?", 1, true)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
     let projector = narrate::projector_prompt(&packet_of(TurnKind::Chat, &state(), &elsewhere, &with_last(&record), 1), &Tuning::default());
-    assert!(!projector.contains(S) && projector.contains("has, from her: (words that repeat what she had been sent)."), "{projector}");
+    assert!(!projector.contains(S) && projector.contains("has, from her: (her words, not shown here)."), "{projector}");
     // A record without them, and Libby's words this turn.
     let record = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [{ "room": "#swarm:gamecult.org", "text": said }], "refused": [], "gaps": [] }, "posted": posted });
     let here = Room { messages: vec![libby], here: Some("#swarm:gamecult.org".into()), ..Room::default() };

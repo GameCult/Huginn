@@ -297,33 +297,48 @@ impl Part {
     }
 
     /// The line she is told: what reached the room, then why and what will not happen by itself, her words held to
-    /// `quote_max` bytes. A quote that repeats any run of words she was sent, on the turn the record is from (`heard`)
-    /// or this turn (`sent`), is shown as "(words that repeat what she had been sent)" (`repeats`), so no one else's
-    /// words reach the Projector through her outcome (16.20.4, I16.7).
+    /// `quote_max` bytes. A quote that repeats a run of words she was sent, on the turn the record is from (`heard`) or
+    /// this turn (`sent`), is shown as "(her words, not shown here)" (`repeats`, `WITHHELD`), so no one else's words
+    /// reach the Projector through her outcome (16.20.4, I16.7). The rest of the line is told as it is: a withheld
+    /// promise is still told as a promise she has no way to keep, which she can add to.
     fn line(&self, her: Forms, quote_max: usize, heard: &[String], sent: &[String]) -> String {
         let sent: Vec<&str> = heard.iter().chain(sent).map(String::as_str).collect();
-        let quoted = |text: &str| if repeats(text, &sent) { format!("(words that repeat what {} had been sent)", her.subj) } else { spoken(&clip(text, quote_max)) };
+        let quoted = |text: &str| if repeats(text, &sent) { withheld(her) } else { spoken(&clip(text, quote_max)) };
         format!("- {}{}", self.reached(her, &quoted), self.rest(her, &quoted))
     }
 }
 
-/// Whether `text` repeats a run of the words in any of `sent`: a word trigram they share, or, for a text under three
-/// words, the text's whole run of words. Words as `heard_overlap` reads them, lowercase.
+/// What she is shown in place of a quote of hers the guard withholds: that the words are hers, which every quote in an
+/// outcome is (a draft, a passage of her thought, a line or an addition of hers, a note), and that they are not shown.
+/// It says nothing of where the words came from or why they are not shown: the guard cannot tell her words that repeat
+/// someone else's from someone repeating hers back to her (Soul at 964ee50: Meta quoted her "the render tonight" back,
+/// and the old "(words that repeat what she had been sent)" told her that her own promise had been an echo, which she
+/// then confessed to).
+fn withheld(her: Forms) -> String {
+    format!("({} words, not shown here)", her.poss)
+}
+
+/// The shortest run of words the quote guard withholds a quote for sharing.
+const REPEAT_RUN: usize = 3;
+
+/// Whether `text` repeats a run of the words in any of `sent`: a run of `REPEAT_RUN` words they share. Words as
+/// `heard_overlap` reads them, lowercase. A text shorter than the run shares none: "Hi." is not withheld for "hi
+/// everyone", as no short reply is anyone's words rather than common vocabulary.
 ///
 /// Any shared run, not a share of them (Soul's K16 probe leaked a sentinel through a quote whose trigrams were 0.38 the
 /// words she was sent): a quote is her words shown back to her through the Projector, which sees no one else's
 /// (I16.7), and a share lets a run of someone else's words through inside a quote long enough to dilute it. A trigram
 /// is the shortest run that is someone's words rather than common vocabulary; bigrams would withhold nearly every quote
-/// ("of the", "I think"). What it gives up: a quote of hers that shares three words in a row with what she was sent is
-/// withheld, and she is told it repeated what she was sent instead of its words.
+/// ("of the", "I think"). What it gives up: a quote of hers that shares three words in a row with what she was sent,
+/// or with what was said to her this turn (her own words quoted back included), is withheld; and someone's words of
+/// one or two words reach the Projector inside a short quote of hers.
 fn repeats(text: &str, sent: &[&str]) -> bool {
     let tokens = |text: &str| -> Vec<String> { text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).map(str::to_lowercase).collect() };
     let mine = tokens(text);
-    let run = mine.len().min(3);
-    run > 0
+    mine.len() >= REPEAT_RUN
         && sent.iter().any(|body| {
             let theirs = tokens(body);
-            mine.windows(run).any(|words| theirs.windows(run).any(|other| other == words))
+            mine.windows(REPEAT_RUN).any(|words| theirs.windows(REPEAT_RUN).any(|other| other == words))
         })
 }
 
