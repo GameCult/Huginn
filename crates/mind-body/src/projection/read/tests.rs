@@ -56,3 +56,29 @@ fn a_fixture_answers_what_was_recorded_and_nothing_else() {
     assert_eq!(fixture.read(&ReadRequest::Web("https://example.org/private".into()), since), Err(ReadFailure::Private));
     assert_eq!(fixture.read(&ReadRequest::Mind("the knee".into()), since), Err(ReadFailure::NotFound));
 }
+
+/// Soul at 7d43695: a repo read (and so a domain read of a repo) lists merged and closed pull requests only, never an open
+/// one by title, as the digest never does (map 16.22.2).
+#[test]
+fn a_repo_read_lists_no_open_pull_request_by_title() {
+    struct Forge(std::cell::RefCell<Vec<String>>);
+    impl ForgeGet for Forge {
+        fn get(&self, path: &str) -> anyhow::Result<(u16, String)> {
+            self.0.borrow_mut().push(path.to_owned());
+            let body = if path.contains("/pulls") {
+                serde_json::json!([
+                    { "number": 3, "title": "OPEN-PR-SENTINEL", "state": "open", "merged": false, "user": { "login": "nibu" } },
+                    { "number": 2, "title": "Reflex: the knee bends first", "state": "closed", "merged": true, "user": { "login": "nibu" } },
+                    { "number": 1, "title": "An idea let go", "state": "closed", "merged": false, "user": { "login": "kiko" } },
+                ])
+            } else {
+                serde_json::json!({ "description": "A physics character middleware." })
+            };
+            Ok((200, body.to_string()))
+        }
+    }
+    let forge = Forge(std::cell::RefCell::default());
+    let text = repo_read(&forge, "GameCult/Lodur").unwrap();
+    assert!(!text.contains("OPEN-PR-SENTINEL") && text.contains("- #2 Reflex: the knee bends first (merged, opened by nibu)") && text.contains("- #1 An idea let go (closed, opened by kiko)"), "{text}");
+    assert!(forge.0.borrow().iter().any(|path| path.contains("pulls?state=closed")), "{:?}", forge.0.borrow());
+}

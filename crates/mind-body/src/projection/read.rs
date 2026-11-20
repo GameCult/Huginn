@@ -302,48 +302,8 @@ impl LiveReads {
         if shown.is_empty() { Err(ReadFailure::NotFound) } else { Ok(shown.join("\n")) }
     }
 
-    fn forge_json(&self, path: &str) -> Result<Value, ReadFailure> {
-        let text = self.forge_text(path)?;
-        serde_json::from_str(&text).map_err(|_| ReadFailure::Failed)
-    }
-
-    fn forge_text(&self, path: &str) -> Result<String, ReadFailure> {
-        let forge = self.forge.as_ref().ok_or(ReadFailure::Failed)?;
-        let (status, body) = forge.get(path).map_err(|_| ReadFailure::Failed)?;
-        match status {
-            200 if body.len() > BODY_MAX_BYTES => Err(ReadFailure::TooLarge),
-            200 => Ok(body),
-            404 => Err(ReadFailure::NotFound),
-            401 | 403 => Err(ReadFailure::Private),
-            _ => Err(ReadFailure::Failed),
-        }
-    }
-
     fn repo(&self, target: &str) -> Result<String, ReadFailure> {
-        let rest = target.strip_prefix("GameCult/").ok_or(ReadFailure::NotFound)?;
-        let end = rest.find(['/', '#', '@']).unwrap_or(rest.len());
-        let (name, suffix) = rest.split_at(end);
-        let base = format!("/api/v1/repos/GameCult/{name}");
-        match suffix.chars().next() {
-            None => {
-                let repo = self.forge_json(&base)?;
-                let pulls = self.forge_json(&format!("{base}/pulls?state=all&sort=recentupdate&limit={REPO_PULLS}"))?;
-                let listed: Vec<String> = pulls.as_array().into_iter().flatten().map(|pull| {
-                    let state = if pull["merged"].as_bool() == Some(true) { "merged" } else { pull["state"].as_str().unwrap_or("?") };
-                    format!("- #{} {} ({state}, opened by {})", pull["number"], pull["title"].as_str().unwrap_or_default(), pull["user"]["login"].as_str().unwrap_or("?"))
-                }).collect();
-                Ok(format!("{}\n\nRecent pull requests:\n{}", repo["description"].as_str().unwrap_or_default(), listed.join("\n")))
-            }
-            Some('#') => {
-                let pull = self.forge_json(&format!("{base}/pulls/{}", &suffix[1..]))?;
-                Ok(format!("#{} {} (opened by {}, {})\n\n{}", pull["number"], pull["title"].as_str().unwrap_or_default(), pull["user"]["login"].as_str().unwrap_or("?"), if pull["merged"].as_bool() == Some(true) { "merged" } else { pull["state"].as_str().unwrap_or("?") }, pull["body"].as_str().unwrap_or_default()))
-            }
-            Some('@') => {
-                let commit = self.forge_json(&format!("{base}/git/commits/{}", &suffix[1..]))?;
-                commit["commit"]["message"].as_str().map(str::to_owned).ok_or(ReadFailure::Failed)
-            }
-            _ => self.forge_text(&format!("{base}/raw/{}", &suffix[1..])),
-        }
+        repo_read(self.forge.as_ref().map(|forge| forge as &dyn ForgeGet).ok_or(ReadFailure::Failed)?, target)
     }
 
     fn web(&self, url: &str) -> Result<String, ReadFailure> {
@@ -358,6 +318,62 @@ impl LiveReads {
             401 | 403 => Err(ReadFailure::Private),
             _ => Err(ReadFailure::Failed),
         }
+    }
+}
+
+fn forge_text(forge: &dyn ForgeGet, path: &str) -> Result<String, ReadFailure> {
+    let (status, body) = forge.get(path).map_err(|_| ReadFailure::Failed)?;
+    match status {
+        200 if body.len() > BODY_MAX_BYTES => Err(ReadFailure::TooLarge),
+        200 => Ok(body),
+        404 => Err(ReadFailure::NotFound),
+        401 | 403 => Err(ReadFailure::Private),
+        _ => Err(ReadFailure::Failed),
+    }
+}
+
+fn forge_json(forge: &dyn ForgeGet, path: &str) -> Result<Value, ReadFailure> {
+    serde_json::from_str(&forge_text(forge, path)?).map_err(|_| ReadFailure::Failed)
+}
+
+/// A repo read from the forge: a repo is its description and its recent pull requests, merged and closed only, so an open
+/// one is never listed by title (map 16.22.2); a pull request by number, a commit's message, or a file.
+fn repo_read(forge: &dyn ForgeGet, target: &str) -> Result<String, ReadFailure> {
+    let rest = target.strip_prefix("GameCult/").ok_or(ReadFailure::NotFound)?;
+    let end = rest.find(['/', '#', '@']).unwrap_or(rest.len());
+    let (name, suffix) = rest.split_at(end);
+    let base = format!("/api/v1/repos/GameCult/{name}");
+    match suffix.chars().next() {
+        None => {
+            let repo = forge_json(forge, &base)?;
+            let pulls = forge_json(forge, &format!("{base}/pulls?state=closed&sort=recentupdate&limit={REPO_PULLS}"))?;
+            let listed: Vec<String> = pulls
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|pull| pull["state"].as_str() != Some("open"))
+                .map(|pull| {
+                    let state = if pull["merged"].as_bool() == Some(true) { "merged" } else { "closed" };
+                    format!("- #{} {} ({state}, opened by {})", pull["number"], pull["title"].as_str().unwrap_or_default(), pull["user"]["login"].as_str().unwrap_or("?"))
+                })
+                .collect();
+            Ok(format!("{}
+
+Recent pull requests, merged and closed:
+{}", repo["description"].as_str().unwrap_or_default(), listed.join("
+")))
+        }
+        Some('#') => {
+            let pull = forge_json(forge, &format!("{base}/pulls/{}", &suffix[1..]))?;
+            Ok(format!("#{} {} (opened by {}, {})
+
+{}", pull["number"], pull["title"].as_str().unwrap_or_default(), pull["user"]["login"].as_str().unwrap_or("?"), if pull["merged"].as_bool() == Some(true) { "merged" } else { pull["state"].as_str().unwrap_or("?") }, pull["body"].as_str().unwrap_or_default()))
+        }
+        Some('@') => {
+            let commit = forge_json(forge, &format!("{base}/git/commits/{}", &suffix[1..]))?;
+            commit["commit"]["message"].as_str().map(str::to_owned).ok_or(ReadFailure::Failed)
+        }
+        _ => forge_text(forge, &format!("{base}/raw/{}", &suffix[1..])),
     }
 }
 
