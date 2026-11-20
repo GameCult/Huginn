@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 
 use super::Affordance;
 use super::commit::{Evidence, How, Proposal};
-use super::read::{Asked, QUOTE_MIN_WORDS, resolve};
+use super::read::{Asked, QUOTE_MIN_WORDS, SPAN_MIN_WORDS, resolve};
 use super::narrate::{Model, heard_overlap, lived_stream, words};
 use super::select::{Forms, Packet, capitalized, spoken, turn_words, voiced};
 use super::tuning::Tuning;
@@ -712,14 +712,20 @@ fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake
         return Err("no_read_here");
     }
     let asked: Asked = serde_json::from_value(raw.clone()).map_err(|_| "not_the_contract")?;
-    let quote = asked.quote.trim();
-    let located = (words(quote) >= QUOTE_MIN_WORDS)
-        .then(|| found.thought(prose).into_iter().filter(|(_, end)| *end > wake.from).find_map(|(start, end)| {
+    // The reach is located in her thought in this segment: the Interpreter's quote, or failing that the longest run of at
+    // least `SPAN_MIN_WORDS` of its words found there (Soul's R5: a short or loose quote is the Interpreter's fault, not
+    // hers). When nothing of it is found, the read is refused, reported, and never told to her.
+    let quote: Vec<&str> = asked.quote.split_whitespace().collect();
+    let locate = |text: &str| {
+        found.thought(prose).into_iter().filter(|(_, end)| *end > wake.from).find_map(|(start, end)| {
             let start = start.max(wake.from);
-            SourceSpan::locate(&prose[start..end], quote).map(|span| prose[start + span.start_byte()..start + span.end_byte()].to_owned())
-        }))
-        .flatten()
-        .ok_or("quote_not_in_her_thought")?;
+            SourceSpan::locate(&prose[start..end], text).map(|span| prose[start + span.start_byte()..start + span.end_byte()].to_owned())
+        })
+    };
+    let whole = (quote.len() >= QUOTE_MIN_WORDS).then(|| locate(&quote.join(" "))).flatten();
+    let located = whole
+        .or_else(|| (SPAN_MIN_WORDS..=quote.len()).rev().find_map(|size| quote.windows(size).find_map(|span| locate(&span.join(" ")))))
+        .ok_or("quote_not_located")?;
     // In front of her is her prose and what she was sent, never what she read: a read cannot chain from a fetched page
     // (Soul's p1b), so no page can steer her to the next.
     let reached: Vec<String> = packet.bodies.iter().cloned().chain(std::iter::once(packet.heard.clone())).collect();

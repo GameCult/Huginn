@@ -29,6 +29,8 @@ use crate::queue::{any_of, of_kind};
 
 /// The fewest words of her thought a read must quote: fewer say nothing of what she reached for.
 pub(crate) const QUOTE_MIN_WORDS: usize = 4;
+/// The fewest words of a run of the quote that locate her reach when the whole quote is not found.
+pub(crate) const SPAN_MIN_WORDS: usize = 3;
 /// The most bytes a fetched body may be before it is refused as too large, before any clipping.
 const BODY_MAX_BYTES: usize = 1024 * 1024;
 /// How many hits a recall over her mind returns, and how many rulings a campaign read shows.
@@ -122,6 +124,8 @@ pub(crate) enum ReadRefusal {
     NoReadHere,
     NotTheContract,
     QuoteNotInHerThought,
+    QuoteNotLocated,
+    MalformedTarget,
     NoSuchDomainLine,
     NoRecallWords,
     NotAGamecultRepo,
@@ -132,6 +136,13 @@ pub(crate) enum ReadRefusal {
 }
 
 impl ReadRefusal {
+    /// Whether she is told of it: a cap, a turn that cannot read, an address not in front of her, a repo outside
+    /// GameCult. A refusal that is the Interpreter's fault (a quote it could not locate, a malformed or unknown target, an
+    /// answer off the contract) is reported and never told to her as hers (Soul's R5).
+    pub(crate) fn told(self) -> bool {
+        matches!(self, Self::ReadsPerWake | Self::WakeReadBytes | Self::ProseWords | Self::NoReadHere | Self::WebAddressNotInFrontOfHer | Self::NotAGamecultRepo)
+    }
+
     /// Whether a cap refused it: then the read was resolved, and what it was can be told.
     pub(crate) fn cap(self) -> bool {
         matches!(self, Self::ReadsPerWake | Self::WakeReadBytes | Self::ProseWords)
@@ -142,7 +153,8 @@ impl ReadRefusal {
         match self {
             Self::NoReadHere => "that turn could not read".to_owned(),
             Self::NotTheContract => "the read could not be named".to_owned(),
-            Self::QuoteNotInHerThought => format!("nothing in {poss} thought reached for it"),
+            Self::QuoteNotInHerThought | Self::QuoteNotLocated => format!("nothing in {poss} thought reached for it"),
+            Self::MalformedTarget => "the read could not be named".to_owned(),
             Self::NoSuchDomainLine => format!("it is no line of what moved in {poss} domain"),
             Self::NoRecallWords => "there was nothing to recall by".to_owned(),
             Self::NotAGamecultRepo => "it is not a public GameCult repo".to_owned(),
@@ -183,19 +195,30 @@ fn repo_target(target: &str) -> Option<&str> {
 pub(crate) fn resolve(asked: &Asked, packet: &Packet, prose: &str, reached: &[String]) -> Result<ReadRequest, &'static str> {
     let target = asked.target.trim();
     match asked.kind {
+        Kind::Domain if !digest_id(target) => Err("malformed_target"),
         Kind::Domain => packet.domain.iter().find(|line| line.id == target).map(|line| match &line.about {
             About::Repo(repo) => ReadRequest::Repo(repo.clone()),
             About::Campaign(slug) => ReadRequest::Campaign(slug.clone()),
         }).ok_or("no_such_domain_line"),
         Kind::Mind if !target.is_empty() && target.len() <= 200 => Ok(ReadRequest::Mind(target.to_owned())),
         Kind::Mind => Err("no_recall_words"),
-        Kind::Repo => repo_target(target).map(|target| ReadRequest::Repo(target.to_owned())).ok_or("not_a_gamecult_repo"),
+        // A digest id resolves only as a domain item, never inside a repo target (`GameCult/Bifrost#d3`, Soul's R5).
+        Kind::Repo => match repo_target(target) {
+            Some(target) => Ok(ReadRequest::Repo(target.to_owned())),
+            None if target.starts_with("GameCult/") || digest_id(target) => Err("malformed_target"),
+            None => Err("not_a_gamecult_repo"),
+        },
         Kind::Web => {
             let url = (target.starts_with("http://") || target.starts_with("https://")) && !target.contains(char::is_whitespace);
             let reached_for = prose.contains(target) || reached.iter().any(|text| text.contains(target));
             if url && reached_for { Ok(ReadRequest::Web(target.to_owned())) } else { Err("web_address_not_in_front_of_her") }
         }
     }
+}
+
+/// Whether `target` is a digest id: `d` and a number.
+fn digest_id(target: &str) -> bool {
+    target.strip_prefix('d').is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// `text` held to `max` bytes on a character boundary, with a counted mark of what was cut.

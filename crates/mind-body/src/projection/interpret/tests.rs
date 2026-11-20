@@ -785,7 +785,7 @@ fn k24_a_read_is_what_her_thought_reaches_for_and_nothing_a_model_made_up() {
     let invented = asked(&reading, prose, json!({ "kind": "web", "target": "http://evil.example/x", "quote": "I want to see what Nibu actually changed" }));
     assert_eq!((invented["read"].clone(), invented["read_refused"][0]["why"].as_str()), (Value::Null, Some("web_address_not_in_front_of_her")), "{invented}");
     let unquoted = asked(&reading, prose, json!({ "kind": "domain", "target": "d1", "quote": "she should read the repo" }));
-    assert_eq!(unquoted["read_refused"][0]["why"], "quote_not_in_her_thought");
+    assert_eq!(unquoted["read_refused"][0]["why"], "quote_not_located");
     let not_ours = asked(&reading, prose, json!({ "kind": "repo", "target": "Elsewhere/Lodur", "quote": "I want to see what Nibu actually changed" }));
     assert_eq!(not_ours["read_refused"][0]["why"], "not_a_gamecult_repo");
     let cannot = asked(&packet(), prose, json!({ "kind": "domain", "target": "d1", "quote": "I want to see what Nibu actually changed" }));
@@ -841,4 +841,24 @@ fn k24_a_read_never_chains_from_what_she_read() {
     let wake = Wake { earlier: Some(&earlier), from: first.len() + 2, read: &reads, before: "" };
     let decision = decide_in(&model, "test", &reading, "The room is warm.", &prose, &Tuning::default(), wake);
     assert_eq!((decision["read"].clone(), decision["read_refused"][0]["why"].as_str()), (Value::Null, Some("web_address_not_in_front_of_her")), "{decision}");
+}
+
+/// Soul's R5: a loose quote is located from a run of at least three of its words in her segment; a quote with nothing of
+/// it there, and a malformed target (a digest id inside a repo target), are refused and never told to her as hers.
+#[test]
+fn r5_a_loose_quote_is_located_and_an_interpreter_fault_is_never_hers() {
+    let prose = "I want to see what Nibu actually changed in the knee. And GameCult/Bifrost too.";
+    let reading = reading_packet();
+    let loose = asked(&reading, prose, json!({ "kind": "domain", "target": "d1", "quote": "she wants to see what Nibu actually changed today" }));
+    assert_eq!(loose["read"]["quote"], "to see what Nibu actually changed", "the longest run found: {loose}");
+    let short = asked(&reading, prose, json!({ "kind": "domain", "target": "d1", "quote": "the knee" }));
+    assert_eq!(short["read_refused"][0]["why"], "quote_not_located", "{short}");
+    for (kind, target) in [("repo", "GameCult/Bifrost#d3"), ("repo", "d3"), ("domain", "GameCult/Bifrost")] {
+        let malformed = asked(&reading, prose, json!({ "kind": kind, "target": target, "quote": "I want to see what Nibu actually changed" }));
+        assert_eq!(malformed["read_refused"][0]["why"], "malformed_target", "{target}: {malformed}");
+    }
+    let mut decision = short.clone();
+    decision["read_refused"].as_array_mut().unwrap().push(json!({ "read": {}, "why": "malformed_target" }));
+    let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] })).unwrap();
+    assert!(outcome.lines(packet().forms).is_empty() && outcome.omitted.len() == 2, "reported, never told: {:?}", outcome.omitted);
 }

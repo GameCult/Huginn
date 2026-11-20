@@ -242,7 +242,8 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     }
     for refused in decision["read_refused"].as_array().into_iter().flatten() {
         match serde_json::from_value::<ReadRefusal>(refused["why"].clone()) {
-            Ok(why) => outcome.parts.push(Part::ReadRefused { what: words(&refused["what"]).filter(|_| why.cap()), why }),
+            Ok(why) if why.told() => outcome.parts.push(Part::ReadRefused { what: words(&refused["what"]).filter(|_| why.cap()), why }),
+            Ok(_) => outcome.omitted.push(format!("a read refused for the Interpreter's fault, not hers: {refused}")),
             Err(_) => outcome.omitted.push(format!("a refused read she cannot be told truly: {refused}")),
         }
     }
