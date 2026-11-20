@@ -4,8 +4,10 @@
 //! The Projector shows her self and her room: her persona state and what the mouth showed. Her Mind is not read
 //! here; reaching into it is the Interpreter's, through its read tools, when wondering leads to reading.
 //!
-//! Every packet carries its fixed slots: identity, the hour, her mood as change, a bond line for each person
-//! present, the group state (who has been talking to whom, `group_line`), and the stimulus. The rest comes from her state's pools. Each candidate is ordered by
+//! Every packet carries its fixed slots: identity, the hour, her mood when it leans, a bond line for each person
+//! present, the group state (who has been talking to whom, `group_line`), and the stimulus. The rest comes from her
+//! state's pools. The context is rendered in headed sections (`Section`), each saying what kind of text its lines are,
+//! and every anchored thought by one renderer (`thought_line`). Each candidate is ordered by
 //! `log(score) / T` plus Gumbel noise and included with probability `1 - exp(-score / inclusion_score)`, where
 //! `score = salience × recency × touch × relevance × unresolved × freshness`; then each pool's cap and the context
 //! budget bound what is kept. A cap is a maximum, never a target: a pool with fewer candidates than its cap still
@@ -374,26 +376,39 @@ fn strength_words(intensity: f64) -> &'static str {
 /// The three mood axes: name, the word for higher, the word for lower.
 const MOOD_AXES: [(&str, &str, &str); 3] = [("valence", "lighter", "heavier"), ("arousal", "more keyed up", "more settled"), ("dominance", "more in command of things", "more at their mercy")];
 
+/// A mood axis this close to her baseline (or, with no baseline, to middling) is no lean, and is left out.
+const MOOD_LEVEL_MIN: f64 = 0.15;
+
 fn activation(state: &Value, axis: &str) -> Option<f64> {
     number(state, &["activationProfile", "situationalState", axis, "currentActivation"])
 }
 
-/// Mood as change since her last turn; as a level only when there is no last turn to measure from. None when her state
-/// carries no mood: an absence is left out of the packet, never narrated.
+fn baseline(state: &Value, axis: &str) -> Option<f64> {
+    number(state, &["activationProfile", "situationalState", axis, "mean"])
+}
+
+/// Mood as change since her last turn. With no last turn to measure from, each axis is measured against her own baseline
+/// (its trait vector's `mean`), or against middling where it carries none, and only an axis that leans more than
+/// `MOOD_LEVEL_MIN` is said. None when nothing leans, or her state carries no mood: an absence is left out of the packet,
+/// never narrated.
 fn mood_line(state: &Value, previous: Option<&Value>) -> Option<String> {
     let now: Vec<(usize, f64)> = MOOD_AXES.iter().enumerate().filter_map(|(at, (axis, ..))| activation(state, axis).map(|value| (at, value))).collect();
     if now.is_empty() {
         return None;
     }
     let Some(previous) = previous else {
-        let words: Vec<&str> = now
-            .iter()
-            .map(|(at, value)| {
-                let (_, up, down) = MOOD_AXES[*at];
-                if *value >= 0.5 { up } else { down }
-            })
-            .collect();
-        return Some(format!("- mood: {} than middling", words.join(", ")));
+        let (mut usual, mut middling): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+        for (at, value) in &now {
+            let (axis, up, down) = MOOD_AXES[*at];
+            let mean = baseline(state, axis);
+            let lean = value - mean.unwrap_or(0.5);
+            if lean.abs() > MOOD_LEVEL_MIN {
+                (if mean.is_some() { &mut usual } else { &mut middling }).push(if lean > 0.0 { up } else { down });
+            }
+        }
+        let obj = forms(state).obj;
+        let parts: Vec<String> = [(usual, format!("than usual for {obj}")), (middling, "than middling".to_owned())].into_iter().filter(|(words, _)| !words.is_empty()).map(|(words, than)| format!("{} {than}", words.join(", "))).collect();
+        return (!parts.is_empty()).then(|| format!("- mood: {}", parts.join("; ")));
     };
     let moves: Vec<&str> = now
         .iter()
@@ -497,19 +512,19 @@ fn candidates(inputs: &Inputs, tuning: &Tuning, present: &BTreeSet<String>, touc
     let item_bytes = tuning.select.item_bytes;
     let her = forms(state);
     let mut out = Vec::new();
-    // Every item passes `scope` here: left out, its words shown as known privately, or as written. `line` renders the
-    // item around its words.
+    // Every item passes `scope` here: left out, its words shown as known privately, or as written; then its words are
+    // held to `item_bytes`, here and nowhere else. `line` renders the item around its words.
     let mut push = |id: &str, pool: Pool, scope: Scope, words: &str, line: &dyn Fn(&str) -> String, salience: f64, recency: f64, touch: f64, unresolved: f64| {
         if id.is_empty() || salience <= 0.0 {
             return;
         }
-        let (line, private) = match scope {
+        let (shown, private) = match scope {
             Scope::Omitted => return,
-            Scope::Framed => (line(&format!("{} knows privately: {words}", her.subj)), Some(one_line(words))),
-            Scope::Plain => (line(words), None),
+            Scope::Framed => (format!("{} knows privately: {words}", her.subj), Some(one_line(words))),
+            Scope::Plain => (words.to_owned(), None),
         };
         let log_score = salience.ln() + recency + touch.ln() + unresolved.ln() + freshness_log(id, inputs.history, tuning);
-        out.push(Candidate { id: id.to_owned(), pool, line, log_score, private });
+        out.push(Candidate { id: id.to_owned(), pool, line: line(&clip(&shown, item_bytes)), log_score, private });
     };
     let scoped = |item: &Value| scope(inputs, concerns(&inputs.people, item).as_ref(), present);
 
@@ -519,62 +534,88 @@ fn candidates(inputs: &Inputs, tuning: &Tuning, present: &BTreeSet<String>, touc
         let about = about_present(&inputs.people, memory, present);
         let pool = if about { Pool::MemoriesAboutPresent } else { Pool::OtherMemories };
         let touch = if about { TOUCH_PRESENT } else if in_room(memory, here) { TOUCH_ROOM } else { TOUCH_ELSE };
-        let body = [text(memory, &["summary"]), text(memory, &["tension"])].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
-        if body.is_empty() {
+        let words = thought_words(memory);
+        if words.is_empty() {
             continue;
         }
         let salience = number(memory, &["intensity"]).unwrap_or(SALIENCE_UNSTATED);
         // Only the day's short-term items fade; a crystallized memory comes forward by what the room touches.
-        let nearness = if short_term { recency_log(time(memory), inputs.now, tuning.select.memory_tau_h) } else { relevance_log(&body, touching) };
-        let line = |words: &str| format!("- memory [{}]: {}", text(memory, &["id"]), clip(&one_line(words), item_bytes));
-        push(text(memory, &["id"]), pool, scoped(memory), &body, &line, salience, nearness, touch, 1.0);
+        let nearness = if short_term { recency_log(time(memory), inputs.now, tuning.select.memory_tau_h) } else { relevance_log(&words, touching) };
+        push(text(memory, &["id"]), pool, scoped(memory), &words, &|words: &str| thought_line("memory", memory, None, words), salience, nearness, touch, 1.0);
     }
 
     for need in items(state, &["affect", "needs"]).iter().filter(|need| live(need)) {
+        let words = thought_words(need);
+        if words.is_empty() {
+            continue;
+        }
         let intensity = number(need, &["intensity"]).unwrap_or(SALIENCE_UNSTATED);
-        let Some(name) = [text(need, &["label"]), text(need, &["summary"])].into_iter().find(|name| !name.is_empty()) else { continue };
         let movement = need_movement(need, inputs.history.previous.as_ref(), her.poss);
-        let line = |words: &str| format!("- need [{}]: {}, {movement}", text(need, &["id"]), clip(&one_line(words), item_bytes));
-        push(text(need, &["id"]), Pool::Needs, scoped(need), name, &line, intensity, 0.0, TOUCH_ELSE, 1.0 + intensity);
+        push(text(need, &["id"]), Pool::Needs, scoped(need), &words, &|words: &str| thought_line("need", need, Some(&movement), words), intensity, 0.0, TOUCH_ELSE, 1.0 + intensity);
     }
 
-    for wondering in items(state, &["thoughtMemory", "incubation"]).iter().filter(|item| live(item) && !text(item, &["summary"]).is_empty()) {
+    for wondering in items(state, &["thoughtMemory", "incubation"]).iter().filter(|item| live(item)) {
+        let words = thought_words(wondering);
+        if words.is_empty() {
+            continue;
+        }
         let days = time(wondering).map_or(0.0, |at| (inputs.now - at).num_seconds().max(0) as f64 / 86_400.0);
         let touch = if about_present(&inputs.people, wondering, present) { TOUCH_PRESENT } else { TOUCH_ELSE };
-        let line = |words: &str| format!("- wondering [{}]: {}", text(wondering, &["id"]), clip(&one_line(words), item_bytes));
         let unresolved = (1.0 + days / 7.0).min(INCUBATION_UNRESOLVED_MAX);
-        push(text(wondering, &["id"]), Pool::Incubation, scoped(wondering), text(wondering, &["summary"]), &line, number(wondering, &["intensity"]).unwrap_or(SALIENCE_UNSTATED), 0.0, touch, unresolved);
+        push(text(wondering, &["id"]), Pool::Incubation, scoped(wondering), &words, &|words: &str| thought_line("wondering", wondering, None, words), number(wondering, &["intensity"]).unwrap_or(SALIENCE_UNSTATED), 0.0, touch, unresolved);
     }
 
-    for stance in items(state, &["affect", "doctrineStances"]).iter().filter(|stance| live(stance) && !text(stance, &["summary"]).is_empty()) {
+    for stance in items(state, &["affect", "doctrineStances"]).iter().filter(|stance| live(stance)) {
+        let words = thought_words(stance);
+        if words.is_empty() {
+            continue;
+        }
         let touch = if about_present(&inputs.people, stance, present) { TOUCH_PRESENT } else { TOUCH_ELSE };
-        let line = |words: &str| format!("- stance [{}]: {}", text(stance, &["id"]), clip(&one_line(words), item_bytes));
-        let relevance = relevance_log(text(stance, &["summary"]), touching);
-        push(text(stance, &["id"]), Pool::Stance, scoped(stance), text(stance, &["summary"]), &line, number(stance, &["intensity"]).unwrap_or(SALIENCE_UNSTATED), relevance, touch, 1.0);
+        let relevance = relevance_log(&words, touching);
+        push(text(stance, &["id"]), Pool::Stance, scoped(stance), &words, &|words: &str| thought_line("stance", stance, None, words), number(stance, &["intensity"]).unwrap_or(SALIENCE_UNSTATED), relevance, touch, 1.0);
     }
 
     // A value has no target, tags or extensions in the schema, so nothing can mark it private; one that carries a mark
     // anyway is not a valid value and is refused, never rendered.
     for value in items(state, &["values"]).iter().filter(|value| concerns(&inputs.people, value).is_none() && (!text(value, &["label"]).is_empty() || !text(value, &["summary"]).is_empty())) {
-        let summary = clip(&one_line(text(value, &["summary"])), item_bytes);
+        let id = text(value, &["id"]);
         let label = clip(text(value, &["label"]), NAME_BYTES);
-        let line = match (label.is_empty(), summary.is_empty()) {
-            (false, false) => format!("- value [{}] {label}: {summary}", text(value, &["id"])),
-            (false, true) => format!("- value [{}] {label}", text(value, &["id"])),
-            _ => format!("- value [{}]: {summary}", text(value, &["id"])),
+        let line = |summary: &str| match (label.is_empty(), summary.is_empty()) {
+            (false, false) => format!("- value [{id}] {label}: {summary}"),
+            (false, true) => format!("- value [{id}] {label}"),
+            _ => format!("- value [{id}]: {summary}"),
         };
         let relevance = relevance_log(&format!("{} {}", text(value, &["label"]), text(value, &["summary"])), touching);
-        push(text(value, &["id"]), Pool::Value, Scope::Plain, &line, &str::to_owned, number(value, &["priority"]).unwrap_or(SALIENCE_UNSTATED), relevance, TOUCH_ELSE, 1.0);
+        push(id, Pool::Value, Scope::Plain, &one_line(text(value, &["summary"])), &line, number(value, &["priority"]).unwrap_or(SALIENCE_UNSTATED), relevance, TOUCH_ELSE, 1.0);
     }
 
     for said in &inputs.history.said {
         let touch = if Some(said.room.as_str()) == here { TOUCH_ROOM } else { TOUCH_ELSE };
         // What she said in a direct message is private about its partner: shown only there, still only the two of them.
         let partner = direct(inputs, &said.room).then(|| Concerns::Partner(said.room.clone()));
-        let line = |words: &str| format!("- {} said [{}] in {}: {}", her.subj, said.id, said.room, spoken(&clip(words, item_bytes)));
+        let line = |words: &str| format!("- {} said [{}] in {}: {}", her.subj, said.id, said.room, spoken(words));
         push(&said.id, Pool::Said, scope(inputs, partner.as_ref(), present), &said.text, &line, SALIENCE_UNSTATED, recency_log(Some(said.at), inputs.now, tuning.select.memory_tau_h), touch, 1.0);
     }
     out
+}
+
+/// What an anchored thought (a memory, a need, a wondering, a stance) says, on one line: its summary, its tension after
+/// it, and its question after a dash. A need's `label` is a name for keepers, never what she is shown.
+fn thought_words(item: &Value) -> String {
+    let said = [text(item, &["summary"]), text(item, &["tension"])].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+    let question = text(item, &["question"]);
+    one_line(&match (said.is_empty(), question.is_empty()) {
+        (_, true) => said,
+        (true, false) => question.to_owned(),
+        (false, false) => format!("{said} \u{2014} {question}"),
+    })
+}
+
+/// The one line every anchored thought renders as: `- {kind} [{id}]{, movement}: {words}`. The movement goes before the
+/// colon, so it never reads as part of the thought.
+fn thought_line(kind: &str, item: &Value, movement: Option<&str>, words: &str) -> String {
+    let movement = movement.map(|movement| format!(", {movement}")).unwrap_or_default();
+    format!("- {kind} [{}]{movement}: {words}", text(item, &["id"]))
 }
 
 fn cap_of(pool: Pool, tuning: &Tuning) -> usize {
@@ -1194,6 +1235,70 @@ fn minutes(now: DateTime<Utc>, at_ms: u64) -> i64 {
 // ---------------------------------------------------------------------------------------------
 // The packet.
 
+/// The sections of a packet's context, in the order they are rendered (map 16.5, I16.4). Each heading says what kind of
+/// text its lines are; the Projector's frame says once what the headings mean.
+#[derive(Clone, Copy)]
+enum Section {
+    /// The hour, her mood, the room as it stands.
+    Here,
+    /// The bonds of the people present.
+    People,
+    /// Her state's notes about her: anchored thoughts, values, what she said.
+    Notes,
+}
+
+impl Section {
+    fn heading(self, her: Forms) -> String {
+        match self {
+            Self::Here => "Here and now:".into(),
+            Self::People => format!("People here, as {} hold{} them:", her.subj, her.s),
+            Self::Notes => format!("Notes about {}, set down at another time:", her.obj),
+        }
+    }
+}
+
+/// The context under one byte budget that counts the headings with the lines. A heading with no lines is left out.
+struct Context {
+    budget: usize,
+    /// The rendered bytes plus one: each heading and each line counts its newline.
+    used: usize,
+    sections: [(String, Vec<String>); 3],
+}
+
+impl Context {
+    fn new(budget: usize, her: Forms) -> Self {
+        Self { budget, used: 0, sections: [Section::Here, Section::People, Section::Notes].map(|section| (section.heading(her), Vec::new())) }
+    }
+
+    fn cost(&self, section: Section, line: &str) -> usize {
+        let (heading, lines) = &self.sections[section as usize];
+        line.len() + 1 + if lines.is_empty() { heading.len() + 1 } else { 0 }
+    }
+
+    fn fits(&self, section: Section, line: &str) -> bool {
+        self.used + self.cost(section, line) <= self.budget + 1
+    }
+
+    /// Adds a line whether or not it fits: only the hour and the mood, which the tuning's validation leaves room for.
+    fn force(&mut self, section: Section, line: String) {
+        self.used += self.cost(section, &line);
+        self.sections[section as usize].1.push(line);
+    }
+
+    /// Adds a line if it fits; a line that would pass the budget is refused whole.
+    fn push(&mut self, section: Section, line: String) -> bool {
+        let fits = self.fits(section, &line);
+        if fits {
+            self.force(section, line);
+        }
+        fits
+    }
+
+    fn render(&self) -> String {
+        self.sections.iter().filter(|(_, lines)| !lines.is_empty()).map(|(heading, lines)| format!("{heading}\n{}", lines.join("\n"))).collect::<Vec<_>>().join("\n")
+    }
+}
+
 pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let mut draw = Draw(inputs.seed);
     let (name, voice) = identity_of(inputs.state, tuning);
@@ -1205,13 +1310,17 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     };
 
     // The fixed slots, each bounded on its own and taken in priority order inside the context budget: the hour and the
-    // mood always, then a bond line per person present while they fit, then the names of the rest.
-    let budget = tuning.select.context_bytes.saturating_sub(joined(&name, &voice).len());
+    // mood always, then a bond line per person present while they fit, then the names of the rest, the conversation and
+    // the pronouns.
+    let her = forms(inputs.state);
+    let mut context = Context::new(tuning.select.context_bytes.saturating_sub(joined(&name, &voice).len()), her);
     let present = present_people(inputs, tuning);
     let present_ids: BTreeSet<String> = present.iter().map(|(id, _)| id.clone()).collect();
     let bonds = items(inputs.state, &["affect", "socialBonds"]);
-    let mut fixed: Vec<String> = [Some(format!("- now: {}", inputs.now.format("%A %-d %B, %H:%M UTC"))), mood_line(inputs.state, inputs.history.previous.as_ref())].into_iter().flatten().collect();
-    let mut used: usize = fixed.iter().map(|line| line.len() + 1).sum();
+    context.force(Section::Here, format!("- now: {}", inputs.now.format("%A %-d %B, %H:%M UTC")));
+    if let Some(mood) = mood_line(inputs.state, inputs.history.previous.as_ref()) {
+        context.force(Section::Here, mood);
+    }
     let mut ids = Vec::new();
     let mut named = Vec::new();
     let mut private = Vec::new();
@@ -1220,12 +1329,9 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         match bonds.iter().find(|bond| live(bond) && inputs.people.person_of(text(bond, &["object", "id"])) == *id) {
             Some(bond) if full < tuning.select.people_full => {
                 let scope = scope(inputs, concerns(&inputs.people, bond).as_ref(), &present_ids);
-                let line = bond_line(bond, name, tuning, scope, forms(inputs.state));
-                if used + line.len() < budget {
+                if context.push(Section::People, bond_line(bond, name, tuning, scope, her)) {
                     full += 1;
-                    used += line.len() + 1;
                     ids.push(text(bond, &["id"]).to_owned());
-                    fixed.push(line);
                     if scope == Scope::Framed && !text(bond, &["summary"]).is_empty() {
                         private.push(one_line(text(bond, &["summary"])));
                     }
@@ -1236,19 +1342,9 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
             _ => named.push(name.clone()),
         }
     }
-    if let Some(line) = also_here(&named).filter(|line| used + line.len() < budget) {
-        used += line.len() + 1;
-        fixed.push(line);
-    }
-    if tuning.select.group_state
-        && let Some(line) = group_line(inputs, tuning).filter(|line| used + line.len() < budget)
-    {
-        used += line.len() + 1;
-        fixed.push(line);
-    }
-    if let Some(line) = pronoun_line(inputs, tuning).filter(|line| used + line.len() < budget) {
-        used += line.len() + 1;
-        fixed.push(line);
+    let room_lines = [also_here(&named), group_line(inputs, tuning).filter(|_| tuning.select.group_state), pronoun_line(inputs, tuning)];
+    for line in room_lines.into_iter().flatten() {
+        context.push(Section::Here, line);
     }
 
     // What the room is touching: the content words of what was said there, and of a follow-up's finding.
@@ -1272,18 +1368,17 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         if !include || taken.iter().filter(|kept| kept.pool == candidate.pool).count() >= cap_of(candidate.pool, tuning) {
             continue;
         }
-        if used + candidate.line.len() + 1 > budget {
+        if !context.push(Section::Notes, candidate.line.clone()) {
             continue;
         }
-        used += candidate.line.len() + 1;
         taken.push(candidate);
     }
     taken.sort_by_key(|candidate| candidate.pool);
+    // The same lines, the same bytes, rendered by pool rather than in the order the draw took them.
+    context.sections[Section::Notes as usize].1 = taken.iter().map(|candidate| candidate.line.clone()).collect();
     // The lens is drawn from what the packet holds: never a want, a memory or a wondering it does not carry.
     let present_names: Vec<String> = present.iter().map(|(_, name)| name.clone()).collect();
     let lens = draw_lens(&tuning.lens, &present_names, &taken, &mut draw);
-    let mut lines = fixed;
-    lines.extend(taken.iter().map(|candidate| candidate.line.clone()));
     ids.extend(taken.iter().map(|candidate| candidate.id.clone()));
     private.extend(taken.iter().filter_map(|candidate| candidate.private.clone()));
     let bodies = match inputs.kind {
@@ -1292,5 +1387,5 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         TurnKind::FollowUp | TurnKind::Reflection => Vec::new(),
     };
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: lines.join("\n"), stimulus, heard, overflow, present: present_names, ids, selected, forms: forms(inputs.state), people: people_in_view(inputs, tuning), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), stimulus, heard, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private }
 }

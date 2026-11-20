@@ -34,7 +34,7 @@ fn state() -> Value {
         "publicDescription": "Firstborn and keeper of the living substrate.",
         "presentation": { "pronouns": "she/her", "voiceSummary": "Dry, direct, almost feral; zeal aimed at revealing." },
         "activationProfile": { "situationalState": {
-            "valence": { "mean": 0.5, "plasticity": 0.5, "currentActivation": 0.62 },
+            "valence": { "mean": 0.5, "plasticity": 0.5, "currentActivation": 0.72 },
             "arousal": { "mean": 0.5, "plasticity": 0.5, "currentActivation": 0.41 },
         } },
         "affect": {
@@ -43,7 +43,7 @@ fn state() -> Value {
                 { "id": "bond-kiko", "object": { "id": "kiko", "kind": "person", "label": "Kiko" }, "relationshipKind": "sparring partner", "status": "active", "trust": 0.6, "tension": 0.5, "summary": "Kiko pokes her to stop massaging the pipeline." },
                 { "id": "bond-operator", "object": { "id": "operator", "kind": "person", "label": "Meta, the operator" }, "relationshipKind": "collaborator", "status": "active", "trust": 0.5, "tension": 0.0, "summary": "The operator rules on what the work is for." },
             ],
-            "needs": [{ "id": "need-relatedness", "label": "company", "intensity": 0.6, "status": "active" }],
+            "needs": [{ "id": "need-relatedness", "label": "company", "summary": "She wants company that answers back.", "tension": "The room talks past her.", "intensity": 0.6, "status": "active" }],
             "doctrineStances": [{ "id": "stance-deletion", "summary": "Deleting is progress.", "intensity": 0.7, "status": "active" }],
         },
         "thoughtMemory": {
@@ -53,7 +53,7 @@ fn state() -> Value {
                 { "id": "dm-secret", "summary": "Deru told her about the move, privately.", "createdAt": hours_ago(5), "status": "crystallized", "tags": ["room:!dm-deru:gamecult.org"], "target": { "id": "deru", "kind": "person" } },
             ],
             "shortTerm": [{ "id": "t1-m0", "summary": "The heartbeat stalled at noon.", "createdAt": hours_ago(2), "intensity": 0.6 }],
-            "incubation": [{ "id": "t1-w0", "summary": "Whether the trace could be smaller.", "createdAt": hours_ago(30), "status": "active" }],
+            "incubation": [{ "id": "t1-w0", "summary": "Whether the trace could be smaller.", "question": "What would go first?", "createdAt": hours_ago(30), "status": "active" }],
         },
         "values": [
             { "id": "coherence", "label": "Coherence", "priority": 0.9, "summary": "Coherence over velocity." },
@@ -164,8 +164,9 @@ fn two_states_differing_in_one_bonds_tension_give_different_packets() {
 #[test]
 fn mood_is_movement_since_her_last_turn() {
     let room = chat_room();
+    // With no last turn, against her baseline: valence 0.22 over its mean leans; arousal 0.09 under its mean does not.
     let first = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
-    assert!(first.context.contains("- mood: lighter, more settled than middling"), "{}", first.context);
+    assert!(first.context.contains("\n- mood: lighter than usual for her\n"), "{}", first.context);
     let mut before = state();
     before["activationProfile"]["situationalState"]["valence"]["currentActivation"] = json!(0.5);
     before["activationProfile"]["situationalState"]["arousal"]["currentActivation"] = json!(0.41);
@@ -173,6 +174,56 @@ fn mood_is_movement_since_her_last_turn() {
     assert!(moved.context.contains("- mood: lighter than at her last turn"), "{}", moved.context);
     let none = packet_of(TurnKind::Chat, &json!({ "publicName": "Eureka" }), &room, &History::default(), 1);
     assert!(!none.context.contains("mood"), "a state without a mood has no mood line: {}", none.context);
+}
+
+/// A state whose mood axes sit at the given offsets from their means.
+fn leaning(valence: f64, arousal: f64, dominance: f64) -> Value {
+    let axis = |mean: f64, lean: f64| json!({ "mean": mean, "plasticity": 0.5, "currentActivation": mean + lean });
+    let mut leaning = state();
+    leaning["activationProfile"]["situationalState"] = json!({ "valence": axis(0.6, valence), "arousal": axis(0.3, arousal), "dominance": axis(0.7, dominance) });
+    leaning
+}
+
+#[test]
+fn mood_with_no_last_turn_is_her_lean_from_her_baseline_and_nothing_when_she_does_not_lean() {
+    let room = chat_room();
+    let mood = |state: &Value| packet_of(TurnKind::Chat, state, &room, &History::default(), 1).context.lines().find(|line| line.starts_with("- mood")).map(str::to_owned);
+    // Each at its own baseline, though none of the baselines is middling: no mood line at all.
+    assert_eq!(mood(&leaning(0.0, 0.0, 0.0)), None);
+    assert_eq!(mood(&leaning(0.14, -0.1, 0.05)), None, "a lean of 0.15 or less is no lean");
+    assert_eq!(mood(&leaning(-0.3, 0.0, 0.0)).as_deref(), Some("- mood: heavier than usual for her"));
+    assert_eq!(mood(&leaning(-0.3, 0.2, -0.25)).as_deref(), Some("- mood: heavier, more keyed up, more at their mercy than usual for her"));
+    // An axis with no mean is measured from middling, and said only past 0.15 from it.
+    let mut unmeasured = state();
+    unmeasured["activationProfile"]["situationalState"] = json!({ "valence": { "currentActivation": 0.6 }, "arousal": { "currentActivation": 0.2 } });
+    assert_eq!(mood(&unmeasured).as_deref(), Some("- mood: more settled than middling"));
+}
+
+#[test]
+fn every_anchored_thought_renders_by_one_shape_with_its_tension_and_question() {
+    let mut thoughts = state();
+    thoughts["affect"]["needs"] = json!([{ "id": "need-heard", "label": "LABEL-NEVER-SHOWN", "summary": "She wants the room to hear the kettle before it left her.", "tension": "Nobody has asked.", "intensity": 0.6, "status": "active" }]);
+    thoughts["thoughtMemory"]["incubation"] = json!([{ "id": "w-trace", "summary": "Whether the trace could be smaller.", "tension": "Every cut so far grew it.", "question": "What would go first?", "createdAt": hours_ago(30), "status": "active" }]);
+    thoughts["affect"]["doctrineStances"] = json!([{ "id": "stance-cut", "summary": "Deleting is progress.", "tension": "Some deletions were grief.", "principle": "PRINCIPLE-NEVER-SHOWN", "actionImplication": "ACTION-NEVER-SHOWN", "intensity": 0.7, "status": "active" }]);
+    let lines: BTreeSet<String> = (1..=60).flat_map(|seed| packet_of(TurnKind::Beat, &thoughts, &Room::default(), &History::default(), seed).context.lines().map(str::to_owned).collect::<Vec<_>>()).collect();
+    for line in ["- need [need-heard], strong: She wants the room to hear the kettle before it left her. Nobody has asked.", "- wondering [w-trace]: Whether the trace could be smaller. Every cut so far grew it. \u{2014} What would go first?", "- stance [stance-cut]: Deleting is progress. Some deletions were grief."] {
+        assert!(lines.contains(line), "{line} in {lines:#?}");
+    }
+    for never in ["., strong", "LABEL-NEVER-SHOWN", "PRINCIPLE-NEVER-SHOWN", "ACTION-NEVER-SHOWN"] {
+        assert!(lines.iter().all(|line| !line.contains(never)), "{never} in {lines:#?}");
+    }
+}
+
+#[test]
+fn the_context_is_in_headed_sections_in_order_and_an_empty_one_is_left_out() {
+    let packet = packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 7);
+    let headings: Vec<&str> = packet.context.lines().filter(|line| !line.starts_with("- ")).collect();
+    assert_eq!(headings, ["Here and now:", "People here, as she holds them:", "Notes about her, set down at another time:"], "{}", packet.context);
+    let alone = packet_of(TurnKind::Beat, &json!({ "publicName": "Eureka", "presentation": { "pronouns": "he/him" } }), &Room::default(), &History::default(), 1);
+    assert_eq!(alone.context.lines().filter(|line| !line.starts_with("- ")).collect::<Vec<_>>(), ["Here and now:"], "{}", alone.context);
+    let him = json!({ "publicName": "Heimdall", "presentation": { "pronouns": "he/him" }, "affect": { "socialBonds": state()["affect"]["socialBonds"].clone() }, "values": state()["values"].clone() });
+    let he = (1..=20).map(|seed| packet_of(TurnKind::Chat, &him, &chat_room(), &History::default(), seed).context).find(|context| context.contains("Notes about him, set down at another time:\n")).expect("a value is drawn on some seed");
+    assert!(he.contains("People here, as he holds them:\n"), "{he}");
 }
 
 #[test]
@@ -249,7 +300,7 @@ fn sparse() -> Value {
     json!({
         "publicName": "Eureka",
         "affect": {
-            "needs": [{ "id": "need-relatedness", "label": "company", "intensity": 0.6 }],
+            "needs": [{ "id": "need-relatedness", "summary": "She wants company.", "intensity": 0.6 }],
             "doctrineStances": [{ "id": "stance-deletion", "summary": "Deleting is progress.", "intensity": 0.7 }],
         },
         "thoughtMemory": { "incubation": [{ "id": "w0", "summary": "Whether the trace could be smaller." }] },
@@ -456,7 +507,7 @@ fn a_candidate_that_does_not_fit_is_skipped_and_a_shorter_one_still_fits() {
     tuning.select.caps.value = 2;
     tuning.select.inclusion_score = 1e-9;
     let fixed = packet_tuned(TurnKind::Beat, &json!({ "publicName": "Eureka" }), &Room::default(), &History::default(), 1, &tuning);
-    tuning.select.context_bytes = fixed.identity().len() + fixed.context.len() + 1 + 60;
+    tuning.select.context_bytes = fixed.identity().len() + fixed.context.len() + 1 + "Notes about them, set down at another time:\n".len() + 60;
     for seed in 1..=10 {
         let packet = packet_tuned(TurnKind::Beat, &state, &Room::default(), &History::default(), seed, &tuning);
         assert_eq!(ids(&packet), ["short"], "seed {seed}: {}", packet.context);
@@ -1374,12 +1425,13 @@ fn the_projector_frame_is_huginns_lived_frame_and_carries_no_ghostlight_membrane
     for dropped in ["no temperament", "No metaphor", "no atmosphere", "Say only what changes the decision", "thin stream"] {
         assert!(!prompt.contains(dropped), "dropped from Ghostlight's frame (map 16.3): {dropped}");
     }
-    for kept in ["in the first person and the present tense", "Render only what is established below", "never as remembered or perceived fact", "material for the stream and never its wording", "Do not choose actions, emit schemas, expose field names", "Use at most 150 words."] {
+    for kept in ["in the first person and the present tense", "Render only what is established below", "Each heading says what its lines are.", "never as remembered or perceived fact", "material for the stream and never its wording", "Do not choose actions, emit schemas, expose field names", "Use at most 150 words."] {
         assert!(prompt.contains(kept), "{kept}");
     }
     let at = |part: &str| prompt.find(part).unwrap_or_else(|| panic!("{part} in {prompt}"));
-    let order = ["Guidance:\n", "Begin from ", "Who they are:\n", "Notes on their present:\n", "What reaches them:\n", "Use at most "];
-    assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])), "the frame, the guidance, the lens, the identity, the notes, the stimulus, the budget: {prompt}");
+    let order = ["Guidance:\n", "Begin from ", "Who they are:\n", "Here and now:\n", "People here, as she holds them:\n", "Notes about her, set down at another time:\n", "What reaches them:\n", "Use at most "];
+    assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])), "the frame, the guidance, the lens, the identity, the sections, the stimulus, the budget: {prompt}");
+    assert!(!prompt.contains("Notes on their present"), "the sections carry their own headings: {prompt}");
 }
 
 #[test]
@@ -1530,7 +1582,7 @@ fn soul_q5b_every_pool_honours_the_mark() {
     let private = json!({ "privacy": "private" });
     let libby = json!({ "id": "libby", "kind": "person" });
     marked["thoughtMemory"]["incubation"] = json!([{ "id": "w-secret", "summary": "SECRETB Whether Libby's relapse is why she went quiet.", "createdAt": hours_ago(20), "status": "active", "intensity": 1.0, "extensions": private, "target": libby }]);
-    marked["affect"]["needs"] = json!([{ "id": "need-secret", "label": "SECRETN to keep Libby's relapse quiet", "intensity": 1.0, "status": "active", "extensions": private, "target": libby }]);
+    marked["affect"]["needs"] = json!([{ "id": "need-secret", "summary": "SECRETN to keep Libby's relapse quiet", "intensity": 1.0, "status": "active", "extensions": private, "target": libby }]);
     marked["affect"]["doctrineStances"] = json!([{ "id": "stance-secret", "summary": "SECRETS Libby should not be on call.", "intensity": 1.0, "status": "active", "extensions": private, "target": libby }]);
     let present = Room { messages: vec![message("#minds:gamecult.org", "@libby:gamecult.org", "Libby", "hi all", 2, false)], here: Some("#minds:gamecult.org".into()), ..Room::default() };
     let absent = Room { messages: vec![message("#minds:gamecult.org", OPERATOR, "Meta", "hi all", 2, false)], ..present.clone() };

@@ -277,12 +277,14 @@ mind_body::projection::narrate: struct KitModel  pub-fields[]
 mind_body::projection::narrate: struct Spent # [derive (Clone , Debug , PartialEq , Eq , Serialize)] pub-fields[model: String, input_tokens: u64, output_tokens: u64, cache_read_tokens: u64, cache_write_tokens: u64, reasoning_tokens: Option < u64 >]
 mind_body::projection::select: # [derive (Clone , Copy , Debug , PartialEq , Eq , Serialize , serde :: Deserialize)] # [serde (rename_all = "snake_case")] pub enum TurnKind { Chat , Beat , FollowUp , Reflection , }
 mind_body::projection::select: impl Addressed < '_ >
+mind_body::projection::select: impl Context
 mind_body::projection::select: impl Draw
 mind_body::projection::select: impl Lens
 mind_body::projection::select: impl Lines
 mind_body::projection::select: impl Packet
 mind_body::projection::select: impl People < '_ >
 mind_body::projection::select: impl RoomKind
+mind_body::projection::select: impl Section
 mind_body::projection::simulate: fn simulate (harness : & Harness , plan_path : & Path) -> Result < String >
 mind_body::projection::simulate: impl HeartbeatView for Names < '_ >
 mind_body::projection::simulate: impl MouthReader for View < '_ >

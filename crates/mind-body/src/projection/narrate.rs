@@ -141,17 +141,18 @@ pub(crate) fn word_budget(kind: TurnKind, tuning: &Tuning) -> usize {
 /// the context and stimulus establish, an absence is unavailable and suspicion is uncertainty, never choose actions,
 /// emit schemas, expose field names or claim world effects, and the word budget. Dropped: its ban on temperament, mood
 /// and inner voice, "no metaphor, no atmosphere", "say only what changes the decision" and "a thin moment gets a thin
-/// stream". Added: the first person and the present tense, and that the notes are material, never wording. A fix to
-/// Ghostlight's membrane is read and ported here on purpose; nothing reaches this frame from it.
+/// stream". Added: the first person and the present tense, what the packet's headings mean (map 16.5, I16.4), and that
+/// the notes are material, never wording. A fix to Ghostlight's membrane is read and ported here on purpose; nothing
+/// reaches this frame from it.
 pub(crate) const PROJECTOR_FRAME: &str = "You are a private Projector. Write one person's present moment from inside it, in the first person and the present tense: the lived stream they will go on to continue in their own thought. Their interior is the point: what they feel, want, fear and remember, and how the people here sit with them, rendered as lived, not listed.
 
-Render only what is established below: who they are, the notes on their present, and what reaches them. Anything absent from these is unavailable: render suspicion or speculation as uncertainty, never as remembered or perceived fact, and furnish no place, object or event the notes do not give. The notes were set down at another time, by others and by their own past self: they are material for the stream and never its wording. Do not choose actions, emit schemas, expose field names or ids, or claim world effects.";
+Render only what is established below: who they are, their present under its headings, and what reaches them. Anything absent from these is unavailable: render suspicion or speculation as uncertainty, never as remembered or perceived fact, and furnish no place, object or event they do not give. Each heading says what its lines are. Here and now is the hour, how their mood leans when it does, and the room as it stands. The people here are as they hold them, not as those people are. The notes about them were set down at another time, by others and by their own past self: they are material for the stream and never its wording. Do not choose actions, emit schemas, expose field names or ids, or claim world effects.";
 
 /// The Projector's prompt, in this order: the frame, the tuning's guidance, the lens as where to begin, her identity,
-/// the packet's notes, the stimulus and the word budget.
+/// the packet's headed sections, the stimulus and the word budget.
 pub(crate) fn projector_prompt(packet: &Packet, tuning: &Tuning) -> String {
     format!(
-        "{PROJECTOR_FRAME}\n\nGuidance:\n{}\n\nBegin from {}.\n\nWho they are:\n{}\n\nNotes on their present:\n{}\n\nWhat reaches them:\n{}\n\nUse at most {} words. Return only the lived stream.",
+        "{PROJECTOR_FRAME}\n\nGuidance:\n{}\n\nBegin from {}.\n\nWho they are:\n{}\n\n{}\n\nWhat reaches them:\n{}\n\nUse at most {} words. Return only the lived stream.",
         tuning.projector.guidance.trim(),
         packet.lens.words(&packet.forms),
         packet.identity(),
