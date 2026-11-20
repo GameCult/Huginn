@@ -1460,6 +1460,13 @@ fn the_projector_frame_is_huginns_lived_frame_and_carries_no_ghostlight_membrane
     for dropped in ["no temperament", "No metaphor", "no atmosphere", "Say only what changes the decision", "thin stream"] {
         assert!(!prompt.contains(dropped), "dropped from Ghostlight's frame (map 16.3): {dropped}");
     }
+    // Self's frame gaps after Soul's K1-K3 pass: Ghostlight's unknown-plainly and no-recap rules, focus, no options, no
+    // invented acts or lines, and the sketch of who she is as material too.
+    for added in ["say plainly what is unknown rather than filling it", "Do not recap", "Render the two or three notes this moment touches and leave the rest.", "Do not weigh options, list what they might say or do, or steer toward a decision: end where the moment is, not on a resolution.", "no act or event of their own (nothing they did, drafted, sent or decided) and no line anyone said that is not below", "who they are is a sketch made at another time too: all of it is material for the stream and never its wording", "never as a remark about their own manner"] {
+        assert!(PROJECTOR_FRAME.contains(added), "{added}");
+    }
+    let guidance = Tuning::default().projector.guidance;
+    assert!(!guidance.contains("weigh options"), "the frame owns it; the guidance does not repeat it");
     for kept in ["in the first person and the present tense", "Render only what is established below", "Each heading says what its lines are.", "never as remembered or perceived fact", "material for the stream and never its wording", "Do not choose actions, emit schemas, expose field names", "Use at most 150 words."] {
         assert!(prompt.contains(kept), "{kept}");
     }
