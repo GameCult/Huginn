@@ -367,7 +367,7 @@ fn an_unknown_gap_kind_is_kept_as_unresolved() {
 fn the_interpreter_is_told_what_he_can_do_here_from_the_packets_affordances() {
     let prompt = speech_prompt(&packet(), "x", "y", &Tuning::default());
     assert!(prompt.contains("What he can do here:\nThis turn the room reaches him as typed lines, and he can answer in the turn's room by typing lines of his own; nothing he does here builds, changes or ships anything.\n\nThe room:"), "{prompt}");
-    assert!(prompt.contains("missing_affordance when his thought reaches for something his body cannot do this turn"), "{prompt}");
+    assert!(prompt.contains("missing_affordance when he means to do something, now or later, that his body cannot do (what he can do here is listed below)"), "{prompt}");
     let mut listening = packet();
     listening.affordances = vec![Affordance::Perceive];
     assert!(speech_prompt(&listening, "x", "y", &Tuning::default()).contains("What he can do here:\nThis turn the room reaches him as typed lines, and he can say nothing; nothing"), "derived from the affordances, not a constant");
@@ -532,4 +532,31 @@ fn soul_a_gap_never_contradicts_what_went_out() {
     ] }));
     let from: Vec<&str> = decision["gaps"].as_array().unwrap().iter().map(|gap| gap["from"].as_str().unwrap()).collect();
     assert_eq!(from, ["acted", "acted", "thought"], "a gap on the sent draft, an unwritten quote from it, and an unwritten line of his thought whatever draft it names: {decision}");
+}
+
+#[test]
+fn k17_a_said_promise_of_an_act_he_cannot_do_is_kept_as_a_gap_and_told_as_a_promise() {
+    let prose = "She'll want to see it. <typed>I'll send the render tonight.</typed>";
+    let decision = answered(&packet(), prose, json!({ "say": [{ "draft": 1 }], "gaps": [{ "kind": "missing_affordance", "draft": 1, "quote": null, "detail": "" }] }));
+    assert_eq!(texts(&decision), ["I'll send the render tonight."], "{decision}");
+    let gap = &decision["gaps"][0];
+    assert_eq!((gap["kind"].as_str(), gap["from"].as_str(), gap["draft"].as_u64(), gap["words"].as_str()), (Some("missing_affordance"), Some("draft"), Some(1), Some("I'll send the render tonight.")), "kept, not acted: {gap}");
+    let record = json!({ "interpreter": decision, "posted": [{ "event": "40", "room": MINDS, "text": "I'll send the render tonight." }] });
+    let told = crate::projection::outcome::outcome_of(&record).unwrap().lines(packet().forms);
+    assert_eq!(told, ["- #minds:gamecult.org has, from him: \"I'll send the render tonight.\". It promises something he has no way to do, now or later, and it will not happen by itself. The line stands as he wrote it; he can add to it."]);
+}
+
+#[test]
+fn k17_a_thought_only_intent_is_a_reach_and_any_other_gap_on_an_acted_draft_is_acted() {
+    let prose = "Meta's question is a good one. I'll look into it. <typed>Good question.</typed> <typed>Note: look into it.</typed>";
+    let decision = answered(&packet(), prose, json!({ "say": [{ "draft": 1 }], "gaps": [
+        { "kind": "missing_affordance", "draft": null, "quote": "I'll look into it.", "detail": "" },
+        { "kind": "conditional", "draft": 1, "quote": null, "detail": "" },
+        { "kind": "missing_affordance", "draft": 2, "quote": null, "detail": "" },
+    ], "suggest": [{ "kind": "idea", "draft": 2, "about": null, "private": false }] }));
+    let from: Vec<&str> = decision["gaps"].as_array().unwrap().iter().map(|gap| gap["from"].as_str().unwrap()).collect();
+    assert_eq!(from, ["thought", "acted", "acted"], "a reach in his thought; a conditional on the said draft; a reach naming the draft left for Self: {decision}");
+    assert_eq!(decision["gaps"][0]["words"], "I'll look into it.");
+    let prompt = speech_prompt(&packet(), "x", "y", &Tuning::default());
+    assert!(prompt.contains("missing_affordance when he means to do something, now or later, that his body cannot do") && prompt.contains("an intent to act is missing_affordance, an intent to say with no draft is unwritten"), "{prompt}");
 }
