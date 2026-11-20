@@ -445,3 +445,38 @@ fn k24_her_wake_reads_by_intent_from_a_fixture_and_stops_at_the_cap() {
     assert!(told.iter().any(|line| line == "- He reached for http://example.org/private and could not read it: it is private."), "{told:?}");
     assert!(!told.join("\n").contains("READ-SENTINEL"), "no content in the outcome");
 }
+
+/// A room fixture with one recorded read, for the wake-loop tests.
+fn reading_room(name: &str) -> Fixture {
+    let text = format!(
+        "{}\n[[read]]\nkind = \"repo\"\ntarget = \"GameCult/Lodur#12\"\ntext = \"LOOP-READ: the knee bends first.\"\n",
+        std::fs::read_to_string(fixtures().join("rooms").join(name)).unwrap()
+    );
+    Fixture::parse(&text).unwrap()
+}
+
+/// One render of `fixture` through the Interpreter with `model`.
+fn wake_of(fixture: &Fixture, model: &Scripted) -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let organs = Organs { persona: None, chat: Some(fixture), addressing: fixture.addressee(), model: Some(model), domain: None, reads: fixture.reads() };
+    project(&organs, &fixture_request(&harness(dir.path(), None, Some(model)), fixture, Some(control()), 1, Some(1), Through::Interpreter), fixture.now).unwrap()
+}
+
+/// Soul's p5: an Interpreter call that fails after a read fails that segment only. What the first segment decided stands
+/// and goes out, and the simulator's record says the rest broke off.
+#[test]
+fn k24_a_failed_later_call_keeps_what_was_already_decided() {
+    let fixture = reading_room("operator-warm.toml");
+    let model = Scripted::new(|prompt| if prompt.contains("LOOP-READ") { "So the knee goes first.".into() } else { "<typed>Missed you too.</typed> I want to see what changed in GameCult/Lodur#12.".into() }).interpreting(|prompt| {
+        if prompt.contains("Earlier in his moment") {
+            return "not the contract".into();
+        }
+        json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [] }], "gaps": [], "read": { "kind": "repo", "target": "GameCult/Lodur#12", "quote": "I want to see what changed" } }).to_string()
+    });
+    let report = wake_of(&fixture, &model);
+    let decision = &report["renders"][0]["interpreter"];
+    assert!(decision.get("failed").is_none(), "{decision}");
+    assert_eq!(decision["said"][0]["text"], "Missed you too.", "{decision}");
+    assert_eq!((decision["later_failed"]["segment"].as_u64(), decision["later_failed"]["failed"].as_str()), (Some(2), Some("the answer is not the speech contract")), "{decision}");
+    assert_eq!(decision["reads"][0]["ok"], true);
+}

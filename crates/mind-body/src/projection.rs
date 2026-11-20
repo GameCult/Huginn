@@ -467,7 +467,14 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
         from = prose.len() - segment.len();
         decision["reads"] = json!(reads);
         let wake = interpret::Wake { earlier: Some(&decision), from, read: &read_texts, before: &before };
-        decision = interpret::decide_in(model, &request_id(instance, "interpreter", &format!("{tag}{}", reads.len()), packet.seed), packet, &narration, &prose, tuning, wake);
+        let next = interpret::decide_in(model, &request_id(instance, "interpreter", &format!("{tag}{}", reads.len()), packet.seed), packet, &narration, &prose, tuning, wake);
+        // A failed call on a later segment fails that segment only: what was decided before it stands, and posts and
+        // applies (Soul p5); the failure, with what it cost, is recorded beside it.
+        if next.get("failed").is_some() {
+            decision["later_failed"] = json!({ "segment": reads.len() + 1, "failed": next["failed"], "raw": next.get("raw"), "usage": next["usage"] });
+            break;
+        }
+        decision = next;
     }
     if let Some(cap) = ended {
         decision["read_ended"] = json!(cap);

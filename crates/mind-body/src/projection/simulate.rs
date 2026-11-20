@@ -480,6 +480,11 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
                 Some(failed) => json!({ "failed": failed }),
                 None => json!({ "interpreter": render["interpreter"], "posted": posted, "edited": edited, "refused_sends": refused_sends }),
             };
+            // A later step of her wake that broke (a continuation or a later Interpreter call, map 16.22.3): what was decided
+            // before it went out, and she is told the rest broke off.
+            if let Some(step) = ["continuation_failed", "later_failed"].into_iter().find(|step| render["interpreter"].get(*step).is_some()) {
+                record["broke_after"] = json!(step);
+            }
             // The commit: her turn's proposals applied to her in-run state on the receipts above, as C3c's will be live, and
             // what it did kept in the record her next outcome reads.
             let (state, applied) = commit::apply(&members[at].state, &record, render["persona"]["prose"].as_str().unwrap_or_default(), &format!("r{}-t{counter}", repeat + 1), now);
