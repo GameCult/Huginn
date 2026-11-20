@@ -480,3 +480,30 @@ fn k24_a_failed_later_call_keeps_what_was_already_decided() {
     assert_eq!((decision["later_failed"]["segment"].as_u64(), decision["later_failed"]["failed"].as_str()), (Some(2), Some("the answer is not the speech contract")), "{decision}");
     assert_eq!(decision["reads"][0]["ok"], true);
 }
+
+/// Soul at F.1 r9: the reply after a read gets her whole word budget, so a read is performed only when that fits the
+/// wake's cap; and a draft the budget cuts off after a read is code's cut, not an unfinished line of hers.
+#[test]
+fn k24_the_reply_after_a_read_gets_her_whole_budget_and_a_cut_draft_is_not_hers() {
+    let fixture = reading_room("quiet-beat.toml");
+    let words = Tuning::default().persona.words;
+    let model = Scripted::new(|prompt| {
+        if prompt.contains("LOOP-READ") {
+            format!("<typed>Deru, I opened it and {}", "more ".repeat(250))
+        } else {
+            format!("I want to see what changed in GameCult/Lodur#12. {}", "filler ".repeat(200))
+        }
+    })
+    .interpreting(|prompt| {
+        let read = if prompt.contains("Earlier in his moment") { Value::Null } else { json!({ "kind": "repo", "target": "GameCult/Lodur#12", "quote": "I want to see what changed" }) };
+        json!({ "say": [], "gaps": [], "read": read }).to_string()
+    });
+    let report = wake_of(&fixture, &model);
+    let persona = &report["renders"][0]["persona"];
+    let decision = &report["renders"][0]["interpreter"];
+    assert_eq!(decision["reads"][0]["ok"], true, "a first segment at her whole budget still leaves the reply its own: {decision}");
+    assert_eq!(persona["words"].as_u64(), Some(2 * words as u64), "her first segment and the whole reply after the read: {persona}");
+    assert!(decision.get("unfinished").is_none() && decision["unfinished_cut_by_cap"].as_str().is_some_and(|text| text.starts_with("Deru, I opened it")), "{decision}");
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] })).unwrap().lines(crate::projection::select::forms(&control()));
+    assert!(!told.iter().any(|line| line.contains("finished writing")), "{told:?}");
+}
