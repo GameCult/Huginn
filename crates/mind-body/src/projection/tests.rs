@@ -108,7 +108,7 @@ fn ids(packet: &Packet) -> Vec<String> {
 }
 
 fn whole(packet: &Packet) -> String {
-    format!("{}\n{}\n{}\n{}", packet.identity, packet.context, packet.stimulus, packet.heard)
+    format!("{}\n{}\n{}\n{}", packet.identity(), packet.context, packet.stimulus, packet.heard)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -122,7 +122,7 @@ fn golden_chat_packet() {
         packet.lens,
         ids(&packet).join(", "),
         packet.present.join(", "),
-        packet.identity,
+        packet.identity(),
         packet.context,
         packet.stimulus,
         packet.heard,
@@ -401,8 +401,8 @@ fn budgets_hold_under_adversarial_sizes() {
     for kind in [TurnKind::Chat, TurnKind::Beat, TurnKind::Reflection] {
         for seed in 1..=10 {
             let packet = packet_of(kind, &big, &room, &History::default(), seed);
-            assert!(packet.identity.len() <= tuning.select.identity_bytes, "identity {}", packet.identity.len());
-            assert!(packet.identity.len() + packet.context.len() <= 2500, "{kind:?}: packet {} bytes", packet.identity.len() + packet.context.len());
+            assert!(packet.identity().len() <= tuning.select.identity_bytes, "identity {}", packet.identity().len());
+            assert!(packet.identity().len() + packet.context.len() <= 2500, "{kind:?}: packet {} bytes", packet.identity().len() + packet.context.len());
             assert!(packet.stimulus.len() <= 1500 && packet.heard.len() <= 1500, "{kind:?}: stimulus {} heard {}", packet.stimulus.len(), packet.heard.len());
         }
     }
@@ -427,13 +427,13 @@ fn a_crowd_or_a_huge_label_never_squeezes_out_the_mood() {
     let messages: Vec<RoomLine> = (0..300).map(|at| message("#swarm:gamecult.org", &format!("@stranger{at}:gamecult.org"), &format!("Stranger {at}"), "hi", 300 - at, false)).collect();
     let packet = packet_of(TurnKind::Chat, &state(), &Room { messages, ..Room::default() }, &History::default(), 1);
     assert!(packet.context.contains("- mood") && packet.context.contains("- also here: \"Stranger 299\" (@stranger299:gamecult.org)") && packet.context.contains(" more"), "{}", packet.context);
-    assert!(packet.identity.len() + packet.context.len() <= 2500);
+    assert!(packet.identity().len() + packet.context.len() <= 2500);
     let mut huge = state();
     huge["affect"]["socialBonds"] = json!([{ "id": "bond-libby", "object": { "id": "libby", "kind": "person", "label": "L".repeat(3000) }, "relationshipKind": "k".repeat(3000), "status": "active", "summary": "s" }]);
     let room = Room { messages: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", "hi", 1, true)], ..Room::default() };
     let packet = packet_of(TurnKind::Chat, &huge, &room, &History::default(), 1);
     assert!(packet.context.contains("- mood") && packet.context.contains("- bond [bond-libby]"), "{}", packet.context);
-    assert!(packet.identity.len() + packet.context.len() <= 2500 && packet.heard.len() < 3000);
+    assert!(packet.identity().len() + packet.context.len() <= 2500 && packet.heard.len() < 3000);
 }
 
 #[test]
@@ -443,7 +443,7 @@ fn the_identity_cap_holds_on_its_own() {
     let mut tuning = Tuning::default();
     tuning.select.identity_bytes = 50;
     let packet = packet_tuned(TurnKind::Beat, &long, &Room::default(), &History::default(), 1, &tuning);
-    assert!(packet.identity.len() <= 50 && packet.identity.starts_with("Eureka (she/her). dry") && packet.identity.ends_with('…'), "{:?}", packet.identity);
+    assert!(packet.identity().len() <= 50 && packet.identity().starts_with("Eureka (she/her). dry") && packet.identity().ends_with('…'), "{:?}", packet.identity());
 }
 
 #[test]
@@ -456,11 +456,11 @@ fn a_candidate_that_does_not_fit_is_skipped_and_a_shorter_one_still_fits() {
     tuning.select.caps.value = 2;
     tuning.select.inclusion_score = 1e-9;
     let fixed = packet_tuned(TurnKind::Beat, &json!({ "publicName": "Eureka" }), &Room::default(), &History::default(), 1, &tuning);
-    tuning.select.context_bytes = fixed.identity.len() + fixed.context.len() + 1 + 60;
+    tuning.select.context_bytes = fixed.identity().len() + fixed.context.len() + 1 + 60;
     for seed in 1..=10 {
         let packet = packet_tuned(TurnKind::Beat, &state, &Room::default(), &History::default(), seed, &tuning);
         assert_eq!(ids(&packet), ["short"], "seed {seed}: {}", packet.context);
-        assert!(packet.identity.len() + packet.context.len() <= tuning.select.context_bytes);
+        assert!(packet.identity().len() + packet.context.len() <= tuning.select.context_bytes);
     }
 }
 
@@ -469,8 +469,9 @@ fn clipping_never_splits_a_grapheme() {
     let mut family = state();
     family["publicName"] = json!("👩‍👩‍👧‍👦".repeat(40));
     let packet = packet_of(TurnKind::Beat, &family, &Room::default(), &History::default(), 1);
-    let body = packet.identity.trim_end_matches('…');
-    assert!(packet.identity.len() <= 300 && !body.ends_with('\u{200d}') && body.ends_with('👦'), "{:?}", packet.identity);
+    let identity = packet.identity();
+    let body = identity.trim_end_matches('…');
+    assert!(identity.len() <= 300 && !body.ends_with('\u{200d}') && body.ends_with('👦'), "{identity:?}");
 }
 
 #[test]
@@ -782,7 +783,7 @@ fn a_given_state_is_projected_without_reading_the_stored_one() {
     given["publicName"] = json!("Hypothetical");
     let report = project(&organs, &Request { state: Some(given), ..request(dir.path(), None, None) }, now()).unwrap();
     assert_eq!((report["state"].as_str(), report["persona_receipt"].is_null()), (Some("given"), true));
-    assert!(report["packet"]["identity"].as_str().unwrap().starts_with("Hypothetical"));
+    assert!(report["packet"]["name"].as_str().unwrap().starts_with("Hypothetical"));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1076,7 +1077,7 @@ fn a_bond_line_or_the_crowd_line_that_does_not_fit_gives_way_to_the_mood() {
     // Pools empty, so only the fixed slots compete: the hour and the mood (about 120 bytes), a bond line (about 115 each), the crowd line.
     let fixed_only = json!({ "publicName": "Eureka", "presentation": state()["presentation"].clone(), "activationProfile": state()["activationProfile"].clone(), "affect": { "socialBonds": state()["affect"]["socialBonds"].clone() } });
     let mut tuning = Tuning::default();
-    let identity = packet_tuned(TurnKind::Chat, &fixed_only, &chat_room(), &History::default(), 1, &tuning).identity.len();
+    let identity = packet_tuned(TurnKind::Chat, &fixed_only, &chat_room(), &History::default(), 1, &tuning).identity().len();
     tuning.select.context_bytes = identity + 200;
     let packet = packet_tuned(TurnKind::Chat, &fixed_only, &chat_room(), &History::default(), 1, &tuning);
     assert!(packet.context.contains("- mood") && !packet.context.contains("bond ["), "{}", packet.context);
@@ -1084,7 +1085,7 @@ fn a_bond_line_or_the_crowd_line_that_does_not_fit_gives_way_to_the_mood() {
     tuning.select.context_bytes = identity + 100;
     let packet = packet_tuned(TurnKind::Chat, &fixed_only, &chat_room(), &History::default(), 1, &tuning);
     assert!(packet.context.contains("- mood") && !packet.context.contains("also here"), "{}", packet.context);
-    assert!(packet.identity.len() + packet.context.len() <= tuning.select.context_bytes);
+    assert!(packet.identity().len() + packet.context.len() <= tuning.select.context_bytes);
 }
 
 #[test]
@@ -1379,6 +1380,23 @@ fn the_projector_frame_is_huginns_lived_frame_and_carries_no_ghostlight_membrane
     let at = |part: &str| prompt.find(part).unwrap_or_else(|| panic!("{part} in {prompt}"));
     let order = ["Guidance:\n", "Begin from ", "Who they are:\n", "Notes on their present:\n", "What reaches them:\n", "Use at most "];
     assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])), "the frame, the guidance, the lens, the identity, the notes, the stimulus, the budget: {prompt}");
+}
+
+#[test]
+fn her_voice_reaches_the_projector_and_no_other_stage() {
+    let mut voiced = state();
+    voiced["presentation"]["voiceSummary"] = json!("Speaks in quartz-sentinel cadences.");
+    let packet = packet_of(TurnKind::Chat, &voiced, &chat_room(), &History::default(), 1);
+    let tuning = Tuning::default();
+    let projector = narrate::projector_prompt(&packet, &tuning);
+    assert!(projector.contains("Who they are:\nEureka (she/her). Speaks in quartz-sentinel cadences.\n"), "{projector}");
+    let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
+    let speech = interpret::speech_prompt(&packet, "The room is warm.", "I say hi.");
+    assert!(persona.contains("Who you are:\nEureka (she/her)\n"), "her name and pronouns: {persona}");
+    assert!(speech.contains("Who she is:\nEureka (she/her)\n"), "her name and pronouns: {speech}");
+    for (stage, prompt) in [("Persona", &persona), ("Interpreter", &speech)] {
+        assert!(!prompt.contains("quartz-sentinel"), "the voice reached the {stage}: {prompt}");
+    }
 }
 
 #[test]

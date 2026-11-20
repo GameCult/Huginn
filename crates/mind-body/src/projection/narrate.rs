@@ -154,7 +154,7 @@ pub(crate) fn projector_prompt(packet: &Packet, tuning: &Tuning) -> String {
         "{PROJECTOR_FRAME}\n\nGuidance:\n{}\n\nBegin from {}.\n\nWho they are:\n{}\n\nNotes on their present:\n{}\n\nWhat reaches them:\n{}\n\nUse at most {} words. Return only the lived stream.",
         tuning.projector.guidance.trim(),
         packet.lens.words(&packet.forms),
-        packet.identity,
+        packet.identity(),
         packet.context,
         packet.stimulus,
         word_budget(packet.kind, tuning),
@@ -202,10 +202,11 @@ pub(crate) fn lived_stream(narration: &str, heard: &str) -> String {
     if heard.trim().is_empty() { narration.to_owned() } else { format!("{narration}\n\n{heard}") }
 }
 
-/// The Persona stage's prompt: Ghostlight's prose-only membrane over her identity and her lived stream. No field name,
-/// number, schema or instruction of hers reaches it (invariant 7); the guidance is the tuning's setting line.
+/// The Persona stage's prompt: Ghostlight's prose-only membrane over her name and her lived stream; her voice reaches her
+/// only as the Projector rendered it (map 16.4). No field name, number, schema or instruction of hers reaches it
+/// (invariant 7); the guidance is the tuning's setting line.
 pub(crate) fn persona_prompt(packet: &Packet, narration: &str, tuning: &Tuning) -> String {
-    build_persona_prompt(&PersonaPrompt { identity: &packet.identity, lived_stream: &lived_stream(narration, &packet.heard), domain_guidance: tuning.persona.guidance.trim(), word_budget: tuning.persona.words })
+    build_persona_prompt(&PersonaPrompt { identity: &packet.name, lived_stream: &lived_stream(narration, &packet.heard), domain_guidance: tuning.persona.guidance.trim(), word_budget: tuning.persona.words })
 }
 
 /// The share of the narration's word trigrams that also appear in what she heard: a lexical overlap, cheap and blind to

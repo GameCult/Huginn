@@ -460,7 +460,8 @@ fn batch_markdown(plan_path: &Path, plan: &BatchFile, cases: &[Value]) -> String
         let packet = &report["packet"];
         let _ = writeln!(out, "- lens: `{}`; present: {}; room: {}", packet["lens"], packet["present"], report["room"]);
         let _ = writeln!(out, "\n<details><summary>packet</summary>\n");
-        fenced(&mut out, "identity", packet["identity"].as_str().unwrap_or_default());
+        fenced(&mut out, "name", packet["name"].as_str().unwrap_or_default());
+        fenced(&mut out, "voice, the Projector's alone", packet["voice"].as_str().unwrap_or_default());
         fenced(&mut out, "context", packet["context"].as_str().unwrap_or_default());
         fenced(&mut out, "stimulus", packet["stimulus"].as_str().unwrap_or_default());
         fenced(&mut out, "heard", packet["heard"].as_str().unwrap_or_default());

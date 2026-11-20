@@ -234,7 +234,11 @@ pub(crate) struct Packet {
     pub kind: TurnKind,
     pub seed: u64,
     pub lens: Lens,
-    pub identity: String,
+    /// Her name and pronouns: all the Persona and the Interpreter are told of who she is.
+    pub name: String,
+    /// Her voice summary, for the Projector alone (map 16.4, I16.1): it reaches her prose only as the Projector rendered
+    /// it, so no other stage's prompt is built from it.
+    pub voice: String,
     pub context: String,
     pub stimulus: String,
     /// What was said to her, verbatim, rendered by code for the Persona stage.
@@ -891,13 +895,28 @@ fn bond_line(bond: &Value, name: &str, tuning: &Tuning, scope: Scope, her: Forms
     line
 }
 
-fn identity_of(state: &Value, tuning: &Tuning) -> String {
+impl Packet {
+    /// Who she is, as the Projector is told: her name and pronouns, then her voice.
+    pub(crate) fn identity(&self) -> String {
+        joined(&self.name, &self.voice)
+    }
+}
+
+fn joined(name: &str, voice: &str) -> String {
+    if voice.is_empty() { name.to_owned() } else { format!("{name}. {voice}") }
+}
+
+/// Her name with her pronouns, and her voice, together within `identity_bytes`: the name first, the voice in what is left.
+fn identity_of(state: &Value, tuning: &Tuning) -> (String, String) {
     let name = text(state, &["publicName"]);
     let pronouns = text(state, &["presentation", "pronouns"]);
-    let head = if pronouns.is_empty() { name.to_owned() } else { format!("{name} ({pronouns})") };
-    let voice = text(state, &["presentation", "voiceSummary"]);
-    let whole = if voice.is_empty() { head } else { format!("{head}. {}", one_line(voice)) };
-    clip(&whole, tuning.select.identity_bytes)
+    let whole = if pronouns.is_empty() { name.to_owned() } else { format!("{name} ({pronouns})") };
+    let head = clip(&whole, tuning.select.identity_bytes);
+    let voice = one_line(text(state, &["presentation", "voiceSummary"]));
+    // A name the guard clipped took all the room: no voice after it.
+    let room = if head.len() < whole.trim().len() { 0 } else { tuning.select.identity_bytes.saturating_sub(head.len() + ". ".len()) };
+    let voice = if voice.is_empty() || room <= '…'.len_utf8() { String::new() } else { clip(&voice, room) };
+    (head, voice)
 }
 
 /// The names of unbonded people present, as many as fit `ALSO_HERE_BYTES`, then how many more.
@@ -1177,7 +1196,7 @@ fn minutes(now: DateTime<Utc>, at_ms: u64) -> i64 {
 
 pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let mut draw = Draw(inputs.seed);
-    let identity = identity_of(inputs.state, tuning);
+    let (name, voice) = identity_of(inputs.state, tuning);
     let (stimulus, heard, overflow) = match inputs.kind {
         TurnKind::Chat => chat_stimulus(inputs, tuning),
         TurnKind::Beat => (beat_stimulus(inputs, tuning), String::new(), Overflow::default()),
@@ -1187,7 +1206,7 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
 
     // The fixed slots, each bounded on its own and taken in priority order inside the context budget: the hour and the
     // mood always, then a bond line per person present while they fit, then the names of the rest.
-    let budget = tuning.select.context_bytes.saturating_sub(identity.len());
+    let budget = tuning.select.context_bytes.saturating_sub(joined(&name, &voice).len());
     let present = present_people(inputs, tuning);
     let present_ids: BTreeSet<String> = present.iter().map(|(id, _)| id.clone()).collect();
     let bonds = items(inputs.state, &["affect", "socialBonds"]);
@@ -1273,5 +1292,5 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         TurnKind::FollowUp | TurnKind::Reflection => Vec::new(),
     };
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, identity, context: lines.join("\n"), stimulus, heard, overflow, present: present_names, ids, selected, forms: forms(inputs.state), people: people_in_view(inputs, tuning), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: lines.join("\n"), stimulus, heard, overflow, present: present_names, ids, selected, forms: forms(inputs.state), people: people_in_view(inputs, tuning), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private }
 }

@@ -84,7 +84,7 @@ pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str) -> St
     }
     format!(
         "{SPEECH_PROMPT}\n\nWho she is:\n{}\n\nThe room: {} ({}).\nWho is in it, as label \u{2014} Matrix id:\n{people}\nWhat she knows privately, none of it to be said here:\n{private}\nWhat reached her:\n{}\n\nHer lived moment:\n{}\n\nHer prose:\n{prose}",
-        packet.identity,
+        packet.name,
         packet.room.as_deref().unwrap_or("none"),
         packet.room_kind.words(),
         packet.stimulus,

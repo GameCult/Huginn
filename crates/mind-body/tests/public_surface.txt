@@ -280,6 +280,7 @@ mind_body::projection::select: impl Addressed < '_ >
 mind_body::projection::select: impl Draw
 mind_body::projection::select: impl Lens
 mind_body::projection::select: impl Lines
+mind_body::projection::select: impl Packet
 mind_body::projection::select: impl People < '_ >
 mind_body::projection::select: impl RoomKind
 mind_body::projection::simulate: fn simulate (harness : & Harness , plan_path : & Path) -> Result < String >
