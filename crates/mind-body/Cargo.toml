@@ -23,8 +23,9 @@ publish.workspace = true
 # two until the workspace pin and the kit's meet.
 # `rmp-serde` is also the lease wire (`lease_client`): the connector's MessagePack frames.
 #
-# Ghostlight's `ghostlight-persona-projection`, pinned to a revision, builds the Projector's prompt (`projection`), so
-# the membrane's text stays Ghostlight's; the Projector asks through the connector kit's client (`model-connector`).
+# Ghostlight's `ghostlight-persona-projection`, pinned to a revision, builds the Persona stage's prompt and locates cited
+# spans (`projection`), so that membrane's text stays Ghostlight's. The Projector's frame is Huginn's own (map section 16.3).
+# Every stage asks through the connector kit's client (`model-connector`).
 # `toml` reads `persona-tuning.toml`, the Projector's knobs (`projection::tuning`); parse and serde only.
 #
 # `serde_json` reads Claude Code's stream-json, a foreign owner's wire (`self_run`);

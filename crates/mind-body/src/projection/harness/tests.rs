@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::address::is_for;
-use crate::projection::narrate::{Answer, Failed, Spent};
+use crate::projection::narrate::{Answer, Failed, PROJECTOR_FRAME, Spent};
 
 const HER: &str = "@eureka:gamecult.org";
 
@@ -55,7 +55,7 @@ impl Model for Scripted {
         self.calls.borrow_mut().push((model.to_owned(), prompt.to_owned()));
         let text = if prompt.starts_with("You decide what one person says aloud") {
             (self.interpreter)(prompt)
-        } else if prompt.starts_with("<!-- membrane:") {
+        } else if prompt.starts_with(PROJECTOR_FRAME) {
             "The room is slow and so is he.".to_owned()
         } else {
             (self.persona)(prompt)

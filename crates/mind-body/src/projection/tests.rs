@@ -8,7 +8,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-use super::narrate::{INSTRUCTIONS, MAX_OUTPUT_TOKENS};
+use super::narrate::{INSTRUCTIONS, MAX_OUTPUT_TOKENS, PROJECTOR_FRAME};
 use super::select::{Lens, Overflow, Pool};
 use super::tuning::Tuning;
 use super::*;
@@ -118,14 +118,15 @@ fn whole(packet: &Packet) -> String {
 fn golden_chat_packet() {
     let packet = packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 7);
     let rendered = format!(
-        "lens: {:?}\nselected: {}\npresent: {}\n--- identity\n{}\n--- context\n{}\n--- stimulus\n{}\n--- heard\n{}\n",
+        "lens: {:?}\nselected: {}\npresent: {}\n--- identity\n{}\n--- context\n{}\n--- stimulus\n{}\n--- heard\n{}\n--- projector prompt\n{}\n",
         packet.lens,
         ids(&packet).join(", "),
         packet.present.join(", "),
         packet.identity,
         packet.context,
         packet.stimulus,
-        packet.heard
+        packet.heard,
+        narrate::projector_prompt(&packet, &Tuning::default()),
     );
     let golden = include_str!("fixtures/golden-chat.txt").replace("\r\n", "\n");
     assert_eq!(rendered, golden, "the golden packet moved; if deliberately, the new one is:\n{rendered}");
@@ -610,7 +611,7 @@ impl Recorded {
 impl Model for Recorded {
     fn ask(&self, request_id: &str, model: &str, prompt: &str) -> std::result::Result<Answer, Failed> {
         self.calls.borrow_mut().push((request_id.to_owned(), model.to_owned(), prompt.to_owned()));
-        let text = if prompt.starts_with("<!-- membrane:") { (self.narration)(prompt) } else { (self.judge)(prompt) };
+        let text = if prompt.starts_with(PROJECTOR_FRAME) { (self.narration)(prompt) } else { (self.judge)(prompt) };
         let usage = Spent { model: model.to_owned(), input_tokens: prompt.len() as u64, output_tokens: text.len() as u64, cache_read_tokens: 7, cache_write_tokens: 3, reasoning_tokens: None };
         Ok(Answer { text, usage: Some(usage) })
     }
@@ -1215,7 +1216,7 @@ fn a_failed_call_keeps_the_report_and_its_usage() {
             match self.0.get() {
                 3 => Err(Failed { reason: "the model's turn ended early: MaxOutputTokens".into(), usage }),
                 5 => Err(Failed { reason: "the connector did not answer".into(), usage: None }),
-                _ => Ok(Answer { text: if prompt.starts_with("<!-- membrane:") { "I am here. The room is quiet.".into() } else { "A".into() }, usage }),
+                _ => Ok(Answer { text: if prompt.starts_with(PROJECTOR_FRAME) { "I am here. The room is quiet.".into() } else { "A".into() }, usage }),
             }
         }
     }
@@ -1361,6 +1362,23 @@ fn every_person_the_packet_names_from_the_room_has_pronouns_and_an_unknown_one_i
     assert!(line.contains("Meta, the operator \u{2014} she/her") && line.contains("Kiko \u{2014} she/her"), "{line}");
     assert!(line.contains("(@stranger:elsewhere.example) \u{2014} they/them"), "{line}");
     assert!(!line.contains("Eureka"), "her own pronouns are in her identity, not here: {line}");
+}
+
+#[test]
+fn the_projector_frame_is_huginns_lived_frame_and_carries_no_ghostlight_membrane() {
+    let packet = packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1);
+    let prompt = narrate::projector_prompt(&packet, &Tuning::default());
+    assert!(prompt.starts_with(PROJECTOR_FRAME), "{prompt}");
+    assert!(!prompt.contains("membrane") && !prompt.contains(ghostlight_persona_projection::MEMBRANE_SCHEMA), "no Ghostlight projector membrane marker: {prompt}");
+    for dropped in ["no temperament", "No metaphor", "no atmosphere", "Say only what changes the decision", "thin stream"] {
+        assert!(!prompt.contains(dropped), "dropped from Ghostlight's frame (map 16.3): {dropped}");
+    }
+    for kept in ["in the first person and the present tense", "Render only what is established below", "never as remembered or perceived fact", "material for the stream and never its wording", "Do not choose actions, emit schemas, expose field names", "Use at most 150 words."] {
+        assert!(prompt.contains(kept), "{kept}");
+    }
+    let at = |part: &str| prompt.find(part).unwrap_or_else(|| panic!("{part} in {prompt}"));
+    let order = ["Guidance:\n", "Begin from ", "Who they are:\n", "Notes on their present:\n", "What reaches them:\n", "Use at most "];
+    assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])), "the frame, the guidance, the lens, the identity, the notes, the stimulus, the budget: {prompt}");
 }
 
 #[test]

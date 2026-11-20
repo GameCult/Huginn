@@ -2,8 +2,8 @@
 //!
 //! Two stages. The Select stage (`select`) is code: it decides what she can feel this turn and renders it as a typed
 //! projection packet, deterministic for a seed. The narration (`narrate`) is one tool-less model call through the
-//! connector that renders the packet as first-person prose under Ghostlight's membrane (`build_projector_prompt`,
-//! the pinned `ghostlight-persona-projection`). Every knob of both is `persona-tuning.toml` (`tuning`), read at each
+//! connector that renders the packet as her first-person present under Huginn's own frame (`narrate::PROJECTOR_FRAME`,
+//! map section 16.3; the Persona stage's membrane stays Ghostlight's). Every knob of both is `persona-tuning.toml` (`tuning`), read at each
 //! wake, its hash carried with the packet.
 //!
 //! The Projector shows her self and her room: her persona state and what the mouth showed. It does not read her Mind;

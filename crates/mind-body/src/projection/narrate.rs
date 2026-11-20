@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use chrono::Utc;
-use ghostlight_persona_projection::{PersonaPrompt, ProjectorPrompt, build_persona_prompt, build_projector_prompt};
+use ghostlight_persona_projection::{PersonaPrompt, build_persona_prompt};
 use model_connector::{ConnectorClient, InputItem, ProviderRequest, ReasoningEffort, StopReason, TransportDisposition, TransportEventPayload, TransportInvocation, TransportOutcome};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -69,7 +69,7 @@ pub struct Spent {
     pub reasoning_tokens: Option<u64>,
 }
 
-/// What the connector's request asks of the model beside the user text. It names no membrane text: that is Ghostlight's.
+/// What the connector's request asks of the model beside the user text. It names no frame: each stage's prompt carries its own.
 pub(crate) const INSTRUCTIONS: &str = "Write only the text the request asks for.";
 /// Room for the model's adaptive thinking; the narration itself is bounded by its word budget.
 pub(crate) const MAX_OUTPUT_TOKENS: u32 = 1024;
@@ -136,10 +136,29 @@ pub(crate) fn word_budget(kind: TurnKind, tuning: &Tuning) -> usize {
     if kind == TurnKind::Beat { tuning.projector.beat_words } else { tuning.projector.words }
 }
 
-/// The Projector's prompt: Ghostlight's membrane over the packet, with the lens as where to begin.
+/// The Projector's frame: Huginn's, not Ghostlight's (map section 16.3). Ghostlight's projector membrane forbids any
+/// interior its world kernel did not assert; a Mind's interior is the point of her stream. Kept from it: render only what
+/// the context and stimulus establish, an absence is unavailable and suspicion is uncertainty, never choose actions,
+/// emit schemas, expose field names or claim world effects, and the word budget. Dropped: its ban on temperament, mood
+/// and inner voice, "no metaphor, no atmosphere", "say only what changes the decision" and "a thin moment gets a thin
+/// stream". Added: the first person and the present tense, and that the notes are material, never wording. A fix to
+/// Ghostlight's membrane is read and ported here on purpose; nothing reaches this frame from it.
+pub(crate) const PROJECTOR_FRAME: &str = "You are a private Projector. Write one person's present moment from inside it, in the first person and the present tense: the lived stream they will go on to continue in their own thought. Their interior is the point: what they feel, want, fear and remember, and how the people here sit with them, rendered as lived, not listed.
+
+Render only what is established below: who they are, the notes on their present, and what reaches them. Anything absent from these is unavailable: render suspicion or speculation as uncertainty, never as remembered or perceived fact, and furnish no place, object or event the notes do not give. The notes were set down at another time, by others and by their own past self: they are material for the stream and never its wording. Do not choose actions, emit schemas, expose field names or ids, or claim world effects.";
+
+/// The Projector's prompt, in this order: the frame, the tuning's guidance, the lens as where to begin, her identity,
+/// the packet's notes, the stimulus and the word budget.
 pub(crate) fn projector_prompt(packet: &Packet, tuning: &Tuning) -> String {
-    let guidance = format!("{}\n\nBegin from {}.", tuning.projector.guidance.trim(), packet.lens.words(&packet.forms));
-    build_projector_prompt(&ProjectorPrompt { identity: &packet.identity, typed_context: &packet.context, visible_stimulus: &packet.stimulus, domain_guidance: &guidance, word_budget: word_budget(packet.kind, tuning) })
+    format!(
+        "{PROJECTOR_FRAME}\n\nGuidance:\n{}\n\nBegin from {}.\n\nWho they are:\n{}\n\nNotes on their present:\n{}\n\nWhat reaches them:\n{}\n\nUse at most {} words. Return only the lived stream.",
+        tuning.projector.guidance.trim(),
+        packet.lens.words(&packet.forms),
+        packet.identity,
+        packet.context,
+        packet.stimulus,
+        word_budget(packet.kind, tuning),
+    )
 }
 
 /// A character that is a word on its own: Han, kana and Hangul are written without spaces, so each counts as one.
