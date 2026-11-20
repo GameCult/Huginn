@@ -1,0 +1,149 @@
+use chrono::{DateTime, Duration, Utc};
+use serde_json::{Value, json};
+
+use super::*;
+
+const MINDS: &str = "#minds:gamecult.org";
+const META: &str = "@meta:gamecult.org";
+const KIKO: &str = "@kiko:gamecult.org";
+const PROSE: &str = "She can't, not from here. <typed>I'll send the render tonight.</typed> <typed>Meta, I can't send it after all.</typed>";
+
+fn now() -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339("2026-11-20T15:00:00Z").unwrap().with_timezone(&Utc)
+}
+
+fn ms(at: DateTime<Utc>) -> u64 {
+    u64::try_from(at.timestamp_millis()).unwrap()
+}
+
+/// A turn that said draft 1 (posted as event "7") and nothing else, proposing `state`; heard Meta's line `q1` and Kiko's
+/// `q2`, an hour on; showed her `promises`.
+fn record(state: Value, promises: Value, posted: bool) -> Value {
+    let later = ms(now() + Duration::hours(1));
+    json!({
+        "interpreter": {
+            "said": [{ "room": MINDS, "text": "I'll send the render tonight.", "rests_on": { "draft": 1 } }],
+            "amended": [], "state": state, "promises": promises,
+            "lines": [
+                { "id": "q1", "event": "$m", "room": MINDS, "who": "Meta", "sender": META, "at_ms": later },
+                { "id": "q2", "event": "$k", "room": MINDS, "who": "Kiko", "sender": KIKO, "at_ms": later },
+                { "id": "q3", "event": "$old", "room": MINDS, "who": "Meta", "sender": META, "at_ms": ms(now() - Duration::hours(1)) }
+            ]
+        },
+        "posted": if posted { json!([{ "event": "7", "room": MINDS, "text": "I'll send the render tonight." }]) } else { json!([]) },
+        "edited": []
+    })
+}
+
+fn open(doable: bool) -> Value {
+    json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(META.into()), doable, evidence: Evidence::Draft(1) })
+}
+
+fn close(how: How, evidence: Evidence) -> Value {
+    json!(Proposal::PromiseClose { promise: "c1".into(), how, evidence })
+}
+
+/// Her state holding one entry, as the commit opened it.
+fn holding(status: &str) -> Value {
+    json!({ "commitments": [{ "id": "c-r1-t1-1", "to": META, "room": MINDS, "event": "7", "madeAt": now().to_rfc3339(), "words": "send the render tonight", "status": status, "closedAt": null, "closedBy": null, "extensions": {} }] })
+}
+
+fn shown(status: &str) -> Value {
+    json!([{ "id": "c1", "entry": "c-r1-t1-1", "status": status, "to": META, "to_name": "Meta", "place": "in #minds:gamecult.org", "made": "just now", "words": "send the render tonight" }])
+}
+
+fn reasons(applied: &Applied) -> Vec<Value> {
+    applied.refused.iter().map(|refused| refused["reason"].clone()).collect()
+}
+
+#[test]
+fn a_said_promise_she_cannot_do_opens_a_blocked_entry_on_its_receipt_and_none_without_one() {
+    let (state, applied) = apply(&json!({}), &record(json!([open(false)]), json!([]), true), PROSE, "r1-t1", now());
+    let entry = &state["commitments"][0];
+    assert_eq!((entry["status"].as_str(), entry["to"].as_str(), entry["event"].as_str(), entry["words"].as_str(), entry["id"].as_str()), (Some("blocked"), Some(META), Some("7"), Some("send the render tonight"), Some("c-r1-t1-1")), "{state}");
+    assert_eq!(applied.opened.len(), 1);
+    let (state, applied) = apply(&json!({}), &record(json!([open(true)]), json!([]), true), PROSE, "r1-t1", now());
+    assert_eq!(state["commitments"][0]["status"], "open", "{applied:?}");
+    // The line did not go out: nothing opens.
+    let (state, applied) = apply(&json!({}), &record(json!([open(false)]), json!([]), false), PROSE, "r1-t1", now());
+    assert_eq!((state.get("commitments"), reasons(&applied)), (None, vec![json!("draft_not_sent")]), "nothing applied writes nothing: {state}");
+    // A failed turn applies nothing.
+    let (state, applied) = apply(&json!({}), &json!({ "failed": "broke" }), PROSE, "r1-t1", now());
+    assert_eq!((state, applied.opened.len()), (json!({}), 0));
+}
+
+#[test]
+fn a_close_citing_a_draft_that_did_not_go_out_is_refused() {
+    let (state, applied) = apply(&holding("open"), &record(json!([close(How::Withdrawn, Evidence::Draft(2))]), shown("open"), true), PROSE, "r1-t2", now());
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("draft_not_sent")]));
+    let (_, applied) = apply(&holding("open"), &record(json!([close(How::Withdrawn, Evidence::Draft(9))]), shown("open"), true), PROSE, "r1-t2", now());
+    assert_eq!(reasons(&applied), vec![json!("no_draft")]);
+    // Withdrawn by a line that went out.
+    let (state, applied) = apply(&holding("open"), &record(json!([close(How::Withdrawn, Evidence::Draft(1))]), shown("open"), true), PROSE, "r1-t2", now());
+    assert_eq!((state["commitments"][0]["status"].as_str(), state["commitments"][0]["closedBy"].clone()), (Some("withdrawn"), json!({ "act": "said", "event": "7", "words": "I'll send the render tonight." })), "{applied:?}");
+}
+
+#[test]
+fn a_blocked_promise_is_not_hers_to_keep_and_can_be_released() {
+    let (state, applied) = apply(&holding("blocked"), &record(json!([close(How::Kept, Evidence::Draft(1))]), shown("blocked"), true), PROSE, "r1-t2", now());
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("blocked"), vec![json!("blocked_not_keepable")]));
+    let (state, applied) = apply(&holding("blocked"), &record(json!([close(How::Released, Evidence::Heard("q1".into()))]), shown("blocked"), true), PROSE, "r1-t2", now());
+    let entry = &state["commitments"][0];
+    assert_eq!((entry["status"].as_str(), entry["closedBy"].clone()), (Some("released"), json!({ "act": "released", "event": "$m", "words": null })), "the person's words are not copied: {applied:?}");
+    assert_eq!((applied.closed[0]["by"].as_str(), applied.closed[0]["to_name"].as_str()), (Some("Meta"), Some("Meta")));
+}
+
+#[test]
+fn a_release_counts_only_from_the_person_promised_after_the_promise() {
+    let release = |line: &str| apply(&holding("open"), &record(json!([close(How::Released, Evidence::Heard(line.into()))]), shown("open"), true), PROSE, "r1-t2", now());
+    assert_eq!(release("q1").0["commitments"][0]["status"], "released");
+    let (state, applied) = release("q2");
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("release_not_by_promisee")]));
+    assert_eq!(reasons(&release("q3").1), vec![json!("release_before_promise")]);
+    assert_eq!(reasons(&release("q9").1), vec![json!("no_such_line")]);
+    // A promise to the room is released by anyone in it.
+    let mut to_room = holding("open");
+    to_room["commitments"][0]["to"] = Value::Null;
+    let (state, _) = apply(&to_room, &record(json!([close(How::Released, Evidence::Heard("q2".into()))]), shown("open"), true), PROSE, "r1-t2", now());
+    assert_eq!(state["commitments"][0]["status"], "released");
+}
+
+/// Section 4.4: her commit applies deltas to the state as it stands. An outside put that unblocked her promise survives
+/// her commit, and wins on that entry this turn; an entry an outside put removed is not resurrected.
+#[test]
+fn an_outside_put_survives_her_commit_and_wins_on_its_entry() {
+    let unblocked = holding("open");
+    let to_kiko = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(KIKO.into()), doable: false, evidence: Evidence::Draft(1) });
+    let (state, applied) = apply(&unblocked, &record(json!([to_kiko]), shown("blocked"), true), PROSE, "r1-t2", now());
+    assert_eq!((state["commitments"][0]["status"].as_str(), state["commitments"][1]["status"].as_str()), (Some("open"), Some("blocked")), "{applied:?}");
+    let (state, applied) = apply(&unblocked, &record(json!([close(How::Withdrawn, Evidence::Draft(1))]), shown("blocked"), true), PROSE, "r1-t2", now());
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("outside_put_same_field")]));
+    let (state, applied) = apply(&json!({ "commitments": [] }), &record(json!([close(How::Withdrawn, Evidence::Draft(1))]), shown("open"), true), PROSE, "r1-t2", now());
+    assert_eq!((state["commitments"].as_array().map(Vec::len), reasons(&applied)), (Some(0), vec![json!("outside_put_removed_target")]));
+}
+
+#[test]
+fn a_closed_entry_is_removed_seven_days_after_it_closed() {
+    let (closed, _) = apply(&holding("open"), &record(json!([close(How::Released, Evidence::Heard("q1".into()))]), shown("open"), true), PROSE, "r1-t2", now());
+    let (kept, applied) = apply(&closed, &record(json!([]), json!([]), false), PROSE, "r1-t3", now() + Duration::days(6));
+    assert_eq!((kept["commitments"].as_array().map(Vec::len), applied.pruned), (Some(1), 0));
+    let (gone, applied) = apply(&closed, &record(json!([]), json!([]), false), PROSE, "r1-t3", now() + Duration::days(8));
+    assert_eq!((gone["commitments"].as_array().map(Vec::len), applied.pruned), (Some(0), 1));
+    // An open one is never removed for its age: no expiry.
+    let (old, _) = apply(&holding("open"), &record(json!([]), json!([]), false), PROSE, "r1-t3", now() + Duration::days(30));
+    assert_eq!(old["commitments"].as_array().map(Vec::len), Some(1));
+}
+
+/// Map 16.22.7: each kind accepts only its row's evidence, so a line someone else wrote never opens or keeps a promise of
+/// hers; and evidence that is not the contract is refused. The rule that keeps her the subject: `Heard` is accepted
+/// only for what someone else did, a release.
+#[test]
+fn each_kind_accepts_only_its_rows_evidence() {
+    let heard_open = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: None, doable: true, evidence: Evidence::Heard("q1".into()) });
+    let heard_keep = close(How::Kept, Evidence::Heard("q1".into()));
+    let prose_release = close(How::Released, Evidence::Prose("She can't, not from here".into()));
+    let read_keep = close(How::Kept, Evidence::Read(1));
+    let (state, applied) = apply(&holding("open"), &record(json!([heard_open, heard_keep, prose_release, read_keep, { "kind": "feel", "evidence": { "heard": "q1" } }]), shown("open"), true), PROSE, "r1-t2", now());
+    assert_eq!(reasons(&applied), vec![json!("evidence_not_accepted"), json!("evidence_not_accepted"), json!("evidence_not_accepted"), json!("no_such_read"), json!("not_a_proposal")]);
+    assert_eq!((state["commitments"].as_array().map(Vec::len), state["commitments"][0]["status"].as_str()), (Some(1), Some("open")));
+}

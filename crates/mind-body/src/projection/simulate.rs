@@ -20,8 +20,9 @@
 //! the relation by the replied line's event, as the mouth will live (Bifrost B3), and refuses one not in the line's room;
 //! every view after it shows the replied line, with who said it, above hers.
 //!
-//! Her state does not move during a run: the Interpreter (C3b) and the commit (C3c) are not built. `state_after_turn`
-//! is the seam where they will. An explicit addressee (the Interpreter naming whom she speaks to) cannot be simulated
+//! Her state moves during a run only by the commit's applier (`commit::apply`, map 16.22.7), on each Mind's in-run copy,
+//! from her turn's record and its receipts: the proposals built so far (her open promises, K22) open, close and are
+//! removed as live C3c's commit will apply them; the rest of section 4.1 arrives with C3b. An explicit addressee (the Interpreter naming whom she speaks to) cannot be simulated
 //! until then either: a spoken line addresses another persona only by the names in its text.
 
 use std::collections::BTreeMap;
@@ -33,6 +34,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::commit;
 use super::harness::{Harness, Line, Message, OVERLAP_FLAG, cosine, pending_for, state_file, turn_markdown, usage_markdown, usage_total};
 use super::select::Draw;
 use super::tuning;
@@ -154,12 +156,6 @@ impl HeartbeatView for Names<'_> {
     fn addressing(&self) -> Result<Option<Addressing>> {
         Ok(Some(Addressing { minds: vec![self.0.clone()] }))
     }
-}
-
-/// The seam where the Interpreter (C3b) will turn her prose into proposals and the commit (C3c) will apply them, so her
-/// next turn starts from the state this one left. Until they exist it returns her state unchanged.
-fn state_after_turn(state: Value, _turn: &Value) -> Value {
-    state
 }
 
 fn speaker(line: &Line, member: &Member, operators: &[String], cast: &[String]) -> Speaker {
@@ -472,16 +468,20 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
             for (index, note) in render["interpreter"]["suggestions"].as_array().into_iter().flatten().filter(|_| failed.is_none()).enumerate() {
                 inbox.push(json!({ "key": format!("r{}-t{counter}-s{index}", repeat + 1), "mind": localpart(&id), "round": round, "at": now.to_rfc3339(), "kind": note["kind"], "about": note["about"], "room": note["room"], "text": note["text"] }));
             }
-            last[at] = Some(match &failed {
+            let mut record = match &failed {
                 Some(failed) => json!({ "failed": failed }),
                 None => json!({ "interpreter": render["interpreter"], "posted": posted, "edited": edited, "refused_sends": refused_sends }),
-            });
+            };
+            // The commit: her turn's proposals applied to her in-run state on the receipts above, as C3c's will be live, and
+            // what it did kept in the record her next outcome reads.
+            let (state, applied) = commit::apply(&members[at].state, &record, render["persona"]["prose"].as_str().unwrap_or_default(), &format!("r{}-t{counter}", repeat + 1), now);
+            record["committed"] = json!(applied);
+            last[at] = Some(record.clone());
             let line = (!spoken.is_empty()).then(|| spoken.join(" / "));
             let outcome = if failed.is_some() { "failed" } else if line.is_some() { "spoke" } else { "silent" };
             let (how, by) = why.map_or((None, vec![]), |why| (why.how, why.by));
-            let turn = json!({ "round": round, "persona": member.entry.name, "id": id, "woke": cause, "how": how, "addressed_by": by, "kind": kind, "room": here, "outcome": outcome, "failed": failed, "said": line, "edited": edited, "report": report });
-            let member = &mut members[at];
-            member.state = state_after_turn(std::mem::take(&mut member.state), &turn);
+            let turn = json!({ "round": round, "persona": member.entry.name, "id": id, "woke": cause, "how": how, "addressed_by": by, "kind": kind, "room": here, "outcome": outcome, "failed": failed, "said": line, "edited": edited, "committed": record["committed"], "report": report });
+            members[at].state = state;
             turns.push(turn);
         }
     }

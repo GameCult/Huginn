@@ -119,7 +119,7 @@ fn within_guards(packet: &Packet, tuning: &Tuning) {
     let select = &tuning.select;
     let sections = &packet.sections;
     assert!(packet.identity().len() <= select.identity_bytes, "identity {}", packet.identity().len());
-    for (name, bytes, guard) in [("outcome", sections.outcome, select.outcome_bytes), ("here", sections.here, select.here_bytes), ("body", sections.body, select.body_bytes), ("people", sections.people, select::people_guard(tuning, packet.forms)), ("notes", sections.notes, select.notes_bytes)] {
+    for (name, bytes, guard) in [("outcome", sections.outcome, select.outcome_bytes), ("promises", sections.promises, select.promises_bytes), ("here", sections.here, select.here_bytes), ("body", sections.body, select.body_bytes), ("people", sections.people, select::people_guard(tuning, packet.forms)), ("notes", sections.notes, select.notes_bytes)] {
         assert!(bytes <= guard, "{name}: {bytes} bytes over its guard of {guard}:\n{}", packet.context);
     }
     let shown: Vec<usize> = [sections.outcome, sections.here, sections.body, sections.people, sections.notes].into_iter().filter(|bytes| *bytes > 0).collect();
@@ -2521,4 +2521,58 @@ fn k22_the_bridge_is_in_her_pronouns() {
     ] {
         assert_eq!(select::bridge(select::forms(&json!({ "presentation": { "pronouns": pronouns } })), "Meta", "here"), bridge);
     }
+}
+
+/// Her state holding `entries` promises to Meta made two days ago, the first `blocked`, the rest open, and one kept.
+fn promising(entries: usize) -> Value {
+    let made = (now() - chrono::Duration::days(2)).to_rfc3339();
+    let mut with = state();
+    let mut list: Vec<Value> = (0..entries)
+        .map(|at| json!({ "id": format!("c-r1-t1-{at}"), "to": OPERATOR, "room": "#swarm:gamecult.org", "event": format!("{at}"), "madeAt": made, "words": format!("I'll send the render tonight, part {at}."), "status": if at == 0 { "blocked" } else { "open" }, "closedAt": null, "closedBy": null, "extensions": {} }))
+        .collect();
+    list.push(json!({ "id": "c-kept", "to": OPERATOR, "room": "#swarm:gamecult.org", "event": "9", "madeAt": made, "words": "KEPT-ONE", "status": "kept", "closedAt": made, "closedBy": { "act": "said", "event": "10", "words": "done" }, "extensions": {} }));
+    with["commitments"] = json!(list);
+    with
+}
+
+/// Map 16.22.1: her open promises are a section of every packet, from her state, after the outcome and before Here and
+/// now, in code's third person; a blocked one says she has no way to do it yet; a closed one is not shown. The
+/// Interpreter lists the same ones by id. Past the section's own guard the newest are shown and the rest counted.
+#[test]
+fn k22_her_open_promises_are_a_section_of_every_packet_and_the_interpreters_list() {
+    let packet = packet_of(TurnKind::Chat, &promising(1), &chat_room(), &History::default(), 1);
+    let line = "Her open promises:\n- to Meta, the operator, 2 days ago, in #swarm:gamecult.org, her promise: \"I'll send the render tonight, part 0.\". She has no way to do it yet.\nHere and now:";
+    assert!(packet.context.contains(line) && !packet.context.contains("KEPT-ONE"), "{}", packet.context);
+    assert_eq!((packet.promises.len(), packet.promises[0].id.as_str(), packet.promises[0].entry.as_str()), (1, "c1", "c-r1-t1-0"));
+    let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &Tuning::default());
+    assert!(speech.contains("Her open promises, as id \u{2014} to whom: words:\n- c1 \u{2014} to Meta, the operator (@meta:gamecult.org), which she has no way to do, made 2 days ago in #swarm:gamecult.org: \"I'll send the render tonight, part 0.\""), "{speech}");
+    assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("c-r1-t1-0"), "the state's id never reaches a model");
+    // A beat shows them too: they are facts about her, not about the turn.
+    assert!(packet_of(TurnKind::Beat, &promising(1), &chat_room(), &History::default(), 1).context.contains("Her open promises:"));
+    // Past the guard: the newest that fit, oldest first, and the rest counted, never dropped silently.
+    let crowded = packet_of(TurnKind::Chat, &promising(12), &chat_room(), &History::default(), 1);
+    let section = crowded.context.split("Here and now:").next().unwrap();
+    assert!(section.len() <= Tuning::default().select.promises_bytes + "Here and now:".len(), "{section}");
+    let counted: usize = section.lines().find_map(|line| line.strip_prefix("- ").and_then(|rest| rest.split(" older promises are not shown here.").next()).and_then(|n| n.parse().ok())).expect("a counted line");
+    assert_eq!(counted + crowded.promises.len(), 12, "{section}");
+    assert!(section.contains("part 11.") && !section.contains("part 0."), "the newest are kept: {section}");
+}
+
+/// Map 16.22.1 and 16.22.7: a close is told once, in the outcome of the turn after it; a refused close says the promise
+/// stands and why.
+#[test]
+fn k22_a_closed_promise_is_told_once_in_the_next_outcome() {
+    let entry = |status: &str| json!({ "id": "c-r1-t1-1", "to": OPERATOR, "room": "#swarm:gamecult.org", "event": "7", "madeAt": "2026-11-19T10:00:00Z", "words": "I'll send the render tonight.", "status": status });
+    let listed = json!([{ "id": "c1", "entry": "c-r1-t1-1", "status": "blocked", "to": OPERATOR, "to_name": "Meta", "place": "in #swarm:gamecult.org", "made": "a day ago", "words": "I'll send the render tonight." }]);
+    let record = json!({ "interpreter": { "said": [], "refused": [], "gaps": [], "heard": [], "promises": listed }, "posted": [], "committed": {
+        "closed": [{ "entry": entry("released"), "how": "released", "to_name": "Meta", "by": "Meta" }],
+        "refused": [{ "proposal": { "kind": "promise_close", "promise": "c1", "how": "kept", "evidence": { "draft": 1 } }, "reason": "blocked_not_keepable" }]
+    } });
+    let told = outcome::outcome_of(&record).unwrap().lines(select::forms(&state()));
+    assert_eq!(told, [
+        "- Her promise to Meta, \"I'll send the render tonight.\", is still open: she has no way to do it, so it was not kept.",
+        "- Meta let her off her promise: \"I'll send the render tonight.\". It is closed.",
+    ]);
+    let withdrawn = json!({ "interpreter": { "said": [], "heard": [] }, "posted": [], "committed": { "closed": [{ "entry": entry("withdrawn"), "how": "withdrawn", "to_name": "Meta", "by": null }], "refused": [] } });
+    assert_eq!(outcome::outcome_of(&withdrawn).unwrap().lines(select::forms(&state())), ["- Her promise to Meta, \"I'll send the render tonight.\", is closed: she withdrew it in #swarm:gamecult.org."]);
 }

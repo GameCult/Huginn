@@ -19,6 +19,7 @@
 
 use serde_json::Value;
 
+use super::commit::{How, Refusal as StateRefusal};
 use super::interpret::{GapKind, MAX_LINES, Refusal};
 use super::select::{Forms, capitalized, clip, spoken};
 
@@ -73,6 +74,11 @@ enum Part {
     Failed,
     /// Receipts went out, and a later step of the turn broke (C3c's `broke_after`, 16.20.7).
     BrokeAfter { room: Option<String> },
+    /// A promise of hers the commit closed (map 16.22.1, 16.22.7): told once, here, and never again. `by` is who let her
+    /// off it, for a release.
+    Closed { how: How, to: String, words: String, room: String, by: String },
+    /// A close the commit refused: the promise stands, and why.
+    StillOpen { reason: StateRefusal, to: String, words: String },
 }
 
 /// What came of her last turn: what she is told, what she is not and why, and the lines that went out.
@@ -216,6 +222,25 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     if let Some(text) = words(&decision["unfinished"]) {
         outcome.parts.push(Part::Unfinished { room: room.clone(), text });
     }
+    // What the commit did with her promises (`commit::apply`): each close it applied, and each close it refused for a
+    // reason she can be told. An open is told by the promise's own section from her next packet on.
+    for done in record["committed"]["closed"].as_array().into_iter().flatten() {
+        let (Ok(how), Some(words)) = (serde_json::from_value::<How>(done["how"].clone()), words(&done["entry"]["words"])) else {
+            outcome.omitted.push(format!("a close without its kind or words: {done}"));
+            continue;
+        };
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        outcome.parts.push(Part::Closed { how, to: text(&done["to_name"]), words, room: text(&done["entry"]["room"]), by: text(&done["by"]) });
+    }
+    for refused in record["committed"]["refused"].as_array().into_iter().flatten() {
+        let listed = decision["promises"].as_array().into_iter().flatten().find(|listed| listed["id"] == refused["proposal"]["promise"]);
+        match (serde_json::from_value::<StateRefusal>(refused["reason"].clone()), listed) {
+            (Ok(reason @ (StateRefusal::DraftNotSent | StateRefusal::BlockedNotKeepable | StateRefusal::ReleaseNotByPromisee | StateRefusal::ReleaseBeforePromise | StateRefusal::OutsidePutSameField)), Some(listed)) if refused["proposal"]["kind"] == "promise_close" => {
+                outcome.parts.push(Part::StillOpen { reason, to: listed["to_name"].as_str().unwrap_or("the room").to_owned(), words: listed["words"].as_str().unwrap_or_default().to_owned() });
+            }
+            _ => outcome.omitted.push(format!("a state change the commit refused that she is not told ({}): {}", refused["reason"], refused["proposal"])),
+        }
+    }
     if words(&record["broke_after"]).is_some() {
         outcome.parts.push(Part::BrokeAfter { room });
     }
@@ -240,9 +265,9 @@ impl Part {
     fn rank(&self) -> u8 {
         match self {
             Self::Failed => 0,
-            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) => 1,
+            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) | Self::StillOpen { .. } => 1,
             Self::Promise { .. } | Self::Amended { promise: true, .. } => 2,
-            Self::Said { .. } | Self::Amended { .. } | Self::NoteLeft(_) => 3,
+            Self::Said { .. } | Self::Amended { .. } | Self::NoteLeft(_) | Self::Closed { .. } => 3,
             Self::BrokeAfter { .. } => 4,
         }
     }
@@ -268,6 +293,9 @@ impl Part {
             Self::NoteRefused(_) => "No note was left:".to_owned(),
             Self::Failed => format!("Nothing reached the room, and nothing {subj} meant last time happened:"),
             Self::BrokeAfter { room } => format!("Nothing more reached {}:", place(room)),
+            Self::Closed { how: How::Released, by, words, .. } => format!("{by} let {obj} off {poss} promise: {}.", quoted(words)),
+            Self::Closed { to, words, .. } => format!("{} promise to {to}, {}, is closed:", capitalized(poss), quoted(words)),
+            Self::StillOpen { to, words, .. } => format!("{} promise to {to}, {}, is still open:", capitalized(poss), quoted(words)),
         }
     }
 
@@ -313,6 +341,14 @@ impl Part {
             Self::NoteRefused(Refusal::SecondNote) => " one a turn.".to_owned(),
             Self::NoteRefused(_) => format!(" it carried something {subj} may not pass on."),
             Self::Failed => format!(" the turn broke off, not by {poss} choice."),
+            Self::Closed { how: How::Kept, .. } => format!(" {subj} kept it."),
+            Self::Closed { how: How::Withdrawn, room, .. } => format!(" {subj} withdrew it in {room}."),
+            Self::Closed { how: How::Released, .. } => " It is closed.".to_owned(),
+            Self::StillOpen { reason: StateRefusal::DraftNotSent, .. } => format!(" what {subj} meant to close it with did not go out."),
+            Self::StillOpen { reason: StateRefusal::BlockedNotKeepable, .. } => format!(" {subj} {has} no way to do it, so it was not kept."),
+            Self::StillOpen { reason: StateRefusal::ReleaseNotByPromisee, .. } => format!(" the line read as letting {obj} off it was not from the person {subj} promised."),
+            Self::StillOpen { reason: StateRefusal::ReleaseBeforePromise, .. } => format!(" the line read as letting {obj} off it came before {subj} made it."),
+            Self::StillOpen { .. } => format!(" it was changed outside {poss} turn, and stands as it was changed."),
             Self::BrokeAfter { .. } => format!(" the rest of that turn broke off, not by {poss} choice."),
         }
     }
@@ -337,7 +373,7 @@ impl Part {
 /// someone else's from someone repeating hers back to her (Soul at 964ee50: Meta quoted her "the render tonight" back,
 /// and the old "(words that repeat what she had been sent)" told her that her own promise had been an echo, which she
 /// then confessed to).
-fn withheld(her: Forms) -> String {
+pub(crate) fn withheld(her: Forms) -> String {
     format!("({} words, not shown here)", her.poss)
 }
 
@@ -355,7 +391,7 @@ const REPEAT_RUN: usize = 3;
 /// ("of the", "I think"). What it gives up: a quote of hers that shares three words in a row with what she was sent,
 /// or with what was said to her this turn (her own words quoted back included), is withheld; and someone's words of
 /// one or two words reach the Projector inside a short quote of hers.
-fn repeats(text: &str, sent: &[&str]) -> bool {
+pub(crate) fn repeats(text: &str, sent: &[&str]) -> bool {
     let tokens = |text: &str| -> Vec<String> { text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).map(str::to_lowercase).collect() };
     let mine = tokens(text);
     mine.len() >= REPEAT_RUN

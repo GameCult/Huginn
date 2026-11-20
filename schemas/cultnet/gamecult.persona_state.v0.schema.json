@@ -59,6 +59,13 @@
     "embodiment": {
       "$ref": "#/definitions/embodiment"
     },
+    "commitments": {
+      "type": "array",
+      "description": "Her open promises and those closed in the last seven days (map 16.22.1). Written by her turn's commit from receipts: an entry opens only from a line of hers that went out and closes only on an act of hers that succeeded, or a release by the person she promised; Self and Life may put entries from outside. No narrative slot: words are what she posted, verbatim.",
+      "items": {
+        "$ref": "#/definitions/commitment"
+      }
+    },
     "updatedAt": {
       "type": "string",
       "format": "date-time"
@@ -1080,6 +1087,107 @@
         "label",
         "summary",
         "updatedAt"
+      ]
+    },
+    "commitment": {
+      "type": "object",
+      "description": "One promise of hers. to: the Matrix id she promised, null for the room. event: her line's event id. status: open (she can keep it with what she has), blocked (she has no way to do it yet), kept, withdrawn or released. closedBy: the act that closed it, by its event; words only for an act of hers.",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "to": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "room": {
+          "type": "string"
+        },
+        "event": {
+          "type": "string"
+        },
+        "madeAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "words": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "open",
+            "blocked",
+            "kept",
+            "withdrawn",
+            "released"
+          ]
+        },
+        "closedAt": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "closedBy": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "act": {
+                  "type": "string",
+                  "enum": [
+                    "said",
+                    "amended",
+                    "read",
+                    "note",
+                    "outside-put",
+                    "released"
+                  ]
+                },
+                "event": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "words": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "act",
+                "event",
+                "words"
+              ]
+            }
+          ]
+        },
+        "extensions": {
+          "$ref": "#/definitions/extensions"
+        }
+      },
+      "required": [
+        "id",
+        "to",
+        "room",
+        "event",
+        "madeAt",
+        "words",
+        "status",
+        "closedAt",
+        "closedBy"
       ]
     }
   }

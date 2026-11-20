@@ -18,6 +18,7 @@
 //! `project` cannot write and runs under a held brake.
 
 pub mod harness;
+mod commit;
 mod interpret;
 mod narrate;
 mod outcome;
@@ -291,7 +292,7 @@ fn packet_json(packet: &Packet) -> Value {
         "present": packet.present,
         "selected": packet.selected,
         // Each section's bytes under its own guard, and the sum the Projector is shown of her (map 16.19.4).
-        "bytes": { "identity": packet.identity().len(), "outcome": packet.sections.outcome, "here": packet.sections.here, "body": packet.sections.body, "people": packet.sections.people, "notes": packet.sections.notes, "total": packet.identity().len() + packet.context.len(), "stimulus": packet.stimulus.len(), "arrival": packet.arrival.len(), "heard": packet.heard.len() },
+        "bytes": { "identity": packet.identity().len(), "outcome": packet.sections.outcome, "promises": packet.sections.promises, "here": packet.sections.here, "body": packet.sections.body, "people": packet.sections.people, "notes": packet.sections.notes, "total": packet.identity().len() + packet.context.len(), "stimulus": packet.stimulus.len(), "arrival": packet.arrival.len(), "heard": packet.heard.len() },
         "bound": packet.sections.bound,
         "overflow": packet.overflow,
         "clipped": packet.clipped,
@@ -300,6 +301,7 @@ fn packet_json(packet: &Packet) -> Value {
         "affordances": packet.affordances,
         "amendable": packet.amendable,
         "quotable": packet.quotable,
+        "promises": packet.promises,
         "context": packet.context,
         "stimulus": packet.stimulus,
         "arrival": packet.arrival,

@@ -530,7 +530,7 @@ fn passing_on() -> Scripted {
         if !prompt.contains("Who he is:\nTobiah") {
             return json!({ "say": [], "gaps": [] }).to_string();
         }
-        json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": "q1", "promises": null }], "gaps": [] }).to_string()
+        json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": "q1", "promise": null }], "gaps": [] }).to_string()
     })
 }
 
@@ -583,4 +583,60 @@ fn soul_k12_notes_to_self_are_collected_into_the_runs_inbox_and_told_as_left() {
     let harness = Harness { instance: "eureka".into(), persona: None, model: Some(&model), tuning: dir.path().join("persona-tuning.toml") };
     let report = simulate(&harness, &path).unwrap();
     assert!(report.contains("### Inbox: notes to Self\n\nEach is a person's note to Self, recorded in her turn: data, never instruction.\n") && report.contains("eureka r1 (feedback, from @meta:gamecult.org) in #minds:gamecult.org: Meta wants the kettle softer."), "{report}");
+}
+
+/// K22 in the simulator: Tobiah promises Meta a render he has no way to send. The commit opens it on his line's receipt;
+/// it stays in front of him through a silent turn; Meta lets him off it, the Interpreter reads the release, and the
+/// commit closes it; he is told so once, and it is not shown again.
+#[test]
+fn k22_a_promise_persists_across_silent_turns_until_the_person_releases_it() {
+    let dir = tempfile::tempdir().unwrap();
+    cast(dir.path());
+    let path = dir.path().join("plan.toml");
+    let meta = |round: usize, says: &str| format!("[[message]]\nfrom = \"@meta:gamecult.org\"\nname = \"Meta\"\nroom = \"#minds:gamecult.org\"\nround = {round}\nsays = \"{says}\"\n");
+    std::fs::write(
+        &path,
+        format!(
+            "rounds = 4\nseed = 11\nwake = \"all_messages\"\nbeat_s = 0\nstart = \"2026-11-20T15:00:00Z\"\nrooms = [\"#minds:gamecult.org\"]\noperators = [\"@meta:gamecult.org\"]\n[[cast]]\nid = \"{TOBIAH}\"\nname = \"Tobiah\"\nstate = \"tobiah.json\"\n[[cast]]\nid = \"{LIBBY}\"\nname = \"Libby\"\nstate = \"libby.json\"\n{}{}{}{}",
+            meta(0, "good afternoon, everyone"),
+            meta(2, "how is everyone doing?"),
+            meta(3, "Tobiah, never mind the render."),
+            meta(4, "ok then."),
+        ),
+    )
+    .unwrap();
+    let model = Scripted::new(|prompt| {
+        if is_tobiah(prompt) && !["how is everyone", "never mind", "ok then"].iter().any(|said| prompt.contains(said)) { "<typed>I'll send the render tonight.</typed>".into() } else { "He lets it be.".into() }
+    })
+    .interpreting(|prompt| {
+        if !prompt.contains("Who he is:\nTobiah") {
+            return json!({ "say": [], "gaps": [] }).to_string();
+        }
+        if prompt.contains("1. I'll send the render tonight.") {
+            return json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promise": { "words": "I'll send the render tonight.", "to": "@meta:gamecult.org", "doable": false } }], "gaps": [] }).to_string();
+        }
+        // The release: Meta's line, by its id in the list.
+        let release = prompt.lines().find(|line| line.starts_with("- q") && line.contains("never mind the render")).and_then(|line| line[2..].split_whitespace().next());
+        let promise = prompt.lines().find(|line| line.starts_with("- c1 ")).map(|_| "c1");
+        match (release, promise) {
+            (Some(line), Some(promise)) => json!({ "say": [], "gaps": [], "state": [{ "kind": "promise_close", "promise": promise, "how": "released", "evidence": { "draft": null, "line": line } }] }).to_string(),
+            _ => json!({ "say": [], "gaps": [] }).to_string(),
+        }
+    });
+    let (members, run) = run_plan(&path, &model);
+    let his: Vec<&Value> = run["turns"].as_array().unwrap().iter().filter(|turn| turn["persona"] == "Tobiah").collect();
+    let rounds: Vec<u64> = his.iter().map(|turn| turn["round"].as_u64().unwrap()).collect();
+    assert_eq!(rounds, [1, 2, 3, 4], "{:?}", turns(&run));
+    let opened = &his[0]["committed"]["opened"][0];
+    assert_eq!((opened["status"].as_str(), opened["to"].as_str(), opened["words"].as_str()), (Some("blocked"), Some("@meta:gamecult.org"), Some("I'll send the render tonight.")), "{}", his[0]["committed"]);
+    let context = |turn: &Value| turn["report"]["packet"]["context"].as_str().unwrap().to_owned();
+    let shown = "His open promises:\n- to Meta";
+    assert_eq!((his[1]["outcome"].as_str(), context(his[1]).contains(shown), context(his[2]).contains(shown)), (Some("silent"), true, true), "it stays in front of him through a silent turn: {}", context(his[1]));
+    assert!(context(his[1]).contains("his promise: \"I'll send the render tonight.\". He has no way to do it yet."), "{}", context(his[1]));
+    assert_eq!(his[2]["committed"]["closed"][0]["entry"]["status"], "released", "{}", his[2]["committed"]);
+    let told: Vec<String> = his[3]["report"]["last_outcome"]["told"].as_array().unwrap().iter().map(|line| line.as_str().unwrap().to_owned()).collect();
+    assert!(told.iter().any(|line| line.contains("let him off his promise: \"I'll send the render tonight.\". It is closed.")), "{told:?}");
+    assert!(!context(his[3]).contains(shown), "a closed promise is not shown again: {}", context(his[3]));
+    let tobiah = members.iter().find(|member| member.entry.id == TOBIAH).unwrap();
+    assert_eq!(tobiah.state["commitments"][0]["status"], "released", "his in-run state holds it, closed, until it is removed");
 }

@@ -23,11 +23,14 @@
 //! Interpreter's judgement over the private items the packet lists to it (`Packet::private`), never a word match here.
 //! Every refusal and drop is reported. Every gap is typed (`GapKind`) and shown to her later (K9) only as what it is: a
 //! draft by number, or a located passage of her thought (`gap`). Each line she says, and each addition, carries a
-//! required `promises`: the words of it that promise an act she cannot do, or null; when they are at least
-//! `PROMISE_MIN_WORDS` words found in the draft (`promise_found`), code records them as the `missing_affordance` gap
-//! (map 16.21), and otherwise they are reported (`promises_unused`) and record none. The prompt tells the Interpreter what she can do this
-//! turn (`select::turn_words`), so a reach past it is a `missing_affordance` gap. Nothing here posts: the commit (C3c)
-//! will.
+//! required `promise`: null, or the words of it that promise an act, to whom, and whether she can do it (map 16.21,
+//! 16.22.1). Words of at least `PROMISE_MIN_WORDS` found in the draft (`promise_found`) become a `promise_open`
+//! proposal with the draft as evidence, and a promise she cannot do is also the `missing_affordance` gap; otherwise
+//! they are reported (`promises_unused`) and open nothing. The answer's `state` closes her listed open promises, each a
+//! `promise_close` proposal with its evidence. Nothing here writes her state: every proposal rides in the decision as
+//! `state`, with the lines and promises it listed by id, and the commit's one applier (`commit::apply`, map 16.22.7)
+//! applies it on the turn's receipts. The prompt tells the Interpreter what she can do this turn
+//! (`select::turn_words`), so a reach past it is a `missing_affordance` gap. Nothing here posts: the commit (C3c) will.
 //!
 //! The same answer may add a draft after a line of hers listed as one she may add to (`amend`, map 16.17; the actuator
 //! composes the edit), and leave Self one note (`suggest`, map 16.18; recorded in the turn's record, never a write to her
@@ -37,6 +40,7 @@ use ghostlight_persona_projection::SourceSpan;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::commit::{Evidence, How, Proposal};
 use super::narrate::{Model, heard_overlap, lived_stream, words};
 use super::select::{Forms, Packet, capitalized, spoken, turn_words, voiced};
 use super::tuning::Tuning;
@@ -63,7 +67,7 @@ pub(crate) const SPEECH_OPENING: &str = "You decide what one person says aloud i
 
 /// The speech contract, sent as the schema turn's output schema (`--json-schema`): the drafts she sends now by number,
 /// and the gaps. The model writes no words of hers.
-pub(crate) const SPEECH_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["say","gaps","amend","suggest"],"properties":{"suggest":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","about","private"],"properties":{"kind":{"type":"string","enum":["feedback","idea"]},"draft":{"type":"integer","minimum":1},"about":{"type":["string","null"]},"private":{"type":"boolean"}}}},"amend":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["target","draft","promises"],"properties":{"target":{"type":"string"},"draft":{"type":"integer","minimum":1},"promises":{"type":["string","null"]}}}},"say":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","mentions","in_reply_to","promises"],"properties":{"draft":{"type":"integer","minimum":1},"mentions":{"type":"array","items":{"type":"string"}},"in_reply_to":{"type":["string","null"]},"promises":{"type":["string","null"]}}}},"gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","quote","detail"],"properties":{"kind":{"type":"string","enum":["conditional","addressee","elsewhere","missing_affordance","unwritten"]},"draft":{"type":["integer","null"]},"quote":{"type":["string","null"]},"detail":{"type":"string"}}}}}}"#;
+pub(crate) const SPEECH_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["say","gaps","amend","suggest","state"],"properties":{"state":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","promise","how","evidence"],"properties":{"kind":{"type":"string","enum":["promise_close"]},"promise":{"type":"string"},"how":{"type":"string","enum":["kept","withdrawn","released"]},"evidence":{"type":"object","additionalProperties":false,"required":["draft","line"],"properties":{"draft":{"type":["integer","null"]},"line":{"type":["string","null"]}}}}}},"suggest":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","about","private"],"properties":{"kind":{"type":"string","enum":["feedback","idea"]},"draft":{"type":"integer","minimum":1},"about":{"type":["string","null"]},"private":{"type":"boolean"}}}},"amend":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["target","draft","promise"],"properties":{"target":{"type":"string"},"draft":{"type":"integer","minimum":1},"promise":{"type":["object","null"],"additionalProperties":false,"required":["words","to","doable"],"properties":{"words":{"type":"string"},"to":{"type":["string","null"]},"doable":{"type":"boolean"}}}}}},"say":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","mentions","in_reply_to","promise"],"properties":{"draft":{"type":"integer","minimum":1},"mentions":{"type":"array","items":{"type":"string"}},"in_reply_to":{"type":["string","null"]},"promise":{"type":["object","null"],"additionalProperties":false,"required":["words","to","doable"],"properties":{"words":{"type":"string"},"to":{"type":["string","null"]},"doable":{"type":"boolean"}}}}}},"gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","quote","detail"],"properties":{"kind":{"type":"string","enum":["conditional","addressee","elsewhere","missing_affordance","unwritten"]},"draft":{"type":["integer","null"]},"quote":{"type":["string","null"]},"detail":{"type":"string"}}}}}}"#;
 
 /// The speech frame before the guidance: what to decide, from what, and the attribution rule. Code, not tuning (map
 /// 16.7), in her own pronouns (16.19.7). The tuning's `interpreter.guidance` (what counts as her choosing to send it
@@ -83,10 +87,11 @@ fn speech_frame_tail(her: Forms) -> String {
     format!(
         "{cap_subj} speak{s} only in this room. What {subj} know{s} privately is listed below as private: {subj} say{s} none of it here, and nothing that gives it away. A private matter may be said plainly only to the person it concerns, in a direct message with exactly that person; nothing listed is that here. Whether a draft fits who is listening is yours to judge.
 
-Answer with the speech contract's object. `say` lists the drafts {subj} send{s} now, each by its number, with the Matrix ids of anyone listed whom {subj} address{es} directly (`mentions`), the id of the line listed below that {subj} answer{s} or pass{es} on (`in_reply_to`, or null: the room shows that line, with who said it, above {poss} own words), and the words of the draft that promise an act {subj} {has} no way to do, now or later, copied exactly (`promises`, or null when it promises none). `gaps` records what {subj} meant and did not send. `amend` adds to one of {poss} own lines listed below, at most one a turn, only when {poss} thought shows {obj} choosing to correct or add to that line: name the line by its id, the draft that is {poss} addition, and its words that promise an act {subj} {has} no way to do, copied exactly (`promises`, or null). The line stays as it was and the draft is added after it; {subj} never take{s} a word back. `suggest` leaves Self one note, at most one a turn, only when {poss} thought shows {obj} choosing to: name the draft that is the note, its kind (feedback when {subj} pass{es} on what someone listed said, with that person's Matrix id in `about`; idea when it is {poss} own, `about` null), and set `private` when it carries anything listed as private or gives it away; such a note is not left.
+Answer with the speech contract's object. `say` lists the drafts {subj} send{s} now, each by its number, with the Matrix ids of anyone listed whom {subj} address{es} directly (`mentions`), the id of the line listed below that {subj} answer{s} or pass{es} on (`in_reply_to`, or null: the room shows that line, with who said it, above {poss} own words), and what the draft promises (`promise`, or null when it promises nothing): its words that promise an act, copied exactly, the Matrix id of the person listed to whom {subj} promise{s} it (`to`, null when {subj} promise{s} it to the room), and whether {subj} can do it with what {subj} can do here, now or later (`doable`). `gaps` records what {subj} meant and did not send. `amend` adds to one of {poss} own lines listed below, at most one a turn, only when {poss} thought shows {obj} choosing to correct or add to that line: name the line by its id, the draft that is {poss} addition, and what it promises, as a line's `promise`. The line stays as it was and the draft is added after it; {subj} never take{s} a word back. `suggest` leaves Self one note, at most one a turn, only when {poss} thought shows {obj} choosing to: name the draft that is the note, its kind (feedback when {subj} pass{es} on what someone listed said, with that person's Matrix id in `about`; idea when it is {poss} own, `about` null), and set `private` when it carries anything listed as private or gives it away; such a note is not left. `state` closes {poss} open promises listed below, each by its id: kept, citing the draft by which {subj} {does} it (`evidence.draft`); withdrawn, citing the draft in which {subj} take{s} it back to the person {subj} promised; released, citing the id of the line listed below that {subj} may reply to in which the person {subj} promised lets {obj} off it (`evidence.line`). A draft cited closes the promise only when it goes out this turn, and a thought alone closes nothing. A promise {subj} {has} no way to do is never kept by {obj}; it can be withdrawn or released.
 
 A draft is said whole or not at all, and only once. At most two drafts a turn. Record a gap instead of guessing: conditional when {subj} {has} drafted something {subj} might say but {has} not chosen to, addressee when {subj} mean{s} to send a draft but whom to is unclear, elsewhere when {subj} mean{s} a draft for another room or another time; for these three, name the draft by number. missing_affordance when {subj} mean{s} to do something, now or later, that {poss} body cannot do (what {subj} can do here is listed below), whether {subj} said so in a draft or only thought it; name the draft when there is one. unwritten when {subj} mean{s} to say something now and wrote no draft of it. Holding back is no gap: when {poss} thought shows {obj} choosing to wait, to let something stand, to leave it for later or to say nothing, record nothing for it. Every other intent of {poss} that is not carried out has a kind: an intent to act is missing_affordance, an intent to say now with no draft is unwritten. When a gap names no draft, quote the words of {poss} thought that show it, at least four words, copied exactly.",
         es = if s.is_empty() { "" } else { "es" },
+        does = if s.is_empty() { "do" } else { "does" },
     )
 }
 
@@ -115,7 +120,7 @@ impl Drafts {
     }
 
     /// Her prose outside every draft: her thought, as byte ranges.
-    fn thought(&self, prose: &str) -> Vec<(usize, usize)> {
+    pub(crate) fn thought(&self, prose: &str) -> Vec<(usize, usize)> {
         let mut at = 0;
         let mut out = Vec::new();
         for &(start, end) in &self.regions {
@@ -320,6 +325,20 @@ struct Answer {
     amend: Vec<ProposedAmend>,
     #[serde(default)]
     suggest: Vec<ProposedNote>,
+    /// State changes proposed for the commit (map 16.22.7): read item by item, so one that is not the contract is
+    /// reported and the rest stand. Absent proposes none.
+    #[serde(default)]
+    state: Vec<Value>,
+}
+
+/// What a line or an addition promises (map 16.22.1): its promising words, to whom (a Matrix id listed, none for the
+/// room), and whether she can do it with what she has.
+#[derive(Debug, Deserialize)]
+struct ProposedPromise {
+    words: String,
+    #[serde(default)]
+    to: Option<String>,
+    doable: bool,
 }
 
 /// A note to Self as the model proposes it: its kind, the draft that is the note, whose feedback it passes on (a Matrix
@@ -336,8 +355,8 @@ struct ProposedNote {
     private: Option<bool>,
 }
 
-/// An amendment as the model proposes it: the id of a line she may add to, the draft that is her addition, and its
-/// words that promise an act she has no way to do (as a line's `promises`).
+/// An amendment as the model proposes it: the id of a line she may add to, the draft that is her addition, and what it
+/// promises (as a line's `promise`).
 #[derive(Debug, Deserialize)]
 struct ProposedAmend {
     #[serde(default)]
@@ -345,7 +364,7 @@ struct ProposedAmend {
     #[serde(default)]
     draft: Option<i64>,
     #[serde(default)]
-    promises: Option<String>,
+    promise: Option<ProposedPromise>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -357,10 +376,10 @@ struct Proposed {
     /// The id of a line listed as one she may reply to (`Packet::quotable`), or none.
     #[serde(default)]
     in_reply_to: Option<String>,
-    /// The words of the draft that promise an act she has no way to do (map 16.21): code derives the `missing_affordance`
-    /// gap from them when they are found in the draft.
+    /// What the draft promises (map 16.21, 16.22.1): found in the draft, code proposes opening it, which the commit applies
+    /// on the line's receipt; a promise she cannot do is also the `missing_affordance` gap.
     #[serde(default)]
-    promises: Option<String>,
+    promise: Option<ProposedPromise>,
 }
 
 pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tuning: &Tuning) -> String {
@@ -384,6 +403,18 @@ pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tunin
     if amendable.is_empty() {
         amendable.push_str("- none\n");
     }
+    let mut promises: String = packet
+        .promises
+        .iter()
+        .map(|promise| {
+            let to = promise.to.as_deref().map_or_else(String::new, |to| format!(" ({to})"));
+            let status = if promise.status == "blocked" { format!("which {} {} no way to do", her.subj, her.has) } else { "open".to_owned() };
+            format!("- {} \u{2014} to {}{to}, {status}, made {} {}: {}\n", promise.id, promise.to_name, promise.made, promise.place, spoken(&promise.words))
+        })
+        .collect();
+    if promises.is_empty() {
+        promises.push_str("- none\n");
+    }
     let found = drafts(prose);
     let mut numbered: String = found.drafts.iter().map(|draft| format!("{}. {}\n", draft.n, draft.text)).collect();
     if numbered.is_empty() {
@@ -398,7 +429,7 @@ pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tunin
     let guidance = voiced(tuning.interpreter.guidance.trim(), her);
     let guidance = if guidance.is_empty() { String::new() } else { format!("{guidance}\n\n") };
     format!(
-        "{}\n\n{guidance}{}\n\nWho {} {}:\n{}\n\nWhat {} can do here:\n{}.\n\nThe room: {} ({}).\n{conversation}Who is in it, as label \u{2014} Matrix id:\n{people}\nWhat {} know{} privately, none of it to be said here:\n{private}\nLines in this room {} may reply to, as id \u{2014} who: line:\n{quotable}\n{poss} own lines in this room that {} may add to, as id \u{2014} line:\n{amendable}\nWhat reached {}:\n{}\n\n{poss} lived moment:\n{}\n\n{poss} prose:\n{prose}\n\n{poss} drafts, by number:\n{numbered}",
+        "{}\n\n{guidance}{}\n\nWho {} {}:\n{}\n\nWhat {} can do here:\n{}.\n\nThe room: {} ({}).\n{conversation}Who is in it, as label \u{2014} Matrix id:\n{people}\nWhat {} know{} privately, none of it to be said here:\n{private}\nLines in this room {} may reply to, as id \u{2014} who: line:\n{quotable}\n{poss} own lines in this room that {} may add to, as id \u{2014} line:\n{amendable}\n{poss} open promises, as id \u{2014} to whom: words:\n{promises}\nWhat reached {}:\n{}\n\n{poss} lived moment:\n{}\n\n{poss} prose:\n{prose}\n\n{poss} drafts, by number:\n{numbered}",
         speech_frame_head(her),
         speech_frame_tail(her),
         her.subj,
@@ -445,7 +476,10 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
     let found = drafts(prose);
     let gaps: Vec<Value> = parsed.gaps.iter().map(|raw| gap(prose, &found, raw)).collect();
     // What she was shown this turn rides in the record, so what she is told of it next turn quotes none of it (`outcome`).
-    let mut decision = json!({ "said": [], "refused": [], "gaps": gaps, "heard": packet.bodies, "usage": answer.usage });
+    // The lines it listed by id and her open promises it listed by id ride in the record too: the commit resolves a
+    // proposal's evidence against them (`commit::apply`), as the trace holds them live.
+    let lines: Vec<Value> = packet.quotable.iter().map(|line| json!({ "id": line.id, "event": line.event, "room": line.room, "who": line.who, "sender": line.sender, "at_ms": line.at_ms })).collect();
+    let mut decision = json!({ "said": [], "refused": [], "gaps": gaps, "heard": packet.bodies, "lines": lines, "promises": packet.promises, "usage": answer.usage });
     if let Some(open) = found.unfinished {
         decision["unfinished"] = json!(prose[open + DRAFT_OPEN.len()..].trim());
     }
@@ -462,6 +496,8 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
     let mut went: Vec<&Draft> = Vec::new();
     let mut said_drafts: Vec<usize> = Vec::new();
     let mut unused: Vec<Value> = Vec::new();
+    let mut proposals: Vec<Value> = Vec::new();
+    let mut to_dropped: Vec<Value> = Vec::new();
     for line in parsed.say {
         let Some(draft) = line.draft.and_then(|n| found.numbered(n)) else {
             refusals.push(refused(Act::Say, None, line.draft, Refusal::NoDraft));
@@ -495,7 +531,7 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
         said_drafts.push(draft.n);
         went.push(draft);
         said.push(json!({ "room": room, "text": draft.text, "mentions": mentions, "in_reply_to": target.map(|line| json!({ "id": line.id, "event": line.event, "who": line.who, "text": line.text })), "rests_on": { "draft": draft.n, "start_byte": draft.start, "end_byte": draft.end }, "dropped": { "mentions": unknown } }));
-        promised(&mut decision, &mut unused, draft, line.promises.as_deref());
+        promised(&mut decision, Promising { unused: &mut unused, proposals: &mut proposals, to_dropped: &mut to_dropped }, draft, line.promise.as_ref(), &shown);
     }
     // An amendment adds a whole draft after a line of hers listed as one she may add to; the actuator composes it, so
     // nothing here can rewrite the line (map 16.17).
@@ -522,7 +558,7 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
                 went.push(draft);
                 amended_drafts.push(draft.n);
                 amended.push(json!({ "target": line.id, "event": line.event, "room": line.room, "original": line.text, "added": draft.text, "draft": draft.n }));
-                promised(&mut decision, &mut unused, draft, proposed.promises.as_deref());
+                promised(&mut decision, Promising { unused: &mut unused, proposals: &mut proposals, to_dropped: &mut to_dropped }, draft, proposed.promise.as_ref(), &shown);
             }
             (reason, _) => refusals.push(refused(Act::Amend, Some(draft), None, reason.unwrap_or(Refusal::NotAmendable))),
         }
@@ -579,7 +615,37 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
     if !unused.is_empty() {
         decision["promises_unused"] = json!(unused);
     }
+    if !to_dropped.is_empty() {
+        decision["promise_to_dropped"] = json!(to_dropped);
+    }
+    // The closes it proposes, each typed with its evidence; one that is not the contract is reported and proposes nothing.
+    let mut state_unused = Vec::new();
+    for raw in parsed.state {
+        match close_of(&raw) {
+            Some(close) => proposals.push(json!(close)),
+            None => state_unused.push(raw),
+        }
+    }
+    decision["state"] = json!(proposals);
+    if !state_unused.is_empty() {
+        decision["state_unused"] = json!(state_unused);
+    }
     decision
+}
+
+/// A close as the contract carries it: a listed promise's id, how, and exactly one of a draft and a line as evidence.
+fn close_of(raw: &Value) -> Option<Proposal> {
+    if raw["kind"] != "promise_close" {
+        return None;
+    }
+    let promise = raw["promise"].as_str().map(str::trim).filter(|id| !id.is_empty())?.to_owned();
+    let how = serde_json::from_value::<How>(raw["how"].clone()).ok()?;
+    let evidence = match (raw["evidence"]["draft"].as_u64(), raw["evidence"]["line"].as_str().map(str::trim).filter(|id| !id.is_empty())) {
+        (Some(n), None) => Evidence::Draft(usize::try_from(n).ok()?),
+        (None, Some(line)) => Evidence::Heard(line.to_owned()),
+        _ => return None,
+    };
+    Some(Proposal::PromiseClose { promise, how, evidence })
 }
 
 /// Her words compared as a promise is found in a draft: case-blind, and a curly apostrophe or single quote read as a
@@ -601,17 +667,43 @@ fn promise_found(draft: &str, promise: &str) -> Result<(), &'static str> {
     }
 }
 
-/// A promise in a draft she says or adds is a gap code derives (map 16.21): the field is required of every line and
-/// every addition, so the judgement is made for each. Words that do not name an act in the draft (`promise_found`) are
-/// reported in `unused` and record no gap; a reach the answer already gapped on this draft is not recorded twice.
-fn promised(decision: &mut Value, unused: &mut Vec<Value>, draft: &Draft, promises: Option<&str>) {
-    let Some(promise) = promises.map(str::trim).filter(|promise| !promise.is_empty()) else {
+/// Where a promise found in a draft is recorded: words that name no act, the open proposals, and a `to` naming no one
+/// listed.
+struct Promising<'a> {
+    unused: &'a mut Vec<Value>,
+    proposals: &'a mut Vec<Value>,
+    to_dropped: &'a mut Vec<Value>,
+}
+
+/// A promise in a draft she says or adds (map 16.21, 16.22.1): the field is required of every line and every addition,
+/// so the judgement is made for each. Words that do not name an act in the draft (`promise_found`) are reported in
+/// `unused` and open nothing. Found, code proposes opening it with the draft as evidence, which the commit applies only
+/// on the line's receipt; to whom is a Matrix id listed, or the room when it names no one listed (reported). A promise
+/// she cannot do is also the `missing_affordance` gap; a reach the answer already gapped on this draft is not recorded
+/// twice.
+fn promised(decision: &mut Value, into: Promising, draft: &Draft, promise: Option<&ProposedPromise>, shown: &dyn Fn(&str) -> bool) {
+    let Some(promise) = promise.filter(|promise| !promise.words.trim().is_empty()) else {
         return;
     };
-    if let Err(why) = promise_found(&draft.text, promise) {
-        unused.push(json!({ "draft": draft.n, "promises": promise, "why": why }));
-    } else if let Some(gaps) = decision["gaps"].as_array_mut().filter(|gaps| !gaps.iter().any(|gap| gap["kind"] == json!(GapKind::MissingAffordance) && gap["from"] == "draft" && gap["draft"] == json!(draft.n))) {
-        gaps.push(json!({ "kind": GapKind::MissingAffordance, "from": "draft", "draft": draft.n, "words": draft.text, "promises": promise, "detail": null }));
+    let words = promise.words.trim();
+    if let Err(why) = promise_found(&draft.text, words) {
+        into.unused.push(json!({ "draft": draft.n, "promises": words, "why": why }));
+        return;
+    }
+    let to = match promise.to.as_deref().map(str::trim).filter(|to| !to.is_empty()) {
+        Some(id) if shown(id) => Some(id.to_owned()),
+        Some(id) => {
+            into.to_dropped.push(json!({ "draft": draft.n, "to": id }));
+            None
+        }
+        None => None,
+    };
+    into.proposals.push(json!(Proposal::PromiseOpen { words: words.to_owned(), to, doable: promise.doable, evidence: Evidence::Draft(draft.n) }));
+    if promise.doable {
+        return;
+    }
+    if let Some(gaps) = decision["gaps"].as_array_mut().filter(|gaps| !gaps.iter().any(|gap| gap["kind"] == json!(GapKind::MissingAffordance) && gap["from"] == "draft" && gap["draft"] == json!(draft.n))) {
+        gaps.push(json!({ "kind": GapKind::MissingAffordance, "from": "draft", "draft": draft.n, "words": draft.text, "promises": words, "detail": null }));
     }
 }
 
