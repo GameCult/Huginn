@@ -263,7 +263,7 @@ fn a_state_with_one_sense_renders_it_and_a_state_with_none_only_the_turn_line() 
     let body = body_section(&packet);
     assert_eq!(
         body,
-        "Her body:\n- sense [sense-spectrogram] spectrogram hearing: Aqua hears by rendering a sound as a spectrogram and looking at it: she can feel its shape, where its weight sits, how long it rings. Not a human ear; a picture of a sound, not the sound.\n- this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own; nothing she does here builds, changes or ships anything.\n",
+        "Her body:\n- sense [sense-spectrogram] spectrogram hearing: Aqua hears by rendering a sound as a spectrogram and looking at it: she can feel its shape, where its weight sits, how long it rings. Not a human ear; a picture of a sound, not the sound.\n- this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own, any of which can reply to a line in the room, shown above it with who said it; nothing she does here builds, changes or ships anything.\n",
         "{}",
         packet.context
     );
@@ -285,9 +285,9 @@ fn a_state_with_one_sense_renders_it_and_a_state_with_none_only_the_turn_line() 
 #[test]
 fn the_turn_line_is_derived_from_the_affordances_alone() {
     let her = select::forms(&state());
-    assert_eq!(select::turn_words(&[Affordance::Perceive, Affordance::Speak], her), "this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own; nothing she does here builds, changes or ships anything");
+    assert_eq!(select::turn_words(&[Affordance::Perceive, Affordance::Speak], her), "this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own, any of which can reply to a line in the room, shown above it with who said it; nothing she does here builds, changes or ships anything");
     assert_eq!(select::turn_words(&[Affordance::Perceive], her), "this turn the room reaches her as typed lines, and she can say nothing; nothing she does here builds, changes or ships anything");
-    assert_eq!(select::turn_words(&[Affordance::Speak], her), "this turn no room reaches her, and she can answer in the turn's room by typing lines of her own; nothing she does here builds, changes or ships anything");
+    assert_eq!(select::turn_words(&[Affordance::Speak], her), "this turn no room reaches her, and she can answer in the turn's room by typing lines of her own, any of which can reply to a line in the room, shown above it with who said it; nothing she does here builds, changes or ships anything");
     assert_eq!(select::turn_words(&[], her), "this turn no room reaches her, and she can say nothing; nothing she does here builds, changes or ships anything");
     let them = select::forms(&json!({ "presentation": { "pronouns": "any" } }));
     assert!(select::turn_words(&[Affordance::Speak], them).ends_with("nothing they do here builds, changes or ships anything"));
@@ -296,7 +296,7 @@ fn the_turn_line_is_derived_from_the_affordances_alone() {
     assert!(writes.ends_with(", and she can write") && !writes.contains("builds, changes or ships"), "{writes}");
     // A note to Self is no write (map 16.19.6): the sentence stays with {perceive, speak, suggest}.
     let every = [Affordance::Perceive, Affordance::Speak, Affordance::Suggest];
-    assert_eq!(select::turn_words(&every, her), "this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own, and she can leave Self a note; nothing she does here builds, changes or ships anything");
+    assert_eq!(select::turn_words(&every, her), "this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own, any of which can reply to a line in the room, shown above it with who said it, and she can leave Self a note; nothing she does here builds, changes or ships anything");
     assert!(!Affordance::Suggest.writes());
     // The longest turn line and the heading fit the least body guard the tuning allows.
     for forms in [her, them, select::forms(&json!({ "presentation": { "pronouns": "he/him" } }))] {
@@ -339,7 +339,7 @@ fn what_the_turn_can_do_comes_from_what_it_holds() {
     assert_eq!(can, json!(["suggest"]));
     let deaf = Deaf;
     let (body, can) = context(&Organs { chat: Some(&deaf), ..with }, Through::Interpreter);
-    assert!(body.contains("Her body:\n- this turn no room reaches her, and she can answer in the turn's room by typing lines of her own, and she can leave Self a note;"), "{body}");
+    assert!(body.contains("Her body:\n- this turn no room reaches her, and she can answer in the turn's room by typing lines of her own, any of which can reply to a line in the room, shown above it with who said it, and she can leave Self a note;"), "{body}");
     assert_eq!(can, json!(["speak", "suggest"]));
     let (body, can) = context(&with, Through::Persona);
     assert!(body.contains("Her body:\n- this turn the room reaches her as typed lines, and she can say nothing;"), "{body}");

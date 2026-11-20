@@ -366,7 +366,7 @@ fn an_unknown_gap_kind_is_kept_as_unresolved() {
 #[test]
 fn the_interpreter_is_told_what_he_can_do_here_from_the_packets_affordances() {
     let prompt = speech_prompt(&packet(), "x", "y", &Tuning::default());
-    assert!(prompt.contains("What he can do here:\nThis turn the room reaches him as typed lines, and he can answer in the turn's room by typing lines of his own; nothing he does here builds, changes or ships anything.\n\nThe room:"), "{prompt}");
+    assert!(prompt.contains("What he can do here:\nThis turn the room reaches him as typed lines, and he can answer in the turn's room by typing lines of his own, any of which can reply to a line in the room, shown above it with who said it; nothing he does here builds, changes or ships anything.\n\nThe room:"), "{prompt}");
     assert!(prompt.contains("missing_affordance when he means to do something, now or later, that his body cannot do (what he can do here is listed below)"), "{prompt}");
     let mut listening = packet();
     listening.affordances = vec![Affordance::Perceive];

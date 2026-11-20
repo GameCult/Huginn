@@ -1545,7 +1545,7 @@ pub(crate) fn turn_words(can: &[Affordance], her: Forms) -> String {
     let has = |affordance: Affordance| can.contains(&affordance);
     let clauses = [
         if has(Affordance::Perceive) { format!("the room reaches {} as typed lines", her.obj) } else { format!("no room reaches {}", her.obj) },
-        if has(Affordance::Speak) { format!("{} can answer in the turn's room by typing lines of {} own", her.subj, her.poss) } else { format!("{} can say nothing", her.subj) },
+        if has(Affordance::Speak) { format!("{} can answer in the turn's room by typing lines of {} own, any of which can reply to a line in the room, shown above it with who said it", her.subj, her.poss) } else { format!("{} can say nothing", her.subj) },
     ];
     let clauses: Vec<String> = clauses.into_iter().chain(has(Affordance::Suggest).then(|| format!("{} can leave Self a note", her.subj))).collect();
     #[cfg(test)]
