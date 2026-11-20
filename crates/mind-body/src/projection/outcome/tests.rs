@@ -63,11 +63,11 @@ fn each_gap_is_told_by_its_kind_with_a_draft_as_written_and_a_thought_as_thought
 #[test]
 fn a_promise_is_told_as_the_room_having_it_and_what_will_not_happen_by_itself() {
     let text = "Missed you too. I'll send the render tonight.";
-    let promise = json!({ "interpreter": { "room": MINDS, "said": [{ "room": MINDS, "text": text }], "refused": [], "gaps": [{ "kind": "missing_affordance", "from": "draft", "draft": 1, "words": text }] }, "posted": [{ "event": "40", "room": MINDS, "text": text }] });
+    let promise = json!({ "interpreter": { "heard": [], "room": MINDS, "said": [{ "room": MINDS, "text": text }], "refused": [], "gaps": [{ "kind": "missing_affordance", "from": "draft", "draft": 1, "words": text }] }, "posted": [{ "event": "40", "room": MINDS, "text": text }] });
     let (lines, omitted) = told(&promise);
     assert_eq!(lines, ["- #minds:gamecult.org has, from him: \"Missed you too. I'll send the render tonight.\". It promises something he has no way to do, now or later, and it will not happen by itself. The line stands as he wrote it; he can add to it."], "told once, as a promise");
     assert!(omitted.is_empty(), "{omitted:?}");
-    let unsent = json!({ "interpreter": { "room": MINDS, "said": [], "refused": [], "gaps": [{ "kind": "missing_affordance", "from": "draft", "draft": 1, "words": text }] }, "posted": [] });
+    let unsent = json!({ "interpreter": { "heard": [], "room": MINDS, "said": [], "refused": [], "gaps": [{ "kind": "missing_affordance", "from": "draft", "draft": 1, "words": text }] }, "posted": [] });
     assert_eq!(told(&unsent).0, ["- Nothing happened. He reached for something he has no way to do from here, now or later, and it will not happen by itself. He wrote: \"Missed you too. I'll send the render tonight.\". That he wanted it is kept in his record; no one has taken it up."], "no receipt, no promise row");
 }
 
@@ -76,7 +76,7 @@ fn a_promise_is_told_as_the_room_having_it_and_what_will_not_happen_by_itself() 
 #[test]
 fn a_promise_in_a_said_line_with_no_matching_receipt_is_not_told_as_nothing_happening() {
     let text = "I'll send it tonight.";
-    let promise = |posted: Value| json!({ "interpreter": { "room": MINDS, "said": [{ "room": MINDS, "text": text }], "refused": [], "gaps": [{ "kind": "missing_affordance", "from": "draft", "draft": 1, "words": text }] }, "posted": posted });
+    let promise = |posted: Value| json!({ "interpreter": { "heard": [], "room": MINDS, "said": [{ "room": MINDS, "text": text }], "refused": [], "gaps": [{ "kind": "missing_affordance", "from": "draft", "draft": 1, "words": text }] }, "posted": posted });
     let (lines, omitted) = told(&promise(json!([{ "event": "40", "room": MINDS, "text": "I'll send it tonight!" }])));
     assert_eq!(lines, ["- #minds:gamecult.org has, from him: \"I'll send it tonight!\"."], "the receipt alone");
     assert!(omitted.len() == 2 && omitted[1].starts_with("a promise in a line said with no receipt"), "{omitted:?}");
@@ -214,7 +214,7 @@ fn every_row() -> Vec<Value> {
             ] }),
             &[],
         ),
-        json!({ "interpreter": { "room": MINDS, "said": [{ "room": MINDS, "text": text }], "refused": [], "gaps": [{ "kind": "missing_affordance", "from": "draft", "draft": 1, "words": text }] }, "posted": [{ "event": "40", "room": MINDS, "text": text }] }),
+        json!({ "interpreter": { "heard": [], "room": MINDS, "said": [{ "room": MINDS, "text": text }], "refused": [], "gaps": [{ "kind": "missing_affordance", "from": "draft", "draft": 1, "words": text }] }, "posted": [{ "event": "40", "room": MINDS, "text": text }] }),
         amended("a1", json!([{ "event": "$ev-1", "refusal": null }])),
         amended("a1", json!([{ "event": "$ev-1", "refusal": "too_long" }])),
         amended("zz", json!([])),
@@ -234,7 +234,7 @@ fn i16_10_every_lines_first_clause_is_what_its_receipt_says_reached_the_room() {
         for part in &outcome.parts {
             let quoted = |text: &str| spoken(text);
             let (reached, rest) = (part.reached(her, &quoted), part.rest(her, &quoted));
-            assert_eq!(part.line(her, usize::MAX, &[], &[]), format!("- {reached}{rest}"), "{part:?}");
+            assert_eq!(part.line(her, usize::MAX, Some(&[]), &[]), format!("- {reached}{rest}"), "{part:?}");
             // "{Room} has" only on a receipt that a line went out or was added to.
             let receipt = matches!(part, Part::Said { .. } | Part::Promise { .. } | Part::Amended { .. });
             assert_eq!(reached.starts_with("#minds:gamecult.org has"), receipt, "{part:?}: {reached}");
@@ -303,4 +303,25 @@ fn a_withheld_quote_claims_nothing_about_where_its_words_came_from() {
     assert_eq!(line("Hi everyone, again.", "hi everyone again"), "- #minds:gamecult.org has, from him: (his words, not shown here).", "a shared run of three");
     let they = Forms { subj: "they", cap_subj: "They", obj: "them", poss: "their", ..her };
     assert_eq!(said.line(0, they, usize::MAX, &quoted_back), "- #minds:gamecult.org has, from them: (their words, not shown here).");
+}
+
+/// Soul at 964ee50: a record without `heard` (older than the field, or a `--last-outcome` fixture) let every quote
+/// through unchecked against what its turn was sent. What she was sent is then unknown, so every quote is withheld.
+#[test]
+fn a_record_that_does_not_say_what_its_turn_heard_withholds_every_quote() {
+    let prose = "<typed>Back at the kettle.</typed> <typed>Fine, you win.</typed> I want to see the shape of that sound.";
+    let gaps = json!([{ "kind": "conditional", "draft": 2, "quote": null, "detail": "" }, { "kind": "missing_affordance", "draft": null, "quote": "I want to see the shape of that sound.", "detail": "" }]);
+    let mut record = record(prose, json!({ "say": [{ "draft": 1 }], "gaps": gaps }), &["Back at the kettle."]);
+    let (shown, _) = told(&record);
+    assert!(shown.iter().any(|line| line.contains("\"Back at the kettle.\"")) && shown.iter().any(|line| line.contains("\"Fine, you win.\"")) && shown.iter().any(|line| line.contains("\"I want to see the shape of that sound.\"")), "with `heard`, his words are shown: {shown:?}");
+    record["interpreter"].as_object_mut().unwrap().remove("heard");
+    let (withheld, omitted) = told(&record);
+    assert_eq!(withheld.len(), shown.len(), "every row is still told: {withheld:?}");
+    assert_eq!(withheld.iter().map(|line| line.matches("(his words, not shown here)").count()).sum::<usize>(), 3, "{withheld:?}");
+    for words in ["kettle", "Fine, you win", "shape of that sound"] {
+        assert!(withheld.iter().all(|line| !line.contains(words)), "{words}: {withheld:?}");
+    }
+    assert!(omitted.is_empty(), "{omitted:?}");
+    record["interpreter"]["heard"] = json!([]);
+    assert_eq!(told(&record).0, shown, "an empty `heard` says the turn heard nothing");
 }

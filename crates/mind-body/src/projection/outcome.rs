@@ -82,8 +82,9 @@ pub(crate) struct Outcome {
     pub omitted: Vec<String>,
     pub posted: Vec<Posted>,
     /// The bodies of the lines she was shown on the turn the record is from (the decision's `heard`): no quote she is
-    /// told repeats a run of them (`line`).
-    heard: Vec<String>,
+    /// told repeats a run of them (`line`). None when the record does not carry them (a record older than the field, a
+    /// hand-made one): then what she was sent is unknown, and every quote is withheld.
+    heard: Option<Vec<String>>,
 }
 
 fn words(value: &Value) -> Option<String> {
@@ -117,7 +118,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
         return Some(outcome);
     }
     let room = words(&decision["room"]);
-    outcome.heard = decision["heard"].as_array().into_iter().flatten().filter_map(|body| body.as_str().map(str::to_owned)).collect();
+    outcome.heard = decision["heard"].as_array().map(|heard| heard.iter().filter_map(|body| body.as_str().map(str::to_owned)).collect());
     // A draft refused as an echo is shown by no row: the echo's line quotes none of it, and a gap naming it quotes nothing.
     let echoes: Vec<&Value> = decision["refused"].as_array().into_iter().flatten().filter(|refusal| refusal["reason"] == "echo").map(|refusal| &refusal["draft"]).collect();
     let mut receipts: Vec<Posted> = Vec::new();
@@ -301,9 +302,11 @@ impl Part {
     /// this turn (`sent`), is shown as "(her words, not shown here)" (`repeats`, `WITHHELD`), so no one else's words
     /// reach the Projector through her outcome (16.20.4, I16.7). The rest of the line is told as it is: a withheld
     /// promise is still told as a promise she has no way to keep, which she can add to.
-    fn line(&self, her: Forms, quote_max: usize, heard: &[String], sent: &[String]) -> String {
-        let sent: Vec<&str> = heard.iter().chain(sent).map(String::as_str).collect();
-        let quoted = |text: &str| if repeats(text, &sent) { withheld(her) } else { spoken(&clip(text, quote_max)) };
+    ///
+    /// A record that does not say what she was sent on its turn (`heard` None) fails closed: every quote is withheld.
+    fn line(&self, her: Forms, quote_max: usize, heard: Option<&[String]>, sent: &[String]) -> String {
+        let sent: Vec<&str> = heard.into_iter().flatten().chain(sent).map(String::as_str).collect();
+        let quoted = |text: &str| if heard.is_none() || repeats(text, &sent) { withheld(her) } else { spoken(&clip(text, quote_max)) };
         format!("- {}{}", self.reached(her, &quoted), self.rest(her, &quoted))
     }
 }
@@ -351,7 +354,7 @@ impl Outcome {
     /// The `at`th line she is told, its quotes held to `quote_max` bytes, none repeating a run of the words she was sent
     /// on the record's turn or this one (`sent`, this turn's bodies).
     pub(crate) fn line(&self, at: usize, her: Forms, quote_max: usize, sent: &[String]) -> String {
-        self.parts[at].line(her, quote_max, &self.heard, sent)
+        self.parts[at].line(her, quote_max, self.heard.as_deref(), sent)
     }
 
     /// Every line she is told, whole: the report's.

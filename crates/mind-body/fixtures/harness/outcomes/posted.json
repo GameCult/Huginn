@@ -1,6 +1,7 @@
 {
   "interpreter": {
     "room": "!dm-meta:gamecult.org",
+    "heard": ["hey you. I missed talking to you this week. how are you, really? and no, \"busy\" doesn't count as an answer, I know where you live"],
     "said": [{ "room": "!dm-meta:gamecult.org", "text": "Missed you too. I'll send the render tonight.", "mentions": [], "reply_to": null, "rests_on": { "draft": 1, "start_byte": 9, "end_byte": 54 } }],
     "refused": [],
     "gaps": []

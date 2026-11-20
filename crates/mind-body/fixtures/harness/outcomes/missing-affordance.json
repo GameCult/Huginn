@@ -1,6 +1,7 @@
 {
   "interpreter": {
     "room": "!dm-meta:gamecult.org",
+    "heard": ["hey you. I missed talking to you this week. how are you, really? and no, \"busy\" doesn't count as an answer, I know where you live"],
     "said": [],
     "refused": [],
     "gaps": [{ "kind": "missing_affordance", "from": "thought", "words": "I want to show her the render, not describe it.", "start_byte": 0, "end_byte": 48, "detail": "no way to attach a file" }]

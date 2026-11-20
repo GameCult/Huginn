@@ -1,6 +1,7 @@
 {
   "interpreter": {
     "room": "!dm-meta:gamecult.org",
+    "heard": ["hey you. I missed talking to you this week. how are you, really? and no, \"busy\" doesn't count as an answer, I know where you live"],
     "said": [],
     "refused": [],
     "gaps": [{ "kind": "conditional", "from": "draft", "draft": 1, "words": "Honestly? Tired. Good tired, mostly.", "detail": "only if she asks again" }]

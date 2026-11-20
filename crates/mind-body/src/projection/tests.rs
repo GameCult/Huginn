@@ -1937,7 +1937,7 @@ fn what_she_said_in_a_direct_message_stays_in_it() {
 /// A record of her last turn: one line that went out in #swarm, and a reach for what her body cannot do.
 fn last_turn(said: &str) -> Value {
     json!({
-        "interpreter": { "room": "#swarm:gamecult.org", "said": [{ "room": "#swarm:gamecult.org", "text": said }], "refused": [], "gaps": [{ "kind": "missing_affordance", "from": "thought", "words": "I want to hear the kettle for myself." }] },
+        "interpreter": { "heard": [], "room": "#swarm:gamecult.org", "said": [{ "room": "#swarm:gamecult.org", "text": said }], "refused": [], "gaps": [{ "kind": "missing_affordance", "from": "thought", "words": "I want to hear the kettle for myself." }] },
         "posted": [{ "event": "said-last", "room": "#swarm:gamecult.org", "text": said }],
     })
 }
@@ -1971,7 +1971,7 @@ fn what_came_of_her_last_turn_opens_the_packet_under_its_own_guard() {
 
 #[test]
 fn a_chosen_silence_opens_no_section_and_no_record_none() {
-    let silence = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [], "refused": [], "gaps": [] }, "posted": [] });
+    let silence = json!({ "interpreter": { "heard": [], "room": "#swarm:gamecult.org", "said": [], "refused": [], "gaps": [] }, "posted": [] });
     for history in [with_last(&silence), History::default()] {
         let packet = packet_of(TurnKind::Chat, &state(), &chat_room(), &history, 1);
         assert!(packet.context.starts_with("Here and now:\n"), "{}", packet.context);
@@ -1988,7 +1988,7 @@ fn her_last_turns_line_is_the_outcomes_and_not_the_said_pools() {
 
 #[test]
 fn what_she_may_add_to_is_her_last_turns_lines_and_the_said_lines_shown_in_this_room_only() {
-    let record = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [], "refused": [], "gaps": [] }, "posted": [
+    let record = json!({ "interpreter": { "heard": [], "room": "#swarm:gamecult.org", "said": [], "refused": [], "gaps": [] }, "posted": [
         { "event": "ev-here", "room": "#swarm:gamecult.org", "text": "I'll send it." },
         { "event": "ev-there", "room": "#elsewhere:gamecult.org", "text": "Elsewhere line." },
     ] });
@@ -2024,7 +2024,7 @@ fn soul_k13_the_projector_sees_who_said_something_and_never_the_words() {
 #[test]
 fn k16_ten_parts_past_the_guard_are_counted_and_reported_never_dropped_silently() {
     let refused: Vec<Value> = (0..10).map(|at| json!({ "draft": at + 3, "text": format!("{at} {}", "word ".repeat(60)), "reason": "over_lines", "why": "" })).collect();
-    let record = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [], "refused": refused, "gaps": [] }, "posted": [] });
+    let record = json!({ "interpreter": { "heard": [], "room": "#swarm:gamecult.org", "said": [], "refused": refused, "gaps": [] }, "posted": [] });
     let packet = packet_of(TurnKind::Chat, &state(), &chat_room(), &with_last(&record), 1);
     within_guards(&packet, &Tuning::default());
     let section: Vec<&str> = packet.context.lines().take_while(|line| *line != "Here and now:").collect();
@@ -2091,8 +2091,8 @@ fn a_quote_repeating_part_of_what_she_was_sent_is_withheld_from_the_record_turn_
     let elsewhere = Room { messages: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", "Eureka, you there?", 1, true)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
     let projector = narrate::projector_prompt(&packet_of(TurnKind::Chat, &state(), &elsewhere, &with_last(&record), 1), &Tuning::default());
     assert!(!projector.contains(S) && projector.contains("has, from her: (her words, not shown here)."), "{projector}");
-    // A record without them, and Libby's words this turn.
-    let record = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [{ "room": "#swarm:gamecult.org", "text": said }], "refused": [], "gaps": [] }, "posted": posted });
+    // A record whose turn heard nothing of them, and Libby's words this turn.
+    let record = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [{ "room": "#swarm:gamecult.org", "text": said }], "refused": [], "gaps": [], "heard": [] }, "posted": posted });
     let here = Room { messages: vec![libby], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
     assert!(!narrate::projector_prompt(&packet_of(TurnKind::Chat, &state(), &here, &with_last(&record), 1), &Tuning::default()).contains(S));
     // Her own words, sharing no run of three, are shown.
