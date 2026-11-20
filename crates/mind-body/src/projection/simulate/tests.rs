@@ -447,7 +447,7 @@ fn soul_k9_each_turn_opens_with_what_came_of_her_last_and_only_her_last() {
     assert!(!projected[0].contains("What came of his last turn:"), "a first turn has no last: {}", projected[0]);
     for (at, prompt) in projected.iter().enumerate().skip(1) {
         let (last, other) = (at, if at == 1 { 2 } else { 1 });
-        assert!(prompt.contains(&format!("What came of his last turn:\n- He said in #minds:gamecult.org: \"line {last}\"\n- He reached for this;")), "turn {}: {prompt}", at + 1);
+        assert!(prompt.contains("What came of his last turn:\n- Nothing happened. He reached for something") && prompt.contains(&format!("\n- #minds:gamecult.org has, from him: \"line {last}\".\n")), "turn {}: {prompt}", at + 1);
         assert!(prompt.contains(&format!("In his thought: \"I want to see shape number {last} right now.\"")), "turn {}: {prompt}", at + 1);
         assert!(!prompt.contains(&format!("shape number {other}")), "turn {} carries only his last turn's: {prompt}", at + 1);
     }
@@ -463,7 +463,7 @@ fn soul_k9_a_failed_turn_is_told_as_a_failure_next_turn() {
     let later: Vec<&Value> = run["turns"].as_array().unwrap().iter().filter(|turn| turn["round"].as_u64() > Some(1)).collect();
     assert!(!later.is_empty(), "{}", run["turns"]);
     for turn in later {
-        assert_eq!(turn["report"]["last_outcome"]["told"], json!(["- Nothing came of his last moment: it broke off before anything happened, not by his choice."]), "{turn}");
+        assert_eq!(turn["report"]["last_outcome"]["told"], json!(["- Nothing reached the room, and nothing he meant last time happened: the turn broke off, not by his choice."]), "{turn}");
     }
 }
 
@@ -508,7 +508,7 @@ fn soul_k10_an_amendment_keeps_the_line_whole_adds_her_words_and_wakes_no_one() 
     let (_, unsent) = run_plan(&path, &correcting(false));
     assert_eq!(turns(&run), turns(&unsent), "an edit wakes no one");
     let third = run["turns"].as_array().unwrap().iter().find(|turn| turn["persona"] == "Tobiah" && turn["round"] == 3).expect("Meta's line wakes him in round 3");
-    assert!(third["report"]["last_outcome"]["told"].as_array().unwrap().contains(&json!("- He added to what he said in #minds:gamecult.org: \"Couldn't send it after all; there's no way to yet.\"")), "{}", third["report"]["last_outcome"]);
+    assert!(third["report"]["last_outcome"]["told"].as_array().unwrap().contains(&json!("- #minds:gamecult.org has his line, now ending with: \"Couldn't send it after all; there's no way to yet.\". The rest of the line is as it was.")), "{}", third["report"]["last_outcome"]);
 }
 
 #[test]
@@ -543,7 +543,7 @@ fn soul_k12_notes_to_self_are_collected_into_the_runs_inbox_and_told_as_left() {
     assert!(!inbox.is_empty() && inbox.iter().all(|note| note["mind"] == "eureka" && note["kind"] == "feedback" && note["about"] == "@meta:gamecult.org" && note["text"] == "Meta wants the kettle softer."), "{inbox:?}");
     assert!(inbox[0]["key"].as_str().unwrap().starts_with("r1-t") && inbox[0]["key"].as_str().unwrap().ends_with("-s0"), "{inbox:?}");
     let second = run["turns"].as_array().unwrap().iter().find(|turn| turn["persona"] == "Tobiah" && turn["round"] == 2).expect("Meta's line wakes him in round 2");
-    assert!(second["report"]["last_outcome"]["told"].as_array().unwrap().contains(&json!("- He left a note for Self: \"Meta wants the kettle softer.\". It is in Self's inbox, for when Self next reads it.")), "{}", second["report"]["last_outcome"]);
+    assert!(second["report"]["last_outcome"]["told"].as_array().unwrap().contains(&json!("- He left Self a note: \"Meta wants the kettle softer.\". It waits in Self's inbox until Self reads it; nothing tells him when, and nothing in it happens by itself.")), "{}", second["report"]["last_outcome"]);
     let model = noting();
     let harness = Harness { instance: "eureka".into(), persona: None, model: Some(&model), tuning: dir.path().join("persona-tuning.toml") };
     let report = simulate(&harness, &path).unwrap();

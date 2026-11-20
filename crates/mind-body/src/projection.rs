@@ -299,6 +299,14 @@ fn packet_json(packet: &Packet) -> Value {
     })
 }
 
+/// What of her last turn the packet's outcome guard left out (counted in its last line) is listed with what the record held
+/// that she is not told (map 16.20.5, I16.11).
+fn unshown_omitted(report: &mut Value, packet: &Packet) {
+    if let Some(omitted) = report.get_mut("last_outcome").and_then(|last| last.get_mut("omitted")).and_then(Value::as_array_mut) {
+        omitted.extend(packet.unshown.iter().map(|line| json!(format!("not shown past the outcome's guard: {line}"))));
+    }
+}
+
 /// A request id no earlier call carried: the kit's replay store answers a repeated id with its first answer, and a
 /// turn's clock may be a fixture's, the same on every run, so the id takes the wall clock.
 fn request_id(instance: &str, stage: &str, tag: &str, seed: u64) -> String {
@@ -401,7 +409,9 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
         "last_outcome": history.last.as_ref().map_or_else(|| json!("none"), |last| json!({ "told": last.lines(select::forms(&state)), "omitted": last.omitted })),
     });
     let Some(renders) = request.renders else {
-        report["packet"] = packet_json(&select(&inputs, tuning));
+        let packet = select(&inputs, tuning);
+        unshown_omitted(&mut report, &packet);
+        report["packet"] = packet_json(&packet);
         return Ok(report);
     };
     let model = organs.model.ok_or_else(|| anyhow!("renders need the connector, and none is configured"))?;
@@ -413,6 +423,7 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
         report["interpreter_model"] = json!(tuning.interpreter.model);
     }
     let packets = successive(&inputs, tuning, renders.max(1));
+    unshown_omitted(&mut report, &packets[0]);
     report["packet"] = packet_json(&packets[0]);
     let narrations: Vec<Value> = packets.iter().map(|packet| narrate_one(model, &request.instance, packet, tuning, "a", request.through)).collect();
     let texts = |narrations: &[Value]| narrations.iter().filter_map(|one| one["narration"].as_str().map(str::to_owned)).collect::<Vec<_>>();

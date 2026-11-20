@@ -306,6 +306,9 @@ pub(crate) struct Packet {
     pub clipped: Vec<String>,
     /// The lines of hers she may add to this turn, for the Interpreter alone (map 16.17).
     pub amendable: Vec<Amendable>,
+    /// What came of her last turn that the outcome's guard left out, whole: counted in the packet's last outcome line and
+    /// reported here (map 16.20.5, I16.11), never shown to a model.
+    pub unshown: Vec<String>,
 }
 
 /// A line of hers she may add to (map 16.17): one her last turn posted, or a `Said` line this packet shows, in the turn's
@@ -1550,25 +1553,42 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     // the notes.
     let her = forms(inputs.state);
     let mut context = Context::new(guards(tuning, her), her);
-    // What came of her last turn, first and under its own guard, so nothing else can crowd it out. A line past the guard
-    // keeps its sentence and has its quote clipped, leaving each later line room for its sentence and the least quote:
-    // she is told every part, shortened when it must be.
+    let bodies: Vec<String> = match inputs.kind {
+        TurnKind::Chat => inputs.room.messages.iter().map(|line| line.text.clone()).collect(),
+        TurnKind::Beat => beat_tail(inputs, tuning).iter().map(|line| line.text.clone()).collect(),
+        TurnKind::FollowUp | TurnKind::Reflection => Vec::new(),
+    };
+    // What came of her last turn, first and under its own guard, so nothing else can crowd it out (map 16.20.5, I16.11).
+    // Quotes are clipped first: a line past the guard keeps its sentence and has its quote clipped, leaving each later
+    // line room for its sentence and the least quote. Whatever still does not fit is counted in a last line and reported
+    // (`unshown`), never dropped silently. No quote in it is mostly the words said to her this turn (I16.7).
+    let mut unshown: Vec<String> = Vec::new();
     if let Some(outcome) = &inputs.history.last {
-        let least: Vec<usize> = (0..outcome.len()).map(|at| outcome.line(at, her, OUTCOME_QUOTE_MIN).len() + 1).collect();
-        for at in 0..outcome.len() {
-            let reserve: usize = least[at + 1..].iter().sum();
+        let count = |more: usize| format!("- {more} more {} from {} last turn {} not shown here.", if more == 1 { "thing" } else { "things" }, her.poss, if more == 1 { "is" } else { "are" });
+        let least: Vec<usize> = (0..outcome.len()).map(|at| outcome.line(at, her, OUTCOME_QUOTE_MIN, &bodies).len() + 1).collect();
+        let room = context.room(Section::Outcome).saturating_sub(Section::Outcome.heading(her).len() + 1);
+        // The most parts, in order, whose least lines fit beside the count of the rest.
+        let shown = (0..=outcome.len()).rev().find(|&shown| least[..shown].iter().sum::<usize>() + if shown < outcome.len() { count(outcome.len() - shown).len() + 1 } else { 0 } <= room).unwrap_or(0);
+        let counted = if shown < outcome.len() { count(outcome.len() - shown).len() + 1 } else { 0 };
+        for at in 0..shown {
+            let reserve: usize = least[at + 1..shown].iter().sum::<usize>() + counted;
             let past = |context: &Context, line: &str| (context.cost(Section::Outcome, line) + reserve).saturating_sub(context.room(Section::Outcome));
-            let mut line = outcome.line(at, her, usize::MAX);
+            let mut line = outcome.line(at, her, usize::MAX, &bodies);
             let mut quote_max = line.len();
             while past(&context, &line) > 0 && quote_max > OUTCOME_QUOTE_MIN {
                 quote_max = quote_max.saturating_sub(past(&context, &line)).max(OUTCOME_QUOTE_MIN);
-                line = outcome.line(at, her, quote_max);
+                line = outcome.line(at, her, quote_max, &bodies);
                 context.bound[Section::Outcome as usize] = true;
                 if !clipped.iter().any(|id| id == "(outcome)") {
                     clipped.push("(outcome)".to_owned());
                 }
             }
             context.push(Section::Outcome, line);
+        }
+        if shown < outcome.len() {
+            context.bound[Section::Outcome as usize] = true;
+            context.push(Section::Outcome, count(outcome.len() - shown));
+            unshown = (shown..outcome.len()).map(|at| outcome.line(at, her, usize::MAX, &bodies)).collect();
         }
     }
     let present = present_people(inputs, tuning);
@@ -1674,11 +1694,6 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         .enumerate()
         .map(|(at, (event, room, text))| Amendable { id: format!("a{}", at + 1), event: event.clone(), room: room.clone(), text: text.clone() })
         .collect();
-    let bodies = match inputs.kind {
-        TurnKind::Chat => inputs.room.messages.iter().map(|line| line.text.clone()).collect(),
-        TurnKind::Beat => beat_tail(inputs, tuning).iter().map(|line| line.text.clone()).collect(),
-        TurnKind::FollowUp | TurnKind::Reflection => Vec::new(),
-    };
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections: context.sizes(), stimulus, heard, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, arrival, speaking: conversation.speaking.unwrap_or_default() }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections: context.sizes(), stimulus, heard, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
 }

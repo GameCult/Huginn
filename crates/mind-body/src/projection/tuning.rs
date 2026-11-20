@@ -226,7 +226,7 @@ impl Default for SelectTuning {
             inclusion_score: 0.5,
             notes_bytes: 5120,
             here_bytes: 768,
-            outcome_bytes: 800,
+            outcome_bytes: 1200,
             stimulus_bytes: 1500,
             heard_bytes: 1500,
             addressed_bytes: 8 * 1024,

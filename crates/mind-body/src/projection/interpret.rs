@@ -38,7 +38,7 @@ pub(crate) const MAX_LINES: usize = 2;
 /// A line of at least this many words whose word trigrams are at least this share of what she heard is an echo, not
 /// her speech.
 const ECHO_MIN_WORDS: usize = 8;
-const ECHO_OVERLAP: f64 = 0.8;
+pub(crate) const ECHO_OVERLAP: f64 = 0.8;
 /// The fewest words a passage of her thought shown back to her may be: a shorter quote ("tell") says nothing of what
 /// she meant, and is kept as unlocated.
 const GAP_QUOTE_MIN_WORDS: usize = 4;

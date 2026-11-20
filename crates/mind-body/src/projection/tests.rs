@@ -1946,7 +1946,7 @@ fn with_last(record: &Value) -> History {
 fn what_came_of_her_last_turn_opens_the_packet_under_its_own_guard() {
     let packet = packet_of(TurnKind::Chat, &state(), &chat_room(), &with_last(&last_turn("Sending the file now.")), 1);
     assert!(
-        packet.context.starts_with("What came of her last turn:\n- She said in #swarm:gamecult.org: \"Sending the file now.\"\n- She reached for this; there is no way to do it from a chat turn yet; it is recorded as a request. In her thought: \"I want to hear the kettle for myself.\"\nHere and now:\n"),
+        packet.context.starts_with("What came of her last turn:\n- Nothing happened. She reached for something she has no way to do from here, now or later, and it will not happen by itself. In her thought: \"I want to hear the kettle for myself.\". That she wanted it is kept in her record; no one has taken it up.\n- #swarm:gamecult.org has, from her: \"Sending the file now.\".\nHere and now:\n"),
         "{}",
         packet.context
     );
@@ -1958,9 +1958,9 @@ fn what_came_of_her_last_turn_opens_the_packet_under_its_own_guard() {
     assert!(tight_packet.context.starts_with(&packet.context[..packet.context.find("Here and now:").unwrap()]), "{}", tight_packet.context);
     // A line past its guard keeps its sentence, its quote clipped to the room left, and is reported.
     let long = packet_of(TurnKind::Chat, &state(), &chat_room(), &with_last(&last_turn(&"word ".repeat(400))), 1);
-    let first = long.context.lines().nth(1).unwrap();
-    assert!(first.starts_with("- She said in #swarm:gamecult.org: \"word word") && first.ends_with("…\""), "{first}");
-    assert!(long.context.lines().nth(2).unwrap().starts_with("- She reached for this;"), "the long line leaves the next its room: {}", long.context);
+    let said = long.context.lines().nth(2).unwrap();
+    assert!(said.starts_with("- #swarm:gamecult.org has, from her: \"word word") && said.ends_with("…\"."), "{said}");
+    assert!(long.context.lines().nth(1).unwrap().starts_with("- Nothing happened. She reached for something"), "the long line leaves the one before it its room: {}", long.context);
     assert!(long.clipped.contains(&"(outcome)".to_owned()) && long.sections.bound.contains(&"outcome"), "{:?} {:?}", long.clipped, long.sections.bound);
     within_guards(&long, &Tuning::default());
 }
@@ -2015,6 +2015,34 @@ fn soul_k13_the_projector_sees_who_said_something_and_never_the_words() {
     let packet = packet_of(TurnKind::Chat, &state(), &chat, &History::default(), 1);
     assert!(packet.arrival.is_empty() && packet.context.contains("\n- just now: Libby spoke to her here, 3 min ago\n- also just now: Kiko spoke here\n"), "who, where and when is room state (map 16.20.1): {}", packet.context);
     assert!(!tuning.projector.guidance.contains("retell"), "the retelling sentence is dead: the Projector never sees the words");
+}
+
+#[test]
+fn k16_ten_parts_past_the_guard_are_counted_and_reported_never_dropped_silently() {
+    let refused: Vec<Value> = (0..10).map(|at| json!({ "draft": at + 3, "text": format!("{at} {}", "word ".repeat(60)), "reason": "over_lines", "why": "" })).collect();
+    let record = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [], "refused": refused, "gaps": [] }, "posted": [] });
+    let packet = packet_of(TurnKind::Chat, &state(), &chat_room(), &with_last(&record), 1);
+    within_guards(&packet, &Tuning::default());
+    let section: Vec<&str> = packet.context.lines().take_while(|line| *line != "Here and now:").collect();
+    let shown = section.iter().filter(|line| line.starts_with("- Nothing of this reached")).count();
+    let more = 10 - shown;
+    assert!(shown >= 1 && more >= 1, "{}", packet.context);
+    assert_eq!(section.last().copied(), Some(format!("- {more} more things from her last turn are not shown here.").as_str()), "{}", packet.context);
+    assert_eq!(packet.unshown.len(), more, "{:?}", packet.unshown);
+    assert!(packet.unshown.iter().all(|line| line.starts_with("- Nothing of this reached")), "{:?}", packet.unshown);
+    assert!(packet.sections.bound.contains(&"outcome"));
+}
+
+#[test]
+fn k16_i16_7_holds_over_the_whole_projector_prompt_outcome_included() {
+    const SENTINEL: &str = "QUARTZ-HERON-SENTINEL is back at the door";
+    let room = Room { messages: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", &format!("Eureka, {SENTINEL}."), 3, true)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
+    // Her last turn said a draft that repeated it, and a reach quoted it in her thought.
+    let record = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [{ "room": "#swarm:gamecult.org", "text": format!("{SENTINEL}!") }], "refused": [], "gaps": [{ "kind": "unwritten", "from": "thought", "words": format!("{SENTINEL}.") }] }, "posted": [{ "event": "e1", "room": "#swarm:gamecult.org", "text": format!("{SENTINEL}!") }] });
+    let packet = packet_of(TurnKind::Chat, &state(), &room, &with_last(&record), 1);
+    let projector = narrate::projector_prompt(&packet, &Tuning::default());
+    assert!(!projector.contains("QUARTZ-HERON-SENTINEL"), "{projector}");
+    assert!(projector.contains("- #swarm:gamecult.org has, from her: (words she had been sent).") && projector.contains("In her thought: (words she had been sent)."), "{projector}");
 }
 
 #[test]

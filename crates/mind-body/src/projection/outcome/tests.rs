@@ -19,22 +19,23 @@ fn told(record: &Value) -> (Vec<String>, Vec<String>) {
 }
 
 #[test]
-fn a_line_that_went_out_is_told_verbatim_where_it_went() {
+fn a_line_that_went_out_is_told_as_the_room_having_it() {
     let (lines, omitted) = told(&record("I nod. <typed>Hi Nibu.\n\nGood tag.</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [] }), &["Hi Nibu.\n\nGood tag."]));
-    assert_eq!(lines, ["- He said in #minds:gamecult.org: \"Hi Nibu.\\n\\nGood tag.\""], "escaped as every packet line is");
+    assert_eq!(lines, ["- #minds:gamecult.org has, from him: \"Hi Nibu.\\n\\nGood tag.\"."], "escaped as every packet line is");
     assert!(omitted.is_empty(), "{omitted:?}");
 }
 
 #[test]
-fn a_refused_echo_and_a_line_past_the_turns_lines_are_told_with_her_draft() {
+fn a_refused_echo_quotes_nothing_and_a_line_past_the_turns_lines_is_told_with_his_draft() {
     let (echo, _) = told(&record("<typed>The economy is still the least-built part!</typed> I say it back.", json!({ "say": [{ "draft": 1 }], "gaps": [] }), &[]));
-    assert_eq!(echo, ["- These were mostly the words he had just heard, so they did not go out as his own. He wrote: \"The economy is still the least-built part!\""]);
+    assert_eq!(echo, ["- Nothing reached #minds:gamecult.org. What he wrote was mostly the words he had just been sent, so none of it was sent."]);
+    assert!(!echo[0].contains("economy"), "an echo row shows none of their words (16.20.4)");
     let (over, _) = told(&record("<typed>One.</typed> <typed>Two.</typed> <typed>Three.</typed>", json!({ "say": [{ "draft": 1 }, { "draft": 2 }, { "draft": 3 }], "gaps": [] }), &["One.", "Two."]));
-    assert_eq!(over[2], "- He had already said enough that turn; this did not go out. He wrote: \"Three.\"", "{over:?}");
+    assert_eq!(over, ["- Nothing of this reached #minds:gamecult.org: he had already sent two lines that turn. He wrote: \"Three.\".", "- #minds:gamecult.org has, from him: \"One.\".", "- #minds:gamecult.org has, from him: \"Two.\"."], "what did not happen first, then what did");
 }
 
 #[test]
-fn a_gap_is_told_by_its_kind_with_a_draft_as_written_and_a_thought_as_thought() {
+fn each_gap_is_told_by_its_kind_with_a_draft_as_written_and_a_thought_as_thought() {
     let prose = "If Kiko asks again: <typed>Fine, you win.</typed> I want to see the shape of that sound. I'll tell Meta I'm fine, more or less.";
     let gaps = json!([
         { "kind": "conditional", "draft": 1, "quote": null, "detail": "only if asked" },
@@ -46,27 +47,53 @@ fn a_gap_is_told_by_its_kind_with_a_draft_as_written_and_a_thought_as_thought() 
     assert_eq!(
         lines,
         [
-            "- He wrote words for #minds:gamecult.org and did not say them. He wrote: \"Fine, you win.\"",
-            "- He reached for this; there is no way to do it from a chat turn yet; it is recorded as a request. In his thought: \"I want to see the shape of that sound.\"",
-            "- He meant to say something and did not write the words he would type, so nothing went out. In his thought: \"I'll tell Meta I'm fine, more or less.\"",
+            "- Nothing reached #minds:gamecult.org. He wrote this and did not send it, and it is not sent unless he sends it: \"Fine, you win.\".",
+            "- Nothing happened. He reached for something he has no way to do from here, now or later, and it will not happen by itself. In his thought: \"I want to see the shape of that sound.\". That he wanted it is kept in his record; no one has taken it up.",
+            "- Nothing reached #minds:gamecult.org. He meant to say something and wrote no words to send. In his thought: \"I'll tell Meta I'm fine, more or less.\".",
         ]
     );
     assert!(lines.iter().all(|line| !line.contains("MODEL-DETAIL")), "the model's detail is never what he is told");
     assert_eq!(omitted.len(), 1, "the unlocated gap is omitted and reported: {omitted:?}");
     assert!(omitted[0].contains("\"tell\""), "{omitted:?}");
+    let drafted = |kind: &str| told(&record("<typed>Tell her the render is late.</typed>", json!({ "say": [], "gaps": [{ "kind": kind, "draft": 1, "quote": null, "detail": "" }] }), &[])).0;
+    assert_eq!(drafted("addressee"), ["- Nothing reached anyone. He meant to send this and it was unclear to whom: \"Tell her the render is late.\"."]);
+    assert_eq!(drafted("elsewhere"), ["- Nothing reached anyone. He meant this for another room or another time, and nothing carries it there; it arrives only if he sends it there: \"Tell her the render is late.\"."]);
 }
 
 #[test]
-fn an_unfinished_draft_and_a_failed_turn_are_told_as_what_they_were() {
+fn a_promise_is_told_as_the_room_having_it_and_what_will_not_happen_by_itself() {
+    let text = "Missed you too. I'll send the render tonight.";
+    let promise = json!({ "interpreter": { "room": MINDS, "said": [{ "room": MINDS, "text": text }], "refused": [], "gaps": [{ "kind": "missing_affordance", "from": "draft", "draft": 1, "words": text }] }, "posted": [{ "event": "40", "room": MINDS, "text": text }] });
+    let (lines, omitted) = told(&promise);
+    assert_eq!(lines, ["- #minds:gamecult.org has, from him: \"Missed you too. I'll send the render tonight.\". It promises something he has no way to do, now or later, and it will not happen by itself. The line stands as he wrote it; he can add to it."], "told once, as a promise");
+    assert!(omitted.is_empty(), "{omitted:?}");
+    let unsent = json!({ "interpreter": { "room": MINDS, "said": [], "refused": [], "gaps": [{ "kind": "missing_affordance", "from": "draft", "draft": 1, "words": text }] }, "posted": [] });
+    assert_eq!(told(&unsent).0, ["- Nothing happened. He reached for something he has no way to do from here, now or later, and it will not happen by itself. He wrote: \"Missed you too. I'll send the render tonight.\". That he wanted it is kept in his record; no one has taken it up."], "no receipt, no promise row");
+}
+
+#[test]
+fn an_unfinished_draft_a_failed_turn_and_a_later_break_are_told_as_what_they_were() {
     let (lines, _) = told(&record("<typed>I was about to tell you that", json!({ "say": [], "gaps": [] }), &[]));
-    assert_eq!(lines, ["- The turn ended before he finished writing it; it did not go out. He wrote: \"I was about to tell you that\""]);
-    let failed = "- Nothing came of his last moment: it broke off before anything happened, not by his choice.";
+    assert_eq!(lines, ["- Nothing of this reached #minds:gamecult.org: the turn ended before he finished writing it. He wrote: \"I was about to tell you that\"."]);
+    let failed = "- Nothing reached the room, and nothing he meant last time happened: the turn broke off, not by his choice.";
     assert_eq!(told(&json!({ "failed": "the provider failed the call: Overloaded" })).0, [failed]);
     assert_eq!(told(&json!({ "interpreter": { "failed": "the answer is not the speech contract" }, "posted": [] })).0, [failed]);
+    let mut broke = record("<typed>Hi Nibu.</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [] }), &["Hi Nibu."]);
+    broke["broke_after"] = json!("commit");
+    assert_eq!(told(&broke).0, ["- #minds:gamecult.org has, from him: \"Hi Nibu.\".", "- Nothing more reached #minds:gamecult.org: the rest of that turn broke off, not by his choice."], "the receipts, then the rest of that turn broke off (C3c, 16.20.7)");
 }
 
 #[test]
-fn a_chosen_silence_tells_her_nothing_and_no_record_is_no_outcome() {
+fn a_record_that_failed_and_carries_receipts_is_malformed_told_nothing_and_reported() {
+    let mut both = record("<typed>Hi Nibu.</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [] }), &["Hi Nibu."]);
+    both["failed"] = json!("the commit broke");
+    let (lines, omitted) = told(&both);
+    assert!(lines.is_empty(), "{lines:?}");
+    assert!(omitted.len() == 1 && omitted[0].contains("malformed"), "{omitted:?}");
+}
+
+#[test]
+fn a_chosen_silence_tells_him_nothing_and_no_record_is_no_outcome() {
     let silent = outcome_of(&record("The quiet is fine. I let it be.", json!({ "say": [], "gaps": [] }), &[])).unwrap();
     assert_eq!((silent.len(), silent.omitted.len()), (0, 0));
     assert_eq!(outcome_of(&Value::Null), None);
@@ -82,9 +109,9 @@ fn a_line_said_with_no_receipt_is_not_told_as_said() {
 #[test]
 fn the_table_speaks_of_her_in_her_own_pronouns() {
     let outcome = outcome_of(&record("<typed>Hi.</typed> <typed>There.</typed> <typed>Again.</typed>", json!({ "say": [{ "draft": 1 }, { "draft": 2 }, { "draft": 3 }], "gaps": [] }), &["Hi.", "There."])).unwrap();
-    for (pronouns, line) in [("she/her", "- She had already said enough that turn"), ("any", "- They had already said enough that turn")] {
+    for (pronouns, line) in [("she/her", "she had already sent two lines"), ("any", "they had already sent two lines")] {
         let her = crate::projection::select::forms(&json!({ "presentation": { "pronouns": pronouns } }));
-        assert!(outcome.lines(her)[2].starts_with(line), "{pronouns}: {:?}", outcome.lines(her));
+        assert!(outcome.lines(her)[0].contains(line), "{pronouns}: {:?}", outcome.lines(her));
     }
 }
 
@@ -102,7 +129,7 @@ fn no_other_source_builds_her_outcome_and_this_one_writes_nothing() {
         ("harness.rs", include_str!("../harness.rs")),
         ("projection.rs", include_str!("../../projection.rs")),
     ] {
-        for told in ["recorded as a request", "broke off before anything happened", "did not go out"] {
+        for told in ["will not happen by itself", "so none of it was sent", "now ending with", "has, from "] {
             assert!(!source.contains(told), "{name} builds outcome text: {told}");
         }
     }
@@ -117,27 +144,26 @@ fn amended(target: &str, edited: Value) -> Value {
 #[test]
 fn an_amendment_is_told_by_the_actuators_receipt() {
     let made = told(&amended("a1", json!([{ "event": "$ev-1", "refusal": null }])));
-    assert_eq!(made.0, ["- He added to what he said in #minds:gamecult.org: \"Couldn't send it after all.\""]);
-    for (refusal, why) in [("not_found", "it is gone."), ("not_hers", "it is not a line of his."), ("too_long", "it would be too long.")] {
+    assert_eq!(made.0, ["- #minds:gamecult.org has his line, now ending with: \"Couldn't send it after all.\". The rest of the line is as it was."]);
+    for (refusal, why) in [("not_found", "the line is gone."), ("not_hers", "the line is not his."), ("too_long", "the line would be too long.")] {
         let (lines, _) = told(&amended("a1", json!([{ "event": "$ev-1", "refusal": refusal }])));
-        assert_eq!(lines, [format!("- The line he meant to add to could not be changed: {why} He wrote: \"Couldn't send it after all.\"")]);
+        assert_eq!(lines, [format!("- Nothing changed in #minds:gamecult.org: {why} He wrote: \"Couldn't send it after all.\".")]);
     }
     let (lines, omitted) = told(&amended("a1", json!([])));
     assert!(lines.is_empty() && omitted[0].contains("no receipt"), "an amendment nothing says was made is not told as made: {lines:?} {omitted:?}");
     let (off, _) = told(&amended("zz", json!([])));
-    assert_eq!(off, ["- He meant to add to something he said, and it was not changed. He wrote: \"Couldn't send it after all.\""]);
+    assert_eq!(off, ["- Nothing changed, and nothing reached #minds:gamecult.org: the line he meant to add to is not one he can add to here. He wrote: \"Couldn't send it after all.\"."]);
 }
 
 #[test]
 fn a_note_to_self_is_told_as_left_and_never_as_read() {
     let note = |suggest: Value| record("<typed>The kettle wants a softer attack.</typed> <typed>And the door.</typed>", json!({ "say": [], "gaps": [], "suggest": suggest }), &[]);
     let (left, _) = told(&note(json!([{ "kind": "idea", "draft": 1, "about": null, "private": false }])));
-    assert_eq!(left, ["- He left a note for Self: \"The kettle wants a softer attack.\". It is in Self's inbox, for when Self next reads it."]);
+    assert_eq!(left, ["- He left Self a note: \"The kettle wants a softer attack.\". It waits in Self's inbox until Self reads it; nothing tells him when, and nothing in it happens by itself."]);
     let (private, _) = told(&note(json!([{ "kind": "idea", "draft": 1, "about": null, "private": true }])));
-    assert_eq!(private, ["- He meant to leave Self a note, and it was not left: it carried something he may not pass on. He wrote: \"The kettle wants a softer attack.\""]);
+    assert_eq!(private, ["- No note was left: it carried something he may not pass on."]);
     let (second, _) = told(&note(json!([{ "kind": "idea", "draft": 1, "about": null, "private": false }, { "kind": "idea", "draft": 2, "about": null, "private": false }])));
-    assert!(second.contains(&"- He had already left Self a note that turn. He wrote: \"And the door.\"".to_owned()) && second.len() == 2, "{second:?}");
-    assert!(left.iter().chain(&private).chain(&second).all(|line| !line.contains(" read it") || line.contains("next reads it")), "read is never claimed");
+    assert_eq!(second, ["- No second note was left: one a turn.", "- He left Self a note: \"The kettle wants a softer attack.\". It waits in Self's inbox until Self reads it; nothing tells him when, and nothing in it happens by itself."]);
 }
 
 #[test]
@@ -145,12 +171,89 @@ fn soul_someone_elses_words_in_his_thought_are_shown_as_his_thought_never_as_his
     let prose = "Meta said, \"Nobody touches the release branch tonight.\" I keep turning that over.";
     let (lines, _) = told(&record(prose, json!({ "say": [], "gaps": [{ "kind": "unwritten", "draft": null, "quote": "Nobody touches the release branch tonight.", "detail": "" }] }), &[]));
     assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].ends_with("In his thought: \"Nobody touches the release branch tonight.\"") && !lines[0].contains("He wrote"), "{lines:?}");
+    assert!(lines[0].ends_with("In his thought: \"Nobody touches the release branch tonight.\".") && !lines[0].contains("He wrote"), "{lines:?}");
 }
 
 #[test]
 fn soul_a_gap_that_contradicts_what_went_out_is_not_told() {
     let (lines, omitted) = told(&record("<typed>Hi Nibu.</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [{ "kind": "conditional", "draft": 1, "quote": null, "detail": "" }] }), &["Hi Nibu."]));
-    assert_eq!(lines, ["- He said in #minds:gamecult.org: \"Hi Nibu.\""]);
+    assert_eq!(lines, ["- #minds:gamecult.org has, from him: \"Hi Nibu.\"."]);
     assert!(omitted.iter().any(|why| why.contains("acted")), "{omitted:?}");
+}
+
+/// Every row of the table (16.20.5), each record with what it was built to show.
+fn every_row() -> Vec<Value> {
+    let text = "Missed you too. I'll send the render tonight.";
+    let mut broke = record("<typed>Hi Nibu.</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [] }), &["Hi Nibu."]);
+    broke["broke_after"] = json!("commit");
+    let note = |suggest: Value| record("<typed>The kettle wants a softer attack.</typed> <typed>And the door.</typed>", json!({ "say": [], "gaps": [], "suggest": suggest }), &[]);
+    vec![
+        record("<typed>The economy is still the least-built part!</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [] }), &[]),
+        record("<typed>One.</typed> <typed>Two.</typed> <typed>Three.</typed>", json!({ "say": [{ "draft": 1 }, { "draft": 2 }, { "draft": 3 }], "gaps": [] }), &["One.", "Two."]),
+        record(
+            "If Kiko asks again: <typed>Fine, you win.</typed> <typed>Tell her.</typed> <typed>Later, maybe.</typed> I want to see the shape of that sound. I'll tell Meta I'm fine, more or less. <typed>And then",
+            json!({ "say": [], "gaps": [
+                { "kind": "conditional", "draft": 1, "quote": null, "detail": "" },
+                { "kind": "addressee", "draft": 2, "quote": null, "detail": "" },
+                { "kind": "elsewhere", "draft": 3, "quote": null, "detail": "" },
+                { "kind": "missing_affordance", "draft": null, "quote": "I want to see the shape of that sound.", "detail": "" },
+                { "kind": "unwritten", "draft": null, "quote": "I'll tell Meta I'm fine, more or less.", "detail": "" },
+            ] }),
+            &[],
+        ),
+        json!({ "interpreter": { "room": MINDS, "said": [{ "room": MINDS, "text": text }], "refused": [], "gaps": [{ "kind": "missing_affordance", "from": "draft", "draft": 1, "words": text }] }, "posted": [{ "event": "40", "room": MINDS, "text": text }] }),
+        amended("a1", json!([{ "event": "$ev-1", "refusal": null }])),
+        amended("a1", json!([{ "event": "$ev-1", "refusal": "too_long" }])),
+        amended("zz", json!([])),
+        note(json!([{ "kind": "idea", "draft": 1, "about": null, "private": false }, { "kind": "idea", "draft": 2, "about": null, "private": false }])),
+        note(json!([{ "kind": "idea", "draft": 1, "about": null, "private": true }])),
+        json!({ "failed": "the provider failed the call: Overloaded" }),
+        broke,
+    ]
+}
+
+#[test]
+fn i16_10_every_lines_first_clause_is_what_its_receipt_says_reached_the_room() {
+    let her = packet().forms;
+    let mut rows = 0;
+    for record in every_row() {
+        let outcome = outcome_of(&record).unwrap();
+        for part in &outcome.parts {
+            let quoted = |text: &str| spoken(text);
+            let (reached, rest) = (part.reached(her, &quoted), part.rest(her, &quoted));
+            assert_eq!(part.line(her, usize::MAX, &[]), format!("- {reached}{rest}"), "{part:?}");
+            // "{Room} has" only on a receipt that a line went out or was added to.
+            let receipt = matches!(part, Part::Said { .. } | Part::Promise { .. } | Part::Amended { .. });
+            assert_eq!(reached.starts_with("#minds:gamecult.org has"), receipt, "{part:?}: {reached}");
+            assert!(receipt || matches!(part, Part::NoteLeft(_)) || reached.starts_with("Nothing") || reached.starts_with("No "), "{part:?}: {reached}");
+            for claim in ["Nothing reached", "reached the room", "reached anyone", " has, from", "now ending with", "went out"] {
+                assert!(!rest.contains(claim), "{part:?}: only the first clause says what reached the room: {rest}");
+            }
+            rows += 1;
+        }
+    }
+    assert!(rows >= 16, "{rows}");
+}
+
+#[test]
+fn no_row_says_as_her_own_recorded_as_queued_or_landed() {
+    for pronouns in ["she/her", "he/him", "any"] {
+        let her = crate::projection::select::forms(&json!({ "presentation": { "pronouns": pronouns } }));
+        for record in every_row() {
+            for line in outcome_of(&record).unwrap().lines(her) {
+                for banned in ["as her own", "as his own", "as their own", "recorded as", "queue", "landed"] {
+                    assert!(!line.contains(banned), "{pronouns}: {banned} in {line}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_quote_that_is_mostly_words_she_was_sent_this_turn_is_not_shown_to_the_projector() {
+    let said = "QUARTZ-HERON-SENTINEL is back at the door.";
+    let outcome = outcome_of(&record(&format!("<typed>{said}</typed>"), json!({ "say": [{ "draft": 1 }], "gaps": [] }), &[said])).unwrap();
+    let her = packet().forms;
+    assert_eq!(outcome.line(0, her, usize::MAX, &["Heimdall, QUARTZ-HERON-SENTINEL is back at the door.".to_owned()]), "- #minds:gamecult.org has, from him: (words he had been sent).");
+    assert_eq!(outcome.line(0, her, usize::MAX, &["Something else entirely, said today.".to_owned()]), format!("- #minds:gamecult.org has, from him: {}.", spoken(said)), "his own words are shown");
 }

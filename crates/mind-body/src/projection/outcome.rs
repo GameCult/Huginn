@@ -1,22 +1,26 @@
-//! What came of her last turn (map 16.16, as amended by 16.19): what she meant to do, and what happened, which she finds
-//! out only now. She acts only by intent in her prose; the Interpreter and the actuator turn it into effects she never
-//! sees, so her next packet opens with them, first and under its own guard (`select`).
+//! What came of her last turn (map 16.16, as amended by 16.19 and 16.20): what she meant to do, and what happened, which
+//! she finds out only now. She acts only by intent in her prose; the Interpreter and the actuator turn it into effects she
+//! never sees, so her next packet opens with them, first and under its own guard (`select`).
 //!
 //! `outcome_of` derives it from one turn's record, and nothing else writes it: no persona-state field, no file. The
-//! record is the Interpreter's decision unchanged under `interpreter`, with the actuator's receipts beside it under
-//! `posted` (each line that went out: `{event, room, text}`), or `failed` when the turn broke off. The simulator builds
-//! it from a turn's report and the lines its room appended; live, it is the C3c commit's trace record, which must carry
-//! that shape.
+//! record is one of two shapes, never both (map 16.20.7): the Interpreter's decision unchanged under `interpreter`, with
+//! the actuator's receipts beside it (`posted`, each line that went out as `{event, room, text}`; `edited`) and
+//! `broke_after` when a later step broke; or `failed` alone, when the turn sent nothing and broke off. The simulator
+//! builds it from a turn's report and the lines its room appended; live, it is the C3c commit's trace record, which must
+//! carry that shape.
 //!
-//! What she is told is this module's table, keyed by typed reasons (`Refusal`, `GapKind`), in the packet's one person
-//! (her `Forms`). Model text is never what she is told: a gap's `detail` is not read. Her words are shown only as what
-//! they are: a draft (she wrote it) or a located passage of her thought. What she cannot be told truly is omitted and
-//! reported: an unlocated gap, a kind the contract does not name, a line the record holds no receipt for.
+//! Every line she is told says two things, in this order (map 16.20.5): what reached the room, which `Part::reached`
+//! derives from the receipts alone (I16.10), and then what will not happen by itself, from the typed reason (`Refusal`,
+//! `GapKind`), in the packet's one person (her `Forms`). No other clause says what reached the room. Model text is
+//! never what she is told: a gap's `detail` is not read. Her words are shown only as what they are: a draft (she wrote
+//! it) or a located passage of her thought. What she cannot be told truly is omitted and reported: an unlocated gap, a
+//! kind the contract does not name, a line the record holds no receipt for, a malformed record.
 
 use serde_json::Value;
 
-use super::interpret::{GapKind, Refusal};
-use super::select::{Forms, clip, spoken};
+use super::interpret::{ECHO_OVERLAP, GapKind, MAX_LINES, Refusal};
+use super::narrate::heard_overlap;
+use super::select::{Forms, capitalized, clip, spoken};
 
 /// A line of hers that went out, as the actuator's receipt names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,22 +47,29 @@ enum EditRefusal {
     TooLong,
 }
 
-/// One thing that came of her last turn, by its typed reason.
+/// One thing that came of her last turn, by its typed reason. A part that reached the room carries the receipt that says
+/// so (`Said`, `Promise`, `Amended`; a note's receipt is the record that holds it); every other part names the room that
+/// nothing reached, when the record names one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Part {
+    /// A posted receipt.
     Said { room: String, text: String },
-    Refused(Refusal, String),
+    /// A posted receipt whose line promises an act she has no way to do: a `missing_affordance` gap naming it (16.20.6).
+    Promise { room: String, text: String },
+    Refused { reason: Refusal, room: Option<String>, text: String },
     Gap { kind: GapKind, room: Option<String>, quote: Quote },
-    Unfinished(String),
-    /// Her words were added after a line of hers.
+    Unfinished { room: Option<String>, text: String },
+    /// An edited receipt with no refusal: her words were added after a line of hers.
     Amended { room: String, added: String },
     /// An addition that changed nothing: refused by code (None) or by the actuator.
-    NotAmended(Option<EditRefusal>, String),
+    NotAmended { refusal: Option<EditRefusal>, room: Option<String>, added: String },
     /// A note to Self, recorded in her turn's record: never claimed read.
     NoteLeft(String),
     /// A note not left: private, or a second one.
-    NoteRefused(Refusal, String),
+    NoteRefused(Refusal),
     Failed,
+    /// Receipts went out, and a later step of the turn broke (C3c's `broke_after`, 16.20.7).
+    BrokeAfter { room: Option<String> },
 }
 
 /// What came of her last turn: what she is told, what she is not and why, and the lines that went out.
@@ -74,55 +85,72 @@ fn words(value: &Value) -> Option<String> {
     value.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
 }
 
+/// Whether the record holds a receipt of anything having happened: a line that went out, or an edit the actuator answered.
+fn has_receipts(record: &Value) -> bool {
+    ["posted", "edited"].iter().any(|key| record[*key].as_array().is_some_and(|receipts| !receipts.is_empty()))
+}
+
 /// What came of the turn `record` records; None when there is no record. A record with nothing to tell (a chosen silence,
 /// nothing drafted, nothing reached for) is an empty outcome, and no section is rendered from it.
+///
+/// The record is one of two shapes, never both (C3c, map 16.20.7): `failed`, when the turn sent nothing and broke off; or
+/// the decision with its receipts, and `broke_after` naming the step when a later step broke. A record with both `failed`
+/// and receipts is malformed: she is told nothing of it, and it is reported.
 pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     if !record.is_object() {
         return None;
     }
     let mut outcome = Outcome::default();
     let decision = &record["interpreter"];
-    if record.get("failed").is_some() || decision.get("failed").is_some() {
+    let failed = record.get("failed").is_some() || decision.get("failed").is_some();
+    if failed && has_receipts(record) {
+        outcome.omitted.push("a malformed record: it says the turn failed and carries receipts".to_owned());
+        return Some(outcome);
+    }
+    if failed {
         outcome.parts.push(Part::Failed);
         return Some(outcome);
     }
     let room = words(&decision["room"]);
+    let mut receipts: Vec<Posted> = Vec::new();
     for receipt in record["posted"].as_array().into_iter().flatten() {
         let (Some(event), Some(room), Some(text)) = (words(&receipt["event"]), words(&receipt["room"]), words(&receipt["text"])) else {
             outcome.omitted.push(format!("a receipt without its event, room or text: {receipt}"));
             continue;
         };
-        outcome.parts.push(Part::Said { room: room.clone(), text: text.clone() });
-        outcome.posted.push(Posted { event, room, text });
+        receipts.push(Posted { event, room, text });
     }
     for line in decision["said"].as_array().into_iter().flatten() {
-        let went = outcome.posted.iter().any(|posted| Some(posted.room.as_str()) == line["room"].as_str() && Some(posted.text.as_str()) == line["text"].as_str());
+        let went = receipts.iter().any(|posted| Some(posted.room.as_str()) == line["room"].as_str() && Some(posted.text.as_str()) == line["text"].as_str());
         if !went {
             outcome.omitted.push(format!("a line said with no receipt that it went out: {}", line["text"]));
         }
     }
     for refusal in decision["refused"].as_array().into_iter().flatten() {
         match (serde_json::from_value::<Refusal>(refusal["reason"].clone()), words(&refusal["text"])) {
-            (Ok(reason @ (Refusal::Echo | Refusal::OverLines)), Some(text)) => outcome.parts.push(Part::Refused(reason, text)),
-            (Ok(Refusal::NotAmendable), Some(text)) => outcome.parts.push(Part::NotAmended(None, text)),
-            (Ok(reason @ (Refusal::Private | Refusal::SecondNote)), Some(text)) => outcome.parts.push(Part::NoteRefused(reason, text)),
+            (Ok(reason @ (Refusal::Echo | Refusal::OverLines)), Some(text)) => outcome.parts.push(Part::Refused { reason, room: room.clone(), text }),
+            (Ok(Refusal::NotAmendable), Some(added)) => outcome.parts.push(Part::NotAmended { refusal: None, room: room.clone(), added }),
+            (Ok(reason @ (Refusal::Private | Refusal::SecondNote)), Some(_)) => outcome.parts.push(Part::NoteRefused(reason)),
             _ => outcome.omitted.push(format!("a refusal that is no act of hers: {}", refusal["why"])),
         }
     }
     // An amendment is told by the actuator's receipt (`edited`: `{event, refusal}`), never by the decision alone.
     for amended in decision["amended"].as_array().into_iter().flatten() {
-        let (Some(room), Some(added)) = (words(&amended["room"]), words(&amended["added"])) else {
+        let (Some(at), Some(added)) = (words(&amended["room"]), words(&amended["added"])) else {
             outcome.omitted.push(format!("an amendment without its room or words: {amended}"));
             continue;
         };
         let receipt = record["edited"].as_array().into_iter().flatten().find(|receipt| receipt["event"] == amended["event"]);
         match receipt.map(|receipt| (receipt["refusal"].is_null(), serde_json::from_value::<EditRefusal>(receipt["refusal"].clone()))) {
-            Some((true, _)) => outcome.parts.push(Part::Amended { room, added }),
-            Some((false, Ok(refusal))) => outcome.parts.push(Part::NotAmended(Some(refusal), added)),
+            Some((true, _)) => outcome.parts.push(Part::Amended { room: at, added }),
+            Some((false, Ok(refusal))) => outcome.parts.push(Part::NotAmended { refusal: Some(refusal), room: Some(at), added }),
             Some((false, Err(_))) => outcome.omitted.push(format!("an amendment refused for a reason no table names: {}", receipt.map_or(Value::Null, |receipt| receipt["refusal"].clone()))),
             None => outcome.omitted.push(format!("an amendment with no receipt that it was made: {}", amended["added"])),
         }
     }
+    // A reach that names a line which went out is a promise: the receipt says it reached the room, and she is told what
+    // it promises (16.20.6). Each receipt is told once, as a promise or as said.
+    let mut promised: Vec<usize> = Vec::new();
     for gap in decision["gaps"].as_array().into_iter().flatten() {
         let kind = serde_json::from_value::<GapKind>(gap["kind"].clone()).unwrap_or(GapKind::Unresolved);
         let quote = match (gap["from"].as_str(), words(&gap["words"])) {
@@ -130,10 +158,21 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
             (Some("thought"), Some(text)) => Some(Quote::Thought(text)),
             _ => None,
         };
-        match quote {
-            Some(quote) if kind != GapKind::Unresolved => outcome.parts.push(Part::Gap { kind, room: room.clone(), quote }),
+        let sent = match &quote {
+            Some(Quote::Wrote(text)) if kind == GapKind::MissingAffordance => (0..receipts.len()).find(|at| receipts[*at].text == *text && !promised.contains(at)),
+            _ => None,
+        };
+        match (quote, sent) {
+            (_, Some(at)) => {
+                promised.push(at);
+                outcome.parts.push(Part::Promise { room: receipts[at].room.clone(), text: receipts[at].text.clone() });
+            }
+            (Some(quote), None) if kind != GapKind::Unresolved => outcome.parts.push(Part::Gap { kind, room: room.clone(), quote }),
             _ => outcome.omitted.push(format!("a gap she cannot be shown truly (kind {}, from {}): {}", gap["kind"], gap["from"], gap["quote"])),
         }
+    }
+    for (_, posted) in receipts.iter().enumerate().filter(|(at, _)| !promised.contains(at)) {
+        outcome.parts.push(Part::Said { room: posted.room.clone(), text: posted.text.clone() });
     }
     // A note is recorded by the record that holds it: the turn's record is Self's inbox.
     for note in decision["suggestions"].as_array().into_iter().flatten() {
@@ -143,50 +182,112 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
         }
     }
     if let Some(text) = words(&decision["unfinished"]) {
-        outcome.parts.push(Part::Unfinished(text));
+        outcome.parts.push(Part::Unfinished { room: room.clone(), text });
     }
+    if words(&record["broke_after"]).is_some() {
+        outcome.parts.push(Part::BrokeAfter { room });
+    }
+    outcome.parts.sort_by_key(Part::rank);
+    outcome.posted = receipts;
     Some(outcome)
 }
 
+/// The lines one turn may say, in words.
+fn lines_word() -> String {
+    match MAX_LINES {
+        1 => "one line".into(),
+        2 => "two lines".into(),
+        3 => "three lines".into(),
+        n => format!("{n} lines"),
+    }
+}
+
 impl Part {
-    /// The line she is told: the table's sentence, in her pronouns, then her words, held to `quote_max` bytes.
-    fn line(&self, her: Forms, quote_max: usize) -> String {
-        let Forms { subj, cap_subj, poss, .. } = her;
-        let quoted = |text: &str| spoken(&clip(text, quote_max));
+    /// Where the part falls in what she is told (16.20.5): what broke, then what did not happen, then promises, then what
+    /// reached the room, then a later step that broke.
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Failed => 0,
+            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) => 1,
+            Self::Promise { .. } => 2,
+            Self::Said { .. } | Self::Amended { .. } | Self::NoteLeft(_) => 3,
+            Self::BrokeAfter { .. } => 4,
+        }
+    }
+
+    /// What reached the room, from the part's receipt alone (16.20.5, I16.10): "{Room} has …" only where a receipt says a
+    /// line went out or was added to, a note only where the record holds it, and otherwise what reached no one. No other
+    /// clause of a line says what reached the room.
+    fn reached(&self, her: Forms, quoted: &dyn Fn(&str) -> String) -> String {
+        let Forms { subj, cap_subj, obj, poss, .. } = her;
+        let place = |room: &Option<String>| room.clone().unwrap_or_else(|| "the room".to_owned());
+        match self {
+            Self::Said { room, text } | Self::Promise { room, text } => format!("{} has, from {obj}: {}.", capitalized(room), quoted(text)),
+            Self::Amended { room, added } => format!("{} has {poss} line, now ending with: {}.", capitalized(room), quoted(added)),
+            Self::NoteLeft(text) => format!("{cap_subj} left Self a note: {}.", quoted(text)),
+            Self::Refused { reason: Refusal::Echo, room, .. } | Self::Gap { kind: GapKind::Conditional | GapKind::Unwritten | GapKind::Unresolved, room, .. } => format!("Nothing reached {}.", place(room)),
+            Self::Refused { room, .. } | Self::Unfinished { room, .. } => format!("Nothing of this reached {}:", place(room)),
+            Self::Gap { kind: GapKind::Addressee | GapKind::Elsewhere, .. } => "Nothing reached anyone.".to_owned(),
+            Self::Gap { kind: GapKind::MissingAffordance, .. } => "Nothing happened.".to_owned(),
+            Self::NotAmended { refusal: None, room, .. } => format!("Nothing changed, and nothing reached {}:", place(room)),
+            Self::NotAmended { refusal: Some(_), room, .. } => format!("Nothing changed in {}:", place(room)),
+            Self::NoteRefused(Refusal::SecondNote) => "No second note was left:".to_owned(),
+            Self::NoteRefused(_) => "No note was left:".to_owned(),
+            Self::Failed => format!("Nothing reached the room, and nothing {subj} meant last time happened:"),
+            Self::BrokeAfter { room } => format!("Nothing more reached {}:", place(room)),
+        }
+    }
+
+    /// Why, and what will not happen by itself (16.20.5), from the part's typed reason: never a word about what reached
+    /// the room, which is `reached`'s alone.
+    fn rest(&self, her: Forms, quoted: &dyn Fn(&str) -> String) -> String {
+        let Forms { subj, cap_subj, obj, poss, has, s, .. } = her;
         let shown = |quote: &Quote| match quote {
-            Quote::Wrote(text) => format!("{cap_subj} wrote: {}", quoted(text)),
-            Quote::Thought(text) => format!("In {poss} thought: {}", quoted(text)),
+            Quote::Wrote(text) => format!("{cap_subj} wrote: {}.", quoted(text)),
+            Quote::Thought(text) => format!("In {poss} thought: {}.", quoted(text)),
+        };
+        // A draft gap's words follow its sentence after a colon; a passage of her thought is shown as her thought.
+        let after = |sentence: String, quote: &Quote| match quote {
+            Quote::Wrote(text) => format!(" {sentence}: {}.", quoted(text)),
+            Quote::Thought(_) => format!(" {sentence}. {}", shown(quote)),
         };
         match self {
-            Self::Said { room, text } => format!("- {cap_subj} said in {room}: {}", quoted(text)),
-            Self::Refused(Refusal::Echo, text) => format!("- These were mostly the words {subj} had just heard, so they did not go out as {poss} own. {}", shown(&Quote::Wrote(text.clone()))),
-            Self::Refused(_, text) => format!("- {cap_subj} had already said enough that turn; this did not go out. {}", shown(&Quote::Wrote(text.clone()))),
-            Self::Gap { kind, room, quote } => {
-                let sentence = match kind {
-                    GapKind::Conditional => format!("{cap_subj} wrote words for {} and did not say them.", room.as_deref().unwrap_or("the room")),
-                    GapKind::Addressee => format!("{cap_subj} meant this for someone, and it was unclear whom; nothing reached them."),
-                    GapKind::Elsewhere => format!("{cap_subj} meant this for another room or another time; nothing reached anyone."),
-                    GapKind::MissingAffordance => format!("{cap_subj} reached for this; there is no way to do it from a chat turn yet; it is recorded as a request."),
-                    GapKind::Unwritten | GapKind::Unresolved => format!("{cap_subj} meant to say something and did not write the words {subj} would type, so nothing went out."),
-                };
-                format!("- {sentence} {}", shown(quote))
-            }
-            Self::Unfinished(text) => format!("- The turn ended before {subj} finished writing it; it did not go out. {}", shown(&Quote::Wrote(text.clone()))),
-            Self::Amended { room, added } => format!("- {cap_subj} added to what {subj} said in {room}: {}", quoted(added)),
-            Self::NotAmended(refusal, added) => {
+            Self::Said { .. } => String::new(),
+            Self::Amended { .. } => " The rest of the line is as it was.".to_owned(),
+            Self::Promise { .. } => format!(" It promises something {subj} {has} no way to do, now or later, and it will not happen by itself. The line stands as {subj} wrote it; {subj} can add to it."),
+            Self::NoteLeft(_) => format!(" It waits in Self's inbox until Self reads it; nothing tells {obj} when, and nothing in it happens by itself."),
+            Self::Refused { reason: Refusal::Echo, .. } => format!(" What {subj} wrote was mostly the words {subj} had just been sent, so none of it was sent."),
+            Self::Refused { text, .. } => format!(" {subj} had already sent {} that turn. {}", lines_word(), shown(&Quote::Wrote(text.clone()))),
+            Self::Gap { kind: GapKind::Conditional, quote, .. } => after(format!("{cap_subj} wrote this and did not send it, and it is not sent unless {subj} send{s} it"), quote),
+            Self::Gap { kind: GapKind::Addressee, quote, .. } => after(format!("{cap_subj} meant to send this and it was unclear to whom"), quote),
+            Self::Gap { kind: GapKind::Elsewhere, quote, .. } => after(format!("{cap_subj} meant this for another room or another time, and nothing carries it there; it arrives only if {subj} send{s} it there"), quote),
+            Self::Gap { kind: GapKind::MissingAffordance, quote, .. } => format!(" {cap_subj} reached for something {subj} {has} no way to do from here, now or later, and it will not happen by itself. {} That {subj} wanted it is kept in {poss} record; no one has taken it up.", shown(quote)),
+            Self::Gap { quote, .. } => format!(" {cap_subj} meant to say something and wrote no words to send. {}", shown(quote)),
+            Self::Unfinished { text, .. } => format!(" the turn ended before {subj} finished writing it. {}", shown(&Quote::Wrote(text.clone()))),
+            Self::NotAmended { refusal: None, added, .. } => format!(" the line {subj} meant to add to is not one {subj} can add to here. {}", shown(&Quote::Wrote(added.clone()))),
+            Self::NotAmended { refusal: Some(refusal), added, .. } => {
                 let why = match refusal {
-                    None => format!("{cap_subj} meant to add to something {subj} said, and it was not changed."),
-                    Some(EditRefusal::NotFound) => format!("The line {subj} meant to add to could not be changed: it is gone."),
-                    Some(EditRefusal::NotHers) => format!("The line {subj} meant to add to could not be changed: it is not a line of {poss}."),
-                    Some(EditRefusal::TooLong) => format!("The line {subj} meant to add to could not be changed: it would be too long."),
+                    EditRefusal::NotFound => "the line is gone.".to_owned(),
+                    EditRefusal::NotHers => format!("the line is not {poss}."),
+                    EditRefusal::TooLong => "the line would be too long.".to_owned(),
                 };
-                format!("- {why} {}", shown(&Quote::Wrote(added.clone())))
+                format!(" {why} {}", shown(&Quote::Wrote(added.clone())))
             }
-            Self::NoteLeft(text) => format!("- {cap_subj} left a note for Self: {}. It is in Self's inbox, for when Self next reads it.", quoted(text)),
-            Self::NoteRefused(Refusal::SecondNote, text) => format!("- {cap_subj} had already left Self a note that turn. {}", shown(&Quote::Wrote(text.clone()))),
-            Self::NoteRefused(_, text) => format!("- {cap_subj} meant to leave Self a note, and it was not left: it carried something {subj} may not pass on. {}", shown(&Quote::Wrote(text.clone()))),
-            Self::Failed => format!("- Nothing came of {poss} last moment: it broke off before anything happened, not by {poss} choice."),
+            Self::NoteRefused(Refusal::SecondNote) => " one a turn.".to_owned(),
+            Self::NoteRefused(_) => format!(" it carried something {subj} may not pass on."),
+            Self::Failed => format!(" the turn broke off, not by {poss} choice."),
+            Self::BrokeAfter { .. } => format!(" the rest of that turn broke off, not by {poss} choice."),
         }
+    }
+
+    /// The line she is told: what reached the room, then why and what will not happen by itself, her words held to
+    /// `quote_max` bytes. A quote that is mostly words she was sent this turn (`sent`, the turn's bodies, by the echo
+    /// check's metric) is shown as "(words she had been sent)", so no run of words said to her this turn reaches the
+    /// Projector through her outcome (16.20.4, I16.7).
+    fn line(&self, her: Forms, quote_max: usize, sent: &[String]) -> String {
+        let sent = sent.join("\n");
+        let quoted = |text: &str| if !sent.is_empty() && heard_overlap(text, &sent) >= ECHO_OVERLAP { format!("(words {} had been sent)", her.subj) } else { spoken(&clip(text, quote_max)) };
+        format!("- {}{}", self.reached(her, &quoted), self.rest(her, &quoted))
     }
 }
 
@@ -196,14 +297,14 @@ impl Outcome {
         self.parts.len()
     }
 
-    /// The `at`th line she is told, its quotes held to `quote_max` bytes.
-    pub(crate) fn line(&self, at: usize, her: Forms, quote_max: usize) -> String {
-        self.parts[at].line(her, quote_max)
+    /// The `at`th line she is told, its quotes held to `quote_max` bytes and none of them mostly the words in `sent`.
+    pub(crate) fn line(&self, at: usize, her: Forms, quote_max: usize, sent: &[String]) -> String {
+        self.parts[at].line(her, quote_max, sent)
     }
 
-    /// Every line she is told, whole.
+    /// Every line she is told, whole: the report's.
     pub(crate) fn lines(&self, her: Forms) -> Vec<String> {
-        (0..self.len()).map(|at| self.line(at, her, usize::MAX)).collect()
+        (0..self.len()).map(|at| self.line(at, her, usize::MAX, &[])).collect()
     }
 }
 
