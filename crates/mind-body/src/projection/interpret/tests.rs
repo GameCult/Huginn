@@ -370,7 +370,7 @@ fn the_interpreter_is_told_what_he_can_do_here_from_the_packets_affordances() {
     assert!(prompt.contains("missing_affordance when his thought reaches for something his body cannot do this turn"), "{prompt}");
     let mut listening = packet();
     listening.affordances = vec![Affordance::Perceive];
-    assert!(speech_prompt(&listening, "x", "y", &Tuning::default()).contains("What he can do here:\nThis turn the room reaches him as typed lines; nothing"), "derived from the affordances, not a constant");
+    assert!(speech_prompt(&listening, "x", "y", &Tuning::default()).contains("What he can do here:\nThis turn the room reaches him as typed lines, and he can say nothing; nothing"), "derived from the affordances, not a constant");
 }
 
 #[test]

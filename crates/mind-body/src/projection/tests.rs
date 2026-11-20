@@ -268,10 +268,14 @@ fn a_state_with_one_sense_renders_it_and_a_state_with_none_only_the_turn_line() 
 fn the_turn_line_is_derived_from_the_affordances_alone() {
     let her = select::forms(&state());
     assert_eq!(select::turn_words(&[Affordance::Perceive, Affordance::Speak], her), "this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own; nothing she does here builds, changes or ships anything");
-    assert_eq!(select::turn_words(&[Affordance::Perceive], her), "this turn the room reaches her as typed lines; nothing she does here builds, changes or ships anything");
-    assert_eq!(select::turn_words(&[], her), "this turn no room reaches her and she can say nothing; nothing she does here builds, changes or ships anything");
+    assert_eq!(select::turn_words(&[Affordance::Perceive], her), "this turn the room reaches her as typed lines, and she can say nothing; nothing she does here builds, changes or ships anything");
+    assert_eq!(select::turn_words(&[Affordance::Speak], her), "this turn no room reaches her, and she can answer in the turn's room by typing lines of her own; nothing she does here builds, changes or ships anything");
+    assert_eq!(select::turn_words(&[], her), "this turn no room reaches her, and she can say nothing; nothing she does here builds, changes or ships anything");
     let them = select::forms(&json!({ "presentation": { "pronouns": "any" } }));
     assert!(select::turn_words(&[Affordance::Speak], them).ends_with("nothing they do here builds, changes or ships anything"));
+    // The sentence is derived (map 16.19.6): the first affordance of kind write removes it.
+    let writes = select::turn_words(&[Affordance::Perceive, Affordance::Speak, Affordance::TestWrite], her);
+    assert!(writes.ends_with(", and she can write") && !writes.contains("builds, changes or ships"), "{writes}");
     // The longest turn line and the heading fit the least body guard the tuning allows.
     for forms in [her, them, select::forms(&json!({ "presentation": { "pronouns": "he/him" } }))] {
         let longest = format!("Their body:\n- {}.\n", select::turn_words(CAN, forms));
@@ -279,20 +283,45 @@ fn the_turn_line_is_derived_from_the_affordances_alone() {
     }
 }
 
+/// A mouth whose read fails.
+struct Deaf;
+
+impl MouthReader for Deaf {
+    fn pending(&self) -> Result<ChatPending> {
+        anyhow::bail!("the mouth did not answer")
+    }
+}
+
 #[test]
-fn what_the_turn_can_do_comes_from_its_organs_and_its_room() {
+fn what_the_turn_can_do_comes_from_what_it_holds() {
     let chat = mouth();
     let with = Organs { persona: None, chat: Some(&chat), addressing: None, model: None };
     let without = Organs { chat: None, ..with };
-    assert_eq!(affordances(&with, Some("#swarm:gamecult.org")), [Affordance::Perceive, Affordance::Speak]);
-    assert_eq!(affordances(&with, None), [Affordance::Perceive], "no room, nowhere to speak");
-    assert_eq!(affordances(&without, Some("#swarm:gamecult.org")), [Affordance::Speak], "no mouth, no room reaches her");
-    // Through `project`: the packet carries what its organs can do; the request's room is the turn's.
+    let room = Some("#swarm:gamecult.org");
+    assert_eq!(affordances(&with, true, room, Through::Interpreter), [Affordance::Perceive, Affordance::Speak]);
+    assert_eq!(affordances(&with, true, None, Through::Interpreter), [Affordance::Perceive], "no room, nowhere to speak");
+    assert_eq!(affordances(&with, false, room, Through::Interpreter), [Affordance::Speak], "a failed read: no room reaches her");
+    assert_eq!(affordances(&without, false, room, Through::Interpreter), [], "a room and no send port: she can say nothing");
+    for through in [Through::Projector, Through::Persona] {
+        assert_eq!(affordances(&with, true, room, through), [Affordance::Perceive], "{through:?}: no Interpreter runs, so nothing she writes goes out");
+    }
+    // Through `project`: what the packet says she can do is what the turn held, not what the request asked for.
     let dir = tempfile::tempdir().unwrap();
     let stored = Stored(state());
-    let report = project(&Organs { persona: Some(&stored), ..without }, &request(dir.path(), None, None), now()).unwrap();
-    assert!(report["packet"]["context"].as_str().unwrap().contains("Her body:\n- this turn she can answer in the turn's room by typing lines of her own;"), "{}", report["packet"]["context"]);
-    assert_eq!(report["packet"]["affordances"], json!(["speak"]));
+    let context = |organs: &Organs, through: Through| {
+        let report = project(&Organs { persona: Some(&stored), ..*organs }, &Request { through, ..request(dir.path(), None, None) }, now()).unwrap();
+        (report["packet"]["context"].as_str().unwrap().to_owned(), report["packet"]["affordances"].clone())
+    };
+    let (body, can) = context(&without, Through::Interpreter);
+    assert!(body.contains("Her body:\n- this turn no room reaches her, and she can say nothing;"), "{body}");
+    assert_eq!(can, json!([]));
+    let deaf = Deaf;
+    let (body, can) = context(&Organs { chat: Some(&deaf), ..with }, Through::Interpreter);
+    assert!(body.contains("Her body:\n- this turn no room reaches her, and she can answer in the turn's room by typing lines of her own;"), "{body}");
+    assert_eq!(can, json!(["speak"]));
+    let (body, can) = context(&with, Through::Persona);
+    assert!(body.contains("Her body:\n- this turn the room reaches her as typed lines, and she can say nothing;"), "{body}");
+    assert_eq!(can, json!(["perceive"]));
 }
 
 #[test]

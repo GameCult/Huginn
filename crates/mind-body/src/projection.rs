@@ -113,16 +113,19 @@ pub struct Organs<'a> {
 }
 
 /// One thing she can do this turn, typed by what it does (map 16.6, 16.18). Derived by `affordances` from what the turn
-/// runs with, never written in state or in guidance. C3b adds `Read` from the Interpreter's tool list and K12 adds
-/// `Suggest`; neither is listed before the organ that backs it exists, so she is never told she can do what this turn
-/// cannot.
+/// actually holds, never written in state or in guidance, nor taken from what the request asks for (map 16.19.5). C3b
+/// adds `Read` from the Interpreter's tool list and K12 adds `Suggest`; neither is listed before the organ that backs it
+/// exists, so she is never told she can do what this turn cannot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Affordance {
     /// The room reaches her as typed lines: the mouth's `RoomLine` carries text only, and Select renders no images.
     Perceive,
-    /// She says whole lines of her prose in the turn's room (`interpret`).
+    /// She sends a draft of hers in the turn's room (`interpret`).
     Speak,
+    /// A test's stand-in for the first affordance that builds, changes or ships something (map 16.19.6): none exists yet.
+    #[cfg(test)]
+    TestWrite,
 }
 
 impl Affordance {
@@ -131,15 +134,22 @@ impl Affordance {
     pub(crate) fn writes(self) -> bool {
         match self {
             Self::Perceive | Self::Speak => false,
+            #[cfg(test)]
+            Self::TestWrite => true,
         }
     }
 }
 
-/// What this turn can do, from the organs it runs with and the turn's room (`select::turn_room`): the room's lines reach
-/// her when there is a mouth to read them, and she can speak when the turn has a room, the only one the Interpreter lets
-/// her speak in.
-pub(crate) fn affordances(organs: &Organs, room: Option<&str>) -> Vec<Affordance> {
-    [(organs.chat.is_some(), Affordance::Perceive), (room.is_some(), Affordance::Speak)].into_iter().filter_map(|(can, affordance)| can.then_some(affordance)).collect()
+/// What this turn can do, from what it holds (map 16.19.5):
+/// - `Perceive` when the room was read: the mouth's read returned (a harness fixture's and the simulated room's always
+///   do). A failed read, or no mouth, and no room reaches her.
+/// - `Speak` when the turn has a port her words go out through and a step that sends them: a mouth (the live mouth the
+///   commit sends through, a fixture's, or the simulated room), a room to speak in (`select::turn_room`, the only one the
+///   Interpreter lets her speak in), and the Interpreter running this turn. A run that stops at the Projector or the
+///   Persona says nothing, and its packet says she can say nothing.
+pub(crate) fn affordances(organs: &Organs, read: bool, room: Option<&str>, through: Through) -> Vec<Affordance> {
+    let speaks = organs.chat.is_some() && room.is_some() && through == Through::Interpreter;
+    [(read, Affordance::Perceive), (speaks, Affordance::Speak)].into_iter().filter_map(|(can, affordance)| can.then_some(affordance)).collect()
 }
 
 /// How far a render runs: the Projector's narration, or on through the Persona stage to her prose.
@@ -359,7 +369,7 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
     let history = History { recent: request.recent.clone(), ..History::default() };
     let people = People { operators: &request.operators, minds: &request.minds, own_sender: &request.own_sender };
     let inputs = Inputs { kind: request.kind, state: &state, room: &room, history: &history, observation: None, people, now, seed: request.seed, affordances: &[] };
-    let can = affordances(organs, turn_room(&inputs));
+    let can = affordances(organs, room_report["read"] == true, turn_room(&inputs), request.through);
     let inputs = Inputs { affordances: &can, ..inputs };
 
     let mut report = json!({

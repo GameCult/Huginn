@@ -1261,14 +1261,14 @@ pub(crate) fn capitalized(word: &str) -> String {
 /// Interpreter's "What she can do here" are this text. It ends with "nothing she does here builds, changes or ships
 /// anything" exactly when no affordance writes (`Affordance::writes`): a derived sentence, never a constant.
 pub(crate) fn turn_words(can: &[Affordance], her: Forms) -> String {
-    let clauses: Vec<String> = can
-        .iter()
-        .map(|affordance| match affordance {
-            Affordance::Perceive => format!("the room reaches {} as typed lines", her.obj),
-            Affordance::Speak => format!("{} can answer in the turn's room by typing lines of {} own", her.subj, her.poss),
-        })
-        .collect();
-    let mut words = if clauses.is_empty() { format!("this turn no room reaches {} and {} can say nothing", her.obj, her.subj) } else { format!("this turn {}", clauses.join(", and ")) };
+    let has = |affordance: Affordance| can.contains(&affordance);
+    let clauses = [
+        if has(Affordance::Perceive) { format!("the room reaches {} as typed lines", her.obj) } else { format!("no room reaches {}", her.obj) },
+        if has(Affordance::Speak) { format!("{} can answer in the turn's room by typing lines of {} own", her.subj, her.poss) } else { format!("{} can say nothing", her.subj) },
+    ];
+    #[cfg(test)]
+    let clauses: Vec<String> = clauses.into_iter().chain(has(Affordance::TestWrite).then(|| format!("{} can write", her.subj))).collect();
+    let mut words = format!("this turn {}", clauses.join(", and "));
     if !can.iter().any(|affordance| affordance.writes()) {
         let does = if her.s.is_empty() { "do" } else { "does" };
         let _ = write!(words, "; nothing {} {does} here builds, changes or ships anything", her.subj);
