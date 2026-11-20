@@ -294,6 +294,7 @@ fn packet_json(packet: &Packet) -> Value {
         "context": packet.context,
         "stimulus": packet.stimulus,
         "arrival": packet.arrival,
+        "speaking": packet.speaking,
         "heard": packet.heard,
     })
 }

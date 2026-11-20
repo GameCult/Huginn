@@ -152,13 +152,14 @@ pub struct SelectTuning {
     pub people_full: usize,
     /// The room lines a beat shows.
     pub beat_tail_lines: usize,
-    /// The group-state slot: who has been talking to whom, how long since a human spoke, what is addressed to her or
-    /// open to anyone, and how long the run of Mind lines is (prior art: group state in the prompt is what lets a
-    /// participant judge whether to speak).
+    /// The group state: who has been talking to whom (the Projector's room line), and the speech cues, who is waiting
+    /// on her, a covered question, how long since a human spoke and how long the run of Mind lines is, for the stages
+    /// that decide speech (prior art: group state in the prompt is what lets a participant judge whether to speak; map
+    /// 16.20.2).
     pub group_state: bool,
     /// The room lines the group state reads.
     pub group_lines: usize,
-    /// The group-state slot's bytes.
+    /// The bytes of each part of the group state: the room line and the speech cues.
     pub group_bytes: usize,
     pub caps: PoolCaps,
 }

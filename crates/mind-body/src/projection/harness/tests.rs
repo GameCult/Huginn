@@ -240,7 +240,10 @@ fn group_line_of(dir: &Path, name: &str) -> Option<String> {
     let harness = harness(dir, None, None);
     let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: None };
     let report = project(&organs, &fixture_request(&harness, &fixture, Some(control()), 1, None, Through::Projector), fixture.now).unwrap();
-    report["packet"]["context"].as_str().unwrap().lines().find(|line| line.starts_with("- the conversation")).map(str::to_owned)
+    let room = report["packet"]["context"].as_str().unwrap().lines().find(|line| line.starts_with("- the conversation")).map(str::to_owned);
+    let speaking = report["packet"]["speaking"].as_str().filter(|speaking| !speaking.is_empty()).map(str::to_owned);
+    // The room line the Projector reads, then the speech cues the Persona and the Interpreter read (map 16.20.2).
+    (room.is_some() || speaking.is_some()).then(|| format!("{} | {}", room.as_deref().unwrap_or("(none)"), speaking.as_deref().unwrap_or("(none)")))
 }
 
 #[test]
@@ -249,7 +252,7 @@ fn the_group_state_reads_each_scenario_room_as_the_golden_file_says() {
     let mut rendered = String::new();
     for name in ["quiet-beat.toml", "operator-warm.toml", "mind-teases.toml", "deru-passing.toml"] {
         let line = group_line_of(dir.path(), name).unwrap_or_else(|| "(none)".into());
-        assert!(line.len() <= 360, "the slot holds its byte budget: {line}");
+        assert!(line.split(" | ").all(|part| part.len() <= 360), "each part holds its byte budget: {line}");
         rendered.push_str(&format!("{name}: {line}
 "));
     }
@@ -290,8 +293,9 @@ fn the_third_to_eighth_responder_sees_a_covered_question_and_no_duty() {
         let organs = Organs { persona: None, chat: Some(&fixture), addressing: None, model: None };
         let report = project(&organs, &fixture_request(&harness, &fixture, Some(control()), 1, None, Through::Projector), fixture.now).unwrap();
         let context = report["packet"]["context"].as_str().unwrap().to_owned();
-        let line = context.lines().find(|line| line.starts_with("- the conversation")).unwrap_or_else(|| panic!("{context}")).to_owned();
+        let line = report["packet"]["speaking"].as_str().unwrap_or_default().to_owned();
         assert!(line.contains("asked the room a question, and") && line.contains("answered it"), "{line}");
+        assert!(!context.contains("asked the room"), "a speech cue is never the Projector's (I16.12): {context}");
         for duty in ["owe", "haven't", "have not", "open", "still", "waiting on her", "to her", "unanswered"] {
             assert!(!line.contains(duty), "responder {}: {duty} in {line}", answered + 1);
         }

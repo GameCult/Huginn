@@ -141,13 +141,14 @@ fn whole(packet: &Packet) -> String {
 fn golden_chat_packet() {
     let packet = packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 7);
     let rendered = format!(
-        "lens: {:?}\nselected: {}\npresent: {}\n--- identity\n{}\n--- context\n{}\n--- stimulus\n{}\n--- heard\n{}\n--- projector prompt\n{}\n",
+        "lens: {:?}\nselected: {}\npresent: {}\n--- identity\n{}\n--- context\n{}\n--- stimulus\n{}\n--- speaking\n{}\n--- heard\n{}\n--- projector prompt\n{}\n",
         packet.lens,
         ids(&packet).join(", "),
         packet.present.join(", "),
         packet.identity(),
         packet.context,
         packet.stimulus,
+        packet.speaking,
         packet.heard,
         narrate::projector_prompt(&packet, &Tuning::default()),
     );
@@ -1680,8 +1681,11 @@ fn the_projector_frame_is_huginns_lived_frame_and_carries_no_ghostlight_membrane
         assert!(prompt.contains(kept), "{kept}");
     }
     let at = |part: &str| prompt.find(part).unwrap_or_else(|| panic!("{part} in {prompt}"));
-    let order = ["How her words run:\n", "Guidance:\n", "Begin from ", "Who she is:\n", "Here and now:\n", "People here, as she holds them:\n", "Notes about her, set down at another time:\n", "What reaches her:\n", "Use at most "];
-    assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])), "the frame, the voice, the guidance, the lens, the name, the sections, the stimulus, the budget: {prompt}");
+    let order = ["How her words run:\n", "Guidance:\n", "Begin from ", "Who she is:\n", "Here and now:\n", "People here, as she holds them:\n", "Notes about her, set down at another time:\n", "Use at most "];
+    assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])), "the frame, the voice, the guidance, the lens, the name, the sections, the budget: {prompt}");
+    // A chat turn's prompt ends on her material: the notes, then the word budget (map 16.20.2).
+    let tail = &prompt[at("Notes about her, set down at another time:\n")..];
+    assert!(!prompt.contains("What reaches") && tail.split("\n\n").count() == 2 && tail.split("\n\n").nth(1).is_some_and(|last| last.starts_with("Use at most")), "{prompt}");
     assert!(!narrate::projector_frame(packet.forms).contains("manner"), "the heading carries what the manner sentence said");
     assert!(!prompt.contains("Notes on their present"), "the sections carry their own headings: {prompt}");
 }
@@ -1715,7 +1719,7 @@ fn the_projector_is_told_not_to_retell_not_to_offer_options_and_not_to_owe() {
     for absent in ["no task is waiting", "owed", "debt"] {
         assert!(!prompt.contains(absent), "the guidance names no duty, even to deny one: {absent}");
     }
-    for rule in ["neither quotes, guesses nor answers them", "Do not weigh options", "an absence is not part of her moment", "pronouns"] {
+    for rule in ["Do not recap", "Do not weigh options", "an absence is not part of her moment", "pronouns"] {
         assert!(prompt.contains(rule), "{rule}");
     }
     let persona = narrate::persona_prompt(&packet, "The room is warm.", &Tuning::default());
@@ -1754,7 +1758,7 @@ fn every_frame_and_default_guidance_speaks_of_him_or_them_in_their_own_pronouns(
         assert!(parts[0].1.contains(&format!("in {theirs} own thought")) && parts[3].1.starts_with(&format!("Continue {theirs} inner stream")), "{pronouns}");
         // The prompts' own headings follow the same owner.
         let projector = narrate::projector_prompt(&packet, &tuning);
-        assert!(projector.contains(&format!("\n\nWhat reaches {}:\n", her.obj)) && projector.contains(&format!("\n\nWho {} {}:\nHeimdall", her.subj, her.be)), "{projector}");
+        assert!(projector.contains(&format!("\n- just now: Libby spoke to {} here, 3 min ago\n", her.obj)) && projector.contains(&format!("\n\nWho {} {}:\nHeimdall", her.subj, her.be)), "{projector}");
         let speech = interpret::speech_prompt(&packet, "x", "y", &tuning);
         assert!(speech.contains(&format!("{} prose:\ny", select::capitalized(her.poss))), "{speech}");
     }
@@ -2009,9 +2013,35 @@ fn soul_k13_the_projector_sees_who_said_something_and_never_the_words() {
         assert!(persona.contains(SENTINEL) && speech.contains(SENTINEL), "{kind:?}: the Persona and the Interpreter read the words verbatim: {persona}");
     }
     let packet = packet_of(TurnKind::Chat, &state(), &chat, &History::default(), 1);
-    assert_eq!(packet.arrival, "- Libby said something to her in #swarm:gamecult.org, 3 min ago\n- 1 more line in #swarm:gamecult.org, from Kiko\nThe words are not in front of her yet: they reach her after this moment.");
-    assert!(narrate::projector_frame(packet.forms).contains("those words are not in front of her yet and reach her only after this stream"));
+    assert!(packet.arrival.is_empty() && packet.context.contains("\n- just now: Libby spoke to her here, 3 min ago\n- also just now: Kiko spoke here\n"), "who, where and when is room state (map 16.20.1): {}", packet.context);
     assert!(!tuning.projector.guidance.contains("retell"), "the retelling sentence is dead: the Projector never sees the words");
+}
+
+#[test]
+fn k15_the_speaking_cues_reach_the_persona_and_the_interpreter_and_never_the_projector() {
+    let waiting = Room { messages: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", "Eureka, are you around?", 2, true), message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "hi", 1, false)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
+    let minds = Room { tail: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "", "lunch?", 90, false), message("#swarm:gamecult.org", "@kiko:gamecult.org", "", "later", 80, false)], ..Room::default() };
+    let tuning = Tuning::default();
+    for (kind, room, cue) in [(TurnKind::Chat, &waiting, "Meta, the operator is waiting on her. Meta, the operator last spoke 2 min ago."), (TurnKind::Beat, &minds, "The last 2 lines are the Minds' alone.")] {
+        let packet = packet_of(kind, &state(), room, &History::default(), 1);
+        assert!(packet.speaking.contains(cue), "{kind:?}: {}", packet.speaking);
+        let projector = narrate::projector_prompt(&packet, &tuning);
+        for told in ["not in front of", "yet:", "waiting on", "last spoke", "Minds' alone", "asked the room"] {
+            assert!(!projector.contains(told), "{kind:?}: the Projector was told {told:?}: {projector}");
+        }
+        let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
+        let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning);
+        assert!(persona.contains(&format!("The room is warm.\n\nThe room: {}", packet.speaking)), "{kind:?}: at the head of what she reads after the stream: {persona}");
+        assert!(speech.contains(&format!("({}).\nThe conversation: {}\nWho is in it", packet.room_kind.words(), packet.speaking)), "{kind:?}: beside the room: {speech}");
+    }
+    // The room line stays the Projector's: who has been talking with whom.
+    let packet = packet_of(TurnKind::Chat, &state(), &waiting, &History::default(), 1);
+    assert!(packet.context.contains("- the conversation: Lately Meta, the operator with her; Kiko to the room.") && packet.context.contains("- just now: Meta, the operator spoke to her here, 2 min ago\n- also just now: Kiko spoke here"), "{}", packet.context);
+    // With the group state off, neither part is said.
+    let mut off = Tuning::default();
+    off.select.group_state = false;
+    let quiet = packet_tuned(TurnKind::Chat, &state(), &waiting, &History::default(), 1, &off);
+    assert!(quiet.speaking.is_empty() && !quiet.context.contains("- the conversation"), "{}", quiet.context);
 }
 
 #[test]

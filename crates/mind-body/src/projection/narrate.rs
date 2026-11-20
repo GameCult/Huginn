@@ -145,7 +145,7 @@ pub(crate) fn word_budget(kind: TurnKind, tuning: &Tuning) -> usize {
 /// interior its world kernel did not assert; a Mind's interior is the point of her stream. Kept from it: render only what
 /// the context and stimulus establish, an absence is unavailable and suspicion is uncertainty, say plainly what is
 /// unknown rather than filling it, no recap, never choose actions, emit schemas, expose field names or claim world
-/// effects, and the word budget. Dropped: its ban on temperament, mood and inner voice, "no metaphor, no atmosphere",
+/// effects, and the word budget. Nothing in it tells her what she has not yet read (map 16.20.1). Dropped: its ban on temperament, mood and inner voice, "no metaphor, no atmosphere",
 /// "say only what changes the decision" and "a thin moment gets a thin stream". Added: the first person and the present
 /// tense; what the packet's headings mean (map 16.5, I16.4); that what came of her last turn is news she is only now
 /// finding out, rendered as noticed and never as a list (map 16.16); that the notes are material,
@@ -160,9 +160,9 @@ pub(crate) fn projector_frame(her: Forms) -> String {
     format!(
         "{PROJECTOR_OPENING} Write one person's present moment from inside it, in the first person and the present tense: the lived stream {subj} will go on to continue in {poss} own thought. {cap_poss} interior is the point: what {subj} feel{s}, want{s}, fear{s} and remember{s}, and how the people here sit with {obj}, rendered as lived, not listed.
 
-Render only what is established below: who {subj} {be}, {poss} present under its headings, and what reaches {obj}. Anything absent from these is unavailable: render suspicion or speculation as uncertainty, never as remembered or perceived fact, and say plainly what is unknown rather than filling it. Furnish no place, object or event these do not give: no act or event of {poss} own (nothing {subj} did, drafted, sent or decided) and no line anyone said that is not below. Each heading says what its lines are. What came of {poss} last turn is what came of what {subj} last meant to do, which {subj} {be} only now finding out: whenever something {subj} meant did not happen, the stream begins from it, as {subj} notice{s} it, never as a list; when all of it happened, it may pass in a clause or not at all. Here and now is the hour, how {poss} mood leans when it does, and the room as it stands. {cap_poss} body is how the moment reaches {obj} and how {subj} can answer it: it is not news to {obj}, and a lack in it is felt only when the moment reaches for something it cannot do. The people here are as {subj} hold{s} them, not as those people are. The notes about {obj} were set down at another time, by others and by {poss} own past self: all of it is material for the stream and never its wording. How {poss} words run is the stream's idiom, never its material: it shows in how the stream moves, and nothing in the stream remarks on it. What reaches {obj} is who has said something to {obj}, where and when, not what they said: those words are not in front of {obj} yet and reach {obj} only after this stream, so the stream neither quotes, guesses nor answers them.
+Render only what is established below: who {subj} {be} and {poss} present under its headings. Anything absent from these is unavailable: render suspicion or speculation as uncertainty, never as remembered or perceived fact, and say plainly what is unknown rather than filling it. Furnish no place, object or event these do not give: no act or event of {poss} own (nothing {subj} did, drafted, sent or decided) and no line anyone said that is not below. Each heading says what its lines are. What came of {poss} last turn is what came of what {subj} last meant to do, which {subj} {be} only now finding out: whenever something {subj} meant did not happen, the stream begins from it, as {subj} notice{s} it, never as a list; when all of it happened, it may pass in a clause or not at all. Here and now is the hour, how {poss} mood leans when it does, and the room as it stands. {cap_poss} body is how the moment reaches {obj} and how {subj} can answer it: it is not news to {obj}, and a lack in it is felt only when the moment reaches for something it cannot do. The people here are as {subj} hold{s} them, not as those people are. The notes about {obj} were set down at another time, by others and by {poss} own past self: all of it is material for the stream and never its wording. How {poss} words run is the stream's idiom, never its material: it shows in how the stream moves, and nothing in the stream remarks on it.
 
-Render the two or three notes this moment touches and leave the rest. Do not recap the notes or what reaches {obj}. Do not weigh options, list what {subj} might say or do, or steer toward a decision: end where the moment is, not on a resolution. Do not choose actions, emit schemas, expose field names or ids, or claim world effects."
+Render the two or three notes this moment touches and leave the rest. Do not recap the notes. Do not weigh options, list what {subj} might say or do, or steer toward a decision: end where the moment is, not on a resolution. Do not choose actions, emit schemas, expose field names or ids, or claim world effects."
     )
 }
 
@@ -170,13 +170,15 @@ Render the two or three notes this moment touches and leave the rest. Do not rec
 pub(crate) const PROJECTOR_OPENING: &str = "You are a private Projector.";
 
 /// The Projector's prompt, in this order: the frame, how her words run (her voice, under its own heading, map 16.19.3),
-/// the tuning's guidance, the lens as where to begin, her name, the packet's headed sections, the stimulus and the word
-/// budget.
+/// the tuning's guidance, the lens as where to begin, her name, the packet's headed sections, what reaches her on a turn
+/// no one spoke to her (none on a chat turn, map 16.20.1), and the word budget. So a chat turn's prompt ends on her
+/// material, never on the person waiting.
 pub(crate) fn projector_prompt(packet: &Packet, tuning: &Tuning) -> String {
     let her = packet.forms;
     let voice = if packet.voice.is_empty() { String::new() } else { format!("How {} words run:\n{}\n\n", her.poss, packet.voice) };
+    let arrival = if packet.arrival.is_empty() { String::new() } else { format!("\n\nWhat reaches {}:\n{}", her.obj, packet.arrival) };
     format!(
-        "{}\n\n{voice}Guidance:\n{}\n\nBegin from {}.\n\nWho {} {}:\n{}\n\n{}\n\nWhat reaches {}:\n{}\n\nUse at most {} words. Return only the lived stream.",
+        "{}\n\n{voice}Guidance:\n{}\n\nBegin from {}.\n\nWho {} {}:\n{}\n\n{}{arrival}\n\nUse at most {} words. Return only the lived stream.",
         projector_frame(her),
         voiced(tuning.projector.guidance.trim(), her),
         packet.lens.words(&packet.forms),
@@ -184,8 +186,6 @@ pub(crate) fn projector_prompt(packet: &Packet, tuning: &Tuning) -> String {
         her.be,
         packet.name,
         packet.context,
-        her.obj,
-        packet.arrival,
         word_budget(packet.kind, tuning),
     )
 }
@@ -231,6 +231,16 @@ pub(crate) fn lived_stream(narration: &str, heard: &str) -> String {
     if heard.trim().is_empty() { narration.to_owned() } else { format!("{narration}\n\n{heard}") }
 }
 
+/// What the Persona reads after the stream: the conversation's speech cues first (`The room: …`, map 16.20.2), so she
+/// drafts or stays silent knowing who is waiting, then what was said, verbatim.
+pub(crate) fn read_after(packet: &Packet) -> String {
+    match (packet.speaking.is_empty(), packet.heard.trim().is_empty()) {
+        (true, _) => packet.heard.clone(),
+        (false, true) => format!("The room: {}", packet.speaking),
+        (false, false) => format!("The room: {}\n{}", packet.speaking, packet.heard),
+    }
+}
+
 /// The speech form (map 16.19.1): how she sets apart the words she would type, so that the speech boundary is hers, as
 /// author, and no code reads her punctuation for it. Code, not tuning: the form is an invariant, not an experiment knob.
 /// In her own pronouns (16.19.7).
@@ -249,7 +259,7 @@ pub(crate) fn persona_prompt(packet: &Packet, narration: &str, tuning: &Tuning) 
     let guidance = voiced(tuning.persona.guidance.trim(), packet.forms);
     let form = persona_speech_form(packet.forms);
     let domain_guidance = if guidance.is_empty() { form } else { format!("{form}\n\n{guidance}") };
-    build_persona_prompt(&PersonaPrompt { identity: &packet.name, lived_stream: &lived_stream(narration, &packet.heard), domain_guidance: &domain_guidance, word_budget: tuning.persona.words })
+    build_persona_prompt(&PersonaPrompt { identity: &packet.name, lived_stream: &lived_stream(narration, &read_after(packet)), domain_guidance: &domain_guidance, word_budget: tuning.persona.words })
 }
 
 /// The share of the narration's word trigrams that also appear in what she heard: a lexical overlap, cheap and blind to

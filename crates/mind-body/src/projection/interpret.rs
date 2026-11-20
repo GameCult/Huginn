@@ -354,11 +354,13 @@ pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tunin
     if found.unfinished.is_some() {
         numbered.push_str(&format!("- {} began one more and was cut off before finishing it: it is no draft and cannot be said\n", her.subj));
     }
+    // The conversation's speech cues, beside the room, where whether she speaks is decided (map 16.20.2).
+    let conversation = if packet.speaking.is_empty() { String::new() } else { format!("The conversation: {}\n", packet.speaking) };
     // The tuning's guidance, as a paragraph of its own; an empty one leaves no gap in the frame.
     let guidance = voiced(tuning.interpreter.guidance.trim(), her);
     let guidance = if guidance.is_empty() { String::new() } else { format!("{guidance}\n\n") };
     format!(
-        "{}\n\n{guidance}{}\n\nWho {} {}:\n{}\n\nWhat {} can do here:\n{}.\n\nThe room: {} ({}).\nWho is in it, as label \u{2014} Matrix id:\n{people}\nWhat {} know{} privately, none of it to be said here:\n{private}\n{poss} own lines in this room that {} may add to, as id \u{2014} line:\n{amendable}\nWhat reached {}:\n{}\n\n{poss} lived moment:\n{}\n\n{poss} prose:\n{prose}\n\n{poss} drafts, by number:\n{numbered}",
+        "{}\n\n{guidance}{}\n\nWho {} {}:\n{}\n\nWhat {} can do here:\n{}.\n\nThe room: {} ({}).\n{conversation}Who is in it, as label \u{2014} Matrix id:\n{people}\nWhat {} know{} privately, none of it to be said here:\n{private}\n{poss} own lines in this room that {} may add to, as id \u{2014} line:\n{amendable}\nWhat reached {}:\n{}\n\n{poss} lived moment:\n{}\n\n{poss} prose:\n{prose}\n\n{poss} drafts, by number:\n{numbered}",
         speech_frame_head(her),
         speech_frame_tail(her),
         her.subj,
