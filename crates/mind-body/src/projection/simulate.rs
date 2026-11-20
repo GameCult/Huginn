@@ -719,6 +719,26 @@ fn promises_markdown(out: &mut String, turn: &Value) {
     }
 }
 
+/// The packet's flags, as the report shows them (Soul's R5): whether her promises overflowed their guard (all still
+/// shown), the window her domain view shows and what it left out, the context guards that bound, and what was clipped.
+fn flags_markdown(out: &mut String, turn: &Value) {
+    let packet = &turn["report"]["packet"];
+    let list = |value: &Value| value.as_array().map(|items| items.iter().map(|item| item.as_str().map_or_else(|| item.to_string(), str::to_owned)).collect::<Vec<_>>().join(", ")).filter(|text| !text.is_empty()).unwrap_or_else(|| "none".to_owned());
+    let shown = &packet["domain_shown"];
+    let domain = match (shown["since"].as_str(), shown["omitted"].as_str()) {
+        (_, Some(why)) => format!("left out ({why})"),
+        (Some(since), None) => format!("since {since}, {} older items left out", shown["left_out"]),
+        (None, None) => "none".to_owned(),
+    };
+    let _ = writeln!(
+        out,
+        "Packet flags: promises over their guard: {}; domain view: {domain}; guards bound: {}; clipped: {}\n",
+        if packet["promises_over"] == true { "yes (all shown)" } else { "no" },
+        list(&packet["bound"]),
+        list(&packet["clipped"]),
+    );
+}
+
 fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: Option<bool>, runs: &[Value]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# Swarm simulation\n");
@@ -810,6 +830,7 @@ fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: O
                 let _ = writeln!(out, "Stimulus:\n\n````text\n{}\n````\n", report["packet"]["stimulus"].as_str().unwrap_or_default());
                 turn_markdown(&mut out, &report["renders"][0]);
                 promises_markdown(&mut out, turn);
+                flags_markdown(&mut out, turn);
             }
             let _ = writeln!(out, "</details>\n");
         }

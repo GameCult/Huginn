@@ -769,3 +769,12 @@ says = "good afternoon, everyone"
     assert!(decision("Libby").get("reads").is_none(), "no fixture, no reads");
     assert!(model.calls.borrow().iter().any(|(_, prompt)| prompt.contains("Then he reads GameCult/Lodur#12 on the forge:")));
 }
+
+/// Soul's R5: the report shows the packet's flags, `promises_over` among them.
+#[test]
+fn r5_the_report_shows_the_packets_flags() {
+    let turn = json!({ "report": { "packet": { "promises_over": true, "domain_shown": { "since": "2026-11-20T09:01:00+00:00", "left_out": 3, "omitted": null }, "bound": ["outcome"], "clipped": ["(identity)"] } } });
+    let mut out = String::new();
+    flags_markdown(&mut out, &turn);
+    assert_eq!(out, "Packet flags: promises over their guard: yes (all shown); domain view: since 2026-11-20T09:01:00+00:00, 3 older items left out; guards bound: outcome; clipped: (identity)\n\n");
+}
