@@ -216,3 +216,19 @@ fn b6_an_outside_put_wins_on_any_field_it_changed() {
     let (state, _) = apply(&holding("open"), &record(json!([close(How::Withdrawn, Evidence::Draft(1))]), shown("open"), true), PROSE, "r1-t2", now());
     assert_eq!(state["commitments"][0]["status"], "withdrawn");
 }
+
+/// B7: a closed entry with no `closedAt` is stamped at the first commit that sees it and removed seven days after that.
+#[test]
+fn b7_a_closed_entry_without_a_close_time_is_stamped_then_pruned_a_week_later() {
+    let mut no_at = holding("kept");
+    no_at["commitments"][0]["closedAt"] = Value::Null;
+    let (stamped, applied) = apply(&no_at, &record(json!([]), json!([]), false), PROSE, "r1-t9", now());
+    assert_eq!((stamped["commitments"][0]["closedAt"].as_str(), applied.pruned), (Some(now().to_rfc3339().as_str()), 0), "{stamped}");
+    let (kept, applied) = apply(&stamped, &record(json!([]), json!([]), false), PROSE, "r1-t10", now() + Duration::days(6));
+    assert_eq!((kept["commitments"].as_array().map(Vec::len), applied.pruned), (Some(1), 0));
+    let (gone, applied) = apply(&stamped, &record(json!([]), json!([]), false), PROSE, "r1-t10", now() + Duration::days(8));
+    assert_eq!((gone["commitments"].as_array().map(Vec::len), applied.pruned), (Some(0), 1));
+    // A failed turn stamps too: the stamp is the commit's, not the turn's.
+    let (failed, _) = apply(&no_at, &json!({ "failed": "x" }), PROSE, "r1-t9", now());
+    assert!(failed["commitments"][0]["closedAt"].is_string());
+}

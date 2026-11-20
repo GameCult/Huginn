@@ -212,12 +212,18 @@ pub(crate) struct Applied {
 
 /// The one applier: her state with one turn's proposals applied, as deltas to `state` as it stands at commit, and what
 /// was applied and refused. `key` names the turn (`<run>-t<turn>`); `now` is the commit's time. A failed turn applies
-/// nothing. Closed entries older than `CLOSED_KEPT_DAYS` are removed first.
+/// nothing. Closed entries older than `CLOSED_KEPT_DAYS` are removed first; a closed entry with no `closedAt` (an outside
+/// put that closed it without one) is stamped `now` at the first commit that sees it, and removed `CLOSED_KEPT_DAYS` after
+/// that (B7), so none is kept forever.
 pub(crate) fn apply(state: &Value, record: &Value, prose: &str, key: &str, now: DateTime<Utc>) -> (Value, Applied) {
     let mut state = state.clone();
     let mut applied = Applied::default();
     let kept_until = now - Duration::days(CLOSED_KEPT_DAYS);
     if let Some(entries) = state.get_mut("commitments").and_then(Value::as_array_mut) {
+        let closed_at = |entry: &Value| entry["closedAt"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+        for entry in entries.iter_mut().filter(|entry| closed(entry["status"].as_str().unwrap_or_default()) && closed_at(entry).is_none()) {
+            entry["closedAt"] = json!(now.to_rfc3339());
+        }
         let before = entries.len();
         entries.retain(|entry| !closed(entry["status"].as_str().unwrap_or_default()) || entry["closedAt"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).is_none_or(|at| at.with_timezone(&Utc) > kept_until));
         applied.pruned = before - entries.len();
