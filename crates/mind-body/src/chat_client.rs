@@ -94,6 +94,11 @@ pub struct ReplyTo {
     pub event_id: String,
     pub sender: String,
     pub excerpt: Option<String>,
+    /// Whether the excerpt as sent reached `REPLY_EXCERPT_CHARS`, the mouth's cap: the line may run on past it, cut wherever the
+    /// cap fell. A line of exactly the cap reads as cut too; the mouth says nothing that tells the two apart. Read off the decode,
+    /// never sent.
+    #[serde(skip)]
+    pub at_cap: bool,
 }
 
 /// How a reply link out of the mouth's contract fails it, first by tuple order. A class and nothing the mouth sent, so no path can echo
@@ -311,11 +316,11 @@ impl<'de> Deserialize<'de> for ReplyLink {
                     (Some(Element::Text(event_id)), _, _) if !event_id_shape(&event_id) => Self::Dropped(ReplyViolation::BadEventId),
                     (Some(Element::Text(_)), Some(Element::Text(sender)), _) if !matrix_user_id(&sender) => Self::Dropped(ReplyViolation::BadSenderId),
                     (Some(Element::Text(event_id)), Some(Element::Text(sender)), Some(excerpt)) => match excerpt {
-                        Element::Nil => Self::Quote(ReplyTo { event_id, sender, excerpt: None }),
+                        Element::Nil => Self::Quote(ReplyTo { event_id, sender, excerpt: None, at_cap: false }),
                         Element::Text(text) if text.chars().take(REPLY_EXCERPT_CHARS + 1).count() > REPLY_EXCERPT_CHARS => Self::Dropped(ReplyViolation::ExcerptTooLong),
                         Element::Text(text) => {
-                            let shown = without_invisible(&text);
-                            Self::Quote(ReplyTo { event_id, sender, excerpt: if shown.is_empty() { None } else { Some(shown) } })
+                            let (shown, at_cap) = (without_invisible(&text), text.chars().count() == REPLY_EXCERPT_CHARS);
+                            Self::Quote(ReplyTo { event_id, sender, excerpt: if shown.is_empty() { None } else { Some(shown) }, at_cap })
                         }
                         _ => Self::Dropped(ReplyViolation::ExcerptNotText),
                     },

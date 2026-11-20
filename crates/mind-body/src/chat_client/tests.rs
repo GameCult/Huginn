@@ -143,7 +143,7 @@ fn a_tail_line_carries_the_event_it_replies_to() {
     value[2][1].as_array_mut().unwrap().push(serde_json::json!(["$e0", "@meta:gamecult.org", "earlier"]));
     value[2][0].as_array_mut().unwrap().push(serde_json::json!(["$q", "@a:b", 5]));
     let tail = decode::<ChatPending>(&rmp_serde::to_vec(&value).unwrap()).unwrap().tail.unwrap();
-    assert_eq!(tail[1].reply_to, ReplyLink::Quote(ReplyTo { event_id: "$e0".into(), sender: "@meta:gamecult.org".into(), excerpt: Some("earlier".into()) }));
+    assert_eq!(tail[1].reply_to, ReplyLink::Quote(ReplyTo { event_id: "$e0".into(), sender: "@meta:gamecult.org".into(), excerpt: Some("earlier".into()), at_cap: false }));
     assert_eq!(tail[0].reply_to, ReplyLink::Dropped(ReplyViolation::ExcerptNotText), "a defective link drops that quote only");
     let plain: ChatPending = decode(PENDING_TAIL_BYTES).unwrap();
     assert!(plain.tail.unwrap().iter().all(|line| line.reply_to == ReplyLink::Absent), "seven fields reply to nothing");
@@ -349,7 +349,7 @@ fn the_pending_answer_decodes_tail_gaps_and_defaults_them_to_none() {
 }
 
 fn quote(sender: &str, excerpt: Option<&str>) -> ReplyLink {
-    ReplyLink::Quote(ReplyTo { event_id: "$q1".into(), sender: sender.into(), excerpt: excerpt.map(Into::into) })
+    ReplyLink::Quote(ReplyTo { event_id: "$q1".into(), sender: sender.into(), excerpt: excerpt.map(Into::into), at_cap: false })
 }
 
 /// The v4 answers carry `reply_to` at delivery index 14. The mouth always sends the fourth, empty `tail_gaps` element on a v4 answer,
@@ -578,7 +578,7 @@ fn format_and_private_use_characters_are_stripped_from_the_excerpt() {
 fn an_excerpt_emptied_by_stripping_is_none_and_the_quote_stays() {
     for sent in ["\u{FE0F}", "\u{200B}\u{E0049}", &"\u{FE0F}\u{200D}".repeat(5), ""] {
         let link = link_of(&answer_with(serde_json::json!(["$q1", "@alice:gamecult.org", sent])));
-        assert_eq!(link, ReplyLink::Quote(ReplyTo { event_id: "$q1".into(), sender: "@alice:gamecult.org".into(), excerpt: None }), "{sent:?}");
+        assert_eq!(link, ReplyLink::Quote(ReplyTo { event_id: "$q1".into(), sender: "@alice:gamecult.org".into(), excerpt: None, at_cap: false }), "{sent:?}");
     }
     assert_eq!(excerpt_of(" ").as_deref(), Some(" "));
     assert_eq!(link_of(&answer_with(serde_json::json!(["$q1", "@alice:gamecult.org", null]))), quote("@alice:gamecult.org", None));
@@ -592,6 +592,11 @@ fn the_excerpt_bound_is_checked_before_the_strip_and_never_clips() {
     assert_eq!(dropped_as(long(240, "\u{FE0F}")), Some(ReplyViolation::ExcerptTooLong));
     assert_eq!(excerpt_of(&format!("{}\u{FE0F}", "x".repeat(239))).map(|t| t.chars().count()), Some(239));
     assert_eq!(dropped_as(serde_json::json!(["$q1", "@a:b", "\u{FE0F}".repeat(1_000_000)])), Some(ReplyViolation::ExcerptTooLong));
+    // An excerpt that reached the cap as sent may be cut, whatever the strip left of it; one short of it is whole.
+    let at_cap = |sent: serde_json::Value| link_of(&answer_with(sent)).quote().map(|quote| quote.at_cap);
+    assert_eq!(at_cap(long(240, "")), Some(true));
+    assert_eq!(at_cap(long(239, "\u{FE0F}")), Some(true));
+    assert_eq!(at_cap(long(239, "")), Some(false));
 }
 
 /// Invalid UTF-8 in the excerpt's bytes is a defect of that quote, never of the document.

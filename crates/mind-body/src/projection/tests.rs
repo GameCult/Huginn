@@ -2242,7 +2242,7 @@ fn k19_the_conversation_on_screen_reaches_the_persona_and_the_interpreter_and_ne
 #[test]
 fn k20_a_reply_shows_the_line_it_answers_above_it_in_another_minds_packet() {
     const META: &str = "SEALION back at six, the render can wait.";
-    let replied = Some(Replied { sender: OPERATOR.into(), text: Some(META.into()) });
+    let replied = Some(Replied { sender: OPERATOR.into(), text: Some(META.into()), ..Replied::default() });
     let reply = |minutes, new| RoomLine { event: "$r".into(), reply: replied.clone(), ..message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", "This is what she said before she left.", minutes, new) };
     let quote = format!("> Meta, the operator: {}", serde_json::to_string(META).unwrap());
     // Just now, and in the Interpreter's stimulus.
@@ -2257,9 +2257,64 @@ fn k20_a_reply_shows_the_line_it_answers_above_it_in_another_minds_packet() {
     let heard = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1).heard;
     assert!(heard.starts_with(&format!("Earlier in #swarm:gamecult.org:\n{quote}\nLibby, replying to Meta, the operator, 5 min ago: ")), "{heard}");
     // A reply whose words the mouth did not quote says so; a line that replies to nothing renders as it did.
-    let unquoted = Room { messages: vec![RoomLine { reply: Some(Replied { sender: OPERATOR.into(), text: None }), ..reply(1, true) }], ..Room::default() };
+    let unquoted = Room { messages: vec![RoomLine { reply: Some(Replied { sender: OPERATOR.into(), text: None, ..Replied::default() }), ..reply(1, true) }], ..Room::default() };
     assert!(packet_of(TurnKind::Chat, &state(), &unquoted, &History::default(), 1).heard.starts_with("> Meta, the operator: (no words shown)\nLibby, replying to Meta, the operator, in "));
     assert!(!packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1).heard.contains("replying"));
+}
+
+/// Soul on K20, plan E: a quote cut at the mouth's cap read to her as her own line cut short, and she said so. A quote that
+/// reached the cap ends on the last whole word and says, outside the quote marks, that it is shortened, on every page; the
+/// echo check still reads every word the mouth quoted, the cut word too.
+#[test]
+fn k20_a_quote_cut_at_the_cap_ends_on_a_whole_word_and_says_it_is_shortened() {
+    let line = format!("{}takeover, and the rest of the edited line", "word ".repeat(47));
+    let excerpt: String = line.chars().take(crate::chat_client::REPLY_EXCERPT_CHARS).collect();
+    assert!(excerpt.ends_with(" takeo"), "the cap falls mid-word");
+    let shortened = format!("{} (shortened)", serde_json::to_string(&format!("{}\u{2026}", "word ".repeat(47).trim_end())).unwrap());
+    for (sender, name) in [(OWN, "Eureka"), (OPERATOR, "Meta, the operator")] {
+        let replied = Replied { event: "$long".into(), sender: sender.into(), text: Some(excerpt.clone()), at_cap: true };
+        let reply = RoomLine { reply: Some(replied), ..message("#minds:gamecult.org", "@kiko:gamecult.org", "Kiko", "did it go out?", 1, true) };
+        let room = Room { messages: vec![reply], here: Some("#minds:gamecult.org".into()), ..Room::default() };
+        let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
+        for page in [&packet.heard, &packet.stimulus, &packet.bridged] {
+            assert!(page.contains(&format!("> {name}: {shortened}\n")) && !page.contains("takeo"), "{page}");
+        }
+        if sender == OPERATOR {
+            assert!(packet.bodies.contains(&excerpt), "the echo check reads the whole quote: {:?}", packet.bodies);
+        }
+    }
+    // A quote short of the cap is the whole line, and says nothing more.
+    let whole = Replied { event: "$short".into(), sender: OPERATOR.into(), text: Some("word takeo".into()), at_cap: false };
+    let room = Room { messages: vec![RoomLine { reply: Some(whole), ..message("#minds:gamecult.org", "@kiko:gamecult.org", "Kiko", "did it go out?", 1, true) }], ..Room::default() };
+    assert!(packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1).heard.starts_with("> Meta, the operator: \"word takeo\"\nKiko, replying to Meta, the operator, in "));
+}
+
+/// Soul on K20: Kiko read Meta's line three times. A reply to a line its page lists whole names that line by who and when
+/// and quotes it no second time; the stimulus, which reaches only the Interpreter beside what she heard, names a line either
+/// lists. The echo check still reads the words the mouth quoted.
+#[test]
+fn k20_a_reply_to_a_line_listed_whole_names_it_and_quotes_it_no_second_time() {
+    const MINE: &str = "Sure, Kiko. I'll paste the door-fix diff here as text. MARMOSET";
+    const META: &str = "Heimdall, are we still on for the notes tomorrow morning? OSPREY";
+    let room_id = "#minds:gamecult.org";
+    let mine = RoomLine { event: "$mine".into(), ..message(room_id, OWN, "Eureka", MINE, 15, false) };
+    let meta = RoomLine { event: "$meta".into(), ..message(room_id, OPERATOR, "Meta", META, 2, false) };
+    let to = |line: &RoomLine| Some(Replied { event: line.event.clone(), sender: line.sender.clone(), text: Some(line.text.clone()), at_cap: false });
+    let kiko = RoomLine { event: "$kiko".into(), reply: to(&mine), ..message(room_id, "@kiko:gamecult.org", "Kiko", "did the file go out?", 1, true) };
+    let heimdall = RoomLine { event: "$heimdall".into(), reply: to(&meta), ..message(room_id, "@heimdall:gamecult.org", "Heimdall", "I can't confirm that.", 1, false) };
+    let room = Room { messages: vec![meta.clone(), kiko, heimdall], tail: vec![mine], here: Some(room_id.into()), ..Room::default() };
+    let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
+    for page in [&packet.heard, &packet.bridged] {
+        assert_eq!((page.matches("MARMOSET").count(), page.matches("OSPREY").count()), (1, 1), "{page}");
+        assert!(!page.contains("> "), "{page}");
+        assert!(page.contains("Kiko, replying to Eureka's line (15 min ago, shown here), in #minds:gamecult.org: \"did the file go out?\""), "{page}");
+        assert!(page.contains(", replying to Meta, the operator's line (just now, shown here), in #minds:gamecult.org: \"I can't confirm that.\""), "{page}");
+    }
+    let stimulus = &packet.stimulus;
+    assert_eq!((stimulus.matches("MARMOSET").count(), stimulus.matches("OSPREY").count(), stimulus.contains("> ")), (0, 1, false), "{stimulus}");
+    assert!(stimulus.contains("- Kiko in #minds:gamecult.org, replying to Eureka's line (15 min ago, shown here): "), "{stimulus}");
+    assert!(stimulus.contains(", replying to Meta, the operator's line (just now, shown here): "), "{stimulus}");
+    assert!(packet.bodies.iter().any(|body| body == META), "{:?}", packet.bodies);
 }
 
 /// Q-E unanswered, option A: an earlier line someone else wrote, said verbatim, is an echo, bare or behind a lead-in and

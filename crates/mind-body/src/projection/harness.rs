@@ -179,7 +179,7 @@ impl Line {
     /// original, with its sender, above the reply (map 16.20.8 (D)); the simulated room shows it the same way.
     fn reply_link(&self, lines: &[Line]) -> ReplyLink {
         match self.reply_to.and_then(|at| lines.get(at).map(|replied| (at, replied))) {
-            Some((at, replied)) => ReplyLink::Quote(ReplyTo { event_id: format!("$fixture-{at}"), sender: replied.from.clone(), excerpt: Some(replied.says.chars().take(REPLY_EXCERPT_CHARS).collect()) }),
+            Some((at, replied)) => ReplyLink::Quote(ReplyTo { event_id: format!("$fixture-{at}"), sender: replied.from.clone(), excerpt: Some(replied.says.chars().take(REPLY_EXCERPT_CHARS).collect()), at_cap: replied.says.chars().count() >= REPLY_EXCERPT_CHARS }),
             None => ReplyLink::Absent,
         }
     }

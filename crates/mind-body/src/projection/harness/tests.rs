@@ -162,10 +162,23 @@ says = "This is what she said before she left."
     )
     .unwrap();
     let pending = MouthReader::pending(&fixture).unwrap();
-    let quote = ReplyTo { event_id: "$fixture-0".into(), sender: "@meta:gamecult.org".into(), excerpt: Some("Back at six, tell Kiko the render can wait.".into()) };
+    let quote = ReplyTo { event_id: "$fixture-0".into(), sender: "@meta:gamecult.org".into(), excerpt: Some("Back at six, tell Kiko the render can wait.".into()), at_cap: false };
     assert_eq!(pending.deliveries[0].reply_to, ReplyLink::Quote(quote.clone()));
     let tail = pending.tail.unwrap();
     assert_eq!((&tail[0].reply_to, &tail[1].reply_to), (&ReplyLink::Absent, &ReplyLink::Quote(quote)));
+}
+
+/// The fixture quotes as the mouth does: a line past the cap is cut at it, and the quote says it reached the cap.
+#[test]
+fn a_reply_to_a_line_past_the_cap_quotes_it_cut_and_says_so() {
+    let long = "word ".repeat(60);
+    let fixture = Fixture::parse(&format!(
+        "her = \"@eureka:gamecult.org\"\nkind = \"chat\"\nnow = \"2026-11-20T15:00:00Z\"\nrooms = [\"#minds:gamecult.org\"]\n[[message]]\nfrom = \"@eureka:gamecult.org\"\nroom = \"#minds:gamecult.org\"\nago = \"1h\"\nsays = \"{long}\"\n[[message]]\nfrom = \"@kiko:gamecult.org\"\nroom = \"#minds:gamecult.org\"\nnew = true\nreply_to = 1\nsays = \"did it go out?\"\n"
+    ))
+    .unwrap();
+    let pending = MouthReader::pending(&fixture).unwrap();
+    let quote = pending.deliveries[0].reply_to.quote().unwrap();
+    assert_eq!((quote.excerpt.as_ref().map(|words| words.chars().count()), quote.at_cap), (Some(REPLY_EXCERPT_CHARS), true));
 }
 
 #[test]

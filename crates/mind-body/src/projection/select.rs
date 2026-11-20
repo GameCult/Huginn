@@ -115,12 +115,16 @@ pub(crate) struct RoomLine {
     pub reply: Option<Replied>,
 }
 
-/// The line a reply answers (map 16.20.8 (D)): who said it, and its words as the mouth quoted them, none when it quoted
-/// none (redacted, edited, or not text). Every Matrix client shows it above the reply; so does every line rendered here.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The line a reply answers (map 16.20.8 (D)): its event, who said it, and its words as the mouth quoted them, none when
+/// it quoted none (redacted, edited, or not text); `at_cap` when the quote reached the mouth's cap and the line may run on.
+/// Every Matrix client shows it above the reply; so does every line rendered here, unless the same page lists that line
+/// whole, where the reply names it instead.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Replied {
+    pub event: String,
     pub sender: String,
     pub text: Option<String>,
+    pub at_cap: bool,
 }
 
 /// The room as the mouth showed it: new messages, and the recent tail.
@@ -752,14 +756,44 @@ fn sender_name(sender: &str, inputs: &Inputs) -> String {
 
 /// A reply as every line renders it (map 16.20.8 (D), K20): the line it answers, above it, by who said it and in the words
 /// the mouth quoted (`> {other}: "…"`), and `, replying to {other}` after the speaker's name. Both empty for a line that
-/// replies to nothing.
-fn reply_parts(line: &RoomLine, inputs: &Inputs) -> (String, String) {
+/// replies to nothing. When the page lists the answered line whole (`listed`), the reply names it by who and when
+/// (`, replying to {other}'s line (15 min ago, shown here)`) and quotes it no second time, wherever the name is no longer
+/// than the quote: a selection made on quoted lines then still fits.
+fn reply_parts(line: &RoomLine, inputs: &Inputs, listed: &[&RoomLine]) -> (String, String) {
     let Some(replied) = &line.reply else {
         return (String::new(), String::new());
     };
     let other = sender_name(&replied.sender, inputs);
-    let words = replied.text.as_deref().map_or_else(|| "(no words shown)".to_owned(), spoken);
-    (format!("> {other}: {words}\n"), format!(", replying to {other}"))
+    let (above, replying) = (format!("> {other}: {}\n", excerpt(replied)), format!(", replying to {other}"));
+    let named = listed.iter().find(|shown| !replied.event.is_empty() && shown.event == replied.event).map(|shown| format!(", replying to {other}'s line ({}, shown here)", when(shown, inputs)));
+    match named {
+        Some(named) if named.len() <= above.len() + replying.len() => (String::new(), named),
+        _ => (above, replying),
+    }
+}
+
+/// The words of an answered line as a reply shows them: escaped, or `(no words shown)`. A quote that reached the mouth's
+/// cap ends on the last whole word before the cut and says so outside the quote marks (`…" (shortened)`), so no reader
+/// takes the excerpt for the whole line and the mark is never quotable as the speaker's words.
+fn excerpt(replied: &Replied) -> String {
+    match replied.text.as_deref() {
+        None => "(no words shown)".to_owned(),
+        Some(words) if replied.at_cap => {
+            let whole = words.rfind(char::is_whitespace).map(|end| words[..end].trim_end()).filter(|whole| !whole.is_empty()).unwrap_or(words);
+            format!("{} (shortened)", spoken(&format!("{whole}…")))
+        }
+        Some(words) => spoken(words),
+    }
+}
+
+/// When a listed line was said, as the page says it of its lines: a beat's in hours, a chat turn's new lines "just now",
+/// its earlier ones in minutes.
+fn when(line: &RoomLine, inputs: &Inputs) -> String {
+    match inputs.kind {
+        TurnKind::Beat => format!("{} h ago", hours(inputs.now, line.at_ms)),
+        _ if inputs.room.messages.iter().any(|message| std::ptr::eq(message, line)) => "just now".to_owned(),
+        _ => format!("{} min ago", minutes(inputs.now, line.at_ms)),
+    }
 }
 
 /// The words of a line she was shown: its own, and the words it quotes of another's line when it is a reply to someone
@@ -797,37 +831,37 @@ impl Lines {
 }
 
 /// A section of room lines under `cap` bytes: its heading, a note counting the older lines that did not fit, then the
-/// newest whole lines that did. Empty when there are no lines, or not even the heading fits.
-fn newest_section(heading: &str, lines: &[String], cap: usize) -> String {
+/// newest whole lines that did; and the indices of the lines it shows. Empty when there are no lines, or not even the
+/// heading fits.
+fn newest_section(heading: &str, lines: &[String], cap: usize) -> (String, Vec<usize>) {
     if lines.is_empty() {
-        return String::new();
+        return (String::new(), Vec::new());
     }
     // The note is at most this long: "(NNNNN earlier not shown)".
     let note_room = 32;
-    let mut kept: Vec<&String> = Vec::new();
+    let mut kept: Vec<usize> = Vec::new();
     let mut used = heading.len() + note_room;
-    for line in lines.iter().rev() {
+    for (at, line) in lines.iter().enumerate().rev() {
         if used + line.len() + 1 > cap {
             break;
         }
         used += line.len() + 1;
-        kept.push(line);
+        kept.push(at);
     }
     kept.reverse();
     let dropped = lines.len() - kept.len();
     let mut out = Lines::new(cap);
     if !out.push(heading) {
-        return String::new();
+        return (String::new(), Vec::new());
     }
     let mut shown = false;
     if dropped > 0 {
         shown |= out.push(&format!("({dropped} earlier not shown)"));
     }
-    for line in kept {
-        shown |= out.push(line);
-    }
+    kept.retain(|at| out.push(&lines[*at]));
+    shown |= !kept.is_empty();
     // A heading over nothing says nothing.
-    if shown { out.out } else { String::new() }
+    if shown { (out.out, kept) } else { (String::new(), Vec::new()) }
 }
 
 /// Which messages to her a turn shows: whole messages, newest first, until the `addressed_bytes` ceiling, and a single
@@ -893,23 +927,40 @@ fn said_to_her<'a>(to_her: &[&'a RoomLine], render: impl Fn(&RoomLine, &str) -> 
     Addressed { shown, left_out, clipped }
 }
 
+/// The lines each page lists whole, so a reply to one names it rather than quoting it again: what she heard (the
+/// Persona's stream and the Interpreter's), and the stimulus, which reaches only the Interpreter, beside what she heard.
+#[derive(Default)]
+struct Listed<'a> {
+    stimulus: Vec<&'a RoomLine>,
+    heard: Vec<&'a RoomLine>,
+}
+
 /// A chat turn's stimulus, what she heard, the same bridged for the Persona (`Packet::bridged`), the overflow, and the
 /// earlier lines from others it shows her. `present` and `turned` are the packet's people present and who
 /// turned to her (`turned_to_her`): the arrival's who and where, which each bridge renders.
+///
+/// Rendered twice: first with every reply quoted, which selects the lines each page lists whole; then with a reply to one
+/// of those naming it instead. A name is never longer than the quote it replaces (`reply_parts`), so the second pass keeps
+/// every line the first one did and each name points at a line its page shows.
 fn chat_stimulus<'a>(inputs: &'a Inputs, tuning: &Tuning, present: &[(String, String)], turned: &[(String, String)]) -> (String, String, String, Overflow, Vec<&'a RoomLine>) {
+    let (_, listed) = chat_page(inputs, tuning, present, turned, &Listed::default());
+    chat_page(inputs, tuning, present, turned, &listed).0
+}
+
+fn chat_page<'a>(inputs: &'a Inputs, tuning: &Tuning, present: &[(String, String)], turned: &[(String, String)], listed: &Listed) -> ((String, String, String, Overflow, Vec<&'a RoomLine>), Listed<'a>) {
     let messages: Vec<&RoomLine> = inputs.room.messages.iter().filter(|line| line.sender != inputs.people.own_sender).collect();
     if messages.is_empty() {
-        return ("Nothing new was said.".into(), String::new(), String::new(), Overflow::default(), Vec::new());
+        return (("Nothing new was said.".into(), String::new(), String::new(), Overflow::default(), Vec::new()), Listed::default());
     }
     let (to_her, others): (Vec<&RoomLine>, Vec<&RoomLine>) = messages.into_iter().partition(|line| line.to_her);
     let typed = |line: &RoomLine, body: &str| {
-        let (above, replying) = reply_parts(line, inputs);
+        let (above, replying) = reply_parts(line, inputs, &listed.stimulus);
         format!("{above}- {} in {}{replying}: {body}", name_of(line, inputs), line.room)
     };
     // Heard lines are prose for the Persona: the speaker and the room from the mouth, then the escaped words; a reply with
     // the line it answers above it.
     let heard = |line: &RoomLine, body: &str| {
-        let (above, replying) = reply_parts(line, inputs);
+        let (above, replying) = reply_parts(line, inputs, &listed.heard);
         format!("{above}{}{replying}, in {}: {body}", name_of(line, inputs), line.room)
     };
     let ceiling = tuning.select.addressed_bytes;
@@ -930,7 +981,7 @@ fn chat_stimulus<'a>(inputs: &'a Inputs, tuning: &Tuning, present: &[(String, St
     }
     let others_typed: Vec<String> = others.iter().map(|line| typed(line, &spoken(&line.text))).collect();
     let room_left = tuning.select.stimulus_bytes.saturating_sub(stimulus.len() + 1);
-    let mut also = newest_section("Also in the room:", &others_typed, room_left);
+    let (mut also, also_shown) = newest_section("Also in the room:", &others_typed, room_left);
     if also.is_empty() && !others_typed.is_empty() {
         // The messages to her took the room: the others are counted, never silently gone.
         also = format!("({} more in the room not shown)", others_typed.len());
@@ -945,7 +996,9 @@ fn chat_stimulus<'a>(inputs: &'a Inputs, tuning: &Tuning, present: &[(String, St
     let mut heard_text = heard_to_her.join("\n");
     let others_heard: Vec<String> = others.iter().map(|line| heard(line, &spoken(&line.text))).collect();
     let heard_left = tuning.select.heard_bytes.saturating_sub(heard_text.len() + 1);
-    let (others_kept, _) = newest_that_fit(&others_heard, heard_left);
+    let (others_kept, others_dropped) = newest_that_fit(&others_heard, heard_left);
+    let whole_to_her: Vec<&RoomLine> = addressed.shown.iter().filter(|(_, cut)| cut.is_none()).map(|(line, _)| *line).collect();
+    let mut heard_listed: Vec<&RoomLine> = whole_to_her.iter().copied().chain(others[others_dropped..].iter().copied()).collect();
     for line in &others_kept {
         if !heard_text.is_empty() {
             heard_text.push('\n');
@@ -956,7 +1009,7 @@ fn chat_stimulus<'a>(inputs: &'a Inputs, tuning: &Tuning, present: &[(String, St
     // what `heard_bytes` leaves, then the new ones as above. The Persona's and the Interpreter's, never the Projector's
     // (I16.7). The earlier lines from others it shows her are words she heard: the echo check reads them beside the new
     // messages (`Packet::bodies`).
-    let earlier = earlier_lines(inputs);
+    let earlier = earlier_lines(inputs, &listed.heard);
     let mut earlier_shown = Vec::new();
     let mut earlier_block = String::new();
     if !earlier.is_empty() {
@@ -969,6 +1022,7 @@ fn chat_stimulus<'a>(inputs: &'a Inputs, tuning: &Tuning, present: &[(String, St
             earlier_block = format!("{heading}\n{}", kept.join("\n"));
             heard_text = format!("{earlier_block}\n{just}\n{heard_text}");
             earlier_shown = earlier[dropped..].iter().filter(|(_, line)| line.sender != inputs.people.own_sender).map(|(_, line)| *line).collect();
+            heard_listed.extend(earlier[dropped..].iter().map(|(_, line)| *line));
         }
     }
     // The Persona's (map 16.21): the stream ends on the arrival, so what she reads next opens on it. Each person who
@@ -1007,12 +1061,13 @@ fn chat_stimulus<'a>(inputs: &'a Inputs, tuning: &Tuning, present: &[(String, St
     }
     let bridged = blocks.join("\n\n");
     let overflow = Overflow { stimulus: stimulus.len().saturating_sub(tuning.select.stimulus_bytes), heard: heard_text.len().saturating_sub(tuning.select.heard_bytes), said_to_her_not_shown: left_out, clipped_bytes: clipped };
-    (stimulus, heard_text, bridged, overflow, earlier_shown)
+    let stimulus_listed = whole_to_her.into_iter().chain(also_shown.into_iter().map(|at| others[at])).chain(heard_listed.iter().copied()).collect();
+    ((stimulus, heard_text, bridged, overflow, earlier_shown), Listed { stimulus: stimulus_listed, heard: heard_listed })
 }
 
 /// The turn room's lines before this turn's new messages, oldest first, as the Persona reads them: who (her own lines by
 /// her name), how long ago, and the words verbatim; each with the line it renders.
-fn earlier_lines<'a>(inputs: &'a Inputs) -> Vec<(String, &'a RoomLine)> {
+fn earlier_lines<'a>(inputs: &'a Inputs, listed: &[&RoomLine]) -> Vec<(String, &'a RoomLine)> {
     let messages = &inputs.room.messages;
     let Some(newest) = messages.iter().map(|line| line.at_ms).max() else {
         return Vec::new();
@@ -1024,7 +1079,7 @@ fn earlier_lines<'a>(inputs: &'a Inputs) -> Vec<(String, &'a RoomLine)> {
         .filter(|line| !new(line) && line.at_ms <= newest)
         .map(|line| {
             let name = if line.sender == inputs.people.own_sender && !own.is_empty() { clip(&one_line(own), NAME_BYTES) } else { name_of(line, inputs) };
-            let (above, replying) = reply_parts(line, inputs);
+            let (above, replying) = reply_parts(line, inputs, listed);
             (format!("{above}{name}{replying}, {} min ago: {}", minutes(inputs.now, line.at_ms), spoken(&line.text)), line)
         })
         .collect()
@@ -1053,23 +1108,33 @@ fn hours(now: DateTime<Utc>, at_ms: u64) -> i64 {
 
 /// A beat: nothing addressed her; when she last heard from each person she is bound to (the relatedness cue, most
 /// recently heard first, in at most two thirds of the cap, a note counting any left out); then the newest lines of her
-/// rooms in what is left. Every line is refused whole that would pass the cap.
-fn beat_stimulus(inputs: &Inputs, tuning: &Tuning) -> String {
+/// rooms in what is left. Every line is refused whole that would pass the cap. With the tail lines it shows whole.
+fn beat_stimulus<'a>(inputs: &'a Inputs, tuning: &Tuning, listed: &[&RoomLine]) -> (String, Vec<&'a RoomLine>) {
     let cap = tuning.select.stimulus_bytes;
     let mut out = Lines { out: beat_contacts(inputs, tuning), cap };
     let her = forms(inputs.state);
-    let lines: Vec<String> = beat_tail(inputs, tuning)
+    let tail = beat_tail(inputs, tuning);
+    let words = |line: &RoomLine| clip(&line.text, tuning.select.item_bytes / 2);
+    let lines: Vec<String> = tail
         .iter()
         .map(|line| {
-            let (above, replying) = reply_parts(line, inputs);
-            format!("{above}- {}{replying} in {}, {} h ago: {}", name_of(line, inputs), line.room, hours(inputs.now, line.at_ms), spoken(&clip(&line.text, tuning.select.item_bytes / 2)))
+            let (above, replying) = reply_parts(line, inputs, listed);
+            format!("{above}- {}{replying} in {}, {} h ago: {}", name_of(line, inputs), line.room, hours(inputs.now, line.at_ms), spoken(&words(line)))
         })
         .collect();
-    let section = newest_section(&format!("Lately in {} rooms:", her.poss), &lines, cap.saturating_sub(out.out.len() + 2));
-    if !section.is_empty() && out.push("") {
-        out.push(&section);
-    }
-    out.out
+    let (section, shown) = newest_section(&format!("Lately in {} rooms:", her.poss), &lines, cap.saturating_sub(out.out.len() + 2));
+    let whole = if !section.is_empty() && out.push("") && out.push(&section) { shown.into_iter().map(|at| tail[at]).filter(|line| words(line) == line.text).collect() } else { Vec::new() };
+    (out.out, whole)
+}
+
+/// A beat's stimulus and what she heard, rendered twice as a chat turn's are (`chat_stimulus`): first with every reply
+/// quoted, then with a reply to a line its page lists whole naming it. The stimulus reaches only the Interpreter, which
+/// reads what she heard beside it.
+fn beat_pages(inputs: &Inputs, tuning: &Tuning) -> (String, String) {
+    let (_, heard_listed) = beat_heard(inputs, tuning, &[]);
+    let (_, stimulus_listed) = beat_stimulus(inputs, tuning, &heard_listed);
+    let stimulus_listed: Vec<&RoomLine> = stimulus_listed.into_iter().chain(heard_listed.iter().copied()).collect();
+    (beat_stimulus(inputs, tuning, &stimulus_listed).0, beat_heard(inputs, tuning, &heard_listed).0)
 }
 
 /// What reaches a beat's Projector (map 16.19.2): that nothing addressed her, and when she last heard from each person she
@@ -1106,16 +1171,18 @@ fn beat_contacts(inputs: &Inputs, tuning: &Tuning) -> String {
 }
 
 /// A beat's recent room lines as the Persona reads them, after the stream: the speaker, the room and when, then the words
-/// verbatim, newest kept within `heard_bytes`.
-fn beat_heard(inputs: &Inputs, tuning: &Tuning) -> String {
-    let lines: Vec<String> = beat_tail(inputs, tuning)
+/// verbatim, newest kept within `heard_bytes`; with the lines it shows.
+fn beat_heard<'a>(inputs: &'a Inputs, tuning: &Tuning, listed: &[&RoomLine]) -> (String, Vec<&'a RoomLine>) {
+    let tail = beat_tail(inputs, tuning);
+    let lines: Vec<String> = tail
         .iter()
         .map(|line| {
-            let (above, replying) = reply_parts(line, inputs);
+            let (above, replying) = reply_parts(line, inputs, listed);
             format!("{above}{}{replying}, in {}, {} h ago: {}", name_of(line, inputs), line.room, hours(inputs.now, line.at_ms), spoken(&line.text))
         })
         .collect();
-    newest_that_fit(&lines, tuning.select.heard_bytes).0.join("\n")
+    let (kept, dropped) = newest_that_fit(&lines, tuning.select.heard_bytes);
+    (kept.join("\n"), tail[dropped..].to_vec())
 }
 
 /// Where each person who turned to her this turn did so (map 16.21): the people whose message to her is new on a chat
@@ -1146,7 +1213,7 @@ fn beat_tail<'a>(inputs: &'a Inputs, tuning: &Tuning) -> Vec<&'a RoomLine> {
 fn reflection_stimulus(inputs: &Inputs, tuning: &Tuning) -> String {
     let lines: Vec<String> = items(inputs.state, &["thoughtMemory", "shortTerm"]).iter().filter(|item| live(item)).map(|item| format!("- {}", clip(&one_line(text(item, &["summary"])), tuning.select.item_bytes))).collect();
     let subj = forms(inputs.state).subj;
-    let section = newest_section(&format!("Since {subj} last took stock:"), &lines, tuning.select.stimulus_bytes);
+    let (section, _) = newest_section(&format!("Since {subj} last took stock:"), &lines, tuning.select.stimulus_bytes);
     if section.is_empty() { clip(&format!("Since {subj} last took stock: nothing new."), tuning.select.stimulus_bytes) } else { section }
 }
 
@@ -1736,7 +1803,10 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let turned = turned_to_her(inputs);
     let (stimulus, heard, bridged, overflow, earlier_shown) = match inputs.kind {
         TurnKind::Chat => chat_stimulus(inputs, tuning, &present, &turned),
-        TurnKind::Beat => (beat_stimulus(inputs, tuning), beat_heard(inputs, tuning), String::new(), Overflow::default(), Vec::new()),
+        TurnKind::Beat => {
+            let (stimulus, heard) = beat_pages(inputs, tuning);
+            (stimulus, heard, String::new(), Overflow::default(), Vec::new())
+        }
         TurnKind::FollowUp => (clip(&format!("{} just found: {}", forms(inputs.state).cap_subj, inputs.observation.unwrap_or("nothing")), tuning.select.stimulus_bytes), String::new(), String::new(), Overflow::default(), Vec::new()),
         TurnKind::Reflection => (reflection_stimulus(inputs, tuning), String::new(), String::new(), Overflow::default(), Vec::new()),
     };

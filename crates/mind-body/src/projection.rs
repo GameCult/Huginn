@@ -280,7 +280,7 @@ fn read_room(chat: &dyn MouthReader, request: &Request, own: &Addressee) -> (Roo
 
 /// The line a reply answers, as the mouth quoted it within its contract; a dropped link is no reply (`ReplyLink::quote`).
 fn replied(link: &ReplyLink) -> Option<Replied> {
-    link.quote().map(|quote| Replied { sender: quote.sender.clone(), text: quote.excerpt.clone() })
+    link.quote().map(|quote| Replied { event: quote.event_id.clone(), sender: quote.sender.clone(), text: quote.excerpt.clone(), at_cap: quote.at_cap })
 }
 
 fn packet_json(packet: &Packet) -> Value {
