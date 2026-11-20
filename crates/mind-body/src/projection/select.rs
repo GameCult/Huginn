@@ -904,7 +904,7 @@ fn chat_stimulus<'a>(inputs: &'a Inputs, tuning: &Tuning, present: &[(String, St
     let (to_her, others): (Vec<&RoomLine>, Vec<&RoomLine>) = messages.into_iter().partition(|line| line.to_her);
     let typed = |line: &RoomLine, body: &str| {
         let (above, replying) = reply_parts(line, inputs);
-        format!("{above}- {}{replying} in {}: {body}", name_of(line, inputs), line.room)
+        format!("{above}- {} in {}{replying}: {body}", name_of(line, inputs), line.room)
     };
     // Heard lines are prose for the Persona: the speaker and the room from the mouth, then the escaped words; a reply with
     // the line it answers above it.
@@ -1545,7 +1545,7 @@ pub(crate) fn turn_words(can: &[Affordance], her: Forms) -> String {
     let has = |affordance: Affordance| can.contains(&affordance);
     let clauses = [
         if has(Affordance::Perceive) { format!("the room reaches {} as typed lines", her.obj) } else { format!("no room reaches {}", her.obj) },
-        if has(Affordance::Speak) { format!("{} can answer in the turn's room by typing lines of {} own, any of which can reply to a line in the room, shown above it with who said it", her.subj, her.poss) } else { format!("{} can say nothing", her.subj) },
+        if has(Affordance::Speak) { format!("{} can answer in the turn's room by typing lines of {} own, any of which can reply to one of the room's lines, which the room then shows above it with who wrote it", her.subj, her.poss) } else { format!("{} can say nothing", her.subj) },
     ];
     let clauses: Vec<String> = clauses.into_iter().chain(has(Affordance::Suggest).then(|| format!("{} can leave Self a note", her.subj))).collect();
     #[cfg(test)]

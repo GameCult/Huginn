@@ -366,7 +366,7 @@ fn an_unknown_gap_kind_is_kept_as_unresolved() {
 #[test]
 fn the_interpreter_is_told_what_he_can_do_here_from_the_packets_affordances() {
     let prompt = speech_prompt(&packet(), "x", "y", &Tuning::default());
-    assert!(prompt.contains("What he can do here:\nThis turn the room reaches him as typed lines, and he can answer in the turn's room by typing lines of his own, any of which can reply to a line in the room, shown above it with who said it; nothing he does here builds, changes or ships anything.\n\nThe room:"), "{prompt}");
+    assert!(prompt.contains("What he can do here:\nThis turn the room reaches him as typed lines, and he can answer in the turn's room by typing lines of his own, any of which can reply to one of the room's lines, which the room then shows above it with who wrote it; nothing he does here builds, changes or ships anything.\n\nThe room:"), "{prompt}");
     assert!(prompt.contains("missing_affordance when he means to do something, now or later, that his body cannot do (what he can do here is listed below)"), "{prompt}");
     let mut listening = packet();
     listening.affordances = vec![Affordance::Perceive];
@@ -422,12 +422,12 @@ fn k20_a_line_replies_only_to_a_listed_line_and_the_echo_check_still_holds() {
     let passing = pass_on_packet();
     assert_eq!(passing.quotable.iter().map(|line| (line.id.as_str(), line.event.as_str())).collect::<Vec<_>>(), [("q1", "$m1"), ("q2", "$k1")], "earlier lines first, then the new");
     let prompt = speech_prompt(&passing, "x", "y", &Tuning::default());
-    assert!(prompt.contains("Lines in this room he may reply to, as id \u{2014} who: line:\n- q1 \u{2014} Meta (@meta:gamecult.org): \"Nobody touches the release branch until I'm back. I mean it, all of you.\"\n- q2 \u{2014} Kiko (@kiko:gamecult.org): "), "{prompt}");
+    assert!(prompt.contains("Lines in this room he may reply to, as id \u{2014} who: line:\n- q1 \u{2014} Meta, who runs the place: \"Nobody touches the release branch until I'm back. I mean it, all of you.\"\n- q2 \u{2014} Kiko: "), "{prompt}");
     assert!(!prompt.contains("$m1") && !prompt.contains("$k1"), "the actuator's handle is never shown to a model");
     assert!(prompt.contains("(`in_reply_to`, or null: the room shows that line, with who said it, above his own words)"), "{prompt}");
     let prose = "<typed>This is what she said before she left.</typed>";
     let said = decided_in(&passing, prose, json!([{ "draft": 1, "in_reply_to": "q1" }]));
-    assert_eq!(said["said"][0]["in_reply_to"], json!({ "id": "q1", "event": "$m1", "who": "Meta (@meta:gamecult.org)", "text": "Nobody touches the release branch until I'm back. I mean it, all of you." }), "{said}");
+    assert_eq!(said["said"][0]["in_reply_to"], json!({ "id": "q1", "event": "$m1", "who": "Meta, who runs the place", "text": "Nobody touches the release branch until I'm back. I mean it, all of you." }), "{said}");
     assert_eq!(said["said"][0]["text"], "This is what she said before she left.", "his own words, and nothing code wrote");
     for off in ["q9", "$m1"] {
         let refused = answered(&passing, prose, json!({ "say": [{ "draft": 1, "in_reply_to": off }], "gaps": [], "suggest": [{ "kind": "idea", "draft": 1, "about": null, "private": false }] }));

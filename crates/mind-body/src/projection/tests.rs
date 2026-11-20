@@ -263,7 +263,7 @@ fn a_state_with_one_sense_renders_it_and_a_state_with_none_only_the_turn_line() 
     let body = body_section(&packet);
     assert_eq!(
         body,
-        "Her body:\n- sense [sense-spectrogram] spectrogram hearing: Aqua hears by rendering a sound as a spectrogram and looking at it: she can feel its shape, where its weight sits, how long it rings. Not a human ear; a picture of a sound, not the sound.\n- this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own, any of which can reply to a line in the room, shown above it with who said it; nothing she does here builds, changes or ships anything.\n",
+        "Her body:\n- sense [sense-spectrogram] spectrogram hearing: Aqua hears by rendering a sound as a spectrogram and looking at it: she can feel its shape, where its weight sits, how long it rings. Not a human ear; a picture of a sound, not the sound.\n- this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own, any of which can reply to one of the room's lines, which the room then shows above it with who wrote it; nothing she does here builds, changes or ships anything.\n",
         "{}",
         packet.context
     );
@@ -285,9 +285,9 @@ fn a_state_with_one_sense_renders_it_and_a_state_with_none_only_the_turn_line() 
 #[test]
 fn the_turn_line_is_derived_from_the_affordances_alone() {
     let her = select::forms(&state());
-    assert_eq!(select::turn_words(&[Affordance::Perceive, Affordance::Speak], her), "this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own, any of which can reply to a line in the room, shown above it with who said it; nothing she does here builds, changes or ships anything");
+    assert_eq!(select::turn_words(&[Affordance::Perceive, Affordance::Speak], her), "this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own, any of which can reply to one of the room's lines, which the room then shows above it with who wrote it; nothing she does here builds, changes or ships anything");
     assert_eq!(select::turn_words(&[Affordance::Perceive], her), "this turn the room reaches her as typed lines, and she can say nothing; nothing she does here builds, changes or ships anything");
-    assert_eq!(select::turn_words(&[Affordance::Speak], her), "this turn no room reaches her, and she can answer in the turn's room by typing lines of her own, any of which can reply to a line in the room, shown above it with who said it; nothing she does here builds, changes or ships anything");
+    assert_eq!(select::turn_words(&[Affordance::Speak], her), "this turn no room reaches her, and she can answer in the turn's room by typing lines of her own, any of which can reply to one of the room's lines, which the room then shows above it with who wrote it; nothing she does here builds, changes or ships anything");
     assert_eq!(select::turn_words(&[], her), "this turn no room reaches her, and she can say nothing; nothing she does here builds, changes or ships anything");
     let them = select::forms(&json!({ "presentation": { "pronouns": "any" } }));
     assert!(select::turn_words(&[Affordance::Speak], them).ends_with("nothing they do here builds, changes or ships anything"));
@@ -296,7 +296,7 @@ fn the_turn_line_is_derived_from_the_affordances_alone() {
     assert!(writes.ends_with(", and she can write") && !writes.contains("builds, changes or ships"), "{writes}");
     // A note to Self is no write (map 16.19.6): the sentence stays with {perceive, speak, suggest}.
     let every = [Affordance::Perceive, Affordance::Speak, Affordance::Suggest];
-    assert_eq!(select::turn_words(&every, her), "this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own, any of which can reply to a line in the room, shown above it with who said it, and she can leave Self a note; nothing she does here builds, changes or ships anything");
+    assert_eq!(select::turn_words(&every, her), "this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own, any of which can reply to one of the room's lines, which the room then shows above it with who wrote it, and she can leave Self a note; nothing she does here builds, changes or ships anything");
     assert!(!Affordance::Suggest.writes());
     // The longest turn line and the heading fit the least body guard the tuning allows.
     for forms in [her, them, select::forms(&json!({ "presentation": { "pronouns": "he/him" } }))] {
@@ -339,7 +339,7 @@ fn what_the_turn_can_do_comes_from_what_it_holds() {
     assert_eq!(can, json!(["suggest"]));
     let deaf = Deaf;
     let (body, can) = context(&Organs { chat: Some(&deaf), ..with }, Through::Interpreter);
-    assert!(body.contains("Her body:\n- this turn no room reaches her, and she can answer in the turn's room by typing lines of her own, any of which can reply to a line in the room, shown above it with who said it, and she can leave Self a note;"), "{body}");
+    assert!(body.contains("Her body:\n- this turn no room reaches her, and she can answer in the turn's room by typing lines of her own, any of which can reply to one of the room's lines, which the room then shows above it with who wrote it, and she can leave Self a note;"), "{body}");
     assert_eq!(can, json!(["speak", "suggest"]));
     let (body, can) = context(&with, Through::Persona);
     assert!(body.contains("Her body:\n- this turn the room reaches her as typed lines, and she can say nothing;"), "{body}");
@@ -2225,23 +2225,17 @@ fn k20_a_reply_shows_the_line_it_answers_above_it_in_another_minds_packet() {
     // Just now, and in the Interpreter's stimulus.
     let room = Room { messages: vec![reply(1, true)], tail: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", META, 40, false)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
     let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
-    assert!(packet.heard.ends_with(&format!("Just now:
-{quote}
-Libby, replying to Meta, the operator, in #swarm:gamecult.org: \"This is what she said before she left.\"")), "{}", packet.heard);
-    assert!(packet.stimulus.contains(&format!("{quote}
-- Libby, replying to Meta, the operator, in #swarm:gamecult.org: ")), "{}", packet.stimulus);
+    assert!(packet.heard.ends_with(&format!("Just now:\n{quote}\nLibby, replying to Meta, the operator, in #swarm:gamecult.org: \"This is what she said before she left.\"")), "{}", packet.heard);
+    assert!(packet.stimulus.contains(&format!("{quote}\n- Libby in #swarm:gamecult.org, replying to Meta, the operator: ")), "{}", packet.stimulus);
     assert!(packet.bodies.iter().any(|body| body == META), "the quoted words are words she was shown: {:?}", packet.bodies);
     assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("SEALION"), "the Projector never sees the words");
     // Earlier, from the tail.
     let room = Room { messages: vec![message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "Eureka?", 1, true)], tail: vec![reply(5, false)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
     let heard = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1).heard;
-    assert!(heard.starts_with(&format!("Earlier in #swarm:gamecult.org:
-{quote}
-Libby, replying to Meta, the operator, 5 min ago: ")), "{heard}");
+    assert!(heard.starts_with(&format!("Earlier in #swarm:gamecult.org:\n{quote}\nLibby, replying to Meta, the operator, 5 min ago: ")), "{heard}");
     // A reply whose words the mouth did not quote says so; a line that replies to nothing renders as it did.
     let unquoted = Room { messages: vec![RoomLine { reply: Some(Replied { sender: OPERATOR.into(), text: None }), ..reply(1, true) }], ..Room::default() };
-    assert!(packet_of(TurnKind::Chat, &state(), &unquoted, &History::default(), 1).heard.starts_with("> Meta, the operator: (no words shown)
-Libby, replying to Meta, the operator, in "));
+    assert!(packet_of(TurnKind::Chat, &state(), &unquoted, &History::default(), 1).heard.starts_with("> Meta, the operator: (no words shown)\nLibby, replying to Meta, the operator, in "));
     assert!(!packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1).heard.contains("replying"));
 }
 

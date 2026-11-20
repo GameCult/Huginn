@@ -547,7 +547,7 @@ fn k20_the_room_records_a_reply_and_another_minds_packet_shows_the_line_above_it
     assert!(transcript.iter().filter(|line| line["from"] == TOBIAH).all(|line| line["says"] == "She greeted all of us, Libby."), "his line holds his words alone: {transcript:?}");
     let libby = run["turns"].as_array().unwrap().iter().find(|turn| turn["persona"] == "Libby" && turn["round"] == 2).expect("his line wakes her under all_messages");
     let heard = libby["report"]["packet"]["heard"].as_str().unwrap();
-    assert!(heard.contains("> Meta (@meta:gamecult.org): \"good afternoon, everyone\"\nTobiah (@eureka:gamecult.org), replying to Meta (@meta:gamecult.org), "), "{heard}");
+    assert!(heard.contains("Just now:\n> Meta, who runs the place: \"good afternoon, everyone\"\n\"Tobiah\" (@eureka:gamecult.org), replying to Meta, who runs the place, in #minds:gamecult.org: \"She greeted all of us, Libby.\""), "{heard}");
 }
 
 #[test]
