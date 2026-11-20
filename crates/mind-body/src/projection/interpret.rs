@@ -258,7 +258,8 @@ impl GapKind {
 ///
 /// Every kind but `unwritten` may name a draft: an unwritten line is about words she did not set down, so it is always a
 /// passage of her thought, whatever draft the model names. A reach (`missing_affordance`) names the draft that promises
-/// it when there is one, said or not (map 16.20.6), and otherwise quotes her thought.
+/// it when there is one, said or not (map 16.20.6), and otherwise quotes her thought; a reach that names no draft and
+/// quotes one (at least `GAP_QUOTE_MIN_WORDS` words, found in the draft's words) is about that draft, as if named.
 ///
 /// The model's `detail` is kept for the trace and is never what she is told.
 fn gap(prose: &str, found: &Drafts, raw: &Value) -> Value {
@@ -268,13 +269,15 @@ fn gap(prose: &str, found: &Drafts, raw: &Value) -> Value {
         gap["declared"] = raw.get("kind").cloned().unwrap_or_else(|| raw.clone());
     }
     let names_a_draft = kind != GapKind::Unwritten;
-    if let Some(draft) = raw.get("draft").and_then(Value::as_i64).and_then(|n| found.numbered(n)).filter(|_| names_a_draft) {
+    let quote = raw.get("quote").and_then(Value::as_str).unwrap_or_default().trim();
+    // A reach that quotes a draft by its words, with no number, is about that draft: a promise in it (map 16.20.6).
+    let quoted_draft = || (kind == GapKind::MissingAffordance && words(quote) >= GAP_QUOTE_MIN_WORDS).then(|| found.drafts.iter().find(|draft| draft.text.contains(quote))).flatten();
+    if let Some(draft) = raw.get("draft").and_then(Value::as_i64).and_then(|n| found.numbered(n)).filter(|_| names_a_draft).or_else(quoted_draft) {
         gap["from"] = json!("draft");
         gap["draft"] = json!(draft.n);
         gap["words"] = json!(draft.text);
         return gap;
     }
-    let quote = raw.get("quote").and_then(Value::as_str).unwrap_or_default().trim();
     let located = (words(quote) >= GAP_QUOTE_MIN_WORDS).then(|| found.thought(prose).into_iter().find_map(|(start, end)| SourceSpan::locate(&prose[start..end], quote).map(|span| (start + span.start_byte(), start + span.end_byte())))).flatten();
     match located {
         Some((start, end)) => {

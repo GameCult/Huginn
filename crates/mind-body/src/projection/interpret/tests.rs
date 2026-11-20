@@ -546,6 +546,22 @@ fn k17_a_said_promise_of_an_act_he_cannot_do_is_kept_as_a_gap_and_told_as_a_prom
     assert_eq!(told, ["- #minds:gamecult.org has, from him: \"I'll send the render tonight.\". It promises something he has no way to do, now or later, and it will not happen by itself. The line stands as he wrote it; he can add to it."]);
 }
 
+/// Soul's probe at 0cfc386: the reach names no draft and quotes the said one by its words. It is the promise on that draft,
+/// not `acted`.
+#[test]
+fn a_reach_quoting_a_said_draft_by_its_words_is_a_promise_on_that_draft() {
+    let prose = "<typed>Missed you too. I'll send the render tonight.</typed>";
+    let decision = answered(&packet(), prose, json!({ "say": [{ "draft": 1 }], "gaps": [{ "kind": "missing_affordance", "draft": null, "quote": "I'll send the render tonight.", "detail": "" }] }));
+    let gap = &decision["gaps"][0];
+    assert_eq!((gap["from"].as_str(), gap["draft"].as_u64(), gap["words"].as_str()), (Some("draft"), Some(1), Some("Missed you too. I'll send the render tonight.")), "{gap}");
+    let record = json!({ "interpreter": decision, "posted": [{ "event": "40", "room": MINDS, "text": "Missed you too. I'll send the render tonight." }] });
+    let told = crate::projection::outcome::outcome_of(&record).unwrap().lines(packet().forms);
+    assert_eq!(told, ["- #minds:gamecult.org has, from him: \"Missed you too. I'll send the render tonight.\". It promises something he has no way to do, now or later, and it will not happen by itself. The line stands as he wrote it; he can add to it."]);
+    // A quote too short to say which draft is not one.
+    let short = answered(&packet(), prose, json!({ "say": [{ "draft": 1 }], "gaps": [{ "kind": "missing_affordance", "draft": null, "quote": "the render", "detail": "" }] }));
+    assert_eq!(short["gaps"][0]["from"], "acted", "{short}");
+}
+
 #[test]
 fn k17_a_thought_only_intent_is_a_reach_and_any_other_gap_on_an_acted_draft_is_acted() {
     let prose = "Meta's question is a good one. I'll look into it. <typed>Good question.</typed> <typed>Note: look into it.</typed>";
