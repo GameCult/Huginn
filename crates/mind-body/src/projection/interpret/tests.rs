@@ -58,12 +58,15 @@ fn decided(prose: &str, say: serde_json::Value) -> Value {
     decided_in(&packet(), prose, say)
 }
 
-/// The lines said. Every line any test here says is held to I16.2: no speech mark at either end.
+/// The lines said. Every line any test here says is held to I16.2: no speech mark of hers is left in it. Its double marks
+/// and guillemets pair up, and none is a quotation wrapping the whole line; a framed title at its start ("\"Dune\" is
+/// the best book.") is hers and passes.
 fn texts(decision: &Value) -> Vec<String> {
     let said: Vec<String> = decision["said"].as_array().unwrap().iter().map(|line| line["text"].as_str().unwrap().to_owned()).collect();
     for line in &said {
-        let marks = ['"', '\u{201C}', '\u{201D}'];
-        assert!(!line.starts_with(marks) && !line.ends_with(marks), "a posted line keeps a speech mark: {line:?}");
+        let marks: Vec<usize> = line.char_indices().filter(|(_, c)| ['"', '\u{201C}', '\u{201D}', '\u{201E}', '\u{AB}', '\u{BB}'].contains(c)).map(|(at, _)| at).collect();
+        let wraps = marks.first() == Some(&0) && marks.get(1).is_some_and(|close| line[*close..].chars().count() == 1);
+        assert!(marks.len().is_multiple_of(2) && !wraps, "a posted line keeps a speech mark: {line:?}");
     }
     said
 }
@@ -125,6 +128,30 @@ fn a_run_of_quoted_paragraphs_posts_each_inside_and_what_lies_between() {
     assert_eq!(says(prose, &["\"Hi Meta.\"", "\"I'm here, and I'm fine.\""]).0, ["Hi Meta.\n\nI'm here, and I'm fine."]);
     // A framed quotation the line holds whole keeps its marks: they are hers, inside her sentence.
     assert_eq!(says("\"Yes.\" Kiko's \"plan\" is a mess.", &["\"Yes.\"", "Kiko's \"plan\" is a mess."]).0, ["Yes. Kiko's \"plan\" is a mess."]);
+}
+
+#[test]
+fn soul_k1_the_head_or_tail_of_a_quoted_paragraph_loses_the_one_mark_it_holds() {
+    for (open, close) in [("\"", "\""), ("\u{201C}", "\u{201D}"), ("\"", "\u{201D}"), ("\u{201E}", "\u{201C}"), ("\u{AB}", "\u{BB}"), ("\u{2018}", "\u{2019}")] {
+        let prose = format!("{open}No. Not yet. Ask me tomorrow.{close} I wait.");
+        let pair = format!("{open} {close}");
+        assert_eq!(says(&prose, &[&format!("{open}No."), "Not yet."]).0, ["No. Not yet."], "head, {pair}");
+        assert_eq!(says(&prose, &["Not yet.", &format!("Ask me tomorrow.{close}")]).0, ["Not yet. Ask me tomorrow."], "tail, {pair}");
+        assert_eq!(says(&prose, &[&format!("{open}No.")]).0, ["No."], "one-sentence head, {pair}");
+        assert_eq!(says(&prose, &[&format!("Ask me tomorrow.{close}")]).0, ["Ask me tomorrow."], "one-sentence tail, {pair}");
+        assert_eq!(says(&prose, &[&format!("{open}No. Not yet. Ask me tomorrow.{close}")]).0, ["No. Not yet. Ask me tomorrow."], "whole, {pair}");
+    }
+    // An apostrophe inside a curly single quotation is not its closing mark.
+    assert_eq!(says("\u{2018}I don\u{2019}t know. Maybe.\u{2019} I shrug.", &["\u{2018}I don\u{2019}t know.", "Maybe.\u{2019}"]).0, ["I don\u{2019}t know. Maybe."]);
+    // A straight single quote is not read as a mark: an apostrophe cannot be told from it by position.
+    assert_eq!(says("'Fine.' I nod.", &["'Fine.'"]).0, ["'Fine.'"]);
+}
+
+#[test]
+fn soul_k1_a_framed_quotation_keeps_its_marks_even_at_the_start_of_the_line() {
+    assert_eq!(says("\"Dune\" is the best book. I said it.", &["\"Dune\" is the best book."]).0, ["\"Dune\" is the best book."]);
+    assert_eq!(says("\u{201C}Dune\u{201D} is the best book. I said it.", &["\u{201C}Dune\u{201D} is the best book."]).0, ["\u{201C}Dune\u{201D} is the best book."]);
+    assert_eq!(says("I like Kiko's \"plan\". Truly.", &["I like Kiko's \"plan\"."]).0, ["I like Kiko's \"plan\"."]);
 }
 
 /// Whether citing `spans` of `prose` says anything, and why not.

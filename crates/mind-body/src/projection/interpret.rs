@@ -107,21 +107,34 @@ struct Quotation {
     close: usize,
 }
 
-/// Her quotations, paired in order: a straight double quote with the next one, a curly opening mark with the next curly
-/// closing one. And the opening mark left unclosed, if one is (a budget cut her prose inside a quotation), with its
-/// length.
+/// The marks that close a quotation opened by `open`, or None when `open` opens none. Double marks pair across straight
+/// and curly, since a model mixes them ("…” after a straight opening); `„` closes with either curly mark. A curly single
+/// quotation `‘…’` counts, its closing mark only where it is not an apostrophe inside a word (`don’t`). A straight single
+/// quote does not: `'cause`, `'90s` and `the Minds' room` cannot be told from a quotation's marks by position alone.
+fn closers(open: char) -> Option<&'static [char]> {
+    match open {
+        '"' | '\u{201C}' => Some(&['"', '\u{201D}']),
+        '\u{201E}' => Some(&['\u{201C}', '\u{201D}', '"']),
+        '\u{2018}' => Some(&['\u{2019}']),
+        '\u{AB}' => Some(&['\u{BB}']),
+        _ => None,
+    }
+}
+
+/// Her quotations, paired in order: each opening mark with the next mark that closes it (`closers`). And the opening mark
+/// left unclosed, if one is (a budget cut her prose inside a quotation), with its length.
 fn quotations(prose: &str) -> (Vec<Quotation>, Option<(usize, usize)>) {
     let mut out = Vec::new();
-    let mut open: Option<(usize, usize, char)> = None;
-    for (at, c) in prose.char_indices() {
+    let mut open: Option<(usize, usize, &[char])> = None;
+    let mut chars = prose.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
         match open {
-            None if c == '"' => open = Some((at, c.len_utf8(), '"')),
-            None if c == '\u{201C}' => open = Some((at, c.len_utf8(), '\u{201D}')),
-            Some((mark, len, close)) if c == close => {
+            None => open = closers(c).map(|closes| (at, c.len_utf8(), closes)),
+            Some((mark, len, closes)) if closes.contains(&c) && !(c == '\u{2019}' && chars.peek().is_some_and(|(_, next)| next.is_alphanumeric())) => {
                 out.push(Quotation { open: mark, inside: (mark + len, at), close: at + c.len_utf8() });
                 open = None;
             }
-            _ => {}
+            Some(_) => {}
         }
     }
     (out, open.map(|(mark, len, _)| (mark, len)))
@@ -172,15 +185,17 @@ fn read(prose: &str) -> Reading {
     Reading { lists, standalone, framed }
 }
 
-/// `prose[first..end]` without the marks of the standalone quotations inside it (I16.2): her marks say a paragraph is
-/// speech, and the line is the speech. What lies between two quotations, a paragraph break, stays.
+/// `prose[first..end]` without the marks of the standalone quotations it reaches (I16.2): her marks say a paragraph is
+/// speech, and the line is the speech. Each mark goes on its own: an opening mark inside the run, and a closing mark
+/// inside it, so a line that is the head or the tail of a quoted paragraph loses the one mark it holds. What lies between
+/// two quotations, a paragraph break, stays.
 fn unmarked(prose: &str, first: usize, end: usize, standalone: &[Quotation]) -> String {
+    let marks = standalone.iter().flat_map(|quote| [(quote.open, quote.inside.0), (quote.inside.1, quote.close)]).filter(|(from, to)| first <= *from && *to <= end);
     let mut line = String::new();
     let mut at = first;
-    for quote in standalone.iter().filter(|quote| first <= quote.open && quote.close <= end) {
-        line.push_str(&prose[at..quote.open]);
-        line.push_str(&prose[quote.inside.0..quote.inside.1]);
-        at = quote.close;
+    for (from, to) in marks {
+        line.push_str(&prose[at..from]);
+        at = to;
     }
     line.push_str(&prose[at..end]);
     line
