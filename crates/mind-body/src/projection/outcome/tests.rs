@@ -243,7 +243,7 @@ fn i16_10_every_lines_first_clause_is_what_its_receipt_says_reached_the_room() {
         for part in &outcome.parts {
             let quoted = |text: &str| spoken(text);
             let (reached, rest) = (part.reached(her, &quoted), part.rest(her, &quoted));
-            assert_eq!(part.line(her, usize::MAX, Some(&[]), &[]), format!("- {reached}{rest}"), "{part:?}");
+            assert_eq!(part.line(her, usize::MAX, Some(&[]), &[], &[]), format!("- {reached}{rest}"), "{part:?}");
             // "{Room} has" only on a receipt that a line went out or was added to.
             let receipt = matches!(part, Part::Said { .. } | Part::Promise { .. } | Part::Amended { .. });
             assert_eq!(reached.starts_with("#minds:gamecult.org has"), receipt, "{part:?}: {reached}");

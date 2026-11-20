@@ -36,7 +36,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::Affordance;
 use super::domain::{About, Digest, Item, floor_minute};
-use super::outcome::{self, Outcome};
+use super::outcome::Outcome;
 use super::tuning::{LensWeights, Tuning};
 use crate::address::localpart;
 

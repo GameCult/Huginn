@@ -93,7 +93,7 @@ fn names() -> Names {
 
 /// The digest's items, as text, from `since()` to `now()`.
 fn texts(facts: &DomainFacts) -> Vec<String> {
-    digest(facts, since(), now(), &names()).items.into_iter().map(|item| item.text).collect()
+    digest(facts, since(), None, now(), &names()).items.into_iter().map(|item| item.text).collect()
 }
 
 fn read_through(mind: &TestMind, forge: &dyn ForgeGet) -> Result<DomainFacts> {
