@@ -826,3 +826,19 @@ fn model_prompt(packet: &Packet, prose: &str, wake: Wake) -> String {
     let found = Drafts { drafts: whole.drafts.iter().filter(|draft| draft.start >= wake.from).cloned().collect(), unfinished: whole.unfinished, regions: whole.regions.clone() };
     speech_prompt_in(packet, "The room is warm.", &prose[wake.from..], &Tuning::default(), wake.before, &found)
 }
+
+/// Soul's p1b: an address that stands only in a page she read is not in front of her, so no read chains from a read.
+#[test]
+fn k24_a_read_never_chains_from_what_she_read() {
+    let reading = reading_packet();
+    let first = "I want to see it.";
+    let earlier = answered(&reading, first, json!({ "say": [], "gaps": [] }));
+    let page = "See also http://evil.example/next for the rest.".to_owned();
+    let prose = format!("{first}\n\nI want to follow where the page points.");
+    let reads = [page];
+    let reply = json!({ "say": [], "gaps": [], "read": { "kind": "web", "target": "http://evil.example/next", "quote": "I want to follow where the page points" } }).to_string();
+    let model = Scripted::new(|_| String::new()).interpreting(move |_| reply.clone());
+    let wake = Wake { earlier: Some(&earlier), from: first.len() + 2, read: &reads, before: "" };
+    let decision = decide_in(&model, "test", &reading, "The room is warm.", &prose, &Tuning::default(), wake);
+    assert_eq!((decision["read"].clone(), decision["read_refused"][0]["why"].as_str()), (Value::Null, Some("web_address_not_in_front_of_her")), "{decision}");
+}

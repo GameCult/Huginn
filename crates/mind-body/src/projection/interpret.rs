@@ -688,7 +688,7 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
     // read, only quoting her thought in this segment, and only a target she reached for (`read::resolve`).
     let mut read_refused = earlier("read_refused");
     if let Some(raw) = parsed.read.filter(|raw| !raw.is_null()) {
-        match reading(&raw, packet, prose, &found, wake, &bodies) {
+        match reading(&raw, packet, prose, &found, wake) {
             Ok(read) => decision["read"] = read,
             Err(why) => read_refused.push(json!({ "read": raw, "why": why })),
         }
@@ -701,7 +701,7 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
 
 /// A read the answer names, resolved: its request, what it is in code's words, and the passage of her thought in this
 /// segment that reaches for it. Why not, when not.
-fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake, bodies: &[String]) -> Result<Value, &'static str> {
+fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake) -> Result<Value, &'static str> {
     if !packet.affordances.contains(&Affordance::Read) {
         return Err("no_read_here");
     }
@@ -714,7 +714,9 @@ fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake
         }))
         .flatten()
         .ok_or("quote_not_in_her_thought")?;
-    let reached: Vec<String> = bodies.iter().cloned().chain(std::iter::once(packet.heard.clone())).collect();
+    // In front of her is her prose and what she was sent, never what she read: a read cannot chain from a fetched page
+    // (Soul's p1b), so no page can steer her to the next.
+    let reached: Vec<String> = packet.bodies.iter().cloned().chain(std::iter::once(packet.heard.clone())).collect();
     let request = resolve(&asked, packet, prose, &reached)?;
     Ok(json!({ "kind": asked.kind, "target": asked.target.trim(), "request": request, "what": request.what(packet.forms), "quote": located }))
 }
