@@ -424,7 +424,7 @@ fn batch_markdown(plan_path: &Path, plan: &BatchFile, cases: &[Value]) -> String
         let _ = writeln!(out, "- instance: `{}`; tuning: {} (`{}`)", report["instance"].as_str().unwrap_or_default(), report["tuning"]["source"].as_str().unwrap_or_default(), report["tuning"]["sha256"].as_str().unwrap_or_default());
         let _ = writeln!(out, "- Projector model: `{}`; Persona model: `{}`", report["model"].as_str().unwrap_or("none"), report["persona_model"].as_str().unwrap_or("none"));
     }
-    let _ = writeln!(out, "- would-say lines are the double-quoted spans of her prose: a preview of what the Interpreter (C3b) will quote, not its decision");
+    let _ = writeln!(out, "- spoke counts the cases where the Interpreter sent a draft of hers");
     let _ = writeln!(out, "- read-only: no put, no trace, no send; the mouth is the fixture\n");
 
     // The summary: each state by scenario, then the states' voices against each other.
@@ -472,7 +472,7 @@ fn batch_markdown(plan_path: &Path, plan: &BatchFile, cases: &[Value]) -> String
     out
 }
 
-/// One render's narration, prose, would-say lines, word counts and usage.
+/// One render's narration, prose, the Interpreter's decision, word counts and usage.
 pub(crate) fn turn_markdown(out: &mut String, render: &Value) {
     if let Some(failed) = render["failed"].as_str() {
         let _ = writeln!(out, "**Projector call failed:** {failed}
@@ -505,8 +505,8 @@ Usage: {}
     let _ = writeln!(out, "Usage: projector {}; persona {}; interpreter {}\n", usage_line(&render["usage"]), usage_line(&persona["usage"]), usage_line(&render["interpreter"]["usage"]));
 }
 
-/// The Interpreter's speech decision: each line said with its room, mentions, reply target and the span of her prose it
-/// rests on; each line refused, with why; its gaps. None when the render did not run through the Interpreter.
+/// The Interpreter's speech decision: each line said with its room, mentions, reply target and the draft it is; each
+/// line refused, with why; its gaps. None when the render did not run through the Interpreter.
 pub(crate) fn interpreter_markdown(out: &mut String, decision: &Value) {
     if decision.is_null() {
         return;
@@ -524,13 +524,12 @@ pub(crate) fn interpreter_markdown(out: &mut String, decision: &Value) {
             let mentions = line["mentions"].as_array().map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
             let reply = line["reply_to"].as_str().map_or_else(String::new, |id| format!("; reply to {id}"));
             let _ = writeln!(out, "- in {}{}{}: {}", line["room"].as_str().unwrap_or_default(), if mentions.is_empty() { String::new() } else { format!(", mentioning {mentions}") }, reply, line["text"].as_str().unwrap_or_default());
-            let spans: Vec<String> = line["rests_on"].as_array().into_iter().flatten().map(|span| format!("\"{}\"", span["quote"].as_str().unwrap_or_default())).collect();
-            let _ = writeln!(out, "  - her words: {}", spans.join(" + "));
+            let _ = writeln!(out, "  - draft {}", line["rests_on"]["draft"]);
         }
         out.push('\n');
     }
     for line in decision["refused"].as_array().into_iter().flatten() {
-        let what = line["text"].as_str().map_or_else(|| line["spans"].to_string(), str::to_owned);
+        let what = line["text"].as_str().map_or_else(|| format!("draft {}", line["draft"]), str::to_owned);
         let _ = writeln!(out, "- refused ({}): {what}", line["why"].as_str().unwrap_or_default());
     }
     for gap in decision["gaps"].as_array().into_iter().flatten() {

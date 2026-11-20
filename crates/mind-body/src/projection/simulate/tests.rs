@@ -61,14 +61,14 @@ fn is_tobiah(prompt: &str) -> bool {
     prompt.contains("Who you are:\nTobiah")
 }
 
-/// Both speak every turn, neither naming the other: each line a standalone quotation, sayable.
+/// Both speak every turn, neither naming the other: each line a draft, sent.
 fn chatty() -> Scripted {
-    Scripted::new(|prompt| if is_tobiah(prompt) { "\"what a day\"".into() } else { "\"mm, the deploy went fine\"".into() })
+    Scripted::new(|prompt| if is_tobiah(prompt) { "<typed>what a day</typed>".into() } else { "<typed>mm, the deploy went fine</typed>".into() })
 }
 
 /// Both speak every turn, each naming the other.
 fn namers() -> Scripted {
-    Scripted::new(|prompt| if is_tobiah(prompt) { "\"Libby, tea?\"".into() } else { "\"Tobiah, yes please.\"".into() })
+    Scripted::new(|prompt| if is_tobiah(prompt) { "<typed>Libby, tea?</typed>".into() } else { "<typed>Tobiah, yes please.</typed>".into() })
 }
 
 fn silent() -> Scripted {
@@ -210,7 +210,7 @@ fn the_beat_wakes_one_persona_by_the_heartbeats_pick() {
 struct FailingPersona;
 
 impl Model for FailingPersona {
-    fn ask(&self, _request_id: &str, model: &str, prompt: &str) -> std::result::Result<Answer, Failed> {
+    fn ask(&self, _request_id: &str, model: &str, prompt: &str, _schema: Option<&str>) -> std::result::Result<Answer, Failed> {
         if prompt.starts_with(PROJECTOR_FRAME) {
             Ok(Answer { text: "The room is slow.".into(), usage: None })
         } else {
@@ -244,11 +244,11 @@ fn a_seed_replays_its_order_and_another_seed_changes_it() {
 /// Tobiah says a line that names Libby and holds her id as text; the Interpreter gives it `mentions` or not.
 fn tagging(mention: bool) -> Scripted {
     let mentions = if mention { json!([LIBBY]) } else { json!([]) };
-    Scripted::new(|prompt| if is_tobiah(prompt) { "\"ask @libby:gamecult.org, and Libby too\"".into() } else { "She lets it be.".into() }).interpreting(move |prompt| {
-        if !prompt.contains("Who she is:\nTobiah") {
-            return json!({ "say": [] }).to_string();
+    Scripted::new(|prompt| if is_tobiah(prompt) { "<typed>ask @libby:gamecult.org, and Libby too</typed>".into() } else { "She lets it be.".into() }).interpreting(move |prompt| {
+        if !prompt.contains("Who he is:\nTobiah") {
+            return json!({ "say": [], "gaps": [] }).to_string();
         }
-        json!({ "say": [{ "spans": ["ask @libby:gamecult.org, and Libby too"], "mentions": mentions, "reply_to": null }] }).to_string()
+        json!({ "say": [{ "draft": 1, "mentions": mentions, "reply_to": null }], "gaps": [] }).to_string()
     })
 }
 

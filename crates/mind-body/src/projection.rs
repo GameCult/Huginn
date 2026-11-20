@@ -11,7 +11,7 @@
 //!
 //! `project` is the experiment tool over both (`mind-persona project`): what Select would build from her real or a
 //! hypothetical state, what the Projector would narrate, and with `Through::Persona` what she would answer in her own
-//! prose and which quoted lines of it would be said (the Persona stage, C3b's first piece). `harness` runs `project`
+//! prose and which of her drafts would be said (the Persona stage, C3b's first piece). `harness` runs `project`
 //! over fixtures: one turn from a mocked room (`--room`), a plan of states by scenarios (`--batch`), and the cast of the
 //! swarm taking turns in one simulated room (`--simulate`). It adds no second turn: every case is one `project`. Its organs are read-only by type: `PersonaSource` gets,
 //! `MouthReader` reads pending chat, `Model` asks. None of them can put, admit, send, ack or open a conversation, so
@@ -282,7 +282,7 @@ fn request_id(instance: &str, stage: &str, tag: &str, seed: u64) -> String {
 /// call with its usage. A failed call is a record with its reason and what it cost, never the end of the report.
 fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuning::Tuning, tag: &str, through: Through) -> Value {
     let ids: Vec<String> = packet.selected.iter().map(|pick| pick.id.clone()).collect();
-    let answer = match model.ask(&request_id(instance, "projector", tag, packet.seed), &tuning.projector.model, &projector_prompt(packet, tuning)) {
+    let answer = match model.ask(&request_id(instance, "projector", tag, packet.seed), &tuning.projector.model, &projector_prompt(packet, tuning), None) {
         Ok(answer) => answer,
         Err(failed) => return json!({ "seed": packet.seed, "lens": packet.lens, "selected": ids, "failed": failed.reason, "usage": failed.usage }),
     };
@@ -305,7 +305,7 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
     if through == Through::Projector {
         return render;
     }
-    let prose = match model.ask(&request_id(instance, "persona", tag, packet.seed), &tuning.persona.model, &persona_prompt(packet, &narration, tuning)) {
+    let prose = match model.ask(&request_id(instance, "persona", tag, packet.seed), &tuning.persona.model, &persona_prompt(packet, &narration, tuning), None) {
         Ok(spoke) => {
             let prose = cap_words(&spoke.text, tuning.persona.words);
             render["persona"] = json!({ "words": words(&prose), "cut_at_budget": words(&spoke.text) > tuning.persona.words, "usage": spoke.usage, "prose": prose });
@@ -407,7 +407,7 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
             let (first, second) = if swapped { (b, a) } else { (a, b) };
             // A narration that failed has nothing to judge; it is counted under the renders' failures.
             let Some(text) = narration["narration"].as_str() else { continue };
-            let answer = match model.ask(&request_id(&request.instance, "judge", &at.to_string(), request.seed), &tuning.projector.model, &judge_prompt(first, second, text)) {
+            let answer = match model.ask(&request_id(&request.instance, "judge", &at.to_string(), request.seed), &tuning.projector.model, &judge_prompt(first, second, text), None) {
                 Ok(answer) => answer,
                 Err(failed) => {
                     verdicts.push(json!({ "from": truth.to_string(), "failed": failed.reason, "usage": failed.usage }));

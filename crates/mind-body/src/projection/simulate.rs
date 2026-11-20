@@ -1,5 +1,5 @@
 //! The swarm in one simulated room (`mind-persona project --simulate <plan>`): up to eight personas take turns, each turn
-//! one `project` through the Persona stage, and each one's quoted lines join the room as from her Matrix id, so the
+//! one `project` through the Persona stage, and each one's drafts the Interpreter sends join the room as from her Matrix id, so the
 //! next one hears them.
 //!
 //! Who wakes is the heartbeat's: `heartbeat::wakes` under the plan's `WakePolicy`, over each persona's addressee as the

@@ -19,9 +19,10 @@ use sha2::{Digest, Sha256};
 pub const TUNING_ROOT: &str = "/etc/gamecult/minds";
 pub const TUNING_FILE: &str = "persona-tuning.toml";
 
-/// The Persona stage's setting (map section 2): she continues the Projector's paragraph, her interior, with speech only
-/// where her thought moves her to it, quoted (map section 5.5, invariant 5). It is not a reply to the room.
-const PERSONA_GUIDANCE: &str = "Continue her inner stream where the paragraph leaves off: her own next thoughts, in the first person, in her own words. This is not a message to the room. When she means to say something aloud, she writes the very words she would type, in her own voice and addressed as she would address them, never a description of what she will say. Whether she says them now is decided after her. In a busy room most moments pass with nothing said.";
+/// The Persona stage's setting (map section 2): she continues the Projector's paragraph, her interior. It is not a reply
+/// to the room. How she sets down words she would type is code's form, not this (`narrate::persona_speech_form`, map
+/// 16.19.1).
+const PERSONA_GUIDANCE: &str = "Continue her inner stream where the paragraph leaves off: her own next thoughts, in the first person, in her own words. This is not a message to the room. In a busy room most moments pass with nothing said.";
 
 /// The setting the Projector renders for. No task: in the Persona-only shape nothing is work she owes.
 const GUIDANCE: &str = "This person is a Mind of the GameCult swarm. She lives in its chat rooms among the operator, the other Minds and whoever drops by. Render the moment as she lives it: who is here and how they sit with her, what she carries, what she wants. What was said reaches her word for word after this stream, so never retell or summarise it: render what it stirs in her and what she makes of the people who said it. Render the conversation as it stands. Leave out whatever the context does not carry: an absence is not part of her moment. Use each person's pronouns as given.";
@@ -184,11 +185,11 @@ impl Default for ProjectorTuning {
     }
 }
 
-/// What counts as her choosing to say it now (map 16.7): the experiment's lever over when a drafted line is said.
-const INTERPRETER_GUIDANCE: &str = "A line is speech only when her prose shows her choosing to say it now. Wondering whether to speak, deciding to wait or stay quiet, or saying that she says nothing, is not speech. An empty say list is the usual answer in a busy room.";
+/// What counts as her choosing to send a draft now (map 16.7): the experiment's lever over when a draft is said.
+const INTERPRETER_GUIDANCE: &str = "A draft is speech only when her prose shows her choosing to send it now. Wondering whether to speak, deciding to wait or stay quiet, or saying that she says nothing, is not speech. An empty say list is the usual answer in a busy room.";
 
 /// The Interpreter's speech call: its model and its guidance. The speech frame is code (`interpret`): the room and private
-/// rules, attribution, citing and never writing her words, the contract and the gap kinds are not knobs.
+/// rules, attribution, choosing among her drafts and never writing her words, the contract and the gap kinds are not knobs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InterpreterTuning {

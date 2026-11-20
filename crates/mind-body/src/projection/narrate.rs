@@ -16,14 +16,16 @@ use model_connector::{ConnectorClient, InputItem, ProviderRequest, ReasoningEffo
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::select::{Packet, TurnKind};
+use super::interpret::{DRAFT_CLOSE, DRAFT_OPEN};
+use super::select::{Forms, Packet, TurnKind};
 use super::tuning::Tuning;
 
 /// One tool-less model turn. `KitModel` is the one live owner; a test answers with recorded text.
 pub trait Model {
-    /// One turn of `model`: `prompt` is its one user text and `request_id` its identity on the connector. A failed turn
-    /// keeps whatever usage the connector reported for it.
-    fn ask(&self, request_id: &str, model: &str, prompt: &str) -> std::result::Result<Answer, Failed>;
+    /// One turn of `model`: `prompt` is its one user text and `request_id` its identity on the connector. With a
+    /// `schema` (a JSON Schema object) it is a schema turn, and the answer is the structured-output object alone. A
+    /// failed turn keeps whatever usage the connector reported for it.
+    fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed>;
 }
 
 /// A turn that produced no answer: why, and what it cost when the connector's receipt says (a refusal, a fault before
@@ -102,9 +104,12 @@ impl KitModel {
 }
 
 impl Model for KitModel {
-    fn ask(&self, request_id: &str, model: &str, prompt: &str) -> std::result::Result<Answer, Failed> {
+    fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
         let mut request = ProviderRequest::new(request_id, request_id, model, INSTRUCTIONS, MAX_OUTPUT_TOKENS);
         request.input = vec![InputItem::UserText { text: prompt.to_owned() }];
+        // The claude connector passes it as `--json-schema` and returns the structured output alone; a schema turn
+        // hands out no resume handle, which no stage here needs.
+        request.output_schema_json = schema.map(str::to_owned);
         request.reasoning_effort = Some(ReasoningEffort::Low);
         let expires = u64::try_from(Utc::now().timestamp_millis()).unwrap_or_default() + INVOCATION_LIFE_MS;
         let invocation = TransportInvocation::new(&self.caller, expires, Sha256::digest(prompt.as_bytes()).into(), request).map_err(|_| Failed::without_usage("the request is not a valid connector request"))?;
@@ -209,11 +214,25 @@ pub(crate) fn lived_stream(narration: &str, heard: &str) -> String {
     if heard.trim().is_empty() { narration.to_owned() } else { format!("{narration}\n\n{heard}") }
 }
 
+/// The speech form (map 16.19.1): how she sets apart the words she would type, so that the speech boundary is hers, as
+/// author, and no code reads her punctuation for it. Code, not tuning: the form is an invariant, not an experiment knob.
+/// In her own pronouns (16.19.7).
+pub(crate) fn persona_speech_form(her: Forms) -> String {
+    let Forms { subj, obj, poss, s, .. } = her;
+    format!(
+        "When {subj} write{s} words {subj} would type to someone (to the room, to one person, or as a note for Self), {subj} set{s} them between {DRAFT_OPEN} and {DRAFT_CLOSE}, exactly as they would be sent, and nothing else inside. Writing them is drafting: whether they go anywhere is decided after {obj}, from what {poss} thought makes plain. Everything outside those marks is {poss} thought and never leaves {obj}."
+    )
+}
+
 /// The Persona stage's prompt: Ghostlight's prose-only membrane over her name and her lived stream; her voice reaches her
 /// only as the Projector rendered it (map 16.4). No field name, number, schema or instruction of hers reaches it
-/// (invariant 7); the guidance is the tuning's setting line.
+/// (invariant 7). The domain guidance is code's speech form, then the tuning's setting line: Ghostlight's membrane is
+/// unchanged.
 pub(crate) fn persona_prompt(packet: &Packet, narration: &str, tuning: &Tuning) -> String {
-    build_persona_prompt(&PersonaPrompt { identity: &packet.name, lived_stream: &lived_stream(narration, &packet.heard), domain_guidance: tuning.persona.guidance.trim(), word_budget: tuning.persona.words })
+    let guidance = tuning.persona.guidance.trim();
+    let form = persona_speech_form(packet.forms);
+    let domain_guidance = if guidance.is_empty() { form } else { format!("{form}\n\n{guidance}") };
+    build_persona_prompt(&PersonaPrompt { identity: &packet.name, lived_stream: &lived_stream(narration, &packet.heard), domain_guidance: &domain_guidance, word_budget: tuning.persona.words })
 }
 
 /// The share of the narration's word trigrams that also appear in what she heard: a lexical overlap, cheap and blind to

@@ -794,7 +794,7 @@ impl Recorded {
 }
 
 impl Model for Recorded {
-    fn ask(&self, request_id: &str, model: &str, prompt: &str) -> std::result::Result<Answer, Failed> {
+    fn ask(&self, request_id: &str, model: &str, prompt: &str, _schema: Option<&str>) -> std::result::Result<Answer, Failed> {
         self.calls.borrow_mut().push((request_id.to_owned(), model.to_owned(), prompt.to_owned()));
         let text = if prompt.starts_with(PROJECTOR_FRAME) { (self.narration)(prompt) } else { (self.judge)(prompt) };
         let usage = Spent { model: model.to_owned(), input_tokens: prompt.len() as u64, output_tokens: text.len() as u64, cache_read_tokens: 7, cache_write_tokens: 3, reasoning_tokens: None };
@@ -1023,7 +1023,7 @@ fn a_kit_call_is_one_tool_less_turn_by_her_instance() {
     let backend = Scripted::ending(StopReason::EndTurn, &["I turn ", "it over."]);
     let (model, _root) = kit(Arc::clone(&backend), KIT_MODEL);
     let id = "mind-persona:eureka:project:a:1:1";
-    let answer = model.ask(id, KIT_MODEL, "The projector prompt.").unwrap();
+    let answer = model.ask(id, KIT_MODEL, "The projector prompt.", None).unwrap();
     assert_eq!(answer.text, "I turn it over.");
     assert_eq!(answer.usage, Some(Spent { model: KIT_MODEL.into(), input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: None }), "the receipt's usage, by the model that ran");
     let seen = backend.seen.lock().unwrap();
@@ -1033,17 +1033,21 @@ fn a_kit_call_is_one_tool_less_turn_by_her_instance() {
     assert_eq!(request.input, [InputItem::UserText { text: "The projector prompt.".into() }]);
     assert_eq!((request.instructions.as_str(), request.reasoning_effort, request.max_output_tokens), (INSTRUCTIONS, Some(ReasoningEffort::Low), MAX_OUTPUT_TOKENS));
     assert!(request.tools.is_empty() && request.output_schema_json.is_none());
+    drop(seen);
+    // The speech call is a schema turn: the contract goes out as the request's output schema (`--json-schema`).
+    model.ask("mind-persona:eureka:project:interpreter:1:2", KIT_MODEL, "The speech prompt.", Some(interpret::SPEECH_SCHEMA)).unwrap();
+    assert_eq!(backend.seen.lock().unwrap()[1].1.output_schema_json.as_deref(), Some(interpret::SPEECH_SCHEMA));
 }
 
 #[test]
 fn a_kit_refusal_or_a_cut_short_turn_is_a_fault() {
     let backend = Scripted::ending(StopReason::EndTurn, &["Never said."]);
     let (model, _root) = kit(Arc::clone(&backend), "some-other-model");
-    assert!(format!("{:#}", model.ask("id-1", KIT_MODEL, "p").unwrap_err()).contains("ModelNotAllowed"));
+    assert!(format!("{:#}", model.ask("id-1", KIT_MODEL, "p", None).unwrap_err()).contains("ModelNotAllowed"));
     assert!(backend.seen.lock().unwrap().is_empty(), "the provider was never reached");
     for stop in [StopReason::MaxOutputTokens, StopReason::Refusal] {
         let (model, _root) = kit(Scripted::ending(stop, &["Half a thou"]), KIT_MODEL);
-        let fault = format!("{:#}", model.ask("id-2", KIT_MODEL, "p").unwrap_err());
+        let fault = format!("{:#}", model.ask("id-2", KIT_MODEL, "p", None).unwrap_err());
         assert!(fault.contains("ended early") && !fault.contains("Half a thou"), "{stop:?}: {fault}");
     }
 }
@@ -1399,7 +1403,7 @@ fn bodies_and_display_names_escape_reversibly() {
 fn a_failed_call_keeps_the_report_and_its_usage() {
     struct Flaky(Cell<u32>);
     impl Model for Flaky {
-        fn ask(&self, _request_id: &str, model: &str, prompt: &str) -> std::result::Result<Answer, Failed> {
+        fn ask(&self, _request_id: &str, model: &str, prompt: &str, _schema: Option<&str>) -> std::result::Result<Answer, Failed> {
             self.0.set(self.0.get() + 1);
             let usage = Some(Spent { model: model.into(), input_tokens: 100, output_tokens: 20, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: None });
             match self.0.get() {
@@ -1432,10 +1436,10 @@ fn a_failed_call_keeps_the_report_and_its_usage() {
 #[test]
 fn a_kit_failure_reports_the_usage_the_receipt_carries() {
     let (model, _root) = kit(Scripted::ending(StopReason::MaxOutputTokens, &["Half a thou"]), KIT_MODEL);
-    let failed = model.ask("id-9", KIT_MODEL, "p").unwrap_err();
+    let failed = model.ask("id-9", KIT_MODEL, "p", None).unwrap_err();
     assert!(failed.reason.contains("ended early") && failed.usage.as_ref().is_some_and(|usage| usage.model == KIT_MODEL && usage.input_tokens == 1), "{failed:?}");
     let (refusing, _root) = kit(Scripted::ending(StopReason::EndTurn, &["x"]), "some-other-model");
-    assert_eq!(refusing.ask("id-10", KIT_MODEL, "p").unwrap_err().usage, None, "a refusal before the provider costs nothing");
+    assert_eq!(refusing.ask("id-10", KIT_MODEL, "p", None).unwrap_err().usage, None, "a refusal before the provider costs nothing");
 }
 
 #[test]
@@ -1607,7 +1611,11 @@ fn the_projector_is_told_not_to_retell_not_to_offer_options_and_not_to_owe() {
     }
     let persona = narrate::persona_prompt(&packet, "The room is warm.", &Tuning::default());
     assert!(persona.contains("Continue her inner stream") && persona.contains("This is not a message to the room") && persona.contains("most moments pass with nothing said"), "{persona}");
-    assert!(!persona.contains("quotation marks") && !persona.contains("@"), "no speech convention: the Interpreter decides what is said");
+    // The speech form is code's, at the head of the domain guidance, before the tuning's setting line (map 16.19.1).
+    let form = narrate::persona_speech_form(packet.forms);
+    assert!(persona.contains(&format!("Voice and setting guidance:\n{form}\n\nContinue her inner stream")), "{persona}");
+    assert!(form.contains("between <typed> and </typed>") && form.contains("never leaves her"), "{form}");
+    assert!(!persona.contains("quotation marks") && !persona.contains("@"), "no other speech convention: the Interpreter decides what is sent");
 }
 
 #[test]

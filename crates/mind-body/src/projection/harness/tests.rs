@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::address::is_for;
+use crate::projection::interpret::SPEECH_OPENING;
 use crate::projection::narrate::{Answer, Failed, PROJECTOR_FRAME, Spent};
 
 const HER: &str = "@eureka:gamecult.org";
@@ -23,7 +24,7 @@ fn room(name: &str) -> Fixture {
 }
 
 /// A recorded model: the Projector narrates a fixed line; the Persona stage answers by `persona(prompt)`; the
-/// Interpreter by `interpreter(prompt)`, by default `quoted_lines`. Every call is kept, with its usage counted.
+/// Interpreter by `interpreter(prompt)`, by default `drafted_lines`. Every call is kept, with its usage counted.
 pub(crate) struct Scripted {
     pub calls: RefCell<Vec<(String, String)>>,
     pub persona: Box<dyn Fn(&str) -> String>,
@@ -32,7 +33,7 @@ pub(crate) struct Scripted {
 
 impl Scripted {
     pub(crate) fn new(persona: impl Fn(&str) -> String + 'static) -> Self {
-        Self { calls: RefCell::default(), persona: Box::new(persona), interpreter: Box::new(quoted_lines) }
+        Self { calls: RefCell::default(), persona: Box::new(persona), interpreter: Box::new(drafted_lines) }
     }
 
     pub(crate) fn interpreting(mut self, interpreter: impl Fn(&str) -> String + 'static) -> Self {
@@ -41,19 +42,18 @@ impl Scripted {
     }
 }
 
-/// The recorded Interpreter of the tests: each double-quoted span of her prose is a line she says, citing itself,
-/// mentioning no one. A test double that keeps the tests' prose readable, not the speech rule: to code a quotation is
-/// only a text whose sentences are whole, and the live Interpreter is a model.
-pub(crate) fn quoted_lines(prompt: &str) -> String {
-    let prose = prompt.split("Her prose:\n").nth(1).unwrap_or_default();
-    let say: Vec<Value> = prose.split('"').enumerate().filter(|(at, part)| at % 2 == 1 && !part.trim().is_empty()).map(|(_, part)| json!({ "spans": [part], "mentions": [], "reply_to": null })).collect();
-    json!({ "say": say }).to_string()
+/// The recorded Interpreter of the tests: every draft the prompt numbers is sent, mentioning no one. A test double, not
+/// the speech rule: whether she means a draft now is the live Interpreter's judgement.
+pub(crate) fn drafted_lines(prompt: &str) -> String {
+    let numbered = prompt.rsplit("drafts, by number:\n").next().unwrap_or_default();
+    let say: Vec<Value> = (1..).take_while(|n| numbered.lines().any(|line| line.starts_with(&format!("{n}. ")))).map(|n| json!({ "draft": n, "mentions": [], "reply_to": null })).collect();
+    json!({ "say": say, "gaps": [] }).to_string()
 }
 
 impl Model for Scripted {
-    fn ask(&self, _request_id: &str, model: &str, prompt: &str) -> std::result::Result<Answer, Failed> {
+    fn ask(&self, _request_id: &str, model: &str, prompt: &str, _schema: Option<&str>) -> std::result::Result<Answer, Failed> {
         self.calls.borrow_mut().push((model.to_owned(), prompt.to_owned()));
-        let text = if prompt.starts_with("You decide what one person says aloud") {
+        let text = if prompt.starts_with(SPEECH_OPENING) {
             (self.interpreter)(prompt)
         } else if prompt.starts_with(PROJECTOR_FRAME) {
             "The room is slow and so is he.".to_owned()
@@ -155,7 +155,7 @@ fn a_fixture_that_is_not_a_room_is_refused_naming_what_is_wrong() {
 #[test]
 fn through_the_interpreter_her_prose_continues_the_narration_and_the_interpreter_decides_what_is_said() {
     let dir = tempfile::tempdir().unwrap();
-    let model = Scripted::new(|_| "He smiles at the screen, then types. \"Missed you too, friend.\" He does not mention the kettle.".into());
+    let model = Scripted::new(|_| "He smiles at the screen, then types. <typed>Missed you too, friend.</typed> He does not mention the kettle.".into());
     let fixture = room("operator-warm.toml");
     let harness = harness(dir.path(), Some(&NeverAsked), Some(&model));
     let organs = Organs { persona: harness.persona, chat: Some(&fixture), addressing: fixture.addressee(), model: harness.model };
@@ -181,7 +181,7 @@ fn through_the_interpreter_her_prose_continues_the_narration_and_the_interpreter
 #[test]
 fn prose_over_budget_is_cut_and_silence_says_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let long = format!("{} \"late words\"", "word ".repeat(200));
+    let long = format!("{} <typed>late words</typed>", "word ".repeat(200));
     let model = Scripted::new(move |_| long.clone());
     let fixture = room("deru-passing.toml");
     let harness = harness(dir.path(), None, Some(&model));
@@ -207,13 +207,13 @@ fn a_batch_runs_every_state_by_scenario_by_sample_into_one_report() {
         ),
     )
     .unwrap();
-    let model = Scripted::new(|prompt| if prompt.contains("Kiko") { "\"Winter, still.\" He grins.".into() } else { "He lets the hour pass.".into() });
+    let model = Scripted::new(|prompt| if prompt.contains("Kiko") { "<typed>Winter, still.</typed> He grins.".into() } else { "He lets the hour pass.".into() });
     let report = batch(&harness(dir.path(), Some(&NeverAsked), Some(&model)), &plan).unwrap();
     for heading in ["# Persona seed batch", "## Summary", "## control × quiet, sample 1 (seed 7)", "## control × quiet, sample 2 (seed 8)", "## control × teased, sample 2 (seed 8)", "## Total usage"] {
         assert!(report.contains(heading), "{heading}\n{report}");
     }
     assert!(report.contains("| control | teased | 2/2 |") && report.contains("| control | quiet | 0/2 |"), "{report}");
-    assert!(report.contains("- in #minds:gamecult.org: Winter, still.") && report.contains("  - her words: \"Winter, still.\"") && report.contains("**Interpreter: nothing said.**"), "{report}");
+    assert!(report.contains("- in #minds:gamecult.org: Winter, still.") && report.contains("  - draft 1") && report.contains("**Interpreter: nothing said.**"), "{report}");
     assert!(report.contains("| claude-sonnet-5-5 | 12 | 120 | 24 |"), "twelve calls, three a case, in the footer: {report}");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "the batch wrote nothing; the caller writes the report");
 }
