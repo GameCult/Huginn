@@ -754,3 +754,75 @@ fn b3_a_line_carries_several_promises_and_each_undoable_one_is_its_own_gap() {
     assert!(prompt.contains("A promise is doable only when what he can do here, listed below, carries it out, now or later, with no tool he lacks: a promise to paste, quote or send something he has not read is not doable while he has no way to read it."), "{prompt}");
     assert!(SPEECH_SCHEMA.contains(r#""required":["target","draft","promises"]"#));
 }
+
+// ---------------------------------------------------------------------------------------------
+// K24: reading by intent (map 16.22.3).
+
+/// The packet with her reads afforded and one domain line, `d1`, about a repo.
+fn reading_packet() -> Packet {
+    let mut packet = packet();
+    packet.affordances.push(Affordance::Read);
+    packet.domain = vec![crate::projection::select::DomainLine { id: "d1".into(), line: "- GameCult/Lodur: merged \"Reflex\", opened by nibu".into(), about: crate::projection::domain::About::Repo("GameCult/Lodur".into()) }];
+    packet
+}
+
+fn asked(packet: &Packet, prose: &str, read: Value) -> Value {
+    answered(packet, prose, json!({ "say": [], "gaps": [], "read": read }))
+}
+
+/// A read is resolved by code from what her thought reaches for: a domain line by id, a GameCult repo, a recall, a web
+/// address in front of her. One a model made up, one her thought does not reach for, and any on a turn that cannot
+/// read, are refused and reported; the answer otherwise stands.
+#[test]
+fn k24_a_read_is_what_her_thought_reaches_for_and_nothing_a_model_made_up() {
+    let prose = "I want to see what Nibu actually changed in the knee. And that page at http://example.org/knee too.";
+    let packet = reading_packet();
+    let domain = asked(&packet, prose, json!({ "kind": "domain", "target": "d1", "quote": "I want to see what Nibu actually changed" }));
+    assert_eq!((domain["read"]["request"].clone(), domain["read"]["what"].as_str()), (json!({ "kind": "repo", "target": "GameCult/Lodur" }), Some("GameCult/Lodur on the forge")), "{domain}");
+    assert_eq!(domain["read"]["quote"], "I want to see what Nibu actually changed");
+    let web = asked(&packet, prose, json!({ "kind": "web", "target": "http://example.org/knee", "quote": "that page at http://example.org/knee too" }));
+    assert_eq!(web["read"]["request"], json!({ "kind": "web", "target": "http://example.org/knee" }), "{web}");
+    let invented = asked(&packet, prose, json!({ "kind": "web", "target": "http://evil.example/x", "quote": "I want to see what Nibu actually changed" }));
+    assert_eq!((invented["read"].clone(), invented["read_refused"][0]["why"].as_str()), (Value::Null, Some("web_address_not_in_front_of_her")), "{invented}");
+    let unquoted = asked(&packet, prose, json!({ "kind": "domain", "target": "d1", "quote": "she should read the repo" }));
+    assert_eq!(unquoted["read_refused"][0]["why"], "quote_not_in_her_thought");
+    let not_ours = asked(&packet, prose, json!({ "kind": "repo", "target": "Elsewhere/Lodur", "quote": "I want to see what Nibu actually changed" }));
+    assert_eq!(not_ours["read_refused"][0]["why"], "not_a_gamecult_repo");
+    let cannot = asked(&packet(), prose, json!({ "kind": "domain", "target": "d1", "quote": "I want to see what Nibu actually changed" }));
+    assert_eq!(cannot["read_refused"][0]["why"], "no_read_here", "{cannot}");
+    let prompt = speech_prompt(&packet, "x", prose, &Tuning::default());
+    assert!(prompt.contains("`read` names one thing he reaches for") && !speech_prompt(&packet(), "x", prose, &Tuning::default()).contains("`read` names"), "the read contract only on a turn that can read");
+    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","read"]"#));
+}
+
+/// A later call judges only the new segment: drafts are numbered across the wake, an earlier one cannot be sent again,
+/// the earlier acts carry over whole with the caps across the wake, and a draft that copies what she read is an echo.
+#[test]
+fn k24_a_later_segment_is_judged_alone_and_what_she_read_joins_the_echo_check() {
+    let packet = reading_packet();
+    let read = "Reflex: the knee bends first, before the hip, so the fall reads as a fall and not as a fold.".to_owned();
+    let first = "I want to see it. <typed>Looking now.</typed>";
+    let earlier = answered(&packet, first, json!({ "say": [{ "draft": 1 }], "gaps": [] }));
+    assert_eq!(texts(&earlier), ["Looking now."]);
+    let prose = format!("{first}\n\nOh. <typed>{read}</typed> <typed>Nibu, the knee goes first. That is lovely.</typed>");
+    let from = first.len() + 2;
+    let reads = [read.clone()];
+    let before = format!("{first}\n\nThen he reads GameCult/Lodur on the forge:\n\n````\n{read}\n````\n\n");
+    let reply = json!({ "say": [{ "draft": 1 }, { "draft": 2 }, { "draft": 3 }], "gaps": [] }).to_string();
+    let model = Scripted::new(|_| String::new()).interpreting(move |_| reply.clone());
+    let wake = Wake { earlier: Some(&earlier), from, read: &reads, before: &before };
+    let decision = decide_in(&model, "test", &packet, "The room is warm.", &prose, &Tuning::default(), wake);
+    assert_eq!(texts(&decision), ["Looking now.", "Nibu, the knee goes first. That is lovely."], "{decision}");
+    let why: Vec<(String, String)> = refusals(&decision);
+    assert!(why.contains(&("say".to_owned(), "no_draft".to_owned())) && why.contains(&("say".to_owned(), "echo".to_owned())), "draft 1 was the earlier segment's; draft 2 copies the read: {why:?}");
+    assert!(decision["heard"].as_array().unwrap().iter().any(|body| body == read.as_str()), "what she read is what her outcome's quotes are guarded against");
+    let prompt = model_prompt(&packet, &prose, wake);
+    assert!(prompt.contains("Earlier in his moment, already decided on") && prompt.contains("His drafts, by number:\n2. ") && !prompt.contains("1. Looking now."), "{prompt}");
+}
+
+/// The prompt a decision on `wake` sends.
+fn model_prompt(packet: &Packet, prose: &str, wake: Wake) -> String {
+    let whole = drafts(prose);
+    let found = Drafts { drafts: whole.drafts.iter().filter(|draft| draft.start >= wake.from).cloned().collect(), unfinished: whole.unfinished, regions: whole.regions.clone() };
+    speech_prompt_in(packet, "The room is warm.", &prose[wake.from..], &Tuning::default(), wake.before, &found)
+}

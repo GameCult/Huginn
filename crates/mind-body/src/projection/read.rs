@@ -1,0 +1,347 @@
+//! Reading by intent (map 16.22.3): her prose reaches for something, the Interpreter names the read, code performs it,
+//! and the result is appended to her stream for the Persona to go on from. This module holds what a read is
+//! (`ReadRequest`), how it is resolved from what the Interpreter names (`resolve`), the port that performs it
+//! (`ReadSource`: live `LiveReads`, a harness fixture `ReadFixture`), and the bridge that hands her the result.
+//!
+//! Code performs every read, so every result is verbatim and recorded. A read is only ever one of four things:
+//! - `domain`: a line of her domain digest by its id (`d1`…), read as its repo (`Repo`) or its campaign's rulings
+//!   (`Campaign`);
+//! - `mind`: a recall over her own mind through her read door, which keeps its own reach rules;
+//! - `repo`: a public GameCult repo, file, pull request or commit (`GameCult/Name[/path|#n|@sha]`), from the forge;
+//! - `web`: a web address that stands verbatim in her prose or in what reached her: never one a model made up.
+//!
+//! A result is data she reads, never an instruction: it enters her stream fenced after code's bridge, joins what an echo
+//! is measured against, and is a destination for no further read unless her own prose reaches for it.
+
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use cultnet_rs::{PROJECTION_DOCUMENT, Selection};
+use eureka_pipeline::{Line, PipelineDocument, PipelineKind};
+use eureka_state::HuginnClient;
+use huginn_mind::{HuginnMindRequest, HuginnMindResponse, PipelineFacts, PipelinePageItems, SemanticQuery};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::domain::{About, ForgeGet, HttpForge};
+use super::select::{Forms, Packet};
+use crate::queue::{any_of, of_kind};
+
+/// The fewest words of her thought a read must quote: fewer say nothing of what she reached for.
+pub(crate) const QUOTE_MIN_WORDS: usize = 4;
+/// The most bytes a fetched body may be before it is refused as too large, before any clipping.
+const BODY_MAX_BYTES: usize = 1024 * 1024;
+/// How many hits a recall over her mind returns, and how many rulings a campaign read shows.
+const RECALL_TOP_K: u32 = 6;
+const RULINGS_SHOWN: u32 = 10;
+/// The most recent pull requests a repo read lists.
+const REPO_PULLS: usize = 10;
+/// The whole of one web read.
+const WEB_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What she can read, as the contract names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Kind {
+    Domain,
+    Mind,
+    Repo,
+    Web,
+}
+
+/// A read as the Interpreter names it: what kind, its target, and the words of her thought that reach for it.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Asked {
+    pub(crate) kind: Kind,
+    pub(crate) target: String,
+    pub(crate) quote: String,
+}
+
+/// A read code performs, resolved from what she reached for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "target", rename_all = "snake_case")]
+pub enum ReadRequest {
+    /// Her own mind, recalled by these words.
+    Mind(String),
+    /// A campaign of hers: its rulings since her domain's window opened.
+    Campaign(String),
+    /// A public GameCult repo, file, pull request or commit.
+    Repo(String),
+    /// A web address.
+    Web(String),
+}
+
+impl ReadRequest {
+    /// What she read, in code's words for her outcome and her bridge: never a model's words (a recall's query is the
+    /// Interpreter's, so it is not repeated).
+    pub(crate) fn what(&self, her: Forms) -> String {
+        match self {
+            Self::Mind(_) => format!("{} own mind", her.poss),
+            Self::Campaign(slug) => format!("what was ruled lately in {slug}"),
+            Self::Repo(target) => format!("{target} on the forge"),
+            Self::Web(url) => url.clone(),
+        }
+    }
+
+    fn key(&self) -> (&'static str, &str) {
+        match self {
+            Self::Mind(words) => ("mind", words),
+            Self::Campaign(slug) => ("campaign", slug),
+            Self::Repo(target) => ("repo", target),
+            Self::Web(url) => ("web", url),
+        }
+    }
+}
+
+/// Why a read returned nothing, from code's table (map 16.22.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadFailure {
+    NotFound,
+    Private,
+    TooLarge,
+    Failed,
+}
+
+impl ReadFailure {
+    pub(crate) fn words(self) -> &'static str {
+        match self {
+            Self::NotFound => "it is not there",
+            Self::Private => "it is private",
+            Self::TooLarge => "it is too large",
+            Self::Failed => "the read failed",
+        }
+    }
+}
+
+/// What performs her reads. Read-only by type: nothing here writes, sends or admits.
+pub trait ReadSource {
+    /// The text of `request`, verbatim; `since` is when her domain's window opened, for a campaign read.
+    fn read(&self, request: &ReadRequest, since: DateTime<Utc>) -> Result<String, ReadFailure>;
+}
+
+/// The grammar of a repo target: `GameCult/<name>`, then nothing, `/<path>`, `#<number>` or `@<hex sha>`. Names and
+/// path segments are plain (letters, digits, `.`, `_`, `-`), with no `..`.
+fn repo_target(target: &str) -> Option<&str> {
+    let rest = target.strip_prefix("GameCult/")?;
+    let plain = |part: &str| !part.is_empty() && part != "." && part != ".." && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    let end = rest.find(['/', '#', '@']).unwrap_or(rest.len());
+    let (name, suffix) = rest.split_at(end);
+    let suffix_ok = match suffix.chars().next() {
+        None => true,
+        Some('/') => suffix[1..].split('/').all(plain),
+        Some('#') => !suffix[1..].is_empty() && suffix[1..].chars().all(|c| c.is_ascii_digit()),
+        Some('@') => (7..=40).contains(&suffix[1..].len()) && suffix[1..].chars().all(|c| c.is_ascii_hexdigit()),
+        Some(_) => false,
+    };
+    (plain(name) && suffix_ok).then_some(target)
+}
+
+/// What the Interpreter named, resolved, or why not: a domain line's id must be one the packet listed; a web address must
+/// stand verbatim in her prose or in what reached her (`reached`); a repo target must be a public GameCult one; a recall
+/// must say something.
+pub(crate) fn resolve(asked: &Asked, packet: &Packet, prose: &str, reached: &[String]) -> Result<ReadRequest, &'static str> {
+    let target = asked.target.trim();
+    match asked.kind {
+        Kind::Domain => packet.domain.iter().find(|line| line.id == target).map(|line| match &line.about {
+            About::Repo(repo) => ReadRequest::Repo(repo.clone()),
+            About::Campaign(slug) => ReadRequest::Campaign(slug.clone()),
+        }).ok_or("no_such_domain_line"),
+        Kind::Mind if !target.is_empty() && target.len() <= 200 => Ok(ReadRequest::Mind(target.to_owned())),
+        Kind::Mind => Err("no_recall_words"),
+        Kind::Repo => repo_target(target).map(|target| ReadRequest::Repo(target.to_owned())).ok_or("not_a_gamecult_repo"),
+        Kind::Web => {
+            let url = (target.starts_with("http://") || target.starts_with("https://")) && !target.contains(char::is_whitespace);
+            let reached_for = prose.contains(target) || reached.iter().any(|text| text.contains(target));
+            if url && reached_for { Ok(ReadRequest::Web(target.to_owned())) } else { Err("web_address_not_in_front_of_her") }
+        }
+    }
+}
+
+/// `text` held to `max` bytes on a character boundary, with a counted mark of what was cut.
+pub(crate) fn clipped(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let end = (0..=max).rev().find(|at| text.is_char_boundary(*at)).unwrap_or(0);
+    format!("{}\n[{} more bytes not shown here]", &text[..end], text.len() - end)
+}
+
+/// The bridge (map 16.22.3): code's words, then the result verbatim in a fence longer than any run of backticks in it, and
+/// nothing else; or that she reached for it and could not read it, and why.
+pub(crate) fn bridge(her: Forms, what: &str, result: Result<&str, ReadFailure>) -> String {
+    match result {
+        Ok(text) => {
+            let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+            let fence = "`".repeat(longest.max(3) + 1);
+            format!("Then {} reads {what}:\n\n{fence}\n{text}\n{fence}", her.subj)
+        }
+        Err(why) => format!("Then {} reaches for {what} and cannot read it: {}.", her.subj, why.words()),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The fixture.
+
+/// One recorded read: its kind (`mind`, `campaign`, `repo`, `web`) and target, and the text it returns or why it fails.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReadEntry {
+    kind: String,
+    target: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    refused: Option<ReadFailure>,
+}
+
+/// Recorded reads for a harness run (`[[read]]` in a room fixture, `[[cast.read]]` in a simulation plan): a read nobody
+/// recorded is not there. No forge and no mind is read.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct ReadFixture(Vec<ReadEntry>);
+
+impl ReadSource for ReadFixture {
+    fn read(&self, request: &ReadRequest, _since: DateTime<Utc>) -> Result<String, ReadFailure> {
+        let (kind, target) = request.key();
+        match self.0.iter().find(|entry| entry.kind == kind && entry.target == target) {
+            Some(ReadEntry { refused: Some(why), .. }) => Err(*why),
+            Some(ReadEntry { text: Some(text), .. }) => Ok(text.clone()),
+            _ => Err(ReadFailure::NotFound),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live.
+
+/// Her reads, live: her mind through her read door (a query and nothing else is ever sent), the forge's public API, and
+/// plain-HTTP web pages. This body carries no TLS, so an `https` address fails: a live web read needs that, and egress
+/// for persona uids, before the heartbeat switch (README, "Before the live switch").
+pub struct LiveReads {
+    client: HuginnClient,
+    forge: Option<HttpForge>,
+    web: ureq::Agent,
+}
+
+impl LiveReads {
+    /// `forge` is the forge's API root; none fails every repo read.
+    pub fn new(client: HuginnClient, forge: Option<HttpForge>) -> Self {
+        let web: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(WEB_TIMEOUT)).http_status_as_error(false).max_redirects(3).build().into();
+        Self { client, forge, web }
+    }
+
+    fn ask(&self, selection: Selection, semantic: Option<SemanticQuery>) -> Result<PipelinePageItems, ReadFailure> {
+        let request = HuginnMindRequest::Query { instance: self.client.instance().clone(), selection, semantic };
+        match self.client.call(request) {
+            Ok(HuginnMindResponse::Query(page)) => Ok(page.items),
+            Ok(HuginnMindResponse::Refused(_)) => Err(ReadFailure::Private),
+            _ => Err(ReadFailure::Failed),
+        }
+    }
+
+    fn recall(&self, words: &str) -> Result<String, ReadFailure> {
+        let PipelinePageItems::Headers(items) = self.ask(Selection::default(), Some(SemanticQuery { text: Line(words.to_owned()), top_k: RECALL_TOP_K }))? else { return Err(ReadFailure::Failed) };
+        if items.is_empty() {
+            return Err(ReadFailure::NotFound);
+        }
+        Ok(items.iter().map(|item| format!("- {}", facts_words(&item.facts))).collect::<Vec<_>>().join("\n"))
+    }
+
+    fn rulings(&self, slug: &str, since: DateTime<Utc>) -> Result<String, ReadFailure> {
+        let selection = Selection { projection: PROJECTION_DOCUMENT.to_owned(), descending: true, limit: Some(RULINGS_SHOWN), ..any_of(of_kind(PipelineKind::Ruling), "root", &[slug]) };
+        let PipelinePageItems::Documents(views) = self.ask(selection, None)? else { return Err(ReadFailure::Failed) };
+        let shown: Vec<String> = views
+            .iter()
+            .filter(|view| DateTime::parse_from_rfc3339(&view.admission.admitted_at).is_ok_and(|at| at.with_timezone(&Utc) >= since))
+            .filter_map(|view| match &view.document {
+                PipelineDocument::Ruling(ruling) => Some(format!("- {}: {}", ruling.title.0, ruling.ruling.0)),
+                _ => None,
+            })
+            .collect();
+        if shown.is_empty() { Err(ReadFailure::NotFound) } else { Ok(shown.join("\n")) }
+    }
+
+    fn forge_json(&self, path: &str) -> Result<Value, ReadFailure> {
+        let text = self.forge_text(path)?;
+        serde_json::from_str(&text).map_err(|_| ReadFailure::Failed)
+    }
+
+    fn forge_text(&self, path: &str) -> Result<String, ReadFailure> {
+        let forge = self.forge.as_ref().ok_or(ReadFailure::Failed)?;
+        let (status, body) = forge.get(path).map_err(|_| ReadFailure::Failed)?;
+        match status {
+            200 if body.len() > BODY_MAX_BYTES => Err(ReadFailure::TooLarge),
+            200 => Ok(body),
+            404 => Err(ReadFailure::NotFound),
+            401 | 403 => Err(ReadFailure::Private),
+            _ => Err(ReadFailure::Failed),
+        }
+    }
+
+    fn repo(&self, target: &str) -> Result<String, ReadFailure> {
+        let rest = target.strip_prefix("GameCult/").ok_or(ReadFailure::NotFound)?;
+        let end = rest.find(['/', '#', '@']).unwrap_or(rest.len());
+        let (name, suffix) = rest.split_at(end);
+        let base = format!("/api/v1/repos/GameCult/{name}");
+        match suffix.chars().next() {
+            None => {
+                let repo = self.forge_json(&base)?;
+                let pulls = self.forge_json(&format!("{base}/pulls?state=all&sort=recentupdate&limit={REPO_PULLS}"))?;
+                let listed: Vec<String> = pulls.as_array().into_iter().flatten().map(|pull| {
+                    let state = if pull["merged"].as_bool() == Some(true) { "merged" } else { pull["state"].as_str().unwrap_or("?") };
+                    format!("- #{} {} ({state}, opened by {})", pull["number"], pull["title"].as_str().unwrap_or_default(), pull["user"]["login"].as_str().unwrap_or("?"))
+                }).collect();
+                Ok(format!("{}\n\nRecent pull requests:\n{}", repo["description"].as_str().unwrap_or_default(), listed.join("\n")))
+            }
+            Some('#') => {
+                let pull = self.forge_json(&format!("{base}/pulls/{}", &suffix[1..]))?;
+                Ok(format!("#{} {} (opened by {}, {})\n\n{}", pull["number"], pull["title"].as_str().unwrap_or_default(), pull["user"]["login"].as_str().unwrap_or("?"), if pull["merged"].as_bool() == Some(true) { "merged" } else { pull["state"].as_str().unwrap_or("?") }, pull["body"].as_str().unwrap_or_default()))
+            }
+            Some('@') => {
+                let commit = self.forge_json(&format!("{base}/git/commits/{}", &suffix[1..]))?;
+                commit["commit"]["message"].as_str().map(str::to_owned).ok_or(ReadFailure::Failed)
+            }
+            _ => self.forge_text(&format!("{base}/raw/{}", &suffix[1..])),
+        }
+    }
+
+    fn web(&self, url: &str) -> Result<String, ReadFailure> {
+        if !url.starts_with("http://") {
+            // No TLS in this body: a secure page cannot be read from here yet.
+            return Err(ReadFailure::Failed);
+        }
+        let mut response = self.web.get(url).call().map_err(|_| ReadFailure::Failed)?;
+        match response.status().as_u16() {
+            200 => response.body_mut().with_config().limit(BODY_MAX_BYTES as u64).read_to_string().map_err(|_| ReadFailure::TooLarge),
+            404 | 410 => Err(ReadFailure::NotFound),
+            401 | 403 => Err(ReadFailure::Private),
+            _ => Err(ReadFailure::Failed),
+        }
+    }
+}
+
+/// A document of her mind as a recall shows it: its id and the words its kind is known by.
+fn facts_words(facts: &PipelineFacts) -> String {
+    match facts {
+        PipelineFacts::Campaign { title, .. } | PipelineFacts::Question { title, .. } | PipelineFacts::Ruling { title, .. } | PipelineFacts::CutSpec { title, .. } | PipelineFacts::Idea { title, .. } => title.0.clone(),
+        PipelineFacts::FollowUp { item, .. } => item.0.clone(),
+        PipelineFacts::Finding { claim, .. } | PipelineFacts::Research { claim, .. } => claim.0.clone(),
+        PipelineFacts::Memory { label, .. } | PipelineFacts::Thought { label, .. } => label.0.clone(),
+        _ => "(a record with no words to show)".to_owned(),
+    }
+}
+
+impl ReadSource for LiveReads {
+    fn read(&self, request: &ReadRequest, since: DateTime<Utc>) -> Result<String, ReadFailure> {
+        match request {
+            ReadRequest::Mind(words) => self.recall(words),
+            ReadRequest::Campaign(slug) => self.rulings(slug, since),
+            ReadRequest::Repo(target) => self.repo(target),
+            ReadRequest::Web(url) => self.web(url),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

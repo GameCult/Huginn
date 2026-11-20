@@ -6,7 +6,8 @@
 //!   clock and a mocked "last heard from" table. The fixture is a `MouthReader`, so `project` reads it exactly as it reads
 //!   the mouth, and whether a message is for her is still `address::is_for`, over the fixture's names. Its optional
 //!   `[domain]` is what a read of her domain returned (`domain::DomainFacts`: repos and their pull requests, campaigns and
-//!   what was ruled, opened and closed under them, repos skipped), so a re-test renders her domain without the forge or her mind.
+//!   what was ruled under them, repos skipped), so a re-test renders her domain without the forge or her mind; its
+//!   `[[read]]` entries are her recorded reads (map 16.22.3), so a re-test reads by intent without them either.
 //! - A **batch** (`--batch <plan>`) runs `project` once per state, scenario and sample and writes one Markdown report.
 //! - A **simulation** (`--simulate <plan>`, `simulate.rs`) runs the cast of the swarm in turn in one simulated room.
 //!
@@ -24,7 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::narrate::{Model, distinct_2};
-use super::{DomainFacts, DomainSource, MouthReader, Organs, PersonaSource, Request, Through, TurnKind, project};
+use super::{DomainFacts, DomainSource, MouthReader, Organs, PersonaSource, ReadFixture, ReadSource, Request, Through, TurnKind, project};
 use crate::address::{Addressee, localpart};
 use crate::chat_client::{Basis, ChatDelivery, ChatPending, Form, REPLY_EXCERPT_CHARS, ReplyLink, ReplyTo, TailLine};
 use crate::heartbeat::{Addressing, HeartbeatView};
@@ -246,6 +247,8 @@ struct FixtureFile {
     messages: Vec<Message>,
     #[serde(default)]
     domain: Option<DomainFacts>,
+    #[serde(default, rename = "read")]
+    reads: Option<ReadFixture>,
 }
 
 /// A mocked room: it stands in for the mouth and the room tail, the clock, and who is who.
@@ -263,6 +266,7 @@ pub struct Fixture {
     pub last_heard: Vec<(String, u64)>,
     lines: Vec<Line>,
     domain: Option<DomainFacts>,
+    reads: Option<ReadFixture>,
 }
 
 impl Fixture {
@@ -296,7 +300,7 @@ impl Fixture {
             lines.push(Line::of(message, at, Some(&file.her), index)?);
         }
         let last_heard = file.last_heard.iter().map(|(id, when)| Ok((id.clone(), unix_ms(file.now - ago(when)?)))).collect::<Result<_>>()?;
-        Ok(Self { her: file.her, names: file.names, kind: file.kind, now: file.now, here: file.here, operators: file.operators, minds: file.minds, last_heard, lines, domain: file.domain })
+        Ok(Self { her: file.her, names: file.names, kind: file.kind, now: file.now, here: file.here, operators: file.operators, minds: file.minds, last_heard, lines, domain: file.domain, reads: file.reads })
     }
 
     /// Her addressee, as the heartbeat's table would carry it, when the fixture names her: her handle and its names.
@@ -308,6 +312,12 @@ impl Fixture {
     /// What a read of her domain returned, when the fixture says (`[domain]`); none leaves the packet without the section.
     pub fn domain(&self) -> Option<&dyn DomainSource> {
         self.domain.as_ref().map(|facts| facts as &dyn DomainSource)
+    }
+
+    /// Her recorded reads, when the fixture records any (`[[read]]`: kind, target, and the text or why it fails); none, and
+    /// she cannot read this turn.
+    pub fn reads(&self) -> Option<&dyn ReadSource> {
+        self.reads.as_ref().map(|reads| reads as &dyn ReadSource)
     }
 }
 
@@ -418,7 +428,7 @@ pub fn batch(harness: &Harness, plan_path: &Path) -> Result<String> {
         for (scenario_name, fixture) in &scenarios {
             for sample in 0..plan.samples {
                 let seed = plan.seed.wrapping_add(sample as u64);
-                let organs = Organs { persona: harness.persona, chat: Some(fixture), addressing: fixture.addressee(), model: harness.model, domain: fixture.domain() };
+                let organs = Organs { persona: harness.persona, chat: Some(fixture), addressing: fixture.addressee(), model: harness.model, domain: fixture.domain(), reads: fixture.reads() };
                 let request = fixture_request(harness, fixture, state.clone(), seed, Some(1), plan.through);
                 let report = project(&organs, &request, fixture.now).unwrap_or_else(|fault| json!({ "error": format!("{fault:#}") }));
                 cases.push(json!({ "state": state_name, "scenario": scenario_name, "sample": sample + 1, "seed": seed, "report": report }));
@@ -565,6 +575,17 @@ pub(crate) fn interpreter_markdown(out: &mut String, decision: &Value) {
     }
     for gap in decision["gaps"].as_array().into_iter().flatten() {
         let _ = writeln!(out, "- gap: {gap}");
+    }
+    // Her reads this wake (map 16.22.3): what, why, and whether it returned; never the content, which her prose shows.
+    for read in decision["reads"].as_array().into_iter().flatten() {
+        let how = if read["ok"] == true { format!("{} bytes", read["bytes"]) } else { format!("failed: {}", read["failure"].as_str().unwrap_or_default()) };
+        let _ = writeln!(out, "- read {} ({how}), reaching from: {}", read["what"].as_str().unwrap_or_default(), read["quote"].as_str().unwrap_or_default());
+    }
+    for refused in decision["read_refused"].as_array().into_iter().flatten() {
+        let _ = writeln!(out, "- read refused ({}): {}", refused["why"].as_str().unwrap_or_default(), refused["read"]);
+    }
+    if let Some(cap) = decision["read_ended"].as_str() {
+        let _ = writeln!(out, "- reading ended at its cap: {cap}");
     }
     out.push('\n');
 }

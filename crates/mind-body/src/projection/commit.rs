@@ -128,6 +128,8 @@ enum Resolved {
     /// A draft whose act went out, by the actuator's receipt: the act (`said`, `amended`), the line's event, its room, her
     /// words that went out, and whom the line mentioned.
     Sent { act: &'static str, event: String, room: String, text: String, mentions: Vec<String> },
+    /// A read she performed this wake that returned: what it was, in code's words.
+    Read { what: String },
     /// A line she heard: its event, sender, room and time.
     Heard { event: String, sender: String, room: String, at_ms: u64, who: String },
 }
@@ -168,8 +170,14 @@ fn resolve(evidence: &Evidence, record: &Value, prose: &str) -> Result<Resolved,
             .find(|line| line["id"].as_str() == Some(id.trim()))
             .map(|line| Resolved::Heard { event: text(&line["event"]), sender: text(&line["sender"]), room: text(&line["room"]), at_ms: line["at_ms"].as_u64().unwrap_or_default(), who: text(&line["who"]) })
             .ok_or(Refusal::NoSuchLine),
-        // No read is performed until K24 builds them, so no read resolves.
-        Evidence::Read(_) => Err(Refusal::NoSuchRead),
+        // A read resolves only when it returned (map 16.22.3): one that failed did nothing.
+        Evidence::Read(k) => decision["reads"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|read| read["n"].as_u64() == Some(*k as u64) && read["ok"] == true)
+            .map(|read| Resolved::Read { what: text(&read["what"]) })
+            .ok_or(Refusal::NoSuchRead),
     }
 }
 
@@ -292,6 +300,8 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
                     }
                     (act, json!(event), json!(text), Value::Null)
                 }
+                // A read that kept a promise closes it (map 16.22.3): it reached no room, so no room bound applies.
+                (How::Kept, Resolved::Read { what }) => ("read", Value::Null, json!(what), Value::Null),
                 (How::Released, Resolved::Heard { event, sender, room, at_ms, who }) => {
                     let by_promisee = match entry["to"].as_str() {
                         Some(to) => sender == to,

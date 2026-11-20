@@ -16,7 +16,7 @@
 //! prose and which of her drafts would be said (the Persona stage, C3b's first piece). `harness` runs `project`
 //! over fixtures: one turn from a mocked room (`--room`), a plan of states by scenarios (`--batch`), and the cast of the
 //! swarm taking turns in one simulated room (`--simulate`). It adds no second turn: every case is one `project`. Its organs are read-only by type: `PersonaSource` gets,
-//! `MouthReader` reads pending chat, `DomainSource` reads her domain, `Model` asks. None of them can put, admit, send, ack or open a conversation, so
+//! `MouthReader` reads pending chat, `DomainSource` reads her domain, `ReadSource` performs the reads she reaches for, `Model` asks. None of them can put, admit, send, ack or open a conversation, so
 //! `project` cannot write and runs under a held brake.
 
 pub mod harness;
@@ -25,6 +25,7 @@ mod domain;
 mod interpret;
 mod narrate;
 mod outcome;
+mod read;
 mod select;
 mod simulate;
 mod tuning;
@@ -42,7 +43,8 @@ use crate::chat_client::{Chat, ChatPending, Form, ReplyLink};
 use crate::heartbeat::HeartbeatView;
 
 pub use domain::{DomainFacts, DomainSource, HttpForge, MindDomain};
-pub use narrate::{Answer, Failed, KitModel, Model, Spent, connector_key};
+pub use narrate::{Answer, Continued, Failed, KitModel, Model, Reasoning, Spent, Turn, connector_key};
+pub use read::{LiveReads, ReadFailure, ReadFixture, ReadRequest, ReadSource};
 pub use select::TurnKind;
 pub use tuning::{TUNING_FILE, TUNING_ROOT};
 
@@ -119,12 +121,14 @@ pub struct Organs<'a> {
     /// Her domain: her mind through her read door and the forge, live; a fixture's facts in a harness run. None, and the
     /// packet has no domain section, and the report says so.
     pub domain: Option<&'a dyn DomainSource>,
+    /// What performs the reads her prose reaches for (map 16.22.3): her mind through her read door, the forge and the web
+    /// live; a fixture's recorded reads in a harness run. None, and she cannot read this turn, and is told so.
+    pub reads: Option<&'a dyn ReadSource>,
 }
 
 /// One thing she can do this turn, typed by what it does (map 16.6, 16.18). Derived by `affordances` from what the turn
-/// actually holds, never written in state or in guidance, nor taken from what the request asks for (map 16.19.5). C3b
-/// adds `Read` from the Interpreter's tool list; it is not listed before the organ that backs it exists, so she is never
-/// told she can do what this turn cannot.
+/// actually holds, never written in state or in guidance, nor taken from what the request asks for (map 16.19.5), so she
+/// is never told she can do what this turn cannot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Affordance {
@@ -135,6 +139,9 @@ pub(crate) enum Affordance {
     /// She leaves Self a note, recorded in her turn's record for Self's inbox (map 16.18). Not a write: it builds, changes
     /// and ships nothing (16.19.6).
     Suggest,
+    /// She reads what her thought reaches for (map 16.22.3): her mind, her domain, a GameCult repo, a web address in front
+    /// of her. Code performs it; she goes on from what she read. Not a write: it builds, changes and ships nothing.
+    Read,
     /// A test's stand-in for the first affordance that builds, changes or ships something (map 16.19.6): none exists yet.
     #[cfg(test)]
     TestWrite,
@@ -145,7 +152,7 @@ impl Affordance {
     /// write affordance is added it must answer here, and the body line's "nothing she does here builds…" goes with it.
     pub(crate) fn writes(self) -> bool {
         match self {
-            Self::Perceive | Self::Speak | Self::Suggest => false,
+            Self::Perceive | Self::Speak | Self::Suggest | Self::Read => false,
             #[cfg(test)]
             Self::TestWrite => true,
         }
@@ -161,10 +168,14 @@ impl Affordance {
 ///   Persona says nothing, and its packet says she can say nothing.
 /// - `Suggest` when the Interpreter runs this turn: its report is the turn's record and carries `suggestions[]` (map
 ///   16.19.5); no room is needed.
+///
+/// - `Read` when the Interpreter runs this turn and a reader is configured: what her thought reaches for is read by code
+///   (map 16.22.3).
 pub(crate) fn affordances(organs: &Organs, read: bool, room: Option<&str>, through: Through) -> Vec<Affordance> {
     let interprets = through == Through::Interpreter;
     let speaks = organs.chat.is_some() && room.is_some() && interprets;
-    [(read, Affordance::Perceive), (speaks, Affordance::Speak), (interprets, Affordance::Suggest)].into_iter().filter_map(|(can, affordance)| can.then_some(affordance)).collect()
+    let reads = organs.reads.is_some() && interprets;
+    [(read, Affordance::Perceive), (speaks, Affordance::Speak), (interprets, Affordance::Suggest), (reads, Affordance::Read)].into_iter().filter_map(|(can, affordance)| can.then_some(affordance)).collect()
 }
 
 /// How far a render runs: the Projector's narration, or on through the Persona stage to her prose.
@@ -354,9 +365,21 @@ fn request_id(instance: &str, stage: &str, tag: &str, seed: u64) -> String {
     format!("{AGENT}:{instance}:project:{stage}:{tag}:{seed}:{}", Utc::now().timestamp_nanos_opt().unwrap_or_default())
 }
 
+/// What a wake reads through (map 16.22.3): the port that performs her reads, and when her domain's window opened.
+#[derive(Clone, Copy)]
+struct Reading<'a> {
+    source: &'a dyn ReadSource,
+    since: DateTime<Utc>,
+}
+
 /// One render of one packet: the Projector's narration and, through the Persona stage, her prose over it, each its own
 /// call with its usage. A failed call is a record with its reason and what it cost, never the end of the report.
-fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuning::Tuning, tag: &str, through: Through) -> Value {
+///
+/// Through the Interpreter, her wake is a loop (map 16.22.3): the Interpreter judges her newest segment; when it names a
+/// read and the caps allow, code performs it, appends code's bridge with the result to her conversation, and the Persona
+/// goes on from there, each request ending on that user text; the next call judges only the new segment. The decision
+/// carries every segment's acts in order and every read (`reads`), which her next outcome lists without their content.
+fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuning::Tuning, tag: &str, through: Through, reading: Option<Reading>) -> Value {
     let ids: Vec<String> = packet.selected.iter().map(|pick| pick.id.clone()).collect();
     let answer = match model.ask(&request_id(instance, "projector", tag, packet.seed), &tuning.projector.model, &projector_prompt(packet, tuning), None) {
         Ok(answer) => answer,
@@ -381,20 +404,82 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
     if through == Through::Projector {
         return render;
     }
-    let prose = match model.ask(&request_id(instance, "persona", tag, packet.seed), &tuning.persona.model, &persona_prompt(packet, &narration, tuning), None) {
-        Ok(spoke) => {
-            let prose = cap_words(&spoke.text, tuning.persona.words);
-            render["persona"] = json!({ "words": words(&prose), "cut_at_budget": words(&spoke.text) > tuning.persona.words, "usage": spoke.usage, "prose": prose });
-            prose
-        }
+    let mut turns = vec![Turn::User(persona_prompt(packet, &narration, tuning))];
+    let first = match model.converse(&request_id(instance, "persona", tag, packet.seed), &tuning.persona.model, &turns) {
+        Ok(spoke) => spoke,
         Err(failed) => {
             render["persona"] = json!({ "failed": failed.reason, "usage": failed.usage });
             return render;
         }
     };
-    if through == Through::Interpreter {
-        render["interpreter"] = interpret::decide(model, &request_id(instance, "interpreter", tag, packet.seed), packet, &narration, &prose, tuning);
+    let mut prose = cap_words(&first.answer.text, tuning.persona.words);
+    let mut usage = vec![json!(first.answer.usage)];
+    render["persona"] = json!({ "words": words(&prose), "cut_at_budget": words(&first.answer.text) > tuning.persona.words, "usage": first.answer.usage, "prose": prose });
+    if through != Through::Interpreter {
+        return render;
     }
+    turns.push(Turn::Assistant { text: prose.clone(), states: first.states });
+    let her = packet.forms;
+    let (mut from, mut before, mut read_texts, mut read_bytes) = (0usize, String::new(), Vec::<String>::new(), 0usize);
+    let mut decision = interpret::decide(model, &request_id(instance, "interpreter", tag, packet.seed), packet, &narration, &prose, tuning);
+    let mut reads: Vec<Value> = Vec::new();
+    let mut ended = None;
+    while let (Some(reading), Some(read)) = (reading, decision.get("read").filter(|read| !read.is_null()).cloned()) {
+        // Caps (map 16.22.3): reads a wake, bytes a wake, and her prose across segments at most twice her word budget.
+        let words_left = (tuning.persona.words * 2).saturating_sub(words(&prose));
+        let bytes_left = tuning.interpreter.wake_read_bytes.saturating_sub(read_bytes);
+        if reads.len() >= tuning.interpreter.reads_per_wake || bytes_left == 0 || words_left == 0 {
+            ended = Some(if reads.len() >= tuning.interpreter.reads_per_wake { "reads_per_wake" } else if bytes_left == 0 { "wake_read_bytes" } else { "prose_words" });
+            break;
+        }
+        let Ok(request) = serde_json::from_value::<ReadRequest>(read["request"].clone()) else { break };
+        let what = read["what"].as_str().unwrap_or_default().to_owned();
+        let result = reading.source.read(&request, reading.since).map(|text| read::clipped(&text, tuning.interpreter.read_bytes.min(bytes_left)));
+        let mut done = json!({ "n": reads.len() + 1, "kind": read["kind"], "target": read["target"], "what": what, "quote": read["quote"] });
+        match &result {
+            Ok(text) => {
+                done["ok"] = json!(true);
+                done["bytes"] = json!(text.len());
+                read_bytes += text.len();
+                read_texts.push(text.clone());
+            }
+            Err(why) => {
+                done["ok"] = json!(false);
+                done["failure"] = json!(why);
+            }
+        }
+        reads.push(done);
+        let bridge = read::bridge(her, &what, result.as_deref().map_err(|why| *why));
+        turns.push(Turn::User(bridge.clone()));
+        let continued = match model.converse(&request_id(instance, "persona", &format!("{tag}{}", reads.len()), packet.seed), &tuning.persona.model, &turns) {
+            Ok(spoke) => spoke,
+            Err(failed) => {
+                decision["reads"] = json!(reads);
+                decision["continuation_failed"] = json!({ "failed": failed.reason, "usage": failed.usage });
+                break;
+            }
+        };
+        let segment = cap_words(&continued.answer.text, tuning.persona.words.min(words_left));
+        usage.push(json!(continued.answer.usage));
+        turns.push(Turn::Assistant { text: segment.clone(), states: continued.states });
+        before = format!("{before}{}\n\n{bridge}\n\n", &prose[from..]);
+        prose = format!("{prose}\n\n{segment}");
+        from = prose.len() - segment.len();
+        decision["reads"] = json!(reads);
+        let wake = interpret::Wake { earlier: Some(&decision), from, read: &read_texts, before: &before };
+        decision = interpret::decide_in(model, &request_id(instance, "interpreter", &format!("{tag}{}", reads.len()), packet.seed), packet, &narration, &prose, tuning, wake);
+    }
+    if let Some(cap) = ended {
+        decision["read_ended"] = json!(cap);
+    }
+    if !reads.is_empty() {
+        decision["reads"] = json!(reads);
+    }
+    render["persona"]["prose"] = json!(prose);
+    render["persona"]["words"] = json!(words(&prose));
+    render["persona"]["segments"] = json!(usage.len());
+    render["persona"]["usage_by_segment"] = json!(usage);
+    render["interpreter"] = decision;
     render
 }
 
@@ -469,7 +554,8 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
     let packets = successive(&inputs, tuning, renders.max(1));
     unshown_omitted(&mut report, &packets[0]);
     report["packet"] = packet_json(&packets[0]);
-    let narrations: Vec<Value> = packets.iter().map(|packet| narrate_one(model, &request.instance, packet, tuning, "a", request.through)).collect();
+    let reading = organs.reads.map(|source| Reading { source, since: domain::since(request.last_wake, now) });
+    let narrations: Vec<Value> = packets.iter().map(|packet| narrate_one(model, &request.instance, packet, tuning, "a", request.through, reading)).collect();
     let texts = |narrations: &[Value]| narrations.iter().filter_map(|one| one["narration"].as_str().map(str::to_owned)).collect::<Vec<_>>();
     let failed = |narrations: &[Value]| narrations.iter().filter(|one| one.get("failed").is_some()).count();
     report["failed_renders"] = json!(failed(&narrations));
@@ -481,7 +567,7 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
     if let Some(other) = &request.judge_against {
         let other_inputs = Inputs { state: other, ..inputs };
         let others = successive(&other_inputs, tuning, renders.max(1));
-        let other_narrations: Vec<Value> = others.iter().map(|packet| narrate_one(model, &request.instance, packet, tuning, "b", Through::Projector)).collect();
+        let other_narrations: Vec<Value> = others.iter().map(|packet| narrate_one(model, &request.instance, packet, tuning, "b", Through::Projector, None)).collect();
         let mut verdicts = Vec::new();
         let mut right = 0usize;
         for (at, (narration, truth)) in narrations.iter().map(|one| (one, 'A')).chain(other_narrations.iter().map(|one| (one, 'B'))).enumerate() {

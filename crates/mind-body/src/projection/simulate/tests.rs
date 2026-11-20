@@ -293,7 +293,7 @@ fn a_direct_message_in_one_of_the_plans_rooms_is_refused() {
 
 #[test]
 fn the_mind_run_is_counted_across_her_rooms_and_an_uncounted_run_is_at_the_cap() {
-    let her = Member { names_from: "test", addressee: Addressee::new("@kiko:x", ["kiko"]), entry: CastEntry { id: "@kiko:x".into(), name: "Kiko".into(), state: PathBuf::new(), rooms: vec![], own_rooms: vec![], domain: None }, state: Value::Null, rooms: vec!["#a:x".into(), "#b:x".into()] };
+    let her = Member { names_from: "test", addressee: Addressee::new("@kiko:x", ["kiko"]), entry: CastEntry { id: "@kiko:x".into(), name: "Kiko".into(), state: PathBuf::new(), rooms: vec![], own_rooms: vec![], domain: None, reads: None }, state: Value::Null, rooms: vec!["#a:x".into(), "#b:x".into()] };
     let cast = vec![TOBIAH.to_owned(), LIBBY.to_owned(), "@kiko:x".to_owned(), "@other:x".to_owned()];
     let line = |from: &str, room: &str| Line { from: from.into(), name: String::new(), room: room.into(), at_ms: 0, says: "hi".into(), mentions: vec![], dm_to: None, follow_up: false, reply_to: None, new: false };
     let lines = [line("@meta:x", "#a:x"), line(TOBIAH, "#a:x"), line("@other:x", "#b:x"), line(TOBIAH, "#b:x"), line("@meta:x", "#c:x")];
@@ -714,4 +714,56 @@ fn b4_a_turns_details_show_her_promises_the_proposals_and_the_commit() {
         assert!(out.contains(part), "{part}\n---\n{out}");
     }
     assert!(!include_str!("../simulate.rs").contains(concat!("State does not ", "evolve")), "the stale banner is gone");
+}
+
+/// Map 16.22.3 in the simulator: a cast entry's `[[cast.read]]` is what her reads return, so a re-test reads by intent
+/// with no forge and no mind; a member without one cannot read.
+#[test]
+fn k24_a_cast_members_reads_come_from_her_fixture() {
+    let dir = tempfile::tempdir().unwrap();
+    cast(dir.path());
+    let path = dir.path().join("plan.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r##"rounds = 1
+seed = 11
+wake = "ruled"
+beat_s = 0
+start = "2026-11-20T15:00:00Z"
+rooms = ["#minds:gamecult.org"]
+operators = ["@meta:gamecult.org"]
+[[cast]]
+id = "{TOBIAH}"
+name = "Tobiah"
+state = "tobiah.json"
+[[cast.read]]
+kind = "repo"
+target = "GameCult/Lodur#12"
+text = "SIM-READ: the knee bends first."
+[[cast]]
+id = "{LIBBY}"
+name = "Libby"
+state = "libby.json"
+[[message]]
+from = "@meta:gamecult.org"
+name = "Meta"
+room = "#minds:gamecult.org"
+says = "good afternoon, everyone"
+"##
+        ),
+    )
+    .unwrap();
+    let model = Scripted::new(|prompt| if prompt.contains("SIM-READ") { "So the knee goes first.".into() } else { "I want to see what changed in GameCult/Lodur#12 today.".into() }).interpreting(|prompt| {
+        let reads = prompt.contains("`read` names") && !prompt.contains("Earlier in his moment");
+        let read = if reads { json!({ "kind": "repo", "target": "GameCult/Lodur#12", "quote": "I want to see what changed" }) } else { Value::Null };
+        json!({ "say": [], "gaps": [], "read": read }).to_string()
+    });
+    let (_, run) = run_plan(&path, &model);
+    let turns = run["turns"].as_array().unwrap();
+    let decision = |name: &str| turns.iter().find(|turn| turn["persona"] == name).map(|turn| turn["report"]["renders"][0]["interpreter"].clone()).unwrap();
+    let tobiah = decision("Tobiah");
+    assert_eq!((tobiah["reads"][0]["ok"].clone(), tobiah["reads"][0]["bytes"].as_u64()), (json!(true), Some("SIM-READ: the knee bends first.".len() as u64)), "{tobiah}");
+    assert!(decision("Libby").get("reads").is_none(), "no fixture, no reads");
+    assert!(model.calls.borrow().iter().any(|(_, prompt)| prompt.contains("Then he reads GameCult/Lodur#12 on the forge:")));
 }

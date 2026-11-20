@@ -1668,7 +1668,11 @@ pub(crate) fn turn_words(can: &[Affordance], her: Forms) -> String {
         if has(Affordance::Perceive) { format!("the room reaches {} as typed lines", her.obj) } else { format!("no room reaches {}", her.obj) },
         if has(Affordance::Speak) { format!("{} can answer in the turn's room by typing lines of {} own, any of which can reply to one of the room's lines, which the room then shows above it with who wrote it", her.subj, her.poss) } else { format!("{} can say nothing", her.subj) },
     ];
-    let clauses: Vec<String> = clauses.into_iter().chain(has(Affordance::Suggest).then(|| format!("{} can leave Self a note", her.subj))).collect();
+    let clauses: Vec<String> = clauses
+        .into_iter()
+        .chain(has(Affordance::Suggest).then(|| format!("{} can leave Self a note", her.subj)))
+        .chain(has(Affordance::Read).then(|| format!("{} can read what {} thought reaches for: {} own mind, what moved in {} domain, the public GameCult repos, and a web address in front of {}", her.subj, her.poss, her.poss, her.poss, her.obj)))
+        .collect();
     #[cfg(test)]
     let clauses: Vec<String> = clauses.into_iter().chain(has(Affordance::TestWrite).then(|| format!("{} can write", her.subj))).collect();
     let mut words = format!("this turn {}", clauses.join(", and "));

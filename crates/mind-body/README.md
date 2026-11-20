@@ -40,5 +40,11 @@ The Persona turn's reads run live only once the heartbeat switch lands. Simulati
   a Persona cannot reach the forge's loopback API (`http://127.0.0.1:3310`), and port 80 only redirects to HTTPS. Her
   domain digest and her `repo` reads need an accept for tcp 127.0.0.1:3310 from `@persona_uids`. Until then a live read
   fails whole and the packet leaves the section out, as designed. mind-body carries no TLS; the forge is read on loopback.
+- **Web reads (K24).** A `web` read fetches a page whose address stands in her prose or in what reached her. The
+  persona chain lets public addresses out (it rejects only local, private, link-local and multicast ones), so egress on
+  tcp 80 and 443 to the public internet is already open for persona uids; what is missing is TLS: mind-body carries none,
+  so a live `https` read fails as "the read failed". A live web read needs either a TLS-capable client in the organ or an
+  egress fetcher on loopback for persona uids (an accept beside 4110 in `persona`); it is one ops-and-body decision with
+  the forge accept above. Repo reads use the forge accept above; mind reads use her read door.
 - **Her read door.** Each Persona reaches only her own door (`huginn` set: uid . port). The digest and her reads use it
   as `HUGINN_ENDPOINT`; nothing to change.

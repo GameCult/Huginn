@@ -35,6 +35,8 @@ pub(crate) const OUTCOME_ROOM_MIN: usize = 256;
 /// The least `promises_bytes` may be: the heading and the line counting the promises not shown always fit, so none is
 /// dropped silently (I16.11).
 pub(crate) const PROMISES_ROOM_MIN: usize = 128;
+/// The most reads a wake may perform (map 16.22.3: tuning, at most 4).
+const READS_PER_WAKE_MAX: usize = 4;
 /// The least `domain_bytes` may be: the heading and the line counting the lines of her domain not shown always fit (I16.11).
 pub(crate) const DOMAIN_ROOM_MIN: usize = 128;
 /// The least `body_bytes` may be: the body heading, the longest turn line (`select::turn_words`) and one entry at the
@@ -217,11 +219,16 @@ pub struct InterpreterTuning {
     pub model: String,
     /// What counts as her choosing to say it now, set inside the speech frame.
     pub guidance: String,
+    /// Reads by intent (map 16.22.3): the most a wake performs, each result's bytes, and all results' bytes in a wake.
+    /// Past any, the loop ends and the last answer is final.
+    pub reads_per_wake: usize,
+    pub read_bytes: usize,
+    pub wake_read_bytes: usize,
 }
 
 impl Default for InterpreterTuning {
     fn default() -> Self {
-        Self { model: "claude-sonnet-5-5".into(), guidance: INTERPRETER_GUIDANCE.into() }
+        Self { model: "claude-sonnet-5-5".into(), guidance: INTERPRETER_GUIDANCE.into(), reads_per_wake: 2, read_bytes: 3000, wake_read_bytes: 6000 }
     }
 }
 
@@ -360,6 +367,13 @@ impl Tuning {
         }
         if select.promises_bytes < PROMISES_ROOM_MIN {
             bail!("select.promises_bytes must be at least {PROMISES_ROOM_MIN}, not {}: the line counting the promises not shown always fits", select.promises_bytes);
+        }
+        let interpreter = &self.interpreter;
+        if interpreter.reads_per_wake > READS_PER_WAKE_MAX {
+            bail!("interpreter.reads_per_wake must be at most {READS_PER_WAKE_MAX}, not {}: each read costs a call and a continuation", interpreter.reads_per_wake);
+        }
+        if interpreter.read_bytes == 0 || interpreter.read_bytes > interpreter.wake_read_bytes || interpreter.wake_read_bytes > PART_BYTES_MAX {
+            bail!("interpreter.read_bytes must be above 0 and at most interpreter.wake_read_bytes, which is at most {PART_BYTES_MAX}");
         }
         if select.domain_bytes < DOMAIN_ROOM_MIN {
             bail!("select.domain_bytes must be at least {DOMAIN_ROOM_MIN}, not {}: the line counting what of her domain is not shown always fits", select.domain_bytes);

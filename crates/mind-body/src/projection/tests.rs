@@ -317,7 +317,7 @@ impl MouthReader for Deaf {
 #[test]
 fn what_the_turn_can_do_comes_from_what_it_holds() {
     let chat = mouth();
-    let with = Organs { persona: None, chat: Some(&chat), addressing: None, model: None, domain: None };
+    let with = Organs { persona: None, chat: Some(&chat), addressing: None, model: None, domain: None, reads: None };
     let without = Organs { chat: None, ..with };
     let room = Some("#swarm:gamecult.org");
     assert_eq!(affordances(&with, true, room, Through::Interpreter), [Affordance::Perceive, Affordance::Speak, Affordance::Suggest]);
@@ -955,7 +955,7 @@ fn a_humans_line_in_her_own_room_is_to_her() {
     let nibu = "#nibu:gamecult.org";
     let mouth = |sender: &str, display: &str| ReadOnlyMouth { pending: ChatPending { persona: "eureka".into(), deliveries: vec![delivery(1, nibu, sender, display, "anyone around this evening?", &[])], tail: Some(vec![]), tail_gaps: vec![] }, reads: Cell::new(0) };
     let packet = |chat: &ReadOnlyMouth, own_rooms: Vec<String>| {
-        let organs = Organs { persona: Some(&stored), chat: Some(chat), addressing: None, model: None, domain: None };
+        let organs = Organs { persona: Some(&stored), chat: Some(chat), addressing: None, model: None, domain: None, reads: None };
         project(&organs, &Request { room: Some(nibu.into()), own_rooms, ..request(dir.path(), None, None) }, now()).unwrap()["packet"].clone()
     };
     let meta = mouth(OPERATOR, "Meta");
@@ -976,7 +976,7 @@ fn project_in_every_mode_writes_nothing() {
     let stored = Stored(state());
     let chat = mouth();
     let model = Recorded::discriminating();
-    let organs = Organs { persona: Some(&stored), chat: Some(&chat), addressing: None, model: Some(&model), domain: None };
+    let organs = Organs { persona: Some(&stored), chat: Some(&chat), addressing: None, model: Some(&model), domain: None, reads: None };
     let mut other = state();
     other["affect"]["socialBonds"][1]["tension"] = json!(0.0);
     for (renders, judge) in [(None, None), (Some(3), None), (Some(2), Some(other))] {
@@ -993,7 +993,7 @@ fn project_select_only_reads_the_room_and_the_state_and_nothing_else() {
     let dir = tempfile::tempdir().unwrap();
     let stored = Stored(state());
     let chat = mouth();
-    let organs = Organs { persona: Some(&stored), chat: Some(&chat), addressing: None, model: None, domain: None };
+    let organs = Organs { persona: Some(&stored), chat: Some(&chat), addressing: None, model: None, domain: None, reads: None };
     let report = project(&organs, &request(dir.path(), None, None), now()).unwrap();
     assert_eq!(report["tuning"]["source"], "defaults");
     assert_eq!((report["room"]["read"].as_bool(), report["room"]["messages"].as_u64()), (Some(true), Some(1)), "only the room asked for");
@@ -1009,7 +1009,7 @@ fn renders_are_successive_turns_under_freshness_and_carry_the_guard() {
     let dir = tempfile::tempdir().unwrap();
     let stored = Stored(state());
     let model = Recorded::new(|_| "She waits. socialBonds hum.".into(), |_| "A".into());
-    let organs = Organs { persona: Some(&stored), chat: None, addressing: None, model: Some(&model), domain: None };
+    let organs = Organs { persona: Some(&stored), chat: None, addressing: None, model: Some(&model), domain: None, reads: None };
     let report = project(&organs, &Request { kind: TurnKind::Beat, ..request(dir.path(), Some(4), None) }, now()).unwrap();
     let renders = report["renders"].as_array().unwrap();
     assert_eq!(renders.len(), 4);
@@ -1034,7 +1034,7 @@ fn the_judge_scores_a_discriminating_projector_and_fails_a_blind_one() {
     eased["affect"]["socialBonds"][0]["tension"] = json!(0.9);
     let chat = mouth();
     let model = Recorded::discriminating();
-    let organs = Organs { persona: Some(&stored), chat: Some(&chat), addressing: None, model: Some(&model), domain: None };
+    let organs = Organs { persona: Some(&stored), chat: Some(&chat), addressing: None, model: Some(&model), domain: None, reads: None };
     let report = project(&organs, &request(dir.path(), Some(5), Some(eased.clone())), now()).unwrap();
     assert_eq!((report["judge"]["accuracy"].as_f64(), report["judge"]["passed"].as_bool()), (Some(1.0), Some(true)), "{}", report["judge"]);
     assert_eq!(report["judge"]["verdicts"].as_array().unwrap().len(), 10);
@@ -1049,14 +1049,14 @@ fn the_judge_scores_a_discriminating_projector_and_fails_a_blind_one() {
 fn renders_without_a_connector_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let stored = Stored(state());
-    let organs = Organs { persona: Some(&stored), chat: None, addressing: None, model: None, domain: None };
+    let organs = Organs { persona: Some(&stored), chat: None, addressing: None, model: None, domain: None, reads: None };
     assert!(format!("{:#}", project(&organs, &request(dir.path(), Some(1), None), now()).unwrap_err()).contains("connector"));
 }
 
 #[test]
 fn a_given_state_is_projected_without_reading_the_stored_one() {
     let dir = tempfile::tempdir().unwrap();
-    let organs = Organs { persona: None, chat: None, addressing: None, model: None, domain: None };
+    let organs = Organs { persona: None, chat: None, addressing: None, model: None, domain: None, reads: None };
     let mut given = state();
     given["publicName"] = json!("Hypothetical");
     let report = project(&organs, &Request { state: Some(given), ..request(dir.path(), None, None) }, now()).unwrap();
@@ -1133,6 +1133,62 @@ fn a_kit_call_is_one_tool_less_turn_by_her_instance() {
     assert_eq!(backend.seen.lock().unwrap()[1].1.output_schema_json.as_deref(), Some(interpret::SPEECH_SCHEMA));
 }
 
+/// Map 16.22.3, a recorded two-segment wake against the real kit server: the first Persona turn hands out a reasoning
+/// state; the second request replays her prompt, her segment and that state verbatim, in order, and ends on the bridge's
+/// user text, the shape the claude connector plans a resume from (`plan`: a final run of user text after its own handle).
+/// A conversation that does not end on user text is never sent.
+#[test]
+fn k24_a_continuation_replays_her_segment_and_its_state_and_ends_on_the_bridge() {
+    struct Handing {
+        seen: Mutex<Vec<ProviderRequest>>,
+    }
+    impl ProviderBackend for Handing {
+        fn ready(&self) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn provider(&self) -> &str {
+            "anthropic-messages"
+        }
+        fn execute(&self, call: &ProviderCall) -> TransportResult {
+            self.seen.lock().unwrap().push(call.request().clone());
+            let usage = Usage { input_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0, output_tokens: 1, reasoning_tokens: None };
+            let events = vec![
+                TransportEvent { sequence: 0, payload: TransportEventPayload::TextDelta { text: "I want to see it.".into() } },
+                TransportEvent { sequence: 1, payload: TransportEventPayload::ReasoningState { state: vec![7, 7, 7] } },
+            ];
+            call.transported(events, TransportOutcome::Completed { provider_response_id: Some("msg-1".into()), stop_reason: StopReason::EndTurn, usage })
+        }
+    }
+    let backend = Arc::new(Handing { seen: Mutex::default() });
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let admission = CallerAdmission::new(INSTANCE, KIT_KEY, 1, [KIT_MODEL.to_owned()], 2, 64 * 1024, 4096).unwrap();
+    let limits = ServeLimits { max_frame_bytes: 512 * 1024, max_connections: 8, socket_timeout_ms: 5000, max_expiry_skew_ms: 300_000 };
+    let store = root.path().join("replay.cc");
+    let served = Arc::clone(&backend);
+    std::thread::spawn(move || serve_kit(listener, limits, vec![admission], &store, served));
+    let model = KitModel::open(endpoint, KIT_KEY.into(), INSTANCE, Duration::from_secs(5)).unwrap();
+
+    let mut turns = vec![Turn::User("Her prompt.".into())];
+    let first = model.converse("mind-persona:eureka:project:persona:a:1", KIT_MODEL, &turns).unwrap();
+    assert_eq!((first.answer.text.as_str(), first.states.len()), ("I want to see it.", 1));
+    turns.push(Turn::Assistant { text: first.answer.text.clone(), states: first.states.clone() });
+    turns.push(Turn::User("Then she reads GameCult/Lodur on the forge:\n\n````\nThe knee.\n````".into()));
+    model.converse("mind-persona:eureka:project:persona:a1:1", KIT_MODEL, &turns).unwrap();
+    let seen = backend.seen.lock().unwrap();
+    assert_eq!(seen[1].input, [
+        InputItem::UserText { text: "Her prompt.".into() },
+        InputItem::AssistantText { text: "I want to see it.".into() },
+        InputItem::ReasoningState { provider: first.states[0].provider.clone(), model: first.states[0].model.clone(), state: vec![7, 7, 7] },
+        InputItem::UserText { text: "Then she reads GameCult/Lodur on the forge:\n\n````\nThe knee.\n````".into() },
+    ]);
+    assert_eq!(first.states[0].model, KIT_MODEL);
+    drop(seen);
+    turns.push(Turn::Assistant { text: "x".into(), states: vec![] });
+    assert!(model.converse("id-3", KIT_MODEL, &turns).unwrap_err().reason.contains("end on user text"));
+}
+
 #[test]
 fn a_kit_refusal_or_a_cut_short_turn_is_a_fault() {
     let backend = Scripted::ending(StopReason::EndTurn, &["Never said."]);
@@ -1176,7 +1232,7 @@ fn project_over(deliveries: Vec<ChatDelivery>, tail: Vec<TailLine>, request: imp
     let dir = tempfile::tempdir().unwrap();
     let mouth = ReadOnlyMouth { pending: ChatPending { persona: "eureka".into(), deliveries, tail: Some(tail), tail_gaps: vec![] }, reads: Cell::new(0) };
     let stored = Stored(state());
-    let organs = Organs { persona: Some(&stored), chat: Some(&mouth), addressing: None, model: None, domain: None };
+    let organs = Organs { persona: Some(&stored), chat: Some(&mouth), addressing: None, model: None, domain: None, reads: None };
     project(&organs, &request(Request { room: None, ..request_defaults(dir.path()) }), now()).unwrap()
 }
 
@@ -1216,7 +1272,7 @@ fn the_heartbeats_addressing_names_her_projects_too() {
     let dir = tempfile::tempdir().unwrap();
     let mouth = ReadOnlyMouth { pending: ChatPending { persona: "eureka".into(), deliveries: vec![delivery(1, "#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "Huginn is slow today", &[])], tail: Some(vec![]), tail_gaps: vec![] }, reads: Cell::new(0) };
     let stored = Stored(state());
-    let with = Organs { persona: Some(&stored), chat: Some(&mouth), addressing: Some(&table), model: None, domain: None };
+    let with = Organs { persona: Some(&stored), chat: Some(&mouth), addressing: Some(&table), model: None, domain: None, reads: None };
     let report = project(&with, &Request { room: None, ..request_defaults(dir.path()) }, now()).unwrap();
     assert_eq!(report["addressing"]["source"], "heartbeat");
     assert!(stimulus_of(&report).starts_with("Said to her:"), "a stewarded project's name is for her, as the heartbeat reads it");
@@ -1289,7 +1345,7 @@ fn a_stranger_never_borrows_a_bonded_name() {
 fn project_refuses_to_run_without_her_own_id() {
     let dir = tempfile::tempdir().unwrap();
     let stored = Stored(state());
-    let organs = Organs { persona: Some(&stored), chat: None, addressing: None, model: None, domain: None };
+    let organs = Organs { persona: Some(&stored), chat: None, addressing: None, model: None, domain: None, reads: None };
     for own in ["", "eureka"] {
         let fault = format!("{:#}", project(&organs, &Request { own_sender: own.into(), ..request_defaults(dir.path()) }, now()).unwrap_err());
         assert!(fault.contains("MIND_PERSONA_SELF_SENDER"), "{fault}");
@@ -1398,7 +1454,7 @@ fn select_only_reports_each_sections_bytes_the_total_and_what_bound() {
     let dir = tempfile::tempdir().unwrap();
     let stored = Stored(state());
     let chat = mouth();
-    let report = project(&Organs { persona: Some(&stored), chat: Some(&chat), addressing: None, model: None, domain: None }, &request(dir.path(), None, None), now()).unwrap();
+    let report = project(&Organs { persona: Some(&stored), chat: Some(&chat), addressing: None, model: None, domain: None, reads: None }, &request(dir.path(), None, None), now()).unwrap();
     let bytes = &report["packet"]["bytes"];
     let context = report["packet"]["context"].as_str().unwrap();
     for section in ["identity", "outcome", "here", "body", "people", "notes", "total", "stimulus", "heard"] {
@@ -1493,7 +1549,7 @@ fn every_render_and_every_judge_call_carries_its_usage() {
     tense["affect"]["socialBonds"][0]["tension"] = json!(0.9);
     let chat = mouth();
     let model = Recorded::discriminating();
-    let organs = Organs { persona: Some(&stored), chat: Some(&chat), addressing: None, model: Some(&model), domain: None };
+    let organs = Organs { persona: Some(&stored), chat: Some(&chat), addressing: None, model: Some(&model), domain: None, reads: None };
     let report = project(&organs, &request(dir.path(), Some(2), Some(tense)), now()).unwrap();
     for render in report["renders"].as_array().unwrap().iter().chain(report["against"]["renders"].as_array().unwrap()) {
         let usage = &render["usage"];
@@ -1551,7 +1607,7 @@ fn a_failed_call_keeps_the_report_and_its_usage() {
     let dir = tempfile::tempdir().unwrap();
     let stored = Stored(state());
     let model = Flaky(Cell::new(0));
-    let organs = Organs { persona: Some(&stored), chat: None, addressing: None, model: Some(&model), domain: None };
+    let organs = Organs { persona: Some(&stored), chat: None, addressing: None, model: Some(&model), domain: None, reads: None };
     let report = project(&organs, &Request { kind: TurnKind::Beat, ..request(dir.path(), Some(4), None) }, now()).unwrap();
     let renders = report["renders"].as_array().unwrap();
     assert_eq!(renders.len(), 4);
@@ -1632,7 +1688,7 @@ fn the_report_says_how_old_the_addressing_table_is_and_why_it_was_not_used() {
     }
     let dir = tempfile::tempdir().unwrap();
     let stored = Stored(state());
-    let run = |view: &Stale| project(&Organs { persona: Some(&stored), chat: None, addressing: Some(view), model: None, domain: None }, &request_defaults(dir.path()), now()).unwrap()["addressing"].clone();
+    let run = |view: &Stale| project(&Organs { persona: Some(&stored), chat: None, addressing: Some(view), model: None, domain: None, reads: None }, &request_defaults(dir.path()), now()).unwrap()["addressing"].clone();
     let hers = crate::address::Addressee::new(OWN, ["eureka"]);
     let other = crate::address::Addressee::new("@libby:gamecult.org", ["libby"]);
     let written = now() - chrono::Duration::minutes(90);
@@ -1855,7 +1911,7 @@ fn a_room_is_named_by_the_key_the_tail_carries_and_a_public_rooms_id_is_reported
     let dir = tempfile::tempdir().unwrap();
     let stored = Stored(state());
     let chat = mouth();
-    let organs = Organs { persona: Some(&stored), chat: Some(&chat), addressing: None, model: None, domain: None };
+    let organs = Organs { persona: Some(&stored), chat: Some(&chat), addressing: None, model: None, domain: None, reads: None };
     // The mouth's first delivery is in #swarm, room id !1:gamecult.org; the tail names #swarm by its alias.
     let by_alias = project(&organs, &Request { room: Some("#swarm:gamecult.org".into()), ..request(dir.path(), None, None) }, now()).unwrap();
     assert_eq!((by_alias["room"]["messages"].as_u64(), by_alias["room"]["tail"].as_u64()), (Some(1), Some(1)), "{}", by_alias["room"]);

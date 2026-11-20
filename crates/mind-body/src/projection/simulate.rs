@@ -38,7 +38,7 @@ use super::commit;
 use super::harness::{Harness, Line, Message, OVERLAP_FLAG, cosine, pending_for, state_file, turn_markdown, usage_markdown, usage_total};
 use super::select::Draw;
 use super::tuning;
-use super::{DomainFacts, DomainSource, MouthReader, Organs, Request, Through, TurnKind, project};
+use super::{DomainFacts, DomainSource, MouthReader, Organs, ReadFixture, ReadSource, Request, Through, TurnKind, project};
 use crate::address::{Addressee, is_for, localpart};
 use crate::chat_client::ChatPending;
 use crate::heartbeat::{Addressing, DEFAULT_BEAT_S, FileStore, HeartbeatView, LineFacts, Speaker, WakeCause, WakePolicy, addressed_by_member, wakes};
@@ -122,6 +122,9 @@ struct CastEntry {
     /// last turn in the run; none leaves her packets without the section. No forge and no mind is read.
     #[serde(default)]
     domain: Option<DomainFacts>,
+    /// Her recorded reads (`[[cast.read]]`, map 16.22.3): what each read she reaches for returns; none, and she cannot read.
+    #[serde(default, rename = "read")]
+    reads: Option<ReadFixture>,
 }
 
 struct Member {
@@ -419,7 +422,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
             };
             let view = View { lines: &lines, viewer: &id, rooms: &member.rooms, seen: &seen[at] };
             let names = Names(&member.addressee);
-            let organs = Organs { persona: None, chat: Some(&view), addressing: Some(&names), model: harness.model, domain: member.entry.domain.as_ref().map(|facts| facts as &dyn DomainSource) };
+            let organs = Organs { persona: None, chat: Some(&view), addressing: Some(&names), model: harness.model, domain: member.entry.domain.as_ref().map(|facts| facts as &dyn DomainSource), reads: member.entry.reads.as_ref().map(|reads| reads as &dyn ReadSource) };
             let report = project(&organs, &request, now).unwrap_or_else(|fault| json!({ "error": format!("{fault:#}") }));
             // Only the room she read is seen.
             seen[at].insert(here.clone(), lines.len());

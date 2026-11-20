@@ -26,6 +26,41 @@ pub trait Model {
     /// `schema` (a JSON Schema object) it is a schema turn, and the answer is the structured-output object alone. A
     /// failed turn keeps whatever usage the connector reported for it.
     fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed>;
+
+    /// One turn of `model` over a conversation that ends on user text (the Persona's wake when she reads, map 16.22.3):
+    /// her prompt, then each of her segments with the reasoning states its answer handed out, then each bridge. The live
+    /// owner sends it as the conversation it is, so the connector can resume the session the last state names; this
+    /// default, for an answerer that hands out no states (a test's), asks once with the conversation as one text.
+    fn converse(&self, request_id: &str, model: &str, turns: &[Turn]) -> std::result::Result<Continued, Failed> {
+        let text: Vec<&str> = turns.iter().map(|turn| match turn {
+            Turn::User(text) => text.as_str(),
+            Turn::Assistant { text, .. } => text.as_str(),
+        }).collect();
+        self.ask(request_id, model, &text.join("\n\n"), None).map(|answer| Continued { answer, states: Vec::new() })
+    }
+}
+
+/// One item of the Persona's wake as a conversation (map 16.22.3): her prompt and each bridge are user text; each of her
+/// segments is her text with the reasoning states its answer handed out, replayed verbatim, in order, after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Turn {
+    User(String),
+    Assistant { text: String, states: Vec<Reasoning> },
+}
+
+/// One reasoning block a turn handed out, opaque: the provider and model the receipt named, and the connector's bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reasoning {
+    pub provider: String,
+    pub model: String,
+    pub state: Vec<u8>,
+}
+
+/// A conversation turn's answer and the reasoning states it handed out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Continued {
+    pub answer: Answer,
+    pub states: Vec<Reasoning>,
 }
 
 /// A turn that produced no answer: why, and what it cost when the connector's receipt says (a refusal, a fault before
@@ -103,34 +138,66 @@ impl KitModel {
     }
 }
 
-impl Model for KitModel {
-    fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
+impl KitModel {
+    /// One connector turn of `model` over `input`: its text and the reasoning states it handed out, tagged with the
+    /// provider and model the receipt names.
+    fn run(&self, request_id: &str, model: &str, input: Vec<InputItem>, schema: Option<&str>) -> std::result::Result<Continued, Failed> {
         let mut request = ProviderRequest::new(request_id, request_id, model, INSTRUCTIONS, MAX_OUTPUT_TOKENS);
-        request.input = vec![InputItem::UserText { text: prompt.to_owned() }];
+        let native: Vec<u8> = input.iter().flat_map(|item| match item {
+            InputItem::UserText { text } | InputItem::AssistantText { text } => text.as_bytes().to_vec(),
+            _ => Vec::new(),
+        }).collect();
+        request.input = input;
         // The claude connector passes it as `--json-schema` and returns the structured output alone; a schema turn
-        // hands out no resume handle, which no stage here needs.
+        // hands out no resume handle, which no schema stage here needs.
         request.output_schema_json = schema.map(str::to_owned);
         request.reasoning_effort = Some(ReasoningEffort::Low);
         let expires = u64::try_from(Utc::now().timestamp_millis()).unwrap_or_default() + INVOCATION_LIFE_MS;
-        let invocation = TransportInvocation::new(&self.caller, expires, Sha256::digest(prompt.as_bytes()).into(), request).map_err(|_| Failed::without_usage("the request is not a valid connector request"))?;
+        let invocation = TransportInvocation::new(&self.caller, expires, Sha256::digest(&native).into(), request).map_err(|_| Failed::without_usage("the request is not a valid connector request"))?;
         let result = self.client.execute(&invocation).map_err(|fault| Failed::without_usage(format!("the connector did not answer: {fault}")))?;
         match result.disposition {
             TransportDisposition::Refused(reason) => Err(Failed::without_usage(format!("the connector refused the call: {reason:?}"))),
             TransportDisposition::Transported { events, receipt } => match receipt.outcome {
-                TransportOutcome::Completed { stop_reason: StopReason::EndTurn, usage, .. } => Ok(Answer {
-                    text: events
-                        .into_iter()
-                        .filter_map(|event| match event.payload {
-                            TransportEventPayload::TextDelta { text } => Some(text),
-                            _ => None,
-                        })
-                        .collect(),
-                    usage: Some(spent(model, &usage)),
-                }),
+                TransportOutcome::Completed { stop_reason: StopReason::EndTurn, usage, .. } => {
+                    let (mut text, mut states) = (String::new(), Vec::new());
+                    for event in events {
+                        match event.payload {
+                            TransportEventPayload::TextDelta { text: delta } => text.push_str(&delta),
+                            TransportEventPayload::ReasoningState { state } => states.push(Reasoning { provider: receipt.provider.clone(), model: receipt.model.clone(), state }),
+                            _ => {}
+                        }
+                    }
+                    Ok(Continued { answer: Answer { text, usage: Some(spent(model, &usage)) }, states })
+                }
                 TransportOutcome::Completed { stop_reason, usage, .. } => Err(Failed { reason: format!("the model's turn ended early: {stop_reason:?}"), usage: Some(spent(model, &usage)) }),
                 TransportOutcome::Failed { kind, usage, .. } => Err(Failed { reason: format!("the provider failed the call: {kind:?}"), usage: usage.as_ref().map(|usage| spent(model, usage)) }),
             },
         }
+    }
+}
+
+impl Model for KitModel {
+    fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
+        self.run(request_id, model, vec![InputItem::UserText { text: prompt.to_owned() }], schema).map(|continued| continued.answer)
+    }
+
+    /// The conversation as the connector reads it: user text, then each segment as assistant text followed by its
+    /// reasoning states, verbatim and in order, then each bridge. It ends on user text, so the connector plans a resume of
+    /// the session the last state names, or seeds a fresh one with the transcript when that state does not bind.
+    fn converse(&self, request_id: &str, model: &str, turns: &[Turn]) -> std::result::Result<Continued, Failed> {
+        if !matches!(turns.last(), Some(Turn::User(_))) {
+            return Err(Failed::without_usage("a conversation turn must end on user text"));
+        }
+        let input = turns
+            .iter()
+            .flat_map(|turn| match turn {
+                Turn::User(text) => vec![InputItem::UserText { text: text.clone() }],
+                Turn::Assistant { text, states } => std::iter::once(InputItem::AssistantText { text: text.clone() })
+                    .chain(states.iter().map(|held| InputItem::ReasoningState { provider: held.provider.clone(), model: held.model.clone(), state: held.state.clone() }))
+                    .collect(),
+            })
+            .collect();
+        self.run(request_id, model, input, None)
     }
 }
 

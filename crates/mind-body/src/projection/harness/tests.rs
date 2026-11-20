@@ -203,7 +203,7 @@ fn through_the_interpreter_her_prose_continues_the_narration_and_the_interpreter
     let model = Scripted::new(|_| "He smiles at the screen, then types. <typed>Missed you too, friend.</typed> He does not mention the kettle.".into());
     let fixture = room("operator-warm.toml");
     let harness = harness(dir.path(), Some(&NeverAsked), Some(&model));
-    let organs = Organs { persona: harness.persona, chat: Some(&fixture), addressing: fixture.addressee(), model: harness.model, domain: None };
+    let organs = Organs { persona: harness.persona, chat: Some(&fixture), addressing: fixture.addressee(), model: harness.model, domain: None, reads: None };
     let report = project(&organs, &fixture_request(&harness, &fixture, Some(control()), 3, Some(1), Through::Interpreter), fixture.now).unwrap();
     let render = &report["renders"][0];
     assert_eq!(render["interpreter"]["said"][0]["text"], "Missed you too, friend.", "{render}");
@@ -230,7 +230,7 @@ fn prose_over_budget_is_cut_and_silence_says_nothing() {
     let model = Scripted::new(move |_| long.clone());
     let fixture = room("deru-passing.toml");
     let harness = harness(dir.path(), None, Some(&model));
-    let organs = Organs { persona: None, chat: Some(&fixture), addressing: None, model: harness.model, domain: None };
+    let organs = Organs { persona: None, chat: Some(&fixture), addressing: None, model: harness.model, domain: None, reads: None };
     let report = project(&organs, &fixture_request(&harness, &fixture, Some(control()), 1, Some(1), Through::Interpreter), fixture.now).unwrap();
     let persona = &report["renders"][0]["persona"];
     assert_eq!((persona["words"].as_u64(), persona["cut_at_budget"].as_bool()), (Some(180), Some(true)));
@@ -283,7 +283,7 @@ fn a_batch_state_without_a_file_is_her_stored_state() {
 fn group_line_of(dir: &Path, name: &str) -> Option<String> {
     let fixture = room(name);
     let harness = harness(dir, None, None);
-    let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: None, domain: None };
+    let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: None, domain: None, reads: None };
     let report = project(&organs, &fixture_request(&harness, &fixture, Some(control()), 1, None, Through::Projector), fixture.now).unwrap();
     let room = report["packet"]["context"].as_str().unwrap().lines().find(|line| line.starts_with("- the conversation")).map(str::to_owned);
     let speaking = report["packet"]["speaking"].as_str().filter(|speaking| !speaking.is_empty()).map(str::to_owned);
@@ -335,7 +335,7 @@ fn the_third_to_eighth_responder_sees_a_covered_question_and_no_duty() {
     let mut rendered = String::new();
     for answered in 2..=7 {
         let fixture = chorus(answered);
-        let organs = Organs { persona: None, chat: Some(&fixture), addressing: None, model: None, domain: None };
+        let organs = Organs { persona: None, chat: Some(&fixture), addressing: None, model: None, domain: None, reads: None };
         let report = project(&organs, &fixture_request(&harness, &fixture, Some(control()), 1, None, Through::Projector), fixture.now).unwrap();
         let context = report["packet"]["context"].as_str().unwrap().to_owned();
         let line = report["packet"]["speaking"].as_str().unwrap_or_default().to_owned();
@@ -361,7 +361,7 @@ fn soul_k9_each_outcome_fixture_opens_the_packet_with_his_words_verbatim() {
         ("missing-affordance.json", "it will not happen by itself. In his thought: \"I want to show her the render, not describe it.\"."),
     ] {
         let record: Value = serde_json::from_str(&std::fs::read_to_string(fixtures().join("outcomes").join(file)).unwrap()).unwrap();
-        let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: None, domain: None };
+        let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: None, domain: None, reads: None };
         let request = Request { last_outcome: Some(record), ..fixture_request(&harness(dir.path(), None, None), &fixture, Some(control()), 1, None, Through::Projector) };
         let report = project(&organs, &request, fixture.now).unwrap();
         let context = report["packet"]["context"].as_str().unwrap();
@@ -381,7 +381,7 @@ fn k23_a_room_fixtures_domain_renders_without_the_forge() {
         std::fs::read_to_string(fixtures().join("rooms/quiet-beat.toml")).unwrap()
     );
     let fixture = Fixture::parse(&text).unwrap();
-    let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: None, domain: fixture.domain() };
+    let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: None, domain: fixture.domain(), reads: None };
     let report = project(&organs, &fixture_request(&harness(dir.path(), None, None), &fixture, Some(control()), 1, None, Through::Projector), fixture.now).unwrap();
     let context = report["packet"]["context"].as_str().unwrap();
     assert!(context.contains("domain lately:\n- Everything merged and ruled since Friday 13 November, 15:00 UTC:\n- GameCult/Lodur: merged \"Reflex: the knee bends first\", opened by nibu"), "{context}");
@@ -389,7 +389,59 @@ fn k23_a_room_fixtures_domain_renders_without_the_forge() {
     assert!(!context.contains("Aetheria-legacy"), "a skipped repo is reported, never shown to her");
 
     let plain = room("quiet-beat.toml");
-    let organs = Organs { persona: None, chat: Some(&plain), addressing: plain.addressee(), model: None, domain: plain.domain() };
+    let organs = Organs { persona: None, chat: Some(&plain), addressing: plain.addressee(), model: None, domain: plain.domain(), reads: None };
     let report = project(&organs, &fixture_request(&harness(dir.path(), None, None), &plain, Some(control()), 1, None, Through::Projector), plain.now).unwrap();
     assert!(!report["packet"]["context"].as_str().unwrap().contains("domain lately") && report["domain"]["read"] == json!(false), "{}", report["domain"]);
+}
+
+/// Map 16.22.3, the wake as a loop, over a room fixture's recorded reads: the Interpreter names a read, code performs it
+/// from the fixture, the Persona goes on from code's bridge with the result fenced, and the next call judges the new
+/// segment. The third read is refused at `reads_per_wake` 2; a private read hands her no content.
+#[test]
+fn k24_her_wake_reads_by_intent_from_a_fixture_and_stops_at_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = format!(
+        "{}\n[[read]]\nkind = \"repo\"\ntarget = \"GameCult/Lodur#12\"\ntext = \"READ-SENTINEL: the knee bends first.\"\n[[read]]\nkind = \"web\"\ntarget = \"http://example.org/private\"\nrefused = \"private\"\n",
+        std::fs::read_to_string(fixtures().join("rooms/quiet-beat.toml")).unwrap()
+    );
+    let fixture = Fixture::parse(&text).unwrap();
+    let persona = |prompt: &str| {
+        if prompt.contains("READ-SENTINEL") && !prompt.contains("cannot read it") {
+            "So the knee goes first. I want to look at http://example.org/private as well.".to_owned()
+        } else if prompt.contains("cannot read it") {
+            "Fine. I want to see what changed in GameCult/Lodur#12 once more.".to_owned()
+        } else {
+            "I want to see what changed in GameCult/Lodur#12, the knee one.".to_owned()
+        }
+    };
+    let model = Scripted::new(persona).interpreting(|prompt| {
+        let segment = prompt.rsplit("prose:\n").next().unwrap_or_default();
+        let read = if segment.contains("http://example.org/private") {
+            json!({ "kind": "web", "target": "http://example.org/private", "quote": "I want to look at http://example.org/private" })
+        } else {
+            json!({ "kind": "repo", "target": "GameCult/Lodur#12", "quote": "I want to see what changed" })
+        };
+        json!({ "say": [], "gaps": [], "read": read }).to_string()
+    });
+    let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: Some(&model), domain: None, reads: fixture.reads() };
+    let report = project(&organs, &fixture_request(&harness(dir.path(), None, Some(&model)), &fixture, Some(control()), 1, Some(1), Through::Interpreter), fixture.now).unwrap();
+    let decision = &report["renders"][0]["interpreter"];
+    let reads = decision["reads"].as_array().unwrap();
+    assert_eq!(reads.len(), 2, "{decision}");
+    assert_eq!((reads[0]["ok"].clone(), reads[0]["what"].as_str(), reads[1]["ok"].clone(), reads[1]["failure"].as_str()), (json!(true), Some("GameCult/Lodur#12 on the forge"), json!(false), Some("private")), "{decision}");
+    assert_eq!(decision["read_ended"], "reads_per_wake", "the third read is refused at the cap: {decision}");
+    let calls = model.calls.borrow();
+    let continuations: Vec<&String> = calls.iter().map(|(_, prompt)| prompt).filter(|prompt| !prompt.starts_with(SPEECH_OPENING) && (prompt.contains("Then he reads") || prompt.contains("Then he reaches"))).collect();
+    assert_eq!(continuations.len(), 2, "one continuation per read");
+    assert!(continuations[0].contains("Then he reads GameCult/Lodur#12 on the forge:\n\n````\nREAD-SENTINEL: the knee bends first.\n````"), "{}", continuations[0]);
+    assert!(continuations[1].ends_with("Then he reaches for http://example.org/private and cannot read it: it is private."), "a private read hands her nothing: {}", continuations[1]);
+    let prose = report["renders"][0]["persona"]["prose"].as_str().unwrap();
+    assert_eq!((prose.matches("I want").count(), report["renders"][0]["persona"]["segments"].as_u64()), (3, Some(3)), "{prose}");
+    assert!(report["packet"]["affordances"].as_array().unwrap().contains(&json!("read")));
+    // Her next packet opens with what she read, without its content.
+    let record = json!({ "interpreter": decision, "posted": [] });
+    let told = crate::projection::outcome::outcome_of(&record).unwrap().lines(crate::projection::select::forms(&control()));
+    assert!(told.iter().any(|line| line.starts_with("- He read GameCult/Lodur#12 on the forge, because of his thought: \"I want to see what changed\". It is not in front of him now.")), "{told:?}");
+    assert!(told.iter().any(|line| line == "- He reached for http://example.org/private and could not read it: it is private."), "{told:?}");
+    assert!(!told.join("\n").contains("READ-SENTINEL"), "no content in the outcome");
 }

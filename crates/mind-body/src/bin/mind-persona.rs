@@ -38,7 +38,9 @@
 //! Her domain (what moved lately in her stewarded repos and her campaigns, map 16.22.2) is read when `MIND_PERSONA_FORGE_URL`
 //! names the forge's API root (on Yggdrasil the loopback `http://127.0.0.1:3310`) and a daemon endpoint is given: her
 //! mind through that endpoint, which a Persona reaches at her read door, and the forge anonymously. Without either the
-//! packet has no domain section and the report says so. A room fixture's `[domain]` replaces both.
+//! packet has no domain section and the report says so. A room fixture's `[domain]` replaces both. With an endpoint, and
+//! `--through interpreter`, she can read what her thought reaches for (map 16.22.3): her mind through the endpoint, the
+//! forge when `MIND_PERSONA_FORGE_URL` names it, and plain-HTTP web addresses; a room fixture's `[[read]]` replaces them.
 //!
 //! The tuning is `MIND_PERSONA_TUNING`, else `/etc/gamecult/minds/<instance>/persona-tuning.toml`; renders and plans need
 //! `MIND_PERSONA_CONNECTOR_ENDPOINT` (`<loopback ip>:<port>`) and the `connector-key` credential in
@@ -56,7 +58,7 @@ use mind_body::control::{CONTROL_ROOT, FileSource, control_path, swarm_path};
 use mind_body::persona::{Config, carry};
 use mind_body::heartbeat::{FileStore, HeartbeatView};
 use mind_body::projection::harness::{Fixture, Harness, batch, fixture_request, simulate, state_file};
-use mind_body::projection::{DomainSource, HttpForge, HuginnPersonaSource, KitModel, MindDomain, Model, MouthReader, Organs as ProjectOrgans, PersonaSource, Request as ProjectRequest, TUNING_FILE, TUNING_ROOT, Through, TurnKind, connector_key, project};
+use mind_body::projection::{DomainSource, HttpForge, HuginnPersonaSource, KitModel, LiveReads, MindDomain, Model, MouthReader, ReadSource, Organs as ProjectOrgans, PersonaSource, Request as ProjectRequest, TUNING_FILE, TUNING_ROOT, Through, TurnKind, connector_key, project};
 
 const USAGE: &str = "usage: mind-persona --instance <slug> [--endpoint rudp://<ip>:<port>] [--rooms a,b] [--operator id[,id]] [--minds id[,id]] [--self-sender id]";
 const PROJECT_USAGE: &str = "usage: mind-persona project --instance <slug> [--endpoint rudp://<ip>:<port>] [--kind chat|beat|reflection] [--in <room>] [--room <fixture.toml>] [--seed N] [--state <file>] [--last-outcome <record.json>] [--select-only | --renders K [--through projector|persona|interpreter] [--judge <state-file>]] | (--batch <plan> | --simulate <plan>) --out <report.md>";
@@ -181,7 +183,7 @@ fn run_project(args: &[String]) -> Result<String> {
     let seed_now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
     if let Some(fixture) = &fixture {
         // The fixture is the room, the clock and who is who: no mouth, no heartbeat table, no persona.env.
-        let organs = ProjectOrgans { persona: harness.persona, chat: Some(fixture), addressing: fixture.addressee(), model: harness.model, domain: fixture.domain() };
+        let organs = ProjectOrgans { persona: harness.persona, chat: Some(fixture), addressing: fixture.addressee(), model: harness.model, domain: fixture.domain(), reads: fixture.reads() };
         let request = ProjectRequest { judge_against: judge, last_outcome, ..fixture_request(&harness, fixture, state, seed.unwrap_or(seed_now), renders, through) };
         return Ok(serde_json::to_string_pretty(&project(&organs, &request, fixture.now)?)?);
     }
@@ -198,12 +200,15 @@ fn run_project(args: &[String]) -> Result<String> {
         (Some(address), Some(forge)) => Some(MindDomain::new(HuginnClient::new(address, instance.clone(), TIMEOUT), HttpForge::new(&forge))),
         _ => None,
     };
+    // Her reads by intent (map 16.22.3): her mind through the same endpoint, the forge when it is named, the web.
+    let reads = address.map(|address| LiveReads::new(HuginnClient::new(address, instance.clone(), TIMEOUT), setting("MIND_PERSONA_FORGE_URL").map(|forge| HttpForge::new(&forge))));
     let organs = ProjectOrgans {
         persona: harness.persona,
         chat: chat.as_ref().map(|chat| chat as &dyn MouthReader),
         addressing: heartbeat.as_ref().map(|store| store as &dyn HeartbeatView),
         model: harness.model,
         domain: domain.as_ref().map(|domain| domain as &dyn DomainSource),
+        reads: reads.as_ref().map(|reads| reads as &dyn ReadSource),
     };
     let request = ProjectRequest {
         instance: instance.0.clone(),
