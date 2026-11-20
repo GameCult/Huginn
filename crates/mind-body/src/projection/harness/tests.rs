@@ -486,7 +486,7 @@ fn k24_a_failed_later_call_keeps_what_was_already_decided() {
 #[test]
 fn k24_the_reply_after_a_read_gets_her_whole_budget_and_a_cut_draft_is_not_hers() {
     let fixture = reading_room("quiet-beat.toml");
-    let words = Tuning::default().persona.words;
+    let words = crate::projection::tuning::Tuning::default().persona.words;
     let model = Scripted::new(|prompt| {
         if prompt.contains("LOOP-READ") {
             format!("<typed>Deru, I opened it and {}", "more ".repeat(250))
