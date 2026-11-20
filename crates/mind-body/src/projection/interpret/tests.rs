@@ -341,3 +341,51 @@ fn the_prompt_is_hugins_chat_prompt_with_the_room_its_kind_and_who_is_in_it() {
         assert!(prompt.contains(rule), "{rule}");
     }
 }
+
+/// The gaps of a decision whose answer says nothing and records `gaps`.
+fn gaps_of(packet: &Packet, prose: &str, gaps: serde_json::Value) -> Vec<Value> {
+    let reply = json!({ "say": [], "gaps": gaps }).to_string();
+    let model = Scripted::new(|_| String::new()).interpreting(move |_| reply.clone());
+    decide(&model, "test", packet, "The room is warm.", prose, &Tuning::default())["gaps"].as_array().unwrap().clone()
+}
+
+#[test]
+fn a_reach_for_what_her_body_cannot_do_is_a_missing_affordance_gap_in_her_own_words() {
+    // Recorded model: her prose reaches for a sound's shape; this turn has no way to render one.
+    let prose = "Kiko's sound is still going round. I want to see the shape of that. Maybe later.";
+    let gaps = gaps_of(&packet(), prose, json!([{ "kind": "missing_affordance", "quote": "I want to see the shape of that.", "detail": "she cannot render a spectrogram in a chat turn" }]));
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    let gap = &gaps[0];
+    assert_eq!((gap["kind"].as_str(), gap["quote"].as_str(), gap["located"].as_bool()), (Some("missing_affordance"), Some("I want to see the shape of that."), Some(true)), "{gap}");
+    let (start, end) = (gap["start_byte"].as_u64().unwrap() as usize, gap["end_byte"].as_u64().unwrap() as usize);
+    assert_eq!(&prose[start..end], "I want to see the shape of that.", "her words are located in her prose, verbatim");
+}
+
+#[test]
+fn an_unknown_gap_kind_is_kept_as_unresolved_and_an_unlocated_quote_is_marked() {
+    let prose = "I could tell Nibu. Not yet.";
+    let gaps = gaps_of(&packet(), prose, json!([
+        { "kind": "regret", "quote": "Not yet." },
+        { "kind": "conditional", "quote": "I will tell Nibu tomorrow." },
+        "a gap that is not an object",
+    ]));
+    assert_eq!(gaps.len(), 3, "no gap is dropped: {gaps:?}");
+    assert_eq!((gaps[0]["kind"].as_str(), gaps[0]["declared"].as_str(), gaps[0]["located"].as_bool()), (Some("unresolved"), Some("regret"), Some(true)), "{}", gaps[0]);
+    assert_eq!((gaps[1]["kind"].as_str(), gaps[1]["located"].as_bool()), (Some("conditional"), Some(false)), "words not in her prose are never located: {}", gaps[1]);
+    assert_eq!((gaps[2]["kind"].as_str(), gaps[2]["declared"].as_str(), gaps[2]["located"].as_bool()), (Some("unresolved"), Some("a gap that is not an object"), Some(false)), "{}", gaps[2]);
+    // A turn with no room still types its gaps.
+    let mut roomless = packet();
+    roomless.room = None;
+    assert_eq!(gaps_of(&roomless, prose, json!([{ "kind": "elsewhere", "quote": "I could tell Nibu." }]))[0]["kind"], "elsewhere");
+}
+
+#[test]
+fn the_interpreter_is_told_what_she_can_do_here_from_the_packets_affordances() {
+    // Heimdall's packet: the turn line is in his pronouns.
+    let prompt = speech_prompt(&packet(), "x", "y");
+    assert!(prompt.contains("What she can do here:\nThis turn the room reaches him as typed lines, and he can answer in the turn's room by typing lines of his own; nothing he does here builds, changes or ships anything.\n\nThe room:"), "{prompt}");
+    assert!(prompt.contains("missing_affordance when she reaches for something her body cannot do this turn"), "{prompt}");
+    let mut listening = packet();
+    listening.affordances = vec![Affordance::Perceive];
+    assert!(speech_prompt(&listening, "x", "y").contains("What she can do here:\nThis turn the room reaches him as typed lines; nothing"), "derived from the affordances, not a constant");
+}

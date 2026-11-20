@@ -1252,7 +1252,7 @@ fn minutes(now: DateTime<Utc>, at_ms: u64) -> i64 {
 // Her body.
 
 /// `word` with its first letter upper-cased.
-fn capitalized(word: &str) -> String {
+pub(crate) fn capitalized(word: &str) -> String {
     let mut chars = word.chars();
     chars.next().map_or_else(String::new, |first| format!("{}{}", first.to_uppercase(), chars.as_str()))
 }
