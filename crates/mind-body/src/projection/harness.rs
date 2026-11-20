@@ -6,7 +6,7 @@
 //!   clock and a mocked "last heard from" table. The fixture is a `MouthReader`, so `project` reads it exactly as it reads
 //!   the mouth, and whether a message is for her is still `address::is_for`, over the fixture's names. Its optional
 //!   `[domain]` is what a read of her domain returned (`domain::DomainFacts`: repos and their pull requests, campaigns and
-//!   what was admitted under them, repos skipped), so a re-test renders her domain without the forge or her mind.
+//!   what was ruled, opened and closed under them, repos skipped), so a re-test renders her domain without the forge or her mind.
 //! - A **batch** (`--batch <plan>`) runs `project` once per state, scenario and sample and writes one Markdown report.
 //! - A **simulation** (`--simulate <plan>`, `simulate.rs`) runs the cast of the swarm in turn in one simulated room.
 //!

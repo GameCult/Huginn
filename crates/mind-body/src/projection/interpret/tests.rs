@@ -535,6 +535,13 @@ fn the_frame_offers_one_note_and_no_path_from_a_note_reaches_a_write() {
             assert!(!source.contains(write), "{name} reaches a write: {write}");
         }
     }
+    // Her domain's live reader holds a mind client: it sends a query and nothing else (map 16.22.2).
+    let domain = include_str!("../domain.rs");
+    for write in ["persona_put", "PersonaPut", ".admit(", "Admit(", "MindPort", "self_run"] {
+        assert!(!domain.contains(write), "domain.rs reaches a write: {write}");
+    }
+    assert_eq!(domain.matches("client.call(").count(), 1, "one call to her mind, the query");
+    assert!(["post(", "put(", "patch(", "delete("].iter().all(|verb| !domain.contains(&format!(".{verb}"))), "the forge is only read");
     let projection = include_str!("../../projection.rs");
     assert!(!projection.contains("persona_put") && !projection.contains(".admit("), "project holds the persona door read-only");
 }
