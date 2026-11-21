@@ -168,16 +168,16 @@ fn b1_telling_the_person_she_cannot_do_it_withdraws_a_blocked_promise() {
     assert_eq!(applied.closed[0]["how"], "withdrawn");
 }
 
-/// B3 as K27 bounds it (map 16.24.2): a line can carry several promises, one per person: two to one person from one
-/// draft open one entry, and the second is refused; the same words twice open once.
+/// B3, Soul's R7: a line can carry several promises, and distinct promises to one person each open their own entry; the
+/// same words to the same person twice open once. Nothing else merges them: a promise said again is one by `reaffirms`.
 #[test]
-fn b3_one_line_opens_one_entry_per_person() {
+fn b3_one_line_opens_one_entry_per_distinct_promise() {
     let other = json!(Proposal::PromiseOpen { words: "the render tonight".into(), to: Some(META.into()), doable: true, reaffirms: None, needs: None, evidence: Evidence::Draft(1) });
     let to_kiko = json!(Proposal::PromiseOpen { words: "the render tonight".into(), to: Some(KIKO.into()), doable: true, reaffirms: None, needs: None, evidence: Evidence::Draft(1) });
-    let (state, applied) = apply(&json!({}), &record(json!([open(false), other, to_kiko]), json!([]), true), PROSE, "r1-t1", now());
+    let (state, applied) = apply(&json!({}), &record(json!([open(false), other.clone(), to_kiko, other]), json!([]), true), PROSE, "r1-t1", now());
     let opened: Vec<(&str, &str)> = state["commitments"].as_array().unwrap().iter().map(|entry| (entry["words"].as_str().unwrap(), entry["to"].as_str().unwrap())).collect();
-    assert_eq!(opened, [("send the render tonight", META), ("the render tonight", KIKO)], "{applied:?}");
-    assert_eq!(reasons(&applied), vec![json!("one_per_person_per_draft")]);
+    assert_eq!(opened, [("send the render tonight", META), ("the render tonight", META), ("the render tonight", KIKO)], "{applied:?}");
+    assert_eq!(reasons(&applied), vec![json!("already_open")]);
 }
 
 /// B5: a keep or a withdrawal must reach the person promised: a line in the promise's room, or a direct message with them.

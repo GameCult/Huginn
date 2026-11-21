@@ -111,8 +111,6 @@ pub(crate) enum Refusal {
     ReleaseNotByPromisee,
     /// A release cited to a line said before she made the promise.
     ReleaseBeforePromise,
-    /// A second promise to the same person from one draft (map 16.24.2).
-    OnePerPersonPerDraft,
     /// A reaffirmation naming a promise to someone else.
     ReaffirmsAnother,
     /// A reaffirmation naming a promise that is no longer open or blocked.
@@ -240,9 +238,6 @@ pub(crate) struct Applied {
     pub reaffirmed: Vec<Value>,
     /// The entries a failed read blocked (`promise_block`, map 16.24.3), as they now stand.
     pub blocked: Vec<Value>,
-    /// The (draft, person) pairs that opened or reaffirmed a promise this turn: one each.
-    #[serde(skip)]
-    promised_by: Vec<(usize, Option<String>)>,
 }
 
 /// The one applier: her state with one turn's proposals applied, as deltas to `state` as it stands at commit, and what
@@ -312,15 +307,9 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
         state["commitments"] = json!([]);
     }
     match (proposal, resolved) {
-        (Proposal::PromiseOpen { words: promised, to, doable, reaffirms, needs, evidence }, Resolved::Sent { event, room, text: posted, .. }) => {
-            // One promise per person per draft (map 16.24.2; F.1's t17 pair).
-            let draft = match evidence {
-                Evidence::Draft(n) => *n,
-                _ => 0,
-            };
-            if applied.promised_by.contains(&(draft, to.clone())) {
-                return Err(Refusal::OnePerPersonPerDraft);
-            }
+        (Proposal::PromiseOpen { words: promised, to, doable, reaffirms, needs, .. }, Resolved::Sent { event, room, text: posted, .. }) => {
+            // Distinct promises to one person each open their own entry (Soul's R7); a promise said again is one only by
+            // `reaffirms`.
             if let Some(id) = reaffirms {
                 let listed = record["interpreter"]["promises"].as_array().into_iter().flatten().find(|shown| shown["id"].as_str() == Some(id.trim())).ok_or(Refusal::NoSuchPromise)?;
                 let entries = state["commitments"].as_array_mut().expect("commitments is an array");
@@ -340,7 +329,6 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
                 let keep = again.len().saturating_sub(REAFFIRMED_KEPT);
                 entry["reaffirmed"] = json!(again[keep..]);
                 applied.reaffirmed.push(entry.clone());
-                applied.promised_by.push((draft, to.clone()));
                 return Ok(());
             }
             let entries = state["commitments"].as_array_mut().expect("commitments is an array");
@@ -359,7 +347,6 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
             }
             entries.push(entry.clone());
             applied.opened.push(entry);
-            applied.promised_by.push((draft, to.clone()));
             Ok(())
         }
         (Proposal::PromiseClose { promise, how, .. }, resolved) => {

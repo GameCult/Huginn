@@ -11,7 +11,7 @@ fn her() -> Forms {
 #[test]
 fn a_repo_target_is_a_public_gamecult_repo_file_pull_request_or_commit() {
     for good in ["GameCult/Lodur", "GameCult/Lodur/docs/plan.md", "GameCult/Lodur#12", "GameCult/Lodur@4b2c9e1", "GameCult/Aetheria-legacy"] {
-        assert_eq!(repo_target(good), Some(good), "{good}");
+        assert_eq!(repo_target(good).as_deref(), Some(good), "{good}");
     }
     for bad in ["Other/Lodur", "GameCult/", "GameCult/../x", "GameCult/Lodur/../../etc", "GameCult/Lodur#x", "GameCult/Lodur@xyz", "GameCult/Lo dur", "https://eureka.gamecult.org/forge/GameCult/Lodur", "GameCult/Lodur?raw=1"] {
         assert_eq!(repo_target(bad), None, "{bad}");
@@ -87,7 +87,9 @@ fn a_repo_read_lists_no_open_pull_request_by_title() {
 /// and a search with nothing found is not found.
 #[test]
 fn k28_a_search_finds_an_older_change_by_her_words() {
-    assert_eq!(repo_target("GameCult/Bifrost?q=consent receipt"), Some("GameCult/Bifrost?q=consent receipt"));
+    assert_eq!(repo_target("GameCult/Bifrost?q=consent receipt").as_deref(), Some("GameCult/Bifrost?q=consent receipt"));
+    assert_eq!(repo_target("gamecult/Bifrost?q=consent   receipt").as_deref(), Some("GameCult/Bifrost?q=consent receipt"), "the org case-blind, the words spaced once");
+    assert_eq!(ReadRequest::Repo("GameCult/BIFROST?q=Consent  Receipt".into()).normal(), ReadRequest::Repo("gamecult/bifrost?q=consent receipt".into()).normal());
     for bad in ["GameCult/Bifrost?q=", "GameCult/Bifrost?x=1", "GameCult/Bifrost?q=a&state=open", "GameCult/Bifrost?q=../x"] {
         assert_eq!(repo_target(bad), None, "{bad}");
     }
