@@ -106,15 +106,6 @@ impl ReadRequest {
             Self::Web(url) => url.clone(),
         }
     }
-
-    fn key(&self) -> (&'static str, &str) {
-        match self {
-            Self::Mind(words) => ("mind", words),
-            Self::Campaign(slug) => ("campaign", slug),
-            Self::Repo(target) => ("repo", target),
-            Self::Web(url) => ("web", url),
-        }
-    }
 }
 
 /// Why a read returned nothing, from code's table (map 16.22.3).
@@ -341,19 +332,45 @@ pub(crate) struct ReadEntry {
 }
 
 /// Recorded reads for a harness run (`[[read]]` in a room fixture, `[[cast.read]]` in a simulation plan): a read nobody
-/// recorded is not there. No forge and no mind is read.
+/// recorded is not there. No forge and no mind is read. A read matches an entry by its normal form (`ReadRequest::normal`);
+/// a search no entry records searches the titles (first lines) of the repo's recorded pull requests and issues
+/// (`GameCult/Name#n`) for all its words, as the forge would.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
 pub struct ReadFixture(Vec<ReadEntry>);
 
 impl ReadSource for ReadFixture {
     fn read(&self, request: &ReadRequest, _since: DateTime<Utc>) -> Result<String, ReadFailure> {
-        let (kind, target) = request.key();
-        match self.0.iter().find(|entry| entry.kind == kind && entry.target == target) {
+        let key = request.normal();
+        let request_of = |entry: &ReadEntry| serde_json::from_value::<ReadRequest>(serde_json::json!({ "kind": entry.kind, "target": entry.target })).ok();
+        match self.0.iter().find(|entry| request_of(entry).is_some_and(|recorded| recorded.normal() == key)) {
             Some(ReadEntry { refused: Some(why), .. }) => Err(*why),
             Some(ReadEntry { text: Some(text), .. }) => Ok(text.clone()),
-            _ => Err(ReadFailure::NotFound),
+            Some(_) => Err(ReadFailure::NotFound),
+            None => self.search(request).ok_or(ReadFailure::NotFound),
         }
+    }
+}
+
+impl ReadFixture {
+    /// A search of a repo by the titles of its recorded pull requests and issues: each whose title holds every word, as
+    /// `- #n title`; none, and nothing was found.
+    fn search(&self, request: &ReadRequest) -> Option<String> {
+        let ReadRequest::Repo(target) = request else { return None };
+        let (repo, words) = target.split_once("?q=")?;
+        let (repo, words) = (repo.to_lowercase(), word_tokens(words));
+        let listed: Vec<String> = self
+            .0
+            .iter()
+            .filter(|entry| entry.kind == "repo")
+            .filter_map(|entry| {
+                let (of, number) = entry.target.split_once('#')?;
+                let title = entry.text.as_deref()?.lines().next()?.trim();
+                let held = word_tokens(title);
+                (of.to_lowercase() == repo && words.iter().all(|word| held.contains(word))).then(|| format!("- #{number} {title}"))
+            })
+            .collect();
+        (!listed.is_empty()).then(|| listed.join("\n"))
     }
 }
 

@@ -107,3 +107,21 @@ fn k28_a_search_finds_an_older_change_by_her_words() {
     assert_eq!(repo_read(&Forge(std::cell::RefCell::default(), false), "GameCult/Bifrost?q=nothing here"), Err(ReadFailure::NotFound));
     assert_eq!(ReadRequest::Repo("GameCult/Bifrost?q=consent receipt".into()).what(her()), "a search of GameCult/Bifrost for \"consent receipt\"");
 }
+
+/// Soul's R7: the fixture reads by normal form, and a search no entry records searches the titles of the repo's recorded
+/// pull requests and issues for all its words.
+#[test]
+fn r7_a_fixture_search_matches_the_titles_of_its_recorded_changes() {
+    let fixture: ReadFixture = serde_json::from_value(serde_json::json!([
+        { "kind": "repo", "target": "GameCult/Bifrost#89", "text": "Consent receipt for door grants\nThe body of it." },
+        { "kind": "repo", "target": "GameCult/Bifrost#90", "text": "Sign-in gate" },
+        { "kind": "repo", "target": "GameCult/Lodur#4", "text": "Consent for reflexes" },
+    ]))
+    .unwrap();
+    let since = Utc::now();
+    let search = |target: &str| fixture.read(&ReadRequest::Repo(target.into()), since);
+    assert_eq!(search("GameCult/Bifrost?q=consent receipt"), Ok("- #89 Consent receipt for door grants".into()));
+    assert_eq!(search("gamecult/bifrost?q=Consent"), Ok("- #89 Consent receipt for door grants".into()), "the repo's own changes only, case-blind");
+    assert_eq!(search("GameCult/Bifrost?q=consent signature"), Err(ReadFailure::NotFound));
+    assert_eq!(search("gamecult/BIFROST#90"), Ok("Sign-in gate".into()), "a recorded read by its normal form");
+}
