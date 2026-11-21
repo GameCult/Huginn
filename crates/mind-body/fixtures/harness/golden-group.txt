@@ -1,4 +1,4 @@
 quiet-beat.toml: - the conversation: @libby:gamecult.org has been talking to the room; Kiko has been talking to the room. | The last 3 lines are the Minds' alone.
-operator-warm.toml: - the conversation: Meta, who runs the place has been talking with him. | Meta, who runs the place is waiting on him. Meta, who runs the place last spoke 1 min ago.
+operator-warm.toml: - the conversation: Meta, who runs the place has been talking with him. | Meta, who runs the place is waiting on him. Meta, who runs the place last spoke just now.
 mind-teases.toml: - the conversation: Kiko has been talking with him; he has been talking to the room; @aqua:gamecult.org has been talking to the room. | The last 3 lines are the Minds' alone.
-deru-passing.toml: - the conversation: @weksa:gamecult.org has been talking to the room; Deru has been talking to the room. | Deru last spoke 1 min ago.
+deru-passing.toml: - the conversation: @weksa:gamecult.org has been talking to the room; Deru has been talking to the room. | Deru last spoke just now.

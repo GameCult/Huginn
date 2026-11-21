@@ -81,7 +81,7 @@ impl ReadRequest {
         let collapse = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
         match self {
             Self::Repo(target) => {
-                let rest = target.get("GameCult/".len()..).unwrap_or(target);
+                let rest = target.split_once('/').map_or(target.as_str(), |(_, rest)| rest);
                 let end = rest.find(['/', '#', '@', '?']).unwrap_or(rest.len());
                 let (name, suffix) = rest.split_at(end);
                 let suffix = suffix.strip_prefix("?q=").map_or_else(|| suffix.to_owned(), |words| format!("?q={}", collapse(words)));
@@ -208,10 +208,14 @@ pub trait ReadSource {
     fn read(&self, request: &ReadRequest, since: DateTime<Utc>) -> Result<String, ReadFailure>;
 }
 
-/// The grammar of a repo target: `GameCult/<name>`, then nothing, `/<path>`, `#<number>` or `@<hex sha>`. Names and
-/// path segments are plain (letters, digits, `.`, `_`, `-`), with no `..`.
-fn repo_target(target: &str) -> Option<&str> {
-    let rest = target.strip_prefix("GameCult/")?;
+/// The grammar of a repo target: `GameCult/<name>`, then nothing, `/<path>`, `#<number>`, `@<hex sha>` or `?q=<words>`.
+/// Names and path segments are plain (letters, digits, `.`, `_`, `-`), with no `..`. The org is case-blind and written
+/// `GameCult`, and a search's words are spaced once (Soul's R7).
+fn repo_target(target: &str) -> Option<String> {
+    let (org, rest) = target.split_once('/')?;
+    if !org.eq_ignore_ascii_case("GameCult") {
+        return None;
+    }
     let plain = |part: &str| !part.is_empty() && part != "." && part != ".." && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
     let end = rest.find(['/', '#', '@', '?']).unwrap_or(rest.len());
     let (name, suffix) = rest.split_at(end);
@@ -224,7 +228,8 @@ fn repo_target(target: &str) -> Option<&str> {
         Some('@') => (7..=40).contains(&suffix[1..].len()) && suffix[1..].chars().all(|c| c.is_ascii_hexdigit()),
         Some(_) => false,
     };
-    (plain(name) && suffix_ok).then_some(target)
+    let suffix = suffix.strip_prefix("?q=").map_or_else(|| suffix.to_owned(), |words| format!("?q={}", words.split_whitespace().collect::<Vec<_>>().join(" ")));
+    (plain(name) && suffix_ok).then(|| format!("GameCult/{name}{suffix}"))
 }
 
 /// What the Interpreter named, resolved, or why not: a domain line's id must be one the packet listed; a web address must
@@ -244,8 +249,8 @@ pub(crate) fn resolve(asked: &Asked, packet: &Packet, prose: &str, reached: &[St
         // A search's words must stand in her prose (map 16.24.3), as a quote must.
         Kind::Repo => match repo_target(target) {
             Some(target) if target.split_once("?q=").is_some_and(|(_, words)| !prose.to_lowercase().contains(&words.trim().to_lowercase())) => Err("search_words_not_in_her_thought"),
-            Some(target) => Ok(ReadRequest::Repo(target.to_owned())),
-            None if target.starts_with("GameCult/") || digest_id(target) => Err("malformed_target"),
+            Some(target) => Ok(ReadRequest::Repo(target)),
+            None if target.to_lowercase().starts_with("gamecult/") || digest_id(target) => Err("malformed_target"),
             None => Err("not_a_gamecult_repo"),
         },
         Kind::Web => {

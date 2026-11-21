@@ -559,13 +559,13 @@ fn a_beat_says_nothing_addressed_her_and_when_each_bond_was_last_heard() {
     let room = Room { messages: vec![], tail: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "", "lunch?", 180, false), message("#swarm:gamecult.org", OPERATOR, "", "back later", 60, false)], here: None, ..Room::default() };
     let packet = packet_of(TurnKind::Beat, &state(), &room, &History::default(), 1);
     assert!(packet.stimulus.starts_with("Nothing addressed her."), "{}", packet.stimulus);
-    assert!(packet.stimulus.contains("- last heard from Libby 3 h ago") && packet.stimulus.contains("- last heard from Meta, the operator 1 h ago") && packet.stimulus.contains("- nothing from Kiko in her rooms lately"), "{}", packet.stimulus);
+    assert!(packet.stimulus.contains("- last heard from Libby this morning") && packet.stimulus.contains("- last heard from Meta, the operator about an hour ago") && packet.stimulus.contains("- nothing from Kiko in her rooms lately"), "{}", packet.stimulus);
     assert_eq!(packet.present, ["Meta, the operator", "Libby"]);
-    assert_eq!(packet.heard, "Libby, in #swarm:gamecult.org, 3 h ago: \"lunch?\"\nMeta, the operator, in #swarm:gamecult.org, 1 h ago: \"back later\"", "a beat's room lines are the Persona's, verbatim (map 16.19.2)");
+    assert_eq!(packet.heard, "Libby, in #swarm:gamecult.org, this morning: \"lunch?\"\nMeta, the operator, in #swarm:gamecult.org, about an hour ago: \"back later\"", "a beat's room lines are the Persona's, verbatim (map 16.19.2)");
     assert!(packet.arrival.starts_with("Nothing addressed her.") && !packet.arrival.contains("lunch?"), "the Projector sees whom she last heard from, never the words: {}", packet.arrival);
     let long = Room { tail: (0..6).map(|at| message("#swarm:gamecult.org", "@kiko:gamecult.org", "", &"pipeline ".repeat(200), 60 - at, false)).collect(), ..Room::default() };
     let packet = packet_of(TurnKind::Beat, &state(), &long, &History::default(), 1);
-    assert!(packet.stimulus.len() <= 1500 && packet.stimulus.contains("- last heard from Kiko 0 h ago") && packet.stimulus.contains("- nothing from Libby in her rooms lately"), "long room lines never crowd out the relatedness cue: {}", packet.stimulus);
+    assert!(packet.stimulus.len() <= 1500 && packet.stimulus.contains("- last heard from Kiko about an hour ago") && packet.stimulus.contains("- nothing from Libby in her rooms lately"), "long room lines never crowd out the relatedness cue: {}", packet.stimulus);
 }
 
 #[test]
@@ -620,7 +620,7 @@ fn a_hundred_and_twenty_bonds_never_overflow_a_beat() {
     let packet = packet_of(TurnKind::Beat, &crowd, &Room { tail, ..Room::default() }, &History::default(), 1);
     assert!(packet.stimulus.len() <= 1500, "{}", packet.stimulus.len());
     assert!(packet.stimulus.contains("more people she is bound to not shown)") && packet.stimulus.contains("Lately in her rooms:"), "{}", packet.stimulus);
-    assert!(packet.stimulus.contains("- last heard from Person Number 5 with a long name 0 h ago"), "the most recently heard come first: {}", packet.stimulus);
+    assert!(packet.stimulus.contains("- last heard from Person Number 5 with a long name about half an hour ago"), "the most recently heard come first: {}", packet.stimulus);
 }
 
 #[test]
@@ -2190,7 +2190,7 @@ fn k15_the_speaking_cues_reach_the_persona_and_the_interpreter_and_never_the_pro
     let waiting = Room { messages: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", "Eureka, are you around?", 2, true), message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "hi", 1, false)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
     let minds = Room { tail: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "", "lunch?", 90, false), message("#swarm:gamecult.org", "@kiko:gamecult.org", "", "later", 80, false)], ..Room::default() };
     let tuning = Tuning::default();
-    for (kind, room, cue) in [(TurnKind::Chat, &waiting, "Meta, the operator is waiting on her. Meta, the operator last spoke 2 min ago."), (TurnKind::Beat, &minds, "The last 2 lines are the Minds' alone.")] {
+    for (kind, room, cue) in [(TurnKind::Chat, &waiting, "Meta, the operator is waiting on her. Meta, the operator last spoke a few minutes ago."), (TurnKind::Beat, &minds, "The last 2 lines are the Minds' alone.")] {
         let packet = packet_of(kind, &state(), room, &History::default(), 1);
         assert!(packet.speaking.contains(cue), "{kind:?}: {}", packet.speaking);
         let projector = narrate::projector_prompt(&packet, &tuning);
@@ -2280,12 +2280,12 @@ fn k19_the_conversation_on_screen_reaches_the_persona_and_the_interpreter_and_ne
     };
     let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
     let escaped = serde_json::to_string(QUESTION).unwrap();
-    assert_eq!(packet.heard, format!("Earlier in #swarm:gamecult.org:\nMeta, the operator, 12 min ago: {escaped}\nEureka, 11 min ago: \"In a minute.\"\nJust now:\nLibby, in #swarm:gamecult.org: \"Eureka, back yet?\""), "the new message once, under Just now");
+    assert_eq!(packet.heard, format!("Earlier in #swarm:gamecult.org:\nMeta, the operator, a few minutes ago: {escaped}\nEureka, a few minutes ago: \"In a minute.\"\nJust now:\nLibby, in #swarm:gamecult.org: \"Eureka, back yet?\""), "the new message once, under Just now");
     assert_eq!(packet.bodies, ["Eureka, back yet?", QUESTION], "an echo is measured against the new messages and the earlier lines from others she is shown, never her own");
     let tuning = Tuning::default();
     let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
     let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning);
-    assert!(persona.contains(&format!("Earlier in #swarm:gamecult.org:\nMeta, the operator, 12 min ago: {escaped}")) && speech.contains(&format!("Earlier in #swarm:gamecult.org:\nMeta, the operator, 12 min ago: {escaped}")), "{persona}\n{speech}");
+    assert!(persona.contains(&format!("Earlier in #swarm:gamecult.org:\nMeta, the operator, a few minutes ago: {escaped}")) && speech.contains(&format!("Earlier in #swarm:gamecult.org:\nMeta, the operator, a few minutes ago: {escaped}")), "{persona}\n{speech}");
     assert!(!narrate::projector_prompt(&packet, &tuning).contains("WALNUT-QUESTION"), "the Projector never sees the words");
     // With no earlier line, what she reads is as it was.
     assert_eq!(packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1).heard, "Libby, in #swarm:gamecult.org: \"Eureka, did you see the door fix?\"\nKiko, in #swarm:gamecult.org: \"She saw it. She hated it.\"");
@@ -2311,7 +2311,7 @@ fn k20_a_reply_shows_the_line_it_answers_above_it_in_another_minds_packet() {
     // Earlier, from the tail.
     let room = Room { messages: vec![message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "Eureka?", 1, true)], tail: vec![reply(5, false)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
     let heard = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1).heard;
-    assert!(heard.starts_with(&format!("Earlier in #swarm:gamecult.org:\n{quote}\nLibby, replying to Meta, the operator, 5 min ago: ")), "{heard}");
+    assert!(heard.starts_with(&format!("Earlier in #swarm:gamecult.org:\n{quote}\nLibby, replying to Meta, the operator, a few minutes ago: ")), "{heard}");
     // A reply whose words the mouth did not quote says so; a line that replies to nothing renders as it did.
     let unquoted = Room { messages: vec![RoomLine { reply: Some(Replied { sender: OPERATOR.into(), text: None, ..Replied::default() }), ..reply(1, true) }], ..Room::default() };
     assert!(packet_of(TurnKind::Chat, &state(), &unquoted, &History::default(), 1).heard.starts_with("> Meta, the operator: (no words shown)\nLibby, replying to Meta, the operator, in "));
@@ -2363,12 +2363,12 @@ fn k20_a_reply_to_a_line_listed_whole_names_it_and_quotes_it_no_second_time() {
     for page in [&packet.heard, &packet.bridged] {
         assert_eq!((page.matches("MARMOSET").count(), page.matches("OSPREY").count()), (1, 1), "{page}");
         assert!(!page.contains("> "), "{page}");
-        assert!(page.contains("Kiko, replying to a line shown here (Eureka, 15 min ago), in #minds:gamecult.org: \"did the file go out?\""), "{page}");
+        assert!(page.contains("Kiko, replying to a line shown here (Eureka, about half an hour ago), in #minds:gamecult.org: \"did the file go out?\""), "{page}");
         assert!(page.contains(", replying to a line shown here (Meta, the operator, just now), in #minds:gamecult.org: \"I can't confirm that.\""), "{page}");
     }
     let stimulus = &packet.stimulus;
     assert_eq!((stimulus.matches("MARMOSET").count(), stimulus.matches("OSPREY").count(), stimulus.contains("> ")), (0, 1, false), "{stimulus}");
-    assert!(stimulus.contains("- Kiko in #minds:gamecult.org, replying to a line shown here (Eureka, 15 min ago): "), "{stimulus}");
+    assert!(stimulus.contains("- Kiko in #minds:gamecult.org, replying to a line shown here (Eureka, about half an hour ago): "), "{stimulus}");
     assert!(stimulus.contains(", replying to a line shown here (Meta, the operator, just now): "), "{stimulus}");
     assert!(packet.bodies.iter().any(|body| body == META), "{:?}", packet.bodies);
 }
@@ -2385,8 +2385,8 @@ fn an_earlier_line_she_is_shown_said_verbatim_is_refused_as_an_echo() {
         ..Room::default()
     };
     let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
-    assert!(packet.heard.contains("40 min ago"), "the earlier line is shown to her: {}", packet.heard);
-    for draft in [META.to_owned(), format!("Meta, 40 min ago: \"{META}\""), format!("Meta, 40 min ago: \"{META}\" That's the only line from her I can see. If she said anything earlier, it's not in what I have.")] {
+    assert!(packet.heard.contains("about half an hour ago"), "the earlier line is shown to her: {}", packet.heard);
+    for draft in [META.to_owned(), format!("Meta, about half an hour ago: \"{META}\""), format!("Meta, about half an hour ago: \"{META}\" That's the only line from her I can see. If she said anything earlier, it's not in what I have.")] {
         let decision = interpret::tests::answered(&packet, &format!("<typed>{draft}</typed>"), json!({ "say": [{ "draft": 1 }], "gaps": [] }));
         assert_eq!(decision["said"], json!([]), "{draft}");
         assert_eq!(decision["refused"][0]["reason"], "echo", "{draft}: {}", decision["refused"]);
@@ -2485,7 +2485,7 @@ fn k22_the_persona_reads_a_bonded_senders_words_as_the_arrival() {
     let read = narrate::read_after(&packet);
     assert_eq!(
         read,
-        "Then she reads what Meta, the operator wrote to her, here, just now:\nMeta, the operator, in #swarm:gamecult.org: \"Eureka, are you around?\"\n\nAlso just now:\nKiko, in #swarm:gamecult.org: \"hi\"\n\nThe room: Meta, the operator is waiting on her. Meta, the operator last spoke 2 min ago."
+        "Then she reads what Meta, the operator wrote to her, here, just now:\nMeta, the operator, in #swarm:gamecult.org: \"Eureka, are you around?\"\n\nAlso just now:\nKiko, in #swarm:gamecult.org: \"hi\"\n\nThe room: Meta, the operator is waiting on her. Meta, the operator last spoke a few minutes ago."
     );
     let persona = narrate::persona_prompt(&packet, "Meta turned to her, here, just now.", &Tuning::default());
     assert!(persona.contains(&format!("Meta turned to her, here, just now.\n\n{read}")), "{persona}");

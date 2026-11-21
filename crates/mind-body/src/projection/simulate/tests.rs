@@ -548,7 +548,7 @@ fn k20_the_room_records_a_reply_and_another_minds_packet_shows_the_line_above_it
     assert!(transcript.iter().filter(|line| line["from"] == TOBIAH).all(|line| line["says"] == "She greeted all of us, Libby."), "his line holds his words alone: {transcript:?}");
     let libby = run["turns"].as_array().unwrap().iter().find(|turn| turn["persona"] == "Libby" && turn["round"] == 2).expect("his line wakes her under all_messages");
     let heard = libby["report"]["packet"]["heard"].as_str().unwrap();
-    assert!(heard.contains("Meta, who runs the place, 4 min ago: \"good afternoon, everyone\"\nJust now:\n\"Tobiah\" (@eureka:gamecult.org), replying to a line shown here (Meta, who runs the place, 4 min ago), in #minds:gamecult.org: \"She greeted all of us, Libby.\""), "{heard}");
+    assert!(heard.contains("Meta, who runs the place, a few minutes ago: \"good afternoon, everyone\"\nJust now:\n\"Tobiah\" (@eureka:gamecult.org), replying to a line shown here (Meta, who runs the place, a few minutes ago), in #minds:gamecult.org: \"She greeted all of us, Libby.\""), "{heard}");
     assert_eq!(heard.matches("good afternoon, everyone").count(), 1, "Meta's line is listed once: {heard}");
 }
 
@@ -696,7 +696,7 @@ says = "good afternoon, everyone"
 fn b4_a_turns_details_show_her_promises_the_proposals_and_the_commit() {
     let turn = json!({
         "report": {
-            "packet": { "in_view": "His open promises:\n- to Meta, 2 h ago, in #minds:gamecult.org, his promise: \"I'll send the render tonight.\". He has no way to do it yet.\n\nHis domain, as he looks at it now:" },
+            "packet": { "in_view": "His open promises:\n- to Meta, earlier this afternoon, in #minds:gamecult.org, his promise: \"I'll send the render tonight.\". He has no way to do it yet.\n\nHis domain, as he looks at it now:" },
             "renders": [{ "interpreter": { "state": [{ "kind": "promise_close", "promise": "c1", "how": "withdrawn", "evidence": { "draft": 1 } }] } }]
         },
         "committed": {
@@ -707,7 +707,7 @@ fn b4_a_turns_details_show_her_promises_the_proposals_and_the_commit() {
     let mut out = String::new();
     promises_markdown(&mut out, &turn);
     for part in [
-        "Open promises, as her packet showed them:\n\n````text\nHis open promises:\n- to Meta, 2 h ago, in #minds:gamecult.org, his promise: \"I'll send the render tonight.\". He has no way to do it yet.\n````",
+        "Open promises, as her packet showed them:\n\n````text\nHis open promises:\n- to Meta, earlier this afternoon, in #minds:gamecult.org, his promise: \"I'll send the render tonight.\". He has no way to do it yet.\n````",
         "State proposed:\n\n- `{",
         "\"how\":\"withdrawn\"",
         "- opened `c-r1-t2-1` (blocked, to @meta:gamecult.org): send the render tonight",

@@ -5,7 +5,7 @@ present: Kiko, Libby
 Eureka (she/her). Dry, direct, almost feral; zeal aimed at revealing.
 --- context
 Here and now:
-- now: Thursday 19 November, 14:05 UTC
+- now: Thursday 19 November, afternoon
 - mood: lighter than usual for her
 - pronouns: Libby — she/her; Kiko — she/her
 - the conversation: Libby has been talking with her; Kiko has been talking to the room.
@@ -49,7 +49,7 @@ Who she is:
 Eureka (she/her)
 
 Here and now:
-- now: Thursday 19 November, 14:05 UTC
+- now: Thursday 19 November, afternoon
 - mood: lighter than usual for her
 - pronouns: Libby — she/her; Kiko — she/her
 - the conversation: Libby has been talking with her; Kiko has been talking to the room.

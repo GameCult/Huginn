@@ -253,7 +253,7 @@ fn a_batch_runs_every_state_by_scenario_by_sample_into_one_report() {
     )
     .unwrap();
     // Kiko teasing him on a chat turn draws a line; a beat's room lines, which reach his Persona too (K13), do not.
-    let model = Scripted::new(|prompt| if prompt.contains("Kiko") && !prompt.contains(" h ago: ") { "<typed>Winter, still.</typed> He grins.".into() } else { "He lets the hour pass.".into() });
+    let model = Scripted::new(|prompt| if prompt.contains("Kiko") && !prompt.contains("#minds:gamecult.org, ") { "<typed>Winter, still.</typed> He grins.".into() } else { "He lets the hour pass.".into() });
     let report = batch(&harness(dir.path(), Some(&NeverAsked), Some(&model)), &plan).unwrap();
     for heading in ["# Persona seed batch", "## Summary", "## control × quiet, sample 1 (seed 7)", "## control × quiet, sample 2 (seed 8)", "## control × teased, sample 2 (seed 8)", "## Total usage"] {
         assert!(report.contains(heading), "{heading}\n{report}");
@@ -384,7 +384,7 @@ fn k23_a_room_fixtures_domain_renders_without_the_forge() {
     let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: None, domain: fixture.domain(), reads: None };
     let report = project(&organs, &fixture_request(&harness(dir.path(), None, None), &fixture, Some(control()), 1, None, Through::Projector), fixture.now).unwrap();
     let view = report["packet"]["in_view"].as_str().unwrap();
-    assert!(view.contains("His domain, as he looks at it now:\nNew since Friday 13 November, 15:00 UTC:\n- GameCult/Lodur: merged \"Reflex: the knee bends first\", opened by nibu"), "{view}");
+    assert!(view.contains("His domain, as he looks at it now:\nNew since 13 November:\n- GameCult/Lodur: merged \"Reflex: the knee bends first\", opened by nibu"), "{view}");
     let context = report["packet"]["context"].as_str().unwrap();
     assert!(!context.contains("Lodur"), "the Projector gets nothing of it: {context}");
     assert_eq!((report["domain"]["read"].clone(), report["domain"]["skipped"][0]["why"].clone()), (json!(true), json!("archived")), "{}", report["domain"]);

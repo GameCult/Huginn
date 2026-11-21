@@ -256,7 +256,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
         outcome.parts.push(Part::Unfinished { room: room.clone(), text, by_limit: false });
     }
     // Each draft the length limit cut off, told as that (Soul's R7 #10: every one, not only the first).
-    for cut in decision["cut_by_cap"].as_array().into_iter().flatten().filter_map(|text| words(text)) {
+    for cut in decision["cut_by_cap"].as_array().into_iter().flatten().filter_map(words) {
         outcome.parts.push(Part::Unfinished { room: room.clone(), text: cut, by_limit: true });
     }
     // What the commit did with her promises (`commit::apply`): each close it applied, and each close it refused for a
