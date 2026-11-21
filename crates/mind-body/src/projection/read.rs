@@ -264,10 +264,11 @@ pub(crate) fn content(word: &str) -> bool {
 }
 
 /// Whether a search's words find `text`: every word of the query that carries content stands in it as a whole word, case
-/// blind (Soul's R7). One matcher for the live forge and the fixture, so the harness and the live path agree.
+/// blind, each lightly stemmed as `ReadRequest::normal` stems it (Soul's R7, R9), so "consent receipts" finds "receipt".
+/// One matcher for the live forge and the fixture, so the harness and the live path agree.
 fn search_finds(query: &str, text: &str) -> bool {
-    let wanted: Vec<String> = word_tokens(query).into_iter().filter(|word| content(word)).collect();
-    let held = word_tokens(text);
+    let wanted: Vec<String> = word_tokens(query).into_iter().filter(|word| content(word)).map(|word| stem(&word)).collect();
+    let held: Vec<String> = word_tokens(text).into_iter().map(|word| stem(&word)).collect();
     !wanted.is_empty() && wanted.iter().all(|word| held.contains(word))
 }
 
@@ -384,11 +385,15 @@ impl ReadSource for ReadFixture {
     fn read(&self, request: &ReadRequest, _since: DateTime<Utc>) -> Result<String, ReadFailure> {
         let key = request.normal();
         let request_of = |entry: &ReadEntry| serde_json::from_value::<ReadRequest>(serde_json::json!({ "kind": entry.kind, "target": entry.target })).ok();
+        // A search always goes through the matcher over the recorded changes, never a lookup of a recorded search (Soul's
+        // R9): the live path has no such lookup either.
+        if matches!(request, ReadRequest::Repo(target) if target.contains("?q=")) {
+            return fixture_search(&self.0, request).ok_or(ReadFailure::NotFound);
+        }
         match self.0.iter().find(|entry| request_of(entry).is_some_and(|recorded| recorded.normal() == key)) {
             Some(ReadEntry { refused: Some(why), .. }) => Err(*why),
             Some(ReadEntry { text: Some(text), .. }) => Ok(text.clone()),
-            Some(_) => Err(ReadFailure::NotFound),
-            None => fixture_search(&self.0, request).ok_or(ReadFailure::NotFound),
+            _ => Err(ReadFailure::NotFound),
         }
     }
 }

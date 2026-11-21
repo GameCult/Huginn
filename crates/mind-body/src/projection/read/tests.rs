@@ -157,3 +157,28 @@ fn r8_a_search_and_a_number_have_one_normal_form() {
     assert_eq!(normal("GameCult/Bifrost#0"), "repo:gamecult/bifrost#0");
     assert_eq!(normal("GameCult/Bifrost?q=queries class"), "repo:gamecult/bifrost?q=class query");
 }
+
+/// Soul's R9: one matcher, stemmed as the normal form is, in the fixture and the live path alike: "merge pages" and "page
+/// merge" find the same, and "consent receipts" finds what "consent receipt" finds, live as in the fixture.
+#[test]
+fn r9_one_matcher_stems_for_the_fixture_and_the_live_forge() {
+    let fixture: ReadFixture = serde_json::from_value(serde_json::json!([
+        { "kind": "repo", "target": "GameCult/Bifrost#87", "text": "Merge pages and notices\nProve both." },
+        { "kind": "repo", "target": "GameCult/Bifrost#59", "text": "Chat sign-in needs a live consent receipt" },
+    ]))
+    .unwrap();
+    let since = Utc::now();
+    let search = |target: &str| fixture.read(&ReadRequest::Repo(target.into()), since);
+    assert_eq!(search("GameCult/Bifrost?q=merge pages"), search("GameCult/Bifrost?q=page merge"));
+    assert!(search("GameCult/Bifrost?q=merge pages").is_ok_and(|found| found.contains("#87")));
+    assert_eq!(search("GameCult/Bifrost?q=consent receipts"), search("GameCult/Bifrost?q=consent receipt"));
+    assert!(search("GameCult/Bifrost?q=consent receipts").is_ok_and(|found| found.contains("#59")));
+    struct Recorded;
+    impl ForgeGet for Recorded {
+        fn get(&self, _path: &str) -> anyhow::Result<(u16, String)> {
+            Ok((200, include_str!("../fixtures/forge-bifrost-q-consent.json").to_owned()))
+        }
+    }
+    assert_eq!(repo_read(&Recorded, "GameCult/Bifrost?q=consent receipts"), repo_read(&Recorded, "GameCult/Bifrost?q=consent receipt"));
+    assert!(repo_read(&Recorded, "GameCult/Bifrost?q=consent receipts").unwrap().starts_with("- #71 "));
+}
