@@ -401,16 +401,29 @@ pub(crate) struct Capped {
 
 pub(crate) fn cap_prose(text: &str, max: usize) -> Capped {
     let text = text.trim();
-    let capped = cap_words(text, max);
-    let cut = capped.len() < text.len();
-    let open = capped.rfind(DRAFT_OPEN).filter(|open| !capped[*open..].contains(DRAFT_CLOSE));
-    let Some(open) = open else { return Capped { text: capped, cut, cut_draft: None } };
-    let close = text[open..].find(DRAFT_CLOSE).map(|at| open + at + DRAFT_CLOSE.len());
-    if let Some(close) = close.filter(|close| words(&text[..*close]) <= max.saturating_mul(2)) {
-        return Capped { text: text[..close].to_owned(), cut: close < text.len(), cut_draft: None };
-    }
-    let partial = capped[open + DRAFT_OPEN.len()..].trim();
-    Capped { text: text[..open].trim_end().to_owned(), cut: true, cut_draft: (!partial.is_empty()).then(|| partial.to_owned()) }
+    let Some(&over) = word_starts(text).get(max) else { return Capped { text: text.to_owned(), cut: false, cut_draft: None } };
+    // The draft boundary is decided on the raw text at the word cut (Soul's R6 P1), before any sentence back-off.
+    let open_at_cut = text[..over].rfind(DRAFT_OPEN).filter(|open| !text[*open..over].contains(DRAFT_CLOSE));
+    let end = match open_at_cut {
+        Some(open) => text[open..]
+            .find(DRAFT_CLOSE)
+            .map(|at| open + at + DRAFT_CLOSE.len())
+            .filter(|close| words(&text[..*close]) <= max.saturating_mul(2))
+            .unwrap_or_else(|| text[..open].trim_end().len()),
+        // Outside a draft: back off to a sentence end as `cap_words` does, never past a draft that opens before the cut.
+        None => {
+            let within = text[..over].trim_end();
+            match last_sentence_end(within) {
+                Some(end) if words(&within[..end]) as f64 >= SENTENCE_CUT_FLOOR * max as f64 && !within[end..].contains(DRAFT_OPEN) => end,
+                _ => within.len(),
+            }
+        }
+    };
+    // The first draft the cut leaves out, opened before the cut or after it: never dropped silently, but told to her as cut
+    // by the length limit, its words up to her budget.
+    let rest = &text[end..];
+    let cut_draft = rest.find(DRAFT_OPEN).map(|open| cap_words(rest[open + DRAFT_OPEN.len()..].split(DRAFT_CLOSE).next().unwrap_or_default(), max)).filter(|words| !words.is_empty());
+    Capped { text: text[..end].trim_end().to_owned(), cut: end < text.len(), cut_draft }
 }
 
 /// The byte just past the last sentence end in `text`: a `.`, `!`, `?` or `…` with any closing quotes or brackets after

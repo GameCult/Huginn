@@ -568,3 +568,26 @@ fn r5_the_cap_never_cuts_inside_a_draft() {
     let said = report["renders"][0]["interpreter"]["said"][0]["text"].as_str().unwrap_or_default().to_owned();
     assert!(said.starts_with("Meta, the list:") && said.ends_with("that is all."), "{}", report["renders"][0]["interpreter"]);
 }
+
+/// Soul's R6 P1 and P3: the draft boundary is decided on the raw text at the word cut. A draft opening after a sentence
+/// end past 60% of the budget, its first sentence running past the budget, is kept whole to its closing mark; a draft that
+/// opens after the budget is not dropped silently but told as cut by the length limit.
+#[test]
+fn r6_no_draft_is_dropped_silently_at_the_cap() {
+    let words = crate::projection::tuning::Tuning::default().persona.words;
+    let thought: String = (1..=150).map(|n| format!("t{n} ")).collect::<String>().trim_end().to_owned() + ".";
+    let draft: String = (1..=62).map(|n| format!("w{n} ")).collect();
+    let late = format!("{thought} <typed>Meta, {draft}done</typed>");
+    let capped = crate::projection::narrate::cap_prose(&late, words);
+    assert!(capped.text.ends_with("done</typed>") && capped.cut_draft.is_none(), "kept whole to its closing mark: {capped:?}");
+    let after: String = (1..=190).map(|n| format!("t{n} ")).collect();
+    let beyond = crate::projection::narrate::cap_prose(&format!("{after}<typed>Meta, later words.</typed>"), words);
+    assert_eq!((beyond.text.contains("<typed>"), beyond.cut_draft.as_deref()), (false, Some("Meta, later words.")), "{beyond:?}");
+    // Through the turn: she is told the length limit cut it.
+    let fixture = room("operator-warm.toml");
+    let reply = format!("{after}<typed>Meta, later words.</typed>");
+    let model = Scripted::new(move |_| reply.clone());
+    let report = wake_of(&fixture, &model);
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": report["renders"][0]["interpreter"], "posted": [] })).unwrap().lines(crate::projection::select::forms(&control()));
+    assert!(told.iter().any(|line| line.contains("the length limit cut it before he finished writing it") && line.contains("Meta, later words.")), "{told:?}");
+}

@@ -62,7 +62,8 @@ enum Part {
     Promise { room: String, text: String },
     Refused { reason: Refusal, room: Option<String>, text: String },
     Gap { kind: GapKind, room: Option<String>, quote: Quote },
-    Unfinished { room: Option<String>, text: String },
+    /// A draft she did not finish: the turn ended first, or the length limit cut it (`by_limit`, Soul's R6).
+    Unfinished { room: Option<String>, text: String, by_limit: bool },
     /// An edited receipt with no refusal: her words were added after a line of hers; `promise` when a
     /// `missing_affordance` gap names the addition's draft (map 16.21).
     Amended { room: String, added: String, promise: bool },
@@ -252,7 +253,8 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
         }
     }
     if let Some(text) = words(&decision["unfinished"]) {
-        outcome.parts.push(Part::Unfinished { room: room.clone(), text });
+        let by_limit = decision["cut_by_cap"].as_array().is_some_and(|cut| !cut.is_empty());
+        outcome.parts.push(Part::Unfinished { room: room.clone(), text, by_limit });
     }
     // What the commit did with her promises (`commit::apply`): each close it applied, and each close it refused for a
     // reason she can be told. An open is told by the promise's own section from her next packet on.
@@ -364,7 +366,8 @@ impl Part {
             Self::Gap { kind: GapKind::Elsewhere, quote, .. } => after(format!("{cap_subj} meant this for another room or another time, and nothing carries it there; it arrives only if {subj} send{s} it there"), quote),
             Self::Gap { kind: GapKind::MissingAffordance, quote, .. } => format!(" {cap_subj} reached for something {subj} {has} no way to do from here, now or later, and it will not happen by itself. {} That {subj} wanted it is kept in {poss} record; no one has taken it up.", shown(quote)),
             Self::Gap { quote, .. } => format!(" {cap_subj} meant to say something and wrote no words to send. {}", shown(quote)),
-            Self::Unfinished { text, .. } => format!(" the turn ended before {subj} finished writing it. {}", shown(&Quote::Wrote(text.clone()))),
+            Self::Unfinished { text, by_limit: false, .. } => format!(" the turn ended before {subj} finished writing it. {}", shown(&Quote::Wrote(text.clone()))),
+            Self::Unfinished { text, by_limit: true, .. } => format!(" the length limit cut it before {subj} finished writing it. {}", shown(&Quote::Wrote(text.clone()))),
             Self::NotAmended { refusal: None, added, .. } => format!(" the line {subj} meant to add to is not one {subj} can add to here. {}", shown(&Quote::Wrote(added.clone()))),
             Self::NotAmended { refusal: Some(refusal), added, .. } => {
                 let why = match refusal {
