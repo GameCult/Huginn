@@ -972,13 +972,16 @@ fn r7_recall_and_search_words_are_her_own_whole_words() {
 /// Soul's R7: a word that only refers ("that page") anchors a read only when one thing of its kind is in front of her.
 #[test]
 fn r7_a_generic_word_anchors_a_read_only_when_one_target_of_its_kind_is_in_view() {
-    let reading = reading_packet();
+    // The addresses reached her; her prose only refers ("that page"), so the generic word must do the naming.
     let quote = "I want to open that page and read it";
-    let one = "There is http://a.example/x here. I want to open that page and read it all.";
-    let read = asked(&reading, one, json!({ "kind": "web", "target": "http://a.example/x", "quote": quote }));
+    let prose = "I want to open that page and read it all.";
+    let mut one = reading_packet();
+    one.bodies = vec!["There is http://a.example/x here.".into()];
+    let read = asked(&one, prose, json!({ "kind": "web", "target": "http://a.example/x", "quote": quote }));
     assert_eq!(read["read"]["request"], json!({ "kind": "web", "target": "http://a.example/x" }), "{read}");
-    let two = "There is http://a.example/x and http://b.example/y here. I want to open that page and read it all.";
-    let either = asked(&reading, two, json!({ "kind": "web", "target": "http://a.example/x", "quote": quote }));
+    let mut two = reading_packet();
+    two.bodies = vec!["There is http://a.example/x and http://b.example/y here.".into()];
+    let either = asked(&two, prose, json!({ "kind": "web", "target": "http://a.example/x", "quote": quote }));
     assert_eq!(either["read_refused"][0]["why"], "quote_not_located", "{either}");
 }
 
@@ -1042,4 +1045,30 @@ fn r9_the_read_a_cap_stopped_is_made_the_next_wake() {
     assert!(!speech_prompt_in(&next, "x", prose, &Tuning::default(), "", &drafts(prose), &wake_refused).contains("Refused earlier"));
     let read = asked(&next, prose, json!({ "kind": "repo", "target": "GameCult/Bifrost#85", "quote": "I'll open GameCult/Bifrost#85 and read" }));
     assert_eq!(read["read"]["request"], json!({ "kind": "repo", "target": "GameCult/Bifrost#85" }), "{read}");
+}
+
+/// Soul's R9: the anchor is looked for across the whole segment, so a number named a sentence before the quote anchors it;
+/// a link is named by the possessive of the one who posted it when that person posted exactly one link in view; "the PR"
+/// still needs exactly one candidate.
+#[test]
+fn r9_the_segment_anchors_and_a_link_is_named_by_whose_it_is() {
+    let reading = reading_packet();
+    let prose = "I'll start with #86. The saga code will say what the undo really does.";
+    let read = asked(&reading, prose, json!({ "kind": "repo", "target": "GameCult/Bifrost#86", "quote": "The saga code will say what" }));
+    assert_eq!(read["read"]["request"], json!({ "kind": "repo", "target": "GameCult/Bifrost#86" }), "{read}");
+    let mut linked = reading_packet();
+    let line = |id: &str, who: &str, sender: &str, text: &str| crate::projection::select::Quotable { id: id.into(), event: format!("${id}"), room: "#minds:gamecult.org".into(), who: who.into(), sender: sender.into(), at_ms: 1, text: text.into() };
+    linked.quotable = vec![line("q1", "Deru", "@deru:gamecult.org", "here, http://notes.example/waveguides"), line("q2", "Kiko", "@kiko:gamecult.org", "and http://kiko.example/a")];
+    linked.bodies = linked.quotable.iter().map(|line| line.text.clone()).collect();
+    let prose = "Deru's link is the one I want. I'll read it before I answer him.";
+    let deru = asked(&linked, prose, json!({ "kind": "web", "target": "http://notes.example/waveguides", "quote": "I'll read it before I answer" }));
+    assert_eq!(deru["read"]["request"], json!({ "kind": "web", "target": "http://notes.example/waveguides" }), "{deru}");
+    linked.quotable[0].text.push_str(" and http://notes.example/plosives");
+    linked.bodies = linked.quotable.iter().map(|line| line.text.clone()).collect();
+    let two = asked(&linked, prose, json!({ "kind": "web", "target": "http://notes.example/waveguides", "quote": "I'll read it before I answer" }));
+    assert_eq!(two["read_refused"][0]["why"], "quote_not_located", "two links of Deru's: {two}");
+    let mut prs = reading_packet();
+    prs.domain.push(crate::projection::select::DomainLine { id: "d2".into(), line: "- GameCult/Bifrost: merged \"Merge pages and notices\", opened by heimdall".into(), about: crate::projection::domain::About::Repo("GameCult/Bifrost".into()) });
+    let either = asked(&prs, "I want to open the PR and read it through.", json!({ "kind": "domain", "target": "d2", "quote": "I want to open the PR" }));
+    assert_eq!(either["read_refused"][0]["why"], "quote_not_located", "{either}");
 }

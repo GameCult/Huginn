@@ -760,7 +760,18 @@ fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake
     // least `SPAN_MIN_WORDS` of its words found there (Soul's R5), and only where the sentence it stands in names what is
     // read: its repo, pull request, domain item, address or recall words, or a direct reference to it. A common run alone
     // ("I want to") anchors nothing (Soul's R6). When nothing locates, the read is refused, reported, and never told to her.
-    let names = target_words(&request);
+    let mut names = target_words(&request);
+    // A link is named too by the possessive of the one who posted it ("Deru's link"), when that person posted exactly
+    // one link in front of her (Soul's R9).
+    if let ReadRequest::Web(url) = &request {
+        let links = |line: &crate::projection::select::Quotable| line.text.split_whitespace().filter(|word| word.starts_with("http://") || word.starts_with("https://")).map(str::to_owned).collect::<BTreeSet<_>>();
+        for line in packet.quotable.iter().filter(|line| links(line).contains(url)) {
+            let theirs: BTreeSet<String> = packet.quotable.iter().filter(|other| other.sender == line.sender).flat_map(links).collect();
+            if let (1, Some(first)) = (theirs.len(), line.who.split([',', ' ']).next().filter(|first| !first.is_empty())) {
+                names.extend([format!("{}'s", first.to_lowercase()), format!("{}\u{2019}s", first.to_lowercase())]);
+            }
+        }
+    }
     // A word that only refers ("the page", "that diff") anchors a read only when one thing of its kind is in front of her
     // and that thing is what is read (Soul's R7, R8): with two pages there, "the page" names neither, and with one domain
     // line there it names that line's own target and nothing else.
@@ -787,7 +798,9 @@ fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake
             let start = start.max(wake.from);
             SourceSpan::locate(&prose[start..end], text)
                 .map(|span| (start + span.start_byte(), start + span.end_byte()))
-                .filter(|(at, to)| anchors(sentence_around(prose, *at, *to)))
+                // The anchor is looked for across the whole segment, not only the sentence the quote stands in (Soul's
+                // R9): "I'll start with #86. The saga code will say…" names #86.
+                .filter(|_| anchors(&prose[wake.from.min(prose.len())..]))
                 .map(|(at, to)| prose[at..to].to_owned())
         })
     };
@@ -815,15 +828,6 @@ fn target_words(request: &ReadRequest) -> Vec<String> {
         ReadRequest::Web(url) => std::iter::once(url.to_lowercase()).chain(url.split("://").nth(1).and_then(|rest| rest.split('/').next()).map(str::to_lowercase)).collect(),
         ReadRequest::Mind(words) => long(words),
     }
-}
-
-/// The sentence of `prose` that holds the span `at..to`: back to the last sentence end or line break before it, on to the
-/// next after it.
-fn sentence_around(prose: &str, at: usize, to: usize) -> &str {
-    let ends = |c: char| matches!(c, '.' | '!' | '?' | '\n');
-    let start = prose[..at].rfind(ends).map_or(0, |end| end + 1);
-    let stop = prose[to..].find(ends).map_or(prose.len(), |end| to + end + 1);
-    &prose[start..stop]
 }
 
 /// The things of a read's kind in front of her, by normal form: web addresses in her prose and what reached her, for a
