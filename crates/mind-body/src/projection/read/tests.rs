@@ -145,3 +145,15 @@ fn r7_a_live_search_keeps_only_results_that_hold_her_words() {
     assert_eq!(repo_read(&Recorded, "GameCult/Bifrost?q=consent signature"), Err(ReadFailure::NotFound));
     assert_eq!(repo_read(&Recorded, "GameCult/Bifrost?q=sealion"), Err(ReadFailure::NotFound));
 }
+
+/// Soul's R8: a search's normal form is its content words, lowercased, lightly stemmed and sorted; a number loses its
+/// leading zeros.
+#[test]
+fn r8_a_search_and_a_number_have_one_normal_form() {
+    let normal = |target: &str| ReadRequest::Repo(target.into()).normal();
+    assert_eq!(normal("GameCult/Bifrost?q=Merge pages and notices"), "repo:gamecult/bifrost?q=merge notice page");
+    assert_eq!(normal("GameCult/Bifrost?q=the notice, page merge"), normal("GameCult/Bifrost?q=Merge pages and notices"));
+    assert_eq!(normal("GameCult/Bifrost#089"), normal("gamecult/bifrost#89"));
+    assert_eq!(normal("GameCult/Bifrost#0"), "repo:gamecult/bifrost#0");
+    assert_eq!(normal("GameCult/Bifrost?q=queries class"), "repo:gamecult/bifrost?q=class query");
+}
