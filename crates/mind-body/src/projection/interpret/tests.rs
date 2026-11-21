@@ -862,3 +862,17 @@ fn r5_a_loose_quote_is_located_and_an_interpreter_fault_is_never_hers() {
     let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] })).unwrap();
     assert!(outcome.lines(packet().forms).is_empty() && outcome.omitted.len() == 2, "reported, never told: {:?}", outcome.omitted);
 }
+
+/// Soul's R6: a common run of words ("I want to") anchors no read her thought never reached for. The located span's
+/// sentence must name what is read; when none does, the read is refused as not located, and never told to her.
+#[test]
+fn r6_a_read_is_anchored_only_where_her_thought_names_it() {
+    let reading = reading_packet();
+    let still = "I want to sit with this a while. Nothing else tonight.";
+    for (kind, target) in [("repo", "GameCult/Bifrost"), ("mind", "Bifrost merge pages"), ("domain", "d1")] {
+        let decision = asked(&reading, still, json!({ "kind": kind, "target": target, "quote": "I want to look at the Bifrost merge" }));
+        assert_eq!((decision["read"].clone(), decision["read_refused"][0]["why"].as_str()), (Value::Null, Some("quote_not_located")), "{kind}: {decision}");
+    }
+    let named = asked(&reading, "I want to see what Nibu changed in Lodur.", json!({ "kind": "domain", "target": "d1", "quote": "I want to see what" }));
+    assert_eq!(named["read"]["quote"], "I want to see what", "{named}");
+}
