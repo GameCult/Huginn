@@ -1367,3 +1367,14 @@ fn k31_calls_counted_once() {
     }
     assert_eq!(outside(&decision, false), 0, "{decision}");
 }
+
+/// K32 (map 16.25.8, Low 9): a link keeps its balanced parentheses; a closer is stripped only past its opener.
+#[test]
+fn k32_link_keeps_balanced_parens() {
+    fn links(text: &str) -> Vec<&str> {
+        text.split_whitespace().filter_map(link_of).collect()
+    }
+    assert_eq!(links("(see https://x.org/wiki/A_(b))"), ["https://x.org/wiki/A_(b)"]);
+    assert_eq!(links("(https://x.org/a)"), ["https://x.org/a"]);
+    assert_eq!(links("[https://x.org/a]. \"https://x.org/q?a=(1)\","), ["https://x.org/a", "https://x.org/q?a=(1)"]);
+}

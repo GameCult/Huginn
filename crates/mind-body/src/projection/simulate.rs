@@ -35,6 +35,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::commit;
+use super::read::{self, ReadFailure, ReadRequest};
 use super::harness::{Harness, Line, Message, OVERLAP_FLAG, cosine, pending_for, state_file, turn_markdown, usage_markdown, usage_total};
 use super::select::Draw;
 use super::tuning;
@@ -125,6 +126,24 @@ struct CastEntry {
     /// Her recorded reads (`[[cast.read]]`, map 16.22.3): what each read she reaches for returns; none, and she cannot read.
     #[serde(default, rename = "read")]
     reads: Option<ReadFixture>,
+}
+
+/// Her reads in a simulation (map 16.25.8): a campaign of hers from her domain fixture, the one owner of what her
+/// campaign holds, formatted as a live read formats rulings (`read::rulings_text`); every other read from her recorded
+/// reads.
+struct CastReads<'a> {
+    recorded: &'a ReadFixture,
+    domain: Option<&'a DomainFacts>,
+}
+
+impl ReadSource for CastReads<'_> {
+    fn read(&self, request: &ReadRequest, since: DateTime<Utc>) -> Result<String, ReadFailure> {
+        let ReadRequest::Campaign(slug) = request else { return self.recorded.read(request, since) };
+        let campaign = self.domain.and_then(|facts| facts.campaigns.iter().find(|campaign| campaign.slug.eq_ignore_ascii_case(slug))).ok_or(ReadFailure::NotFound)?;
+        let mut rulings: Vec<_> = campaign.rulings.iter().filter(|ruling| ruling.at >= since).collect();
+        rulings.sort_by_key(|ruling| std::cmp::Reverse(ruling.at));
+        read::rulings_text(rulings.into_iter().map(|ruling| (ruling.title.as_str(), ruling.ruling.as_deref())))
+    }
 }
 
 struct Member {
@@ -307,6 +326,10 @@ fn cast_of(plan: &SimFile, base: &Path) -> Result<Vec<Member>> {
     };
     let mut members = Vec::new();
     for entry in &plan.cast {
+        // One fixture owns what her campaign holds (map 16.25.8): her `[cast.domain]`, never a recorded read.
+        if entry.reads.as_ref().is_some_and(|reads| reads.records("campaign")) {
+            bail!("{}'s [[cast.read]] records a campaign read: what her campaign holds is her [cast.domain]'s campaigns, with each ruling's `ruling` text", entry.name);
+        }
         let state = state_file(&base.join(&entry.state), localpart(&entry.id))?;
         let rooms = if entry.rooms.is_empty() { plan.rooms.clone() } else { entry.rooms.clone() };
         let (addressee, names_from) = match table.minds.iter().find(|row| row.matrix_id() == entry.id) {
@@ -425,7 +448,8 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
             };
             let view = View { lines: &lines, viewer: &id, rooms: &member.rooms, seen: &seen[at] };
             let names = Names(&member.addressee);
-            let organs = Organs { persona: None, chat: Some(&view), addressing: Some(&names), model: harness.model, domain: member.entry.domain.as_ref().map(|facts| facts as &dyn DomainSource), reads: member.entry.reads.as_ref().map(|reads| reads as &dyn ReadSource) };
+            let reads = member.entry.reads.as_ref().map(|recorded| CastReads { recorded, domain: member.entry.domain.as_ref() });
+            let organs = Organs { persona: None, chat: Some(&view), addressing: Some(&names), model: harness.model, domain: member.entry.domain.as_ref().map(|facts| facts as &dyn DomainSource), reads: reads.as_ref().map(|reads| reads as &dyn ReadSource) };
             let report = project(&organs, &request, now).unwrap_or_else(|fault| json!({ "error": format!("{fault:#}") }));
             // Only the room she read is seen.
             seen[at].insert(here.clone(), lines.len());

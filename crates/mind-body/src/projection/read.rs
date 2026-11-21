@@ -410,6 +410,13 @@ pub(crate) struct ReadEntry {
 #[serde(transparent)]
 pub struct ReadFixture(Vec<ReadEntry>);
 
+impl ReadFixture {
+    /// Whether it records a read of this kind (`mind`, `campaign`, `repo`, `web`).
+    pub(crate) fn records(&self, kind: &str) -> bool {
+        self.0.iter().any(|entry| entry.kind == kind)
+    }
+}
+
 impl ReadSource for ReadFixture {
     fn read(&self, request: &ReadRequest, _since: DateTime<Utc>) -> Result<String, ReadFailure> {
         let key = request.normal();
@@ -487,15 +494,15 @@ impl LiveReads {
     fn rulings(&self, slug: &str, since: DateTime<Utc>) -> Result<String, ReadFailure> {
         let selection = Selection { projection: PROJECTION_DOCUMENT.to_owned(), descending: true, limit: Some(RULINGS_SHOWN), ..any_of(of_kind(PipelineKind::Ruling), "root", &[slug]) };
         let PipelinePageItems::Documents(views) = self.ask(selection, None)? else { return Err(ReadFailure::Failed) };
-        let shown: Vec<String> = views
-            .iter()
-            .filter(|view| DateTime::parse_from_rfc3339(&view.admission.admitted_at).is_ok_and(|at| at.with_timezone(&Utc) >= since))
-            .filter_map(|view| match &view.document {
-                PipelineDocument::Ruling(ruling) => Some(format!("- {}: {}", ruling.title.0, ruling.ruling.0)),
-                _ => None,
-            })
-            .collect();
-        if shown.is_empty() { Err(ReadFailure::NotFound) } else { Ok(shown.join("\n")) }
+        rulings_text(
+            views
+                .iter()
+                .filter(|view| DateTime::parse_from_rfc3339(&view.admission.admitted_at).is_ok_and(|at| at.with_timezone(&Utc) >= since))
+                .filter_map(|view| match &view.document {
+                    PipelineDocument::Ruling(ruling) => Some((ruling.title.0.as_str(), Some(ruling.ruling.0.as_str()))),
+                    _ => None,
+                }),
+        )
     }
 
     fn repo(&self, target: &str) -> Result<String, ReadFailure> {
@@ -515,6 +522,13 @@ impl LiveReads {
             _ => Err(ReadFailure::Failed),
         }
     }
+}
+
+/// What a campaign read shows, live and in the simulator alike (map 16.25.8): each ruling, newest first, at most
+/// `RULINGS_SHOWN`, as `- {title}: {ruling}`, or `- {title}` when no ruling text is held. None is not found.
+pub(crate) fn rulings_text<'a>(rulings: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> Result<String, ReadFailure> {
+    let shown: Vec<String> = rulings.into_iter().take(RULINGS_SHOWN as usize).map(|(title, ruling)| ruling.map_or_else(|| format!("- {title}"), |ruling| format!("- {title}: {ruling}"))).collect();
+    if shown.is_empty() { Err(ReadFailure::NotFound) } else { Ok(shown.join("\n")) }
 }
 
 fn forge_text(forge: &dyn ForgeGet, path: &str) -> Result<String, ReadFailure> {

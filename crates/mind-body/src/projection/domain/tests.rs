@@ -231,7 +231,7 @@ fn k23_a_failed_read_fails_whole_and_project_leaves_the_section_out_and_reports_
 fn k23_what_moved_before_the_window_is_not_in_the_digest() {
     let facts = DomainFacts {
         repos: vec![RepoFacts { repo: HUGINN.into(), pulls: vec![Pull { title: "Old".into(), opener: "kiko".into(), merged_at: Some(since() - Duration::hours(1)) }] }],
-        campaigns: vec![CampaignFacts { slug: "eureka-body".into(), rulings: vec![Ruled { at: since() - Duration::hours(1), title: "Old".into(), who: Who::Her }] }],
+        campaigns: vec![CampaignFacts { slug: "eureka-body".into(), rulings: vec![Ruled { at: since() - Duration::hours(1), title: "Old".into(), who: Who::Her, ruling: None }] }],
         skipped: vec![],
     };
     assert!(texts(&facts).is_empty());
@@ -300,7 +300,7 @@ fn who_is_the_mind_or_person_that_ran_it_never_a_faculty() {
     }
     // In words: people and Minds only.
     let facts = DomainFacts {
-        campaigns: [Who::Unknown, Who::Her, Who::OperatorWithHer, Who::Operator].into_iter().enumerate().map(|(at, who)| CampaignFacts { slug: format!("camp-{at}"), rulings: vec![Ruled { at: now() - Duration::hours(at as i64 + 1), title: format!("Hated standing is kill on sight, part {at}"), who }] }).collect(),
+        campaigns: [Who::Unknown, Who::Her, Who::OperatorWithHer, Who::Operator].into_iter().enumerate().map(|(at, who)| CampaignFacts { slug: format!("camp-{at}"), rulings: vec![Ruled { at: now() - Duration::hours(at as i64 + 1), title: format!("Hated standing is kill on sight, part {at}"), who, ruling: None }] }).collect(),
         ..DomainFacts::default()
     };
     assert_eq!(texts(&facts), vec![

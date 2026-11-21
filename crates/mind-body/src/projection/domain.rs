@@ -108,6 +108,9 @@ pub(crate) struct Ruled {
     pub(crate) title: String,
     #[serde(default)]
     pub(crate) who: Who,
+    /// The ruling's own words, when the record holds them: what a campaign read shows after the title (map 16.25.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ruling: Option<String>,
 }
 
 /// Who ran an admission, as people and Minds: her own organs (her Persona turn, her Self runs and what they dispatch),
@@ -306,7 +309,7 @@ pub(crate) fn read(ask: &Ask, her: &str, forge: &dyn ForgeGet, since: DateTime<U
             let PipelineFacts::Ruling { title, .. } = &item.facts else { continue };
             let at = admitted_at(&item)?;
             if let Some(campaign) = campaigns.iter_mut().find(|campaign| campaign.slug == root(&item)) {
-                campaign.rulings.push(Ruled { at, title: title.0.clone(), who: who(&item.admission.provenance, her) });
+                campaign.rulings.push(Ruled { at, title: title.0.clone(), who: who(&item.admission.provenance, her), ruling: None });
             }
         }
     }

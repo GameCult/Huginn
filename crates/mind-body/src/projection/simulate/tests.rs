@@ -805,3 +805,48 @@ fn k31_report_renders_accounting() {
     promises_markdown(&mut out, &turn);
     assert_eq!(out, "Committed:\n\n- closed c-r1-t1-1 kept by said: \"Thanks, Deru.\"\n- reaffirmed `c-r1-t1-2`: \"I'll send it tonight\"\n- blocked `c-r1-t1-3` by read 1: GameCult/Bifrost#89 on the forge\n- pruned 2 closed entries\n\n");
 }
+
+/// K32 (map 16.25.8, Low 10): in the simulator, a campaign read is served from her `[cast.domain]`, the one owner of what
+/// her campaign holds, formatted as a live read formats rulings: Plan F's Heimdall reads `heimdall-body` and gets its
+/// ruling line, with the ruling's words when the fixture holds them, and nothing older than the window.
+#[test]
+fn k32_campaign_read_from_domain() {
+    let domain: DomainFacts = toml::from_str(
+        r#"
+[[campaigns]]
+slug = "heimdall-body"
+[[campaigns.rulings]]
+at = "2026-11-20T09:00:00Z"
+title = "Account merge ships dark by default: notices and the merge pages stay off until the operator turns them on"
+who = "operator_with_her"
+[[campaigns.rulings]]
+at = "2026-11-01T09:00:00Z"
+title = "An old ruling, before the window"
+who = "her"
+"#,
+    )
+    .unwrap();
+    let recorded = ReadFixture::default();
+    let since = DateTime::parse_from_rfc3339("2026-11-19T15:00:00Z").unwrap().with_timezone(&Utc);
+    let reads = CastReads { recorded: &recorded, domain: Some(&domain) };
+    let read = |slug: &str| reads.read(&ReadRequest::Campaign(slug.into()), since);
+    assert_eq!(read("heimdall-body"), Ok("- Account merge ships dark by default: notices and the merge pages stay off until the operator turns them on".to_owned()));
+    assert_eq!(read("nowhere"), Err(ReadFailure::NotFound));
+    let mut worded = domain.clone();
+    worded.campaigns[0].rulings[0].ruling = Some("dark until the operator sets AccountMerge__Enabled".into());
+    let reads = CastReads { recorded: &recorded, domain: Some(&worded) };
+    assert_eq!(reads.read(&ReadRequest::Campaign("Heimdall-Body".into()), since), Ok("- Account merge ships dark by default: notices and the merge pages stay off until the operator turns them on: dark until the operator sets AccountMerge__Enabled".to_owned()));
+    // Every other read is her recorded one.
+    assert_eq!(reads.read(&ReadRequest::Repo("GameCult/Bifrost".into()), since), Err(ReadFailure::NotFound));
+}
+
+#[test]
+fn k32_campaign_cast_read_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = plan(dir.path(), "\"ruled\"", 2, "");
+    let text = std::fs::read_to_string(&path).unwrap().replace("state = \"libby.json\"\n", "state = \"libby.json\"\n[[cast.read]]\nkind = \"campaign\"\ntarget = \"libby-body\"\ntext = \"- a ruling\"\n");
+    std::fs::write(&path, text).unwrap();
+    let model = silent();
+    let harness = Harness { instance: "eureka".into(), persona: None, model: Some(&model), tuning: dir.path().join("persona-tuning.toml") };
+    assert!(format!("{:#}", simulate(&harness, &path).unwrap_err()).contains("records a campaign read"));
+}

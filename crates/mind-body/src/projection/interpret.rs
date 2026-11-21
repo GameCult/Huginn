@@ -963,9 +963,18 @@ fn targets_in_view(request: &ReadRequest, packet: &Packet, prose: &str, reached:
 }
 
 /// The web address a word of text is, without the quotes and punctuation around it (Soul's R10: a line quoted in what
-/// she heard ends its address with `"`, which made one link two).
+/// she heard ends its address with `"`, which made one link two). A closing `)`, `]` or `}` is stripped only while the
+/// link holds more of it than of its opener, the GFM autolink rule, so `A_(b)` keeps its parentheses (map 16.25.8).
 fn link_of(word: &str) -> Option<&str> {
-    let link = word.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | '.' | ';' | ':' | '!' | '?' | '\u{201c}' | '\u{201d}' | '\u{2018}' | '\u{2019}'));
+    let mut link = word.trim_start_matches(['"', '\'', '`', '<', '(', '[', '{', '\u{201c}', '\u{2018}']);
+    loop {
+        link = link.trim_end_matches(['"', '\'', '`', '>', ',', '.', ';', ':', '!', '?', '\u{201d}', '\u{2019}']);
+        let unbalanced = [('(', ')'), ('[', ']'), ('{', '}')].iter().any(|&(open, close)| link.ends_with(close) && link.matches(close).count() > link.matches(open).count());
+        if !unbalanced {
+            break;
+        }
+        link = &link[..link.len() - 1];
+    }
     (link.starts_with("http://") || link.starts_with("https://")).then_some(link)
 }
 

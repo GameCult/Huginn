@@ -305,6 +305,7 @@ mind_body::projection::read: # [derive (Clone , Debug , PartialEq , Eq , Seriali
 mind_body::projection::read: impl LiveReads
 mind_body::projection::read: impl LiveReads: fn new (client : HuginnClient , forge : Option < HttpForge >) -> Self
 mind_body::projection::read: impl ReadFailure
+mind_body::projection::read: impl ReadFixture
 mind_body::projection::read: impl ReadRefusal
 mind_body::projection::read: impl ReadRequest
 mind_body::projection::read: impl ReadSource for LiveReads
@@ -325,6 +326,7 @@ mind_body::projection::select: impl Section
 mind_body::projection::simulate: fn simulate (harness : & Harness , plan_path : & Path) -> Result < String >
 mind_body::projection::simulate: impl HeartbeatView for Names < '_ >
 mind_body::projection::simulate: impl MouthReader for View < '_ >
+mind_body::projection::simulate: impl ReadSource for CastReads < '_ >
 mind_body::projection::tuning: const TUNING_FILE : & str
 mind_body::projection::tuning: const TUNING_ROOT : & str
 mind_body::projection::tuning: fn load (path : & Path) -> Result < Loaded >
