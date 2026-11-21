@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::domain::floor_minute;
-use super::read::ReadRequest;
+use super::read::{ReadRefusal, ReadRequest};
 use super::select::{Forms, capitalized, coarse, spoken};
 
 /// How long a pause ends a conversation (Q-G (a)): her turns in a room belong to one conversation while each is within
@@ -39,14 +39,16 @@ pub(crate) struct Exchange {
     pub(crate) tried: Vec<Tried>,
     /// When the conversation began: her first turn in it. What she closed since is still listed (Soul's R7).
     pub(crate) since: Option<DateTime<Utc>>,
-    /// Every read refused in it, as `kind target (why)`, once each: shown to the Interpreter so it never names the same
-    /// refused read again (Soul's R8).
+    /// Every read a rule refused in it, as `kind target (why)`, once each: shown to the Interpreter so it never names the
+    /// same refused read again (Soul's R8). A cap's refusal is not here: it is temporary (Soul's R9).
     pub(crate) refused: Vec<String>,
 }
 
-/// A refused read as the Interpreter is shown it: `kind target (why)`.
-pub(crate) fn refused_read(refused: &Value) -> String {
-    format!("{} {} ({})", refused["read"]["kind"].as_str().unwrap_or("?"), refused["read"]["target"].as_str().unwrap_or("?").trim(), refused["why"].as_str().unwrap_or("?"))
+/// A refused read as the Interpreter is shown it, `kind target (why)`; none for a cap's refusal (reads a wake, bytes a
+/// wake, her prose's length), which lasts only the wake it happened in, so the read may be made next wake (Soul's R9).
+pub(crate) fn refused_read(refused: &Value) -> Option<String> {
+    let cap = serde_json::from_value::<ReadRefusal>(refused["why"].clone()).is_ok_and(ReadRefusal::cap);
+    (!cap).then(|| format!("{} {} ({})", refused["read"]["kind"].as_str().unwrap_or("?"), refused["read"]["target"].as_str().unwrap_or("?").trim(), refused["why"].as_str().unwrap_or("?")))
 }
 
 /// A read's latest result as her view shows it.
@@ -104,7 +106,7 @@ pub(crate) fn exchange_of(records: &[Value], room: &str, now: DateTime<Utc>, her
                 .collect();
             exchange.lines.push(Did { at: *at, text: format!("- {}{reply}: {}{}", coarse(*at, now), spoken(text), added.join("")) });
         }
-        for refused in decision["read_refused"].as_array().into_iter().flatten().map(refused_read) {
+        for refused in decision["read_refused"].as_array().into_iter().flatten().filter_map(refused_read) {
             if !exchange.refused.contains(&refused) {
                 exchange.refused.push(refused);
             }

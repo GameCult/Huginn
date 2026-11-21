@@ -1031,3 +1031,15 @@ fn r8_anchors_need_two_title_words_and_a_generic_word_names_only_the_one_thing_t
     let sit = asked(&reading, "I want to sit with this a while.", json!({ "kind": "mind", "target": "want to sit", "quote": "I want to sit with this" }));
     assert_eq!(sit["read_refused"][0]["why"], "no_recall_words", "{sit}");
 }
+
+/// Soul's R9: the next wake, the read a cap stopped is made: it is neither in view nor on the refused list.
+#[test]
+fn r9_the_read_a_cap_stopped_is_made_the_next_wake() {
+    let mut next = reading_packet();
+    next.already_read = vec![crate::projection::exchange::Tried { key: ReadRequest::Repo("GameCult/Bifrost?q=passkeys".into()).normal(), found: true, what: "a search".into() }];
+    let wake_refused = [json!({ "read": { "kind": "repo", "target": "GameCult/Bifrost#85" }, "why": "prose_words" })];
+    let prose = "I'll open GameCult/Bifrost#85 and read the passkey change now.";
+    assert!(!speech_prompt_in(&next, "x", prose, &Tuning::default(), "", &drafts(prose), &wake_refused).contains("Refused earlier"));
+    let read = asked(&next, prose, json!({ "kind": "repo", "target": "GameCult/Bifrost#85", "quote": "I'll open GameCult/Bifrost#85 and read" }));
+    assert_eq!(read["read"]["request"], json!({ "kind": "repo", "target": "GameCult/Bifrost#85" }), "{read}");
+}

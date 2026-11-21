@@ -475,7 +475,7 @@ pub(crate) fn speech_prompt_in(packet: &Packet, narration: &str, prose: &str, tu
     // The reads refused earlier in this conversation and this wake, with why, so the same refused read is never named
     // again (Soul's R8).
     let mut refused: Vec<String> = packet.refused_reads.clone();
-    for read in wake_refused.iter().map(crate::projection::exchange::refused_read) {
+    for read in wake_refused.iter().filter_map(crate::projection::exchange::refused_read) {
         if !refused.contains(&read) {
             refused.push(read);
         }

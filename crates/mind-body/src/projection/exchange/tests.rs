@@ -75,3 +75,18 @@ fn r8_the_conversation_carries_its_refused_reads() {
     let exchange = exchange_of(&[record.clone(), record], MINDS, now(), her());
     assert_eq!(exchange.refused, ["repo GameCult/Bifrost?q=Merge pages and notices (search_words_not_in_her_thought)"]);
 }
+
+/// Soul's R9: a cap's refusal is temporary. A search found #85, the cap stopped the open, and the conversation neither
+/// lists that refusal nor counts #85 as read, so the next wake opens it; a rule's refusal stays listed.
+#[test]
+fn r9_a_cap_refusal_is_not_carried_and_the_next_wake_may_read_it() {
+    let found = json!({ "ok": true, "request": { "kind": "repo", "target": "GameCult/Bifrost?q=passkeys" }, "what": "a search", "text": "- #85 Passkeys" });
+    let mut record = turn(10, MINDS, &[], json!([found]), json!([]), json!([]));
+    record["interpreter"]["read_refused"] = json!([
+        { "read": { "kind": "repo", "target": "GameCult/Bifrost#85" }, "why": "prose_words", "what": "GameCult/Bifrost#85 on the forge" },
+        { "read": { "kind": "repo", "target": "GameCult/Bifrost#d3" }, "why": "malformed_target" },
+    ]);
+    let exchange = exchange_of(&[record], MINDS, now(), her());
+    assert_eq!(exchange.refused, ["repo GameCult/Bifrost#d3 (malformed_target)"]);
+    assert!(!exchange.tried.iter().any(|tried| tried.key == ReadRequest::Repo("GameCult/Bifrost#85".into()).normal()), "{:?}", exchange.tried);
+}
