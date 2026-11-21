@@ -916,3 +916,15 @@ fn k26_a_read_already_in_her_view_is_not_read_again() {
     assert!(outcome.lines(packet().forms).is_empty(), "reported, never told");
     assert!(speech_prompt(&reading, "x", prose, &Tuning::default()).contains("Already in his view, so never named as a read: GameCult/Lodur on the forge."));
 }
+
+/// K28 (map 16.24.3): a search's words must stand in her prose; a search the Interpreter made up is refused and not told.
+#[test]
+fn k28_a_search_reads_only_words_her_prose_uses() {
+    let reading = reading_packet();
+    let prose = "I want to find the Bifrost change about the consent receipt.";
+    let found = asked(&reading, prose, json!({ "kind": "repo", "target": "GameCult/Bifrost?q=consent receipt", "quote": "I want to find the Bifrost change" }));
+    assert_eq!(found["read"]["request"], json!({ "kind": "repo", "target": "GameCult/Bifrost?q=consent receipt" }), "{found}");
+    let invented = asked(&reading, prose, json!({ "kind": "repo", "target": "GameCult/Bifrost?q=sign-in gate", "quote": "I want to find the Bifrost change" }));
+    assert_eq!(invented["read_refused"][0]["why"], "search_words_not_in_her_thought", "{invented}");
+    assert!(crate::projection::outcome::outcome_of(&json!({ "interpreter": invented, "posted": [] })).unwrap().lines(packet().forms).is_empty());
+}

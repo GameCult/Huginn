@@ -68,6 +68,9 @@ pub(crate) enum Proposal {
         doable: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reaffirms: Option<String>,
+        /// What she must read to keep it (map 16.24.3): a read target.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        needs: Option<String>,
         evidence: Evidence,
     },
     PromiseClose { promise: String, how: How, evidence: Evidence },
@@ -235,6 +238,8 @@ pub(crate) struct Applied {
     pub pruned: usize,
     /// The entries a line promised again (map 16.24.2), as they now stand.
     pub reaffirmed: Vec<Value>,
+    /// The entries a failed read blocked (`promise_block`, map 16.24.3), as they now stand.
+    pub blocked: Vec<Value>,
     /// The (draft, person) pairs that opened or reaffirmed a promise this turn: one each.
     #[serde(skip)]
     promised_by: Vec<(usize, Option<String>)>,
@@ -271,7 +276,28 @@ pub(crate) fn apply(state: &Value, record: &Value, prose: &str, key: &str, now: 
             applied.refused.push(json!({ "proposal": raw, "reason": reason }));
         }
     }
+    block_on_failed_reads(&mut state, record, &mut applied);
     (state, applied)
+}
+
+/// `promise_block` (map 16.24.3), a row of the applier with its evidence a read's receipt: an open promise that needs a
+/// read becomes `blocked` when this turn read that target, or searched the same repo, and found nothing. It cites the
+/// read. A read that succeeded leaves the promise open: telling the person is the kept act.
+fn block_on_failed_reads(state: &mut Value, record: &Value, applied: &mut Applied) {
+    let repo_of = |target: &str| target.split(['#', '?', '/', '@']).take(2).collect::<Vec<_>>().join("/");
+    let failed: Vec<&Value> = record["interpreter"]["reads"].as_array().into_iter().flatten().filter(|read| read["ok"] == false && read["failure"] == "not_found").collect();
+    for entry in state["commitments"].as_array_mut().into_iter().flatten().filter(|entry| entry["status"] == "open") {
+        let Some(needs) = entry["needs"].as_str().map(str::to_owned) else { continue };
+        let Some(read) = failed.iter().find(|read| {
+            let target = read["request"]["target"].as_str().unwrap_or_default();
+            target == needs || (target.contains("?q=") && repo_of(target) == repo_of(&needs))
+        }) else {
+            continue;
+        };
+        entry["status"] = json!("blocked");
+        entry["blockedBy"] = json!({ "act": "read", "n": read["n"], "what": read["what"] });
+        applied.blocked.push(entry.clone());
+    }
 }
 
 fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str, key: &str, now: DateTime<Utc>, applied: &mut Applied) -> Result<(), Refusal> {
@@ -286,7 +312,7 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
         state["commitments"] = json!([]);
     }
     match (proposal, resolved) {
-        (Proposal::PromiseOpen { words: promised, to, doable, reaffirms, evidence }, Resolved::Sent { event, room, text: posted, .. }) => {
+        (Proposal::PromiseOpen { words: promised, to, doable, reaffirms, needs, evidence }, Resolved::Sent { event, room, text: posted, .. }) => {
             // One promise per person per draft (map 16.24.2; F.1's t17 pair).
             let draft = match evidence {
                 Evidence::Draft(n) => *n,
@@ -327,6 +353,10 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
                 "id": format!("c-{key}-{}", applied.opened.len() + 1), "to": to, "room": room, "event": event, "madeAt": now.to_rfc3339(),
                 "words": words, "status": if *doable { "open" } else { "blocked" }, "closedAt": null, "closedBy": null, "extensions": {}
             });
+            let mut entry = entry;
+            if let Some(needs) = needs {
+                entry["needs"] = json!(needs);
+            }
             entries.push(entry.clone());
             applied.opened.push(entry);
             applied.promised_by.push((draft, to.clone()));

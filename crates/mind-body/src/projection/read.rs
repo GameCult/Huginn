@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::domain::{About, ForgeGet, HttpForge};
-use super::select::{Forms, Packet};
+use super::select::{Forms, Packet, spoken};
 use crate::queue::{any_of, of_kind};
 
 /// The fewest words of her thought a read must quote: fewer say nothing of what she reached for.
@@ -80,7 +80,10 @@ impl ReadRequest {
         match self {
             Self::Mind(_) => format!("{} own mind", her.poss),
             Self::Campaign(slug) => format!("what was ruled lately in {slug}"),
-            Self::Repo(target) => format!("{target} on the forge"),
+            Self::Repo(target) => match target.split_once("?q=") {
+                Some((repo, words)) => format!("a search of {repo} for {}", spoken(words.trim())),
+                None => format!("{target} on the forge"),
+            },
             Self::Web(url) => url.clone(),
         }
     }
@@ -126,6 +129,8 @@ pub(crate) enum ReadRefusal {
     QuoteNotInHerThought,
     QuoteNotLocated,
     MalformedTarget,
+    /// A search whose words are not in her prose (map 16.24.3).
+    SearchWordsNotInHerThought,
     /// Its latest result is in her view already (K26).
     InView,
     NoSuchDomainLine,
@@ -157,6 +162,7 @@ impl ReadRefusal {
             Self::NotTheContract => "the read could not be named".to_owned(),
             Self::QuoteNotInHerThought | Self::QuoteNotLocated => format!("nothing in {poss} thought reached for it"),
             Self::MalformedTarget => "the read could not be named".to_owned(),
+            Self::SearchWordsNotInHerThought => format!("{poss} thought did not name what to search for"),
             Self::InView => format!("it is in front of {obj} already"),
             Self::NoSuchDomainLine => format!("it is no line of what moved in {poss} domain"),
             Self::NoRecallWords => "there was nothing to recall by".to_owned(),
@@ -180,10 +186,12 @@ pub trait ReadSource {
 fn repo_target(target: &str) -> Option<&str> {
     let rest = target.strip_prefix("GameCult/")?;
     let plain = |part: &str| !part.is_empty() && part != "." && part != ".." && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    let end = rest.find(['/', '#', '@']).unwrap_or(rest.len());
+    let end = rest.find(['/', '#', '@', '?']).unwrap_or(rest.len());
     let (name, suffix) = rest.split_at(end);
     let suffix_ok = match suffix.chars().next() {
         None => true,
+        // A search by her words (map 16.24.3): `?q=` and words, no mark that could reach another route.
+        Some('?') => suffix.strip_prefix("?q=").is_some_and(|words| !words.trim().is_empty() && words.len() <= 100 && !words.contains(['#', '?', '&', '/', '@']) && !words.chars().any(char::is_control)),
         Some('/') => suffix[1..].split('/').all(plain),
         Some('#') => !suffix[1..].is_empty() && suffix[1..].chars().all(|c| c.is_ascii_digit()),
         Some('@') => (7..=40).contains(&suffix[1..].len()) && suffix[1..].chars().all(|c| c.is_ascii_hexdigit()),
@@ -206,7 +214,9 @@ pub(crate) fn resolve(asked: &Asked, packet: &Packet, prose: &str, reached: &[St
         Kind::Mind if !target.is_empty() && target.len() <= 200 => Ok(ReadRequest::Mind(target.to_owned())),
         Kind::Mind => Err("no_recall_words"),
         // A digest id resolves only as a domain item, never inside a repo target (`GameCult/Bifrost#d3`, Soul's R5).
+        // A search's words must stand in her prose (map 16.24.3), as a quote must.
         Kind::Repo => match repo_target(target) {
+            Some(target) if target.split_once("?q=").is_some_and(|(_, words)| !prose.to_lowercase().contains(&words.trim().to_lowercase())) => Err("search_words_not_in_her_thought"),
             Some(target) => Ok(ReadRequest::Repo(target.to_owned())),
             None if target.starts_with("GameCult/") || digest_id(target) => Err("malformed_target"),
             None => Err("not_a_gamecult_repo"),
@@ -366,6 +376,9 @@ fn forge_json(forge: &dyn ForgeGet, path: &str) -> Result<Value, ReadFailure> {
 /// one is never listed by title (map 16.22.2); a pull request by number, a commit's message, or a file.
 fn repo_read(forge: &dyn ForgeGet, target: &str) -> Result<String, ReadFailure> {
     let rest = target.strip_prefix("GameCult/").ok_or(ReadFailure::NotFound)?;
+    if let Some((name, words)) = rest.split_once("?q=") {
+        return search(forge, name, words.trim());
+    }
     let end = rest.find(['/', '#', '@']).unwrap_or(rest.len());
     let (name, suffix) = rest.split_at(end);
     let base = format!("/api/v1/repos/GameCult/{name}");
@@ -401,6 +414,25 @@ Recent pull requests, merged and closed:
         }
         _ => forge_text(forge, &format!("{base}/raw/{}", &suffix[1..])),
     }
+}
+
+/// A search of one repo's issues and pull requests by her words (map 16.24.3): all states, title and body, up to
+/// `REPO_PULLS` matches, each with its number, kind, state, title, opener and date, so a second read can open `#n`. No
+/// match is not found.
+fn search(forge: &dyn ForgeGet, name: &str, words: &str) -> Result<String, ReadFailure> {
+    let encoded: String = words.bytes().map(|byte| if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') { (byte as char).to_string() } else { format!("%{byte:02X}") }).collect();
+    let found = forge_json(forge, &format!("/api/v1/repos/GameCult/{name}/issues?state=all&q={encoded}&limit={REPO_PULLS}"))?;
+    let listed: Vec<String> = found
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            let pull = item.get("pull_request").is_some_and(|pull| !pull.is_null());
+            let state = if item["pull_request"]["merged"].as_bool() == Some(true) { "merged" } else { item["state"].as_str().unwrap_or("?") };
+            format!("- #{} {} ({} {state}, opened by {}, {})", item["number"], item["title"].as_str().unwrap_or_default(), if pull { "pull request" } else { "issue" }, item["user"]["login"].as_str().unwrap_or("?"), item["created_at"].as_str().unwrap_or_default().get(..10).unwrap_or_default())
+        })
+        .collect();
+    if listed.is_empty() { Err(ReadFailure::NotFound) } else { Ok(listed.join("\n")) }
 }
 
 /// A document of her mind as a recall shows it: its id and the words its kind is known by.

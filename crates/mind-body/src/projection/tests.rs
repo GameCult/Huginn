@@ -2758,3 +2758,12 @@ fn k27_her_view_shows_a_reaffirmed_promise_once() {
     assert!(packet.in_view.contains("her promise: \"I'll send the render tonight, part 0.\". Said again 3 h ago: \"I'll send the render tonight, promise.\". She has no way to do it yet."), "{}", packet.in_view);
     assert_eq!(packet.in_view.matches("render tonight, part 0").count(), 1);
 }
+
+/// K28 (map 16.24.3): a promise a read could not find is told in her view as one she looked for and could not find.
+#[test]
+fn k28_her_view_says_she_looked_and_could_not_find_it() {
+    let mut with = promising(1);
+    with["commitments"][0]["blockedBy"] = json!({ "act": "read", "n": 1, "what": "GameCult/Bifrost#89 on the forge" });
+    let packet = packet_of(TurnKind::Chat, &with, &chat_room(), &History::default(), 1);
+    assert!(packet.in_view.contains("\"I'll send the render tonight, part 0.\". She looked and could not find it."), "{}", packet.in_view);
+}

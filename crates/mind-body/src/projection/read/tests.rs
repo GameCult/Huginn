@@ -82,3 +82,26 @@ fn a_repo_read_lists_no_open_pull_request_by_title() {
     assert!(!text.contains("OPEN-PR-SENTINEL") && text.contains("- #2 Reflex: the knee bends first (merged, opened by nibu)") && text.contains("- #1 An idea let go (closed, opened by kiko)"), "{text}");
     assert!(forge.0.borrow().iter().any(|path| path.contains("pulls?state=closed")), "{:?}", forge.0.borrow());
 }
+
+/// K28 (map 16.24.3): a search of one repo's issues and pull requests by her words finds an older change by its title,
+/// and a search with nothing found is not found.
+#[test]
+fn k28_a_search_finds_an_older_change_by_her_words() {
+    assert_eq!(repo_target("GameCult/Bifrost?q=consent receipt"), Some("GameCult/Bifrost?q=consent receipt"));
+    for bad in ["GameCult/Bifrost?q=", "GameCult/Bifrost?x=1", "GameCult/Bifrost?q=a&state=open", "GameCult/Bifrost?q=../x"] {
+        assert_eq!(repo_target(bad), None, "{bad}");
+    }
+    struct Forge(std::cell::RefCell<Vec<String>>, bool);
+    impl ForgeGet for Forge {
+        fn get(&self, path: &str) -> anyhow::Result<(u16, String)> {
+            self.0.borrow_mut().push(path.to_owned());
+            let found = if self.1 { serde_json::json!([{ "number": 89, "title": "Chat sign-in gates on a live consent receipt", "state": "closed", "pull_request": { "merged": true }, "user": { "login": "heimdall" }, "created_at": "2026-11-12T10:00:00Z" }]) } else { serde_json::json!([]) };
+            Ok((200, found.to_string()))
+        }
+    }
+    let forge = Forge(std::cell::RefCell::default(), true);
+    assert_eq!(repo_read(&forge, "GameCult/Bifrost?q=consent receipt").unwrap(), "- #89 Chat sign-in gates on a live consent receipt (pull request merged, opened by heimdall, 2026-11-12)");
+    assert_eq!(forge.0.borrow()[0], "/api/v1/repos/GameCult/Bifrost/issues?state=all&q=consent%20receipt&limit=10");
+    assert_eq!(repo_read(&Forge(std::cell::RefCell::default(), false), "GameCult/Bifrost?q=nothing here"), Err(ReadFailure::NotFound));
+    assert_eq!(ReadRequest::Repo("GameCult/Bifrost?q=consent receipt".into()).what(her()), "a search of GameCult/Bifrost for \"consent receipt\"");
+}
