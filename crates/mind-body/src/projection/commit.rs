@@ -74,7 +74,18 @@ pub(crate) enum Proposal {
         needs: Option<String>,
         evidence: Evidence,
     },
-    PromiseClose { promise: String, how: How, evidence: Evidence },
+    /// A release also cites `thought`, a passage of her prose this turn that takes the release up, and says whether that
+    /// prose holds the promise as still standing (`still_stands`, Soul's R9): a release her own prose contradicts is
+    /// refused.
+    PromiseClose {
+        promise: String,
+        how: How,
+        evidence: Evidence,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        still_stands: bool,
+    },
 }
 
 /// Why the commit applied nothing of a proposal: what the outcome and the report say.
@@ -112,6 +123,10 @@ pub(crate) enum Refusal {
     ReleaseNotByPromisee,
     /// A release cited to a line said before she made the promise.
     ReleaseBeforePromise,
+    /// A release that cites no passage of her prose this turn (Soul's R9).
+    ReleaseUnquoted,
+    /// A release her own prose contradicts: it says the promise still stands (Soul's R9).
+    ReleaseContradicted,
     /// A reaffirmation naming a promise to someone else.
     ReaffirmsAnother,
     /// A reaffirmation naming a promise that is no longer open or blocked.
@@ -349,7 +364,7 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
             applied.opened.push(entry);
             Ok(())
         }
-        (Proposal::PromiseClose { promise, how, .. }, resolved) => {
+        (Proposal::PromiseClose { promise, how, thought, still_stands, .. }, resolved) => {
             let listed = record["interpreter"]["promises"].as_array().into_iter().flatten().find(|shown| shown["id"].as_str() == Some(promise.trim())).ok_or(Refusal::NoSuchPromise)?;
             let entries = state["commitments"].as_array_mut().expect("commitments is an array");
             let entry = entries.iter_mut().find(|entry| entry["id"] == listed["entry"]).ok_or(Refusal::OutsidePutRemovedTarget)?;
@@ -383,6 +398,15 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
                     let made = entry["madeAt"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| millis(at.with_timezone(&Utc)));
                     if made.is_none_or(|made| at_ms <= made) {
                         return Err(Refusal::ReleaseBeforePromise);
+                    }
+                    // Her own prose this turn is the evidence it is a release (Soul's R9): a passage of it, and one that
+                    // does not hold the promise as still standing. Patience is not a release.
+                    let cited = thought.as_ref().is_some_and(|thought| resolve(&Evidence::Prose(thought.clone()), record, prose).is_ok());
+                    if !cited {
+                        return Err(Refusal::ReleaseUnquoted);
+                    }
+                    if *still_stands {
+                        return Err(Refusal::ReleaseContradicted);
                     }
                     // The person's words are not copied into her state: the event points to them.
                     ("released", json!(event), Value::Null, json!(who))

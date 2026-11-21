@@ -40,7 +40,8 @@ fn open(doable: bool) -> Value {
 }
 
 fn close(how: How, evidence: Evidence) -> Value {
-    json!(Proposal::PromiseClose { promise: "c1".into(), how, evidence })
+    let thought = (how == How::Released).then(|| "She can't, not from here".to_owned());
+    json!(Proposal::PromiseClose { promise: "c1".into(), how, evidence, thought, still_stands: false })
 }
 
 /// Her state holding one entry, as the commit opened it.
@@ -286,4 +287,23 @@ fn k28_a_promise_whose_read_finds_nothing_is_blocked_citing_the_read() {
     assert_eq!((entry["status"].as_str(), entry["needs"].as_str(), entry["blockedBy"]["n"].as_u64(), applied.blocked.len()), (Some("blocked"), Some("GameCult/Bifrost#89"), Some(1), 1), "{state}");
     assert_eq!(with_read(true, "GameCult/Bifrost#89").0["commitments"][0]["status"], "open", "found: telling is the kept act");
     assert_eq!(with_read(false, "GameCult/Lodur#3").0["commitments"][0]["status"], "open", "another repo's failure blocks nothing");
+}
+
+/// Soul's R9 (F.2 r6): Kiko said "Whenever you've read it is fine" and Heimdall's prose said the promise stays open until
+/// he has read it; the release is refused as contradicted. A release with no passage of her prose is refused too.
+#[test]
+fn r9_a_release_her_own_prose_contradicts_is_refused() {
+    let prose = "Kiko is patient about it, and the promise stays open until I've read it. <typed>Thanks, Kiko.</typed>";
+    let release = |thought: Option<&str>, still_stands: bool| {
+        let proposal = json!(Proposal::PromiseClose { promise: "c1".into(), how: How::Released, evidence: Evidence::Heard("q2".into()), thought: thought.map(str::to_owned), still_stands });
+        let mut to_kiko = holding("open");
+        to_kiko["commitments"][0]["to"] = json!(KIKO);
+        let listed = listing(&to_kiko);
+        apply(&to_kiko, &record(json!([proposal]), listed, true), prose, "r6-t1", now())
+    };
+    let (state, applied) = release(Some("the promise stays open until I've read it"), true);
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("release_contradicted")]), "{applied:?}");
+    assert_eq!(reasons(&release(None, false).1), vec![json!("release_unquoted")]);
+    assert_eq!(reasons(&release(Some("words she never thought at all"), false).1), vec![json!("release_unquoted")]);
+    assert_eq!(release(Some("Kiko is patient about it"), false).0["commitments"][0]["status"], "released");
 }

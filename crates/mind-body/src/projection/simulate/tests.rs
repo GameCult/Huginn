@@ -619,7 +619,7 @@ fn k22_a_promise_persists_across_silent_turns_until_the_person_releases_it() {
         let release = prompt.lines().find(|line| line.starts_with("- q") && line.contains("never mind the render")).and_then(|line| line[2..].split_whitespace().next());
         let promise = prompt.lines().find(|line| line.starts_with("- c1 ")).map(|_| "c1");
         match (release, promise) {
-            (Some(line), Some(promise)) => json!({ "say": [], "gaps": [], "state": [{ "kind": "promise_close", "promise": promise, "how": "released", "evidence": { "draft": null, "line": line } }] }).to_string(),
+            (Some(line), Some(promise)) => json!({ "say": [], "gaps": [], "state": [{ "kind": "promise_close", "promise": promise, "how": "released", "evidence": { "draft": null, "line": line }, "thought": "He lets it be", "still_stands": false }] }).to_string(),
             _ => json!({ "say": [], "gaps": [] }).to_string(),
         }
     });
