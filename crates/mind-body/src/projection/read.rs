@@ -74,6 +74,25 @@ pub enum ReadRequest {
 }
 
 impl ReadRequest {
+    /// One normal form per thing read (Soul's R7): the org and repo case-blind, a search's words lowercased with their
+    /// spaces collapsed and their order kept, a recall's and a campaign's lowercased. Two requests with the same form are
+    /// the same read.
+    pub(crate) fn normal(&self) -> String {
+        let collapse = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        match self {
+            Self::Repo(target) => {
+                let rest = target.get("GameCult/".len()..).unwrap_or(target);
+                let end = rest.find(['/', '#', '@', '?']).unwrap_or(rest.len());
+                let (name, suffix) = rest.split_at(end);
+                let suffix = suffix.strip_prefix("?q=").map_or_else(|| suffix.to_owned(), |words| format!("?q={}", collapse(words)));
+                format!("repo:gamecult/{}{suffix}", name.to_lowercase())
+            }
+            Self::Campaign(slug) => format!("campaign:{}", slug.to_lowercase()),
+            Self::Mind(words) => format!("mind:{}", collapse(words)),
+            Self::Web(url) => format!("web:{url}"),
+        }
+    }
+
     /// What she read, in code's words for her outcome and her bridge: never a model's words (a recall's query is the
     /// Interpreter's, so it is not repeated).
     pub(crate) fn what(&self, her: Forms) -> String {
@@ -131,8 +150,10 @@ pub(crate) enum ReadRefusal {
     MalformedTarget,
     /// A search whose words are not in her prose (map 16.24.3).
     SearchWordsNotInHerThought,
-    /// Its latest result is in her view already (K26).
+    /// She read it already in this conversation (K26, Soul's R7): her own act, told to her.
     InView,
+    /// She looked for it already in this conversation, and it was not there.
+    InViewNotFound,
     NoSuchDomainLine,
     NoRecallWords,
     NotAGamecultRepo,
@@ -147,12 +168,17 @@ impl ReadRefusal {
     /// GameCult. A refusal that is the Interpreter's fault (a quote it could not locate, a malformed or unknown target, an
     /// answer off the contract) is reported and never told to her as hers (Soul's R5).
     pub(crate) fn told(self) -> bool {
-        matches!(self, Self::ReadsPerWake | Self::WakeReadBytes | Self::ProseWords | Self::NoReadHere | Self::WebAddressNotInFrontOfHer | Self::NotAGamecultRepo)
+        matches!(self, Self::ReadsPerWake | Self::WakeReadBytes | Self::ProseWords | Self::NoReadHere | Self::WebAddressNotInFrontOfHer | Self::NotAGamecultRepo | Self::InView | Self::InViewNotFound)
     }
 
     /// Whether a cap refused it: then the read was resolved, and what it was can be told.
     pub(crate) fn cap(self) -> bool {
         matches!(self, Self::ReadsPerWake | Self::WakeReadBytes | Self::ProseWords)
+    }
+
+    /// Whether what the read was is told with it: a cap refused a resolved read, or she read it already.
+    pub(crate) fn names_what(self) -> bool {
+        self.cap() || matches!(self, Self::InView | Self::InViewNotFound)
     }
 
     pub(crate) fn words(self, her: Forms) -> String {
@@ -163,7 +189,8 @@ impl ReadRefusal {
             Self::QuoteNotInHerThought | Self::QuoteNotLocated => format!("nothing in {poss} thought reached for it"),
             Self::MalformedTarget => "the read could not be named".to_owned(),
             Self::SearchWordsNotInHerThought => format!("{poss} thought did not name what to search for"),
-            Self::InView => format!("it is in front of {obj} already"),
+            Self::InView => format!("{subj} already read it earlier in this conversation"),
+            Self::InViewNotFound => format!("{subj} already looked for it earlier in this conversation, and it was not there"),
             Self::NoSuchDomainLine => format!("it is no line of what moved in {poss} domain"),
             Self::NoRecallWords => "there was nothing to recall by".to_owned(),
             Self::NotAGamecultRepo => "it is not a public GameCult repo".to_owned(),

@@ -903,18 +903,34 @@ fn r6_anyone_named_gets_their_pronouns_in_view_or_not() {
     assert!(persona.contains("Pronouns of the people named here:") && persona.contains("Kiko \u{2014} she/her"), "{persona}");
 }
 
-/// K26: what is in her view is never read again. A read whose latest result her view shows is refused as `in_view`,
-/// reported and not told; the Interpreter is shown which targets those are.
+/// K26, Soul's R7: nothing she read in this conversation is read again, shown or not, found or not, by its normal form
+/// (the repo case-blind, a search's words lowercased and collapsed). The refusal is her own act, so she is told it.
 #[test]
-fn k26_a_read_already_in_her_view_is_not_read_again() {
+fn r7_a_read_already_made_in_this_conversation_is_refused_and_told() {
+    use crate::projection::exchange::Tried;
+    use crate::projection::read::ReadRequest;
     let mut reading = reading_packet();
-    reading.in_view_reads = vec![crate::projection::read::ReadRequest::Repo("GameCult/Lodur".into())];
-    let prose = "I want to see what Nibu changed in Lodur.";
-    let again = asked(&reading, prose, json!({ "kind": "domain", "target": "d1", "quote": "I want to see what Nibu changed in Lodur" }));
+    let tried = |target: &str, found| Tried { key: ReadRequest::Repo(target.into()).normal(), found, what: format!("{target} on the forge") };
+    reading.already_read = vec![tried("GameCult/Lodur", true), tried("GameCult/Bifrost?q=consent receipt", false)];
+    let prose = "I want to see what Nibu changed in Lodur. And the Bifrost change about the Consent   Receipt.";
+    let again = asked(&reading, prose, json!({ "kind": "repo", "target": "gamecult/LODUR", "quote": "I want to see what Nibu changed in Lodur" }));
     assert_eq!((again["read"].clone(), again["read_refused"][0]["why"].as_str()), (Value::Null, Some("in_view")), "{again}");
-    let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": again, "posted": [] })).unwrap();
-    assert!(outcome.lines(packet().forms).is_empty(), "reported, never told");
-    assert!(speech_prompt(&reading, "x", prose, &Tuning::default()).contains("Already in his view, so never named as a read: GameCult/Lodur on the forge."));
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": again, "posted": [] })).unwrap().lines(packet().forms);
+    assert!(told.iter().any(|line| line.contains("He already read GameCult/LODUR on the forge earlier in this conversation.")), "{told:?}");
+    let missing = asked(&reading, prose, json!({ "kind": "repo", "target": "GameCult/bifrost?q=Consent   Receipt", "quote": "And the Bifrost change about the Consent" }));
+    assert_eq!(missing["read_refused"][0]["why"], "in_view_not_found", "{missing}");
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": missing, "posted": [] })).unwrap().lines(packet().forms);
+    assert!(told.iter().any(|line| line.contains("already looked for") && line.contains("and it was not there.")), "{told:?}");
+    let prompt = speech_prompt(&reading, "x", prose, &Tuning::default());
+    assert!(prompt.contains("Already read in this conversation, so never named as a read: GameCult/Lodur on the forge; GameCult/Bifrost?q=consent receipt on the forge (nothing was there)."), "{prompt}");
+    // This wake's own earlier read, by the same normal form.
+    let wake_read = json!({ "reads": [{ "ok": true, "request": { "kind": "repo", "target": "GameCult/Lodur" } }] });
+    let fresh = reading_packet();
+    let wake = Wake { earlier: Some(&wake_read), ..Wake::default() };
+    let reply = json!({ "say": [], "gaps": [], "read": { "kind": "repo", "target": "GameCult/lodur", "quote": "I want to see what Nibu changed in Lodur" } }).to_string();
+    let model = Scripted::new(|_| String::new()).interpreting(move |_| reply.clone());
+    let twice = decide_in(&model, "test", &fresh, "The room is warm.", prose, &Tuning::default(), wake);
+    assert_eq!(twice["read_refused"][0]["why"], "in_view", "{twice}");
 }
 
 /// K28 (map 16.24.3): a search's words must stand in her prose; a search the Interpreter made up is refused and not told.

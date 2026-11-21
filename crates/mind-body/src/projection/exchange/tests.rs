@@ -36,10 +36,11 @@ fn k26_her_side_of_the_conversation_is_her_lines_and_her_reads_while_it_lasts() 
         turn(25, MINDS, &[], json!([read("GameCult/Bifrost", "NEW Bifrost list"), read("GameCult/Lodur#12", "Reflex: the knee bends first.")]), json!([{ "event": "e1", "added": "Checked: it does." }]), json!([{ "event": "e1", "refusal": null }])),
     ];
     let exchange = exchange_of(&records, MINDS, now(), her());
-    let (view, reads) = render(&exchange, her(), 3000, now());
+    let view = render(&exchange, her(), 3000, now());
     assert_eq!(view, "What he has said and read in this conversation:\n- 14:10 UTC, replying to Meta: \"The knee bends first, I think.\" (he added: \"Checked: it does.\")\nHe read GameCult/Bifrost on the forge (14:35 UTC):\n````\nNEW Bifrost list\n````\nHe read GameCult/Lodur#12 on the forge (14:35 UTC):\n````\nReflex: the knee bends first.\n````");
     assert!(!view.contains("LONG-AGO") && !view.contains("OTHER-ROOM") && !view.contains("OLD Bifrost"), "past the pause, another room, and an older result of the same read are not shown");
-    assert_eq!(reads, [ReadRequest::Repo("GameCult/Bifrost".into()), ReadRequest::Repo("GameCult/Lodur#12".into())]);
+    let keys: Vec<&str> = exchange.tried.iter().map(|tried| tried.key.as_str()).collect();
+    assert_eq!(keys, ["repo:gamecult/bifrost", "repo:gamecult/lodur#12"], "every read made, once, by its normal form");
     // A pause of more than the window since her last turn: a fresh conversation.
     assert!(exchange_of(&records, MINDS, now() + Duration::minutes(EXCHANGE_MINUTES), her()).lines.is_empty());
 }
@@ -51,7 +52,17 @@ fn k26_past_its_budget_the_window_shrinks_and_nothing_is_counted() {
         turn(20, MINDS, &[("e2", "SECOND line of mine.", None)], json!([]), json!([]), json!([])),
     ];
     let exchange = exchange_of(&records, MINDS, now(), her());
-    let (view, _) = render(&exchange, her(), 110, now());
+    let view = render(&exchange, her(), 110, now());
     assert_eq!(view, "What he has said and read in this conversation since 14:21 UTC:\n- 14:40 UTC: \"SECOND line of mine.\"");
-    assert!(render(&exchange, her(), 20, now()).0.is_empty(), "not even the newest fits: none");
+    assert!(render(&exchange, her(), 20, now()).is_empty(), "not even the newest fits: none");
+}
+
+/// Soul's R7: a read that came back not-found is in the conversation's record too, so it is never made again; one that
+/// failed otherwise (private, too large, broken) is not.
+#[test]
+fn r7_a_not_found_read_is_remembered_and_a_broken_one_is_not() {
+    let missing = json!({ "ok": false, "failure": "not_found", "request": { "kind": "repo", "target": "GameCult/Bifrost?q=Consent  Receipt" }, "what": "a search" });
+    let broken = json!({ "ok": false, "failure": "failed", "request": { "kind": "repo", "target": "GameCult/Lodur" }, "what": "GameCult/Lodur on the forge" });
+    let exchange = exchange_of(&[turn(10, MINDS, &[], json!([missing, broken]), json!([]), json!([]))], MINDS, now(), her());
+    assert_eq!(exchange.tried, [Tried { key: "repo:gamecult/bifrost?q=consent receipt".into(), found: false, what: "a search".into() }]);
 }

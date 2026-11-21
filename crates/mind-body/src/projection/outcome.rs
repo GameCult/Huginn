@@ -247,7 +247,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     }
     for refused in decision["read_refused"].as_array().into_iter().flatten() {
         match serde_json::from_value::<ReadRefusal>(refused["why"].clone()) {
-            Ok(why) if why.told() => outcome.parts.push(Part::ReadRefused { what: words(&refused["what"]).filter(|_| why.cap()), why }),
+            Ok(why) if why.told() => outcome.parts.push(Part::ReadRefused { what: words(&refused["what"]).filter(|_| why.names_what()), why }),
             Ok(_) => outcome.omitted.push(format!("a read refused for the Interpreter's fault, not hers: {refused}")),
             Err(_) => outcome.omitted.push(format!("a refused read she cannot be told truly: {refused}")),
         }
@@ -335,6 +335,8 @@ impl Part {
             Self::StillOpen { to, words, .. } => format!("{} promise to {to}, {}, is still open:", capitalized(poss), quoted(words)),
             Self::Read { what } => format!("{cap_subj} read {what}."),
             Self::ReadFailed { what, .. } => format!("{cap_subj} reached for {what} and could not read it:"),
+            Self::ReadRefused { what: Some(what), why: ReadRefusal::InView } => format!("{cap_subj} already read {what} earlier in this conversation."),
+            Self::ReadRefused { what: Some(what), why: ReadRefusal::InViewNotFound } => format!("{cap_subj} already looked for {what} earlier in this conversation, and it was not there."),
             Self::ReadRefused { what: Some(what), .. } => format!("{cap_subj} reached for {what} and it was not read:"),
             Self::ReadRefused { what: None, .. } => format!("{cap_subj} reached for something to read and it was not read:"),
         }
@@ -395,6 +397,7 @@ impl Part {
             Self::BrokeAfter { .. } => format!(" the rest of that turn broke off, not by {poss} choice."),
             Self::Read { .. } => String::new(),
             Self::ReadFailed { failure, .. } => format!(" {}.", failure.words()),
+            Self::ReadRefused { what: Some(_), why: ReadRefusal::InView | ReadRefusal::InViewNotFound } => String::new(),
             Self::ReadRefused { why, .. } => format!(" {}.", why.words(her)),
         }
     }

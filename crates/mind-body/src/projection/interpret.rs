@@ -468,7 +468,7 @@ pub(crate) fn speech_prompt_in(packet: &Packet, narration: &str, prose: &str, tu
     let guidance = if guidance.is_empty() { String::new() } else { format!("{guidance}\n\n") };
     // What she can read, and how to name it, only when this turn can read (map 16.22.3); and what is already in her view,
     // not to be read again (K26).
-    let in_view = if packet.in_view_reads.is_empty() { String::new() } else { format!(" Already in {} view, so never named as a read: {}.", her.poss, packet.in_view_reads.iter().map(|read| read.what(her)).collect::<Vec<_>>().join("; ")) };
+    let in_view = if packet.already_read.is_empty() { String::new() } else { format!(" Already read in this conversation, so never named as a read: {}.", packet.already_read.iter().map(|tried| if tried.found { tried.what.clone() } else { format!("{} (nothing was there)", tried.what) }).collect::<Vec<_>>().join("; ")) };
     let reading = if packet.affordances.contains(&Affordance::Read) { format!("{}{in_view}\n\n", read_frame(her)) } else { String::new() };
     // Her earlier segments this wake, already decided on: context, never hers to send again.
     // Her earlier segments this wake and what she read between them. Her drafts are numbered across the whole moment, and
@@ -713,7 +713,7 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
     if let Some(raw) = parsed.read.filter(|raw| !raw.is_null()) {
         match reading(&raw, packet, prose, &found, wake) {
             Ok(read) => decision["read"] = read,
-            Err(why) => read_refused.push(json!({ "read": raw, "why": why })),
+            Err((why, what)) => read_refused.push(json!({ "read": raw, "why": why, "what": what })),
         }
     }
     if !read_refused.is_empty() {
@@ -723,20 +723,24 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
 }
 
 /// A read the answer names, resolved: its request, what it is in code's words, and the passage of her thought in this
-/// segment that reaches for it. Why not, when not.
-fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake) -> Result<Value, &'static str> {
+/// segment that reaches for it. Why not, when not, with what it was in code's words when it resolved (Soul's R7: a read
+/// she already made is told by name).
+fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake) -> Result<Value, (&'static str, Option<String>)> {
     if !packet.affordances.contains(&Affordance::Read) {
-        return Err("no_read_here");
+        return Err(("no_read_here", None));
     }
-    let asked: Asked = serde_json::from_value(raw.clone()).map_err(|_| "not_the_contract")?;
+    let asked: Asked = serde_json::from_value(raw.clone()).map_err(|_| ("not_the_contract", None))?;
     // In front of her is her prose and what she was sent, never what she read: a read cannot chain from a fetched page
     // (Soul's p1b), so no page can steer her to the next.
     let reached: Vec<String> = packet.bodies.iter().cloned().chain(std::iter::once(packet.heard.clone())).collect();
-    let request = resolve(&asked, packet, prose, &reached)?;
-    // What is in her view is not read again (K26): its latest result is there, from this conversation or this wake.
-    let read_this_wake = wake.earlier.into_iter().flat_map(|earlier| earlier["reads"].as_array().cloned().unwrap_or_default()).any(|done| done["ok"] == true && serde_json::from_value::<ReadRequest>(done["request"].clone()).is_ok_and(|done| done == request));
-    if packet.in_view_reads.contains(&request) || read_this_wake {
-        return Err("in_view");
+    let request = resolve(&asked, packet, prose, &reached).map_err(|why| (why, None))?;
+    // Nothing she read in this conversation, or this wake, is read again (K26, Soul's R7), found or not, shown or not.
+    let key = request.normal();
+    let this_wake = wake.earlier.into_iter().flat_map(|earlier| earlier["reads"].as_array().cloned().unwrap_or_default()).find(|done| (done["ok"] == true || done["failure"] == "not_found") && serde_json::from_value::<ReadRequest>(done["request"].clone()).is_ok_and(|done| done.normal() == key)).map(|done| done["ok"] == true);
+    match packet.already_read.iter().find(|tried| tried.key == key).map(|tried| tried.found).or(this_wake) {
+        Some(true) => return Err(("in_view", Some(request.what(packet.forms)))),
+        Some(false) => return Err(("in_view_not_found", Some(request.what(packet.forms)))),
+        None => {}
     }
     // The reach is located in her thought in this segment: the Interpreter's quote, or failing that the longest run of at
     // least `SPAN_MIN_WORDS` of its words found there (Soul's R5), and only where the sentence it stands in names what is
@@ -756,7 +760,7 @@ fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake
     let whole = (quote.len() >= QUOTE_MIN_WORDS).then(|| locate(&quote.join(" "))).flatten();
     let located = whole
         .or_else(|| (SPAN_MIN_WORDS..=quote.len()).rev().find_map(|size| quote.windows(size).find_map(|span| locate(&span.join(" ")))))
-        .ok_or("quote_not_located")?;
+        .ok_or(("quote_not_located", None))?;
     Ok(json!({ "kind": asked.kind, "target": asked.target.trim(), "request": request, "what": request.what(packet.forms), "quote": located }))
 }
 

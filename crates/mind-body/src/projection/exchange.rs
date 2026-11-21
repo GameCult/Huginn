@@ -28,15 +28,31 @@ pub(crate) const EXCHANGE_MINUTES: i64 = 30;
 pub(crate) struct Did {
     pub(crate) at: DateTime<Utc>,
     pub(crate) text: String,
-    /// The read this is, when it is one: a read whose result is shown is in her view.
-    pub(crate) read: Option<ReadRequest>,
 }
 
-/// Her side of the conversation, oldest first: her lines, then each distinct read once with its latest result.
+/// Her side of the conversation, oldest first: her lines, then each distinct read once with its latest result; and
+/// every read she made in it, shown or not, found or not, by its normal form (Soul's R7).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Exchange {
     pub(crate) lines: Vec<Did>,
-    pub(crate) reads: Vec<Did>,
+    pub(crate) reads: Vec<Shown>,
+    pub(crate) tried: Vec<Tried>,
+}
+
+/// A read's latest result as her view shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Shown {
+    pub(crate) at: DateTime<Utc>,
+    pub(crate) key: String,
+    pub(crate) text: String,
+}
+
+/// A read she made in this conversation: its normal form, whether it found anything, and what it was in code's words.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Tried {
+    pub(crate) key: String,
+    pub(crate) found: bool,
+    pub(crate) what: String,
 }
 
 fn at_of(record: &Value) -> Option<DateTime<Utc>> {
@@ -80,15 +96,23 @@ pub(crate) fn exchange_of(records: &[Value], room: &str, now: DateTime<Utc>, her
                 .filter(|amended| amended["event"].as_str() == Some(event))
                 .filter_map(|amended| amended["added"].as_str().map(|added| format!(" ({} added: {})", her.subj, spoken(added))))
                 .collect();
-            exchange.lines.push(Did { at: *at, text: format!("- {}{reply}: {}{}", time_of(*at, now), spoken(text), added.join("")), read: None });
+            exchange.lines.push(Did { at: *at, text: format!("- {}{reply}: {}{}", time_of(*at, now), spoken(text), added.join("")) });
+        }
+        for read in decision["reads"].as_array().into_iter().flatten() {
+            let Ok(request) = serde_json::from_value::<ReadRequest>(read["request"].clone()) else { continue };
+            let found = read["ok"] == true;
+            if found || read["failure"] == "not_found" {
+                exchange.tried.retain(|tried| tried.key != request.normal());
+                exchange.tried.push(Tried { key: request.normal(), found, what: read["what"].as_str().unwrap_or_default().to_owned() });
+            }
         }
         for read in decision["reads"].as_array().into_iter().flatten().filter(|read| read["ok"] == true) {
             let (Ok(request), Some(what), Some(text)) = (serde_json::from_value::<ReadRequest>(read["request"].clone()), read["what"].as_str(), read["text"].as_str()) else { continue };
             // Each distinct thing once, its latest result.
-            exchange.reads.retain(|done| done.read.as_ref() != Some(&request));
+            exchange.reads.retain(|done| done.key != request.normal());
             let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
             let fence = "`".repeat(longest.max(3) + 1);
-            exchange.reads.push(Did { at: *at, text: format!("{} read {what} ({}):\n{fence}\n{text}\n{fence}", capitalized(her.subj), time_of(*at, now)), read: Some(request) });
+            exchange.reads.push(Shown { at: *at, key: request.normal(), text: format!("{} read {what} ({}):\n{fence}\n{text}\n{fence}", capitalized(her.subj), time_of(*at, now)) });
         }
     }
     exchange
@@ -97,23 +121,22 @@ pub(crate) fn exchange_of(records: &[Value], room: &str, now: DateTime<Utc>, her
 /// Her side of the conversation as her view shows it, under `budget` bytes, heading included, and the reads it shows:
 /// everything, or, when it does not fit, the window shrunk from its old end a whole minute at a time, whole lines and
 /// whole results only, the heading saying since when. Empty when she has done nothing here, or not even the newest fits.
-pub(crate) fn render(exchange: &Exchange, her: Forms, budget: usize, now: DateTime<Utc>) -> (String, Vec<ReadRequest>) {
-    let all: Vec<&Did> = exchange.lines.iter().chain(&exchange.reads).collect();
-    let Some(mut start) = all.iter().map(|did| did.at).min() else { return (String::new(), Vec::new()) };
+pub(crate) fn render(exchange: &Exchange, her: Forms, budget: usize, now: DateTime<Utc>) -> String {
+    let Some(mut start) = exchange.lines.iter().map(|did| did.at).chain(exchange.reads.iter().map(|shown| shown.at)).min() else { return String::new() };
     let mut shrunk = false;
     loop {
         let lines: Vec<&Did> = exchange.lines.iter().filter(|did| did.at >= start).collect();
-        let reads: Vec<&Did> = exchange.reads.iter().filter(|did| did.at >= start).collect();
+        let reads: Vec<&Shown> = exchange.reads.iter().filter(|shown| shown.at >= start).collect();
         if lines.is_empty() && reads.is_empty() {
-            return (String::new(), Vec::new());
+            return String::new();
         }
         let since = if shrunk { format!(" since {}", time_of(start, now)) } else { String::new() };
         let heading = format!("What {} {} said and read in this conversation{since}:", her.subj, her.has);
-        let block = std::iter::once(heading).chain(lines.iter().chain(&reads).map(|did| did.text.clone())).collect::<Vec<_>>().join("\n");
+        let block = std::iter::once(heading).chain(lines.iter().map(|did| did.text.clone())).chain(reads.iter().map(|shown| shown.text.clone())).collect::<Vec<_>>().join("\n");
         if block.len() <= budget {
-            return (block, reads.iter().filter_map(|did| did.read.clone()).collect());
+            return block;
         }
-        let oldest = lines.iter().chain(&reads).map(|did| did.at).min().unwrap_or(now);
+        let oldest = lines.iter().map(|did| did.at).chain(reads.iter().map(|shown| shown.at)).min().unwrap_or(now);
         start = floor_minute(oldest) + chrono::Duration::minutes(1);
         shrunk = true;
     }

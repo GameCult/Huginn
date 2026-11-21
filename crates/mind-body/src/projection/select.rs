@@ -37,7 +37,6 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::Affordance;
 use super::domain::{About, Digest, Item, floor_minute};
 use super::exchange::{self, Exchange};
-use super::read::ReadRequest;
 use super::outcome::Outcome;
 use super::tuning::{LensWeights, Tuning};
 use crate::address::localpart;
@@ -356,8 +355,9 @@ pub(crate) struct Packet {
     pub now_ms: u64,
     /// Her own Matrix id: her pronouns are not listed among the people named (`named_pronouns`).
     pub own_sender: String,
-    /// The reads whose latest result is in her view this turn: not read again (K26), and marked for the Interpreter.
-    pub in_view_reads: Vec<ReadRequest>,
+    /// Every read she made in this conversation, shown or not, found or not (K26, Soul's R7): never made again, and
+    /// marked for the Interpreter.
+    pub already_read: Vec<exchange::Tried>,
     /// What came of her last turn that the outcome's guard left out, whole: counted in the packet's last outcome line and
     /// reported here (map 16.20.5, I16.11), never shown to a model.
     pub unshown: Vec<String>,
@@ -2212,10 +2212,11 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     // Her view (map 16.23.1): promises, then her domain; the room follows them in what she reads (`narrate::read_after`).
     let promises_over = promises_view.len() > tuning.select.promises_bytes;
     // Her side of the conversation, between her promises and her domain (map 16.24.1).
-    let (exchange_view, in_view_reads) = inputs.exchange.map(|exchange| exchange::render(exchange, her, tuning.select.exchange_bytes, inputs.now)).unwrap_or_default();
+    let exchange_view = inputs.exchange.map(|exchange| exchange::render(exchange, her, tuning.select.exchange_bytes, inputs.now)).unwrap_or_default();
+    let already_read = inputs.exchange.map(|exchange| exchange.tried.clone()).unwrap_or_default();
     let in_view = [promises_view.as_str(), exchange_view.as_str(), domain_view.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
     let mut sections = context.sizes();
     (sections.promises, sections.domain) = (promises_view.len(), domain_view.len());
     let now_ms = u64::try_from(inputs.now.timestamp_millis()).unwrap_or_default();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, quotable, promises, domain, domain_shown, in_view, promises_over, now_ms, own_sender: inputs.people.own_sender.to_owned(), in_view_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, quotable, promises, domain, domain_shown, in_view, promises_over, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
 }
