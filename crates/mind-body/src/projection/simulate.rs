@@ -708,16 +708,34 @@ fn promises_markdown(out: &mut String, turn: &Value) {
         }
         out.push('\n');
     }
+    // Every field of what the commit applied (map 16.25.7, Low 7): a close is never seen only in a later view.
     let committed = &turn["committed"];
-    let opened = committed["opened"].as_array().cloned().unwrap_or_default();
-    let refused = committed["refused"].as_array().cloned().unwrap_or_default();
-    if !opened.is_empty() || !refused.is_empty() {
+    let list = |key: &str| committed[key].as_array().cloned().unwrap_or_default();
+    let (opened, closed, reaffirmed, blocked, refused) = (list("opened"), list("closed"), list("reaffirmed"), list("blocked"), list("refused"));
+    let pruned = committed["pruned"].as_u64().unwrap_or(0);
+    let id = |entry: &Value| entry["id"].as_str().unwrap_or_default().to_owned();
+    if [&opened, &closed, &reaffirmed, &blocked, &refused].iter().any(|items| !items.is_empty()) || pruned > 0 {
         let _ = writeln!(out, "Committed:\n");
         for entry in &opened {
-            let _ = writeln!(out, "- opened `{}` ({}, to {}): {}", entry["id"].as_str().unwrap_or_default(), entry["status"].as_str().unwrap_or_default(), entry["to"].as_str().unwrap_or("the room"), entry["words"].as_str().unwrap_or_default());
+            let _ = writeln!(out, "- opened `{}` ({}, to {}): {}", id(entry), entry["status"].as_str().unwrap_or_default(), entry["to"].as_str().unwrap_or("the room"), entry["words"].as_str().unwrap_or_default());
+        }
+        for done in &closed {
+            let by = &done["entry"]["closedBy"];
+            let words = by["words"].as_str().map_or_else(|| done["by"].as_str().unwrap_or_default().to_owned(), str::to_owned);
+            let _ = writeln!(out, "- closed {} {} by {}: \"{words}\"", id(&done["entry"]), done["how"].as_str().unwrap_or_default(), by["act"].as_str().unwrap_or_default());
+        }
+        for entry in &reaffirmed {
+            let again = entry["reaffirmed"].as_array().and_then(|said| said.last()).map_or("", |said| said["words"].as_str().unwrap_or_default());
+            let _ = writeln!(out, "- reaffirmed `{}`: \"{again}\"", id(entry));
+        }
+        for entry in &blocked {
+            let _ = writeln!(out, "- blocked `{}` by read {}: {}", id(entry), entry["blockedBy"]["n"], entry["blockedBy"]["what"].as_str().unwrap_or_default());
         }
         for one in &refused {
             let _ = writeln!(out, "- refused ({}): `{}`", one["reason"].as_str().unwrap_or_default(), one["proposal"]);
+        }
+        if pruned > 0 {
+            let _ = writeln!(out, "- pruned {pruned} closed {}", if pruned == 1 { "entry" } else { "entries" });
         }
         out.push('\n');
     }

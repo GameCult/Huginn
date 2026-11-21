@@ -493,7 +493,10 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
         // A failed call on a later segment fails that segment only: what was decided before it stands, and posts and
         // applies (Soul p5); the failure, with what it cost, is recorded beside it.
         if next.get("failed").is_some() {
-            decision["later_failed"] = json!({ "segment": reads.len() + 1, "failed": next["failed"], "raw": next.get("raw"), "usage": next["usage"] });
+            // Its own calls only: the earlier ones ride in `decision` already, so each is counted once.
+            let before = decision["calls"].as_array().map_or(0, Vec::len);
+            let own: Vec<Value> = next["calls"].as_array().into_iter().flatten().skip(before).cloned().collect();
+            decision["later_failed"] = json!({ "segment": reads.len() + 1, "failed": next["failed"], "raw": next.get("raw"), "calls": own });
             break;
         }
         decision = next;

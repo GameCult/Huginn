@@ -2148,7 +2148,7 @@ fn a_gap_naming_an_echo_refused_draft_quotes_nothing_next_turn() {
         here: Some("#swarm:gamecult.org".into()),
         ..Room::default()
     };
-    for kind in ["conditional", "addressee", "elsewhere", "missing_affordance"] {
+    for kind in ["addressee", "elsewhere", "missing_affordance"] {
         let decision = interpret::tests::answered(&last, &format!("<typed>{words}</typed>"), json!({ "say": [{ "draft": 1 }], "gaps": [{ "kind": kind, "draft": 1, "quote": null, "detail": "" }] }));
         assert_eq!(decision["refused"][0]["reason"], "echo", "{kind}");
         let record = json!({ "interpreter": decision, "posted": [] });

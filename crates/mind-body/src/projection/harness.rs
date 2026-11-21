@@ -537,7 +537,21 @@ Usage: {}
         quoted(out, persona["prose"].as_str().unwrap_or_default());
     }
     interpreter_markdown(out, &render["interpreter"]);
-    let _ = writeln!(out, "Usage: projector {}; persona {}; interpreter {}\n", usage_line(&render["usage"]), usage_line(&persona["usage"]), usage_line(&render["interpreter"]["usage"]));
+    let _ = writeln!(out, "Usage: projector {}; persona {}; interpreter {}\n", usage_line(&render["usage"]), usage_line(&persona["usage"]), usage_line(&calls_usage(&render["interpreter"])));
+}
+
+/// The Interpreter's usage over a wake: every call in its `calls`, summed field by field (map 16.25.7, Low 6). None when
+/// it made no call.
+fn calls_usage(decision: &Value) -> Value {
+    let calls: Vec<&Value> = decision["calls"].as_array().into_iter().flatten().map(|call| &call["usage"]).filter(|usage| usage.is_object()).collect();
+    if calls.is_empty() {
+        return Value::Null;
+    }
+    let mut sum = serde_json::Map::new();
+    for field in USAGE_FIELDS {
+        sum.insert(field.to_owned(), calls.iter().map(|usage| usage[field].as_u64().unwrap_or(0)).sum::<u64>().into());
+    }
+    Value::Object(sum)
 }
 
 /// The Interpreter's speech decision: each line said with its room, mentions, reply target and the draft it is; each
@@ -576,6 +590,14 @@ pub(crate) fn interpreter_markdown(out: &mut String, decision: &Value) {
     }
     for gap in decision["gaps"].as_array().into_iter().flatten() {
         let _ = writeln!(out, "- gap: {gap}");
+    }
+    // How every draft was accounted for (map 16.25.7, Low 7): each one held or superseded, and an answer asked again.
+    for unsent in decision["unsent"].as_array().into_iter().flatten() {
+        let _ = writeln!(out, "- unsent draft {} ({}): \"{}\"", unsent["draft"], unsent["how"].as_str().unwrap_or_default(), unsent["quote"].as_str().unwrap_or_default());
+    }
+    if let Some(failed) = decision["retried"]["failed"].as_str() {
+        let drafts = decision["retried"]["drafts"].as_array().map(|drafts| drafts.iter().map(Value::to_string).collect::<Vec<_>>().join(", ")).map_or_else(String::new, |list| format!(", drafts {list}"));
+        let _ = writeln!(out, "- retried: {failed}{drafts}");
     }
     // Her reads this wake (map 16.22.3): what, why, and whether it returned; never the content, which her prose shows.
     for read in decision["reads"].as_array().into_iter().flatten() {

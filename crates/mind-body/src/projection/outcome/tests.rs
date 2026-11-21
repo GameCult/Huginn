@@ -46,16 +46,14 @@ fn a_line_replying_to_no_listed_line_is_told_with_his_draft() {
 fn each_gap_is_told_by_its_kind_with_a_draft_as_written_and_a_thought_as_thought() {
     let prose = "If Kiko asks again: <typed>Fine, you win.</typed> I want to see the shape of that sound. I'll tell Meta I'm fine, more or less.";
     let gaps = json!([
-        { "kind": "conditional", "draft": 1, "quote": null, "detail": "only if asked" },
         { "kind": "missing_affordance", "draft": null, "quote": "I want to see the shape of that sound.", "detail": "MODEL-DETAIL he has no spectrogram" },
         { "kind": "unwritten", "draft": null, "quote": "I'll tell Meta I'm fine, more or less.", "detail": "" },
         { "kind": "elsewhere", "draft": null, "quote": "tell", "detail": "" },
     ]);
-    let (lines, omitted) = told(&record(prose, json!({ "say": [], "gaps": gaps }), &[]));
+    let (lines, omitted) = told(&record(prose, json!({ "say": [], "gaps": gaps, "unsent": [{ "draft": 1, "how": "held", "quote": "If Kiko asks again" }] }), &[]));
     assert_eq!(
         lines,
         [
-            "- Nothing reached #minds:gamecult.org. He wrote this and did not send it, and it is not sent unless he sends it: \"Fine, you win.\".",
             "- Nothing happened. He reached for something he has no way to do from here, now or later, and it will not happen by itself. In his thought: \"I want to see the shape of that sound.\". That he wanted it is kept in his record; no one has taken it up.",
             "- Nothing reached #minds:gamecult.org. He meant to say something and wrote no words to send. In his thought: \"I'll tell Meta I'm fine, more or less.\".",
         ]
@@ -178,8 +176,8 @@ fn an_amendment_is_told_by_the_actuators_receipt() {
 
 #[test]
 fn a_note_to_self_is_told_as_left_and_never_as_read() {
-    let prose = "Then I stop. <typed>The kettle wants a softer attack.</typed> <typed>And the door.</typed>";
-    let note = |suggest: Value| record(prose, crate::projection::interpret::tests::holding_the_rest(json!({ "say": [], "gaps": [], "suggest": suggest }), prose, "Then I stop"), &[]);
+    let prose = "Then I stop for now. <typed>The kettle wants a softer attack.</typed> <typed>And the door.</typed>";
+    let note = |suggest: Value| record(prose, crate::projection::interpret::tests::holding_the_rest(json!({ "say": [], "gaps": [], "suggest": suggest }), prose, "Then I stop for now"), &[]);
     let (left, _) = told(&note(json!([{ "kind": "idea", "draft": 1, "about": null, "private": false }])));
     assert_eq!(left, ["- He left Self a note: \"The kettle wants a softer attack.\". It waits in Self's inbox until Self reads it; nothing tells him when, and nothing in it happens by itself."]);
     let (private, _) = told(&note(json!([{ "kind": "idea", "draft": 1, "about": null, "private": true }])));
@@ -198,7 +196,7 @@ fn soul_someone_elses_words_in_his_thought_are_shown_as_his_thought_never_as_his
 
 #[test]
 fn soul_a_gap_that_contradicts_what_went_out_is_not_told() {
-    let (lines, omitted) = told(&record("<typed>Hi Nibu.</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [{ "kind": "conditional", "draft": 1, "quote": null, "detail": "" }] }), &["Hi Nibu."]));
+    let (lines, omitted) = told(&record("<typed>Hi Nibu.</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [{ "kind": "addressee", "draft": 1, "quote": null, "detail": "" }] }), &["Hi Nibu."]));
     assert_eq!(lines, ["- #minds:gamecult.org has, from him: \"Hi Nibu.\"."]);
     assert!(omitted.iter().any(|why| why.contains("acted")), "{omitted:?}");
 }
@@ -208,16 +206,15 @@ fn every_row() -> Vec<Value> {
     let text = "Missed you too. I'll send the render tonight.";
     let mut broke = record("<typed>Hi Nibu.</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [] }), &["Hi Nibu."]);
     broke["broke_after"] = json!("commit");
-    let prose = "Then I stop. <typed>The kettle wants a softer attack.</typed> <typed>And the door.</typed>";
-    let note = |suggest: Value| record(prose, crate::projection::interpret::tests::holding_the_rest(json!({ "say": [], "gaps": [], "suggest": suggest }), prose, "Then I stop"), &[]);
+    let prose = "Then I stop for now. <typed>The kettle wants a softer attack.</typed> <typed>And the door.</typed>";
+    let note = |suggest: Value| record(prose, crate::projection::interpret::tests::holding_the_rest(json!({ "say": [], "gaps": [], "suggest": suggest }), prose, "Then I stop for now"), &[]);
     vec![
         record("<typed>The economy is still the least-built part!</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [] }), &[]),
         record("<typed>One.</typed> <typed>Two.</typed> <typed>Three.</typed>", json!({ "say": [{ "draft": 1 }, { "draft": 2 }, { "draft": 3 }], "gaps": [] }), &["One.", "Two."]),
         record("<typed>Passing it on.</typed>", json!({ "say": [{ "draft": 1, "in_reply_to": "q9" }], "gaps": [] }), &[]),
         record(
             "If Kiko asks again: <typed>Fine, you win.</typed> <typed>Tell her.</typed> <typed>Later, maybe.</typed> I want to see the shape of that sound. I'll tell Meta I'm fine, more or less. <typed>And then",
-            json!({ "say": [], "gaps": [
-                { "kind": "conditional", "draft": 1, "quote": null, "detail": "" },
+            json!({ "say": [], "unsent": [{ "draft": 1, "how": "held", "quote": "If Kiko asks again" }], "gaps": [
                 { "kind": "addressee", "draft": 2, "quote": null, "detail": "" },
                 { "kind": "elsewhere", "draft": 3, "quote": null, "detail": "" },
                 { "kind": "missing_affordance", "draft": null, "quote": "I want to see the shape of that sound.", "detail": "" },
@@ -323,7 +320,7 @@ fn a_withheld_quote_claims_nothing_about_where_its_words_came_from() {
 #[test]
 fn a_record_that_does_not_say_what_its_turn_heard_withholds_every_quote() {
     let prose = "<typed>Back at the kettle.</typed> <typed>Fine, you win.</typed> I want to see the shape of that sound.";
-    let gaps = json!([{ "kind": "conditional", "draft": 2, "quote": null, "detail": "" }, { "kind": "missing_affordance", "draft": null, "quote": "I want to see the shape of that sound.", "detail": "" }]);
+    let gaps = json!([{ "kind": "elsewhere", "draft": 2, "quote": null, "detail": "" }, { "kind": "missing_affordance", "draft": null, "quote": "I want to see the shape of that sound.", "detail": "" }]);
     let mut record = record(prose, json!({ "say": [{ "draft": 1 }], "gaps": gaps }), &["Back at the kettle."]);
     let (shown, _) = told(&record);
     assert!(shown.iter().any(|line| line.contains("\"Back at the kettle.\"")) && shown.iter().any(|line| line.contains("\"Fine, you win.\"")) && shown.iter().any(|line| line.contains("\"I want to see the shape of that sound.\"")), "with `heard`, his words are shown: {shown:?}");

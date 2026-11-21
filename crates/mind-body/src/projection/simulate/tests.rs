@@ -779,3 +779,29 @@ fn r5_the_report_shows_the_packets_flags() {
     flags_markdown(&mut out, &turn);
     assert_eq!(out, "Packet flags: promises over their guard: yes (all shown); domain view: since 2026-11-20T09:01:00+00:00, 3 older items left out; guards bound: outcome; clipped: (identity)\n\n");
 }
+
+/// K31 (map 16.25.7, Low 7): the report shows the accounting. A turn with an unsent draft, a retry, a kept close, a
+/// reaffirmation, a block and a prune renders each, so no commit effect is seen only in a later view.
+#[test]
+fn k31_report_renders_accounting() {
+    let decision = json!({
+        "said": [], "gaps": [],
+        "unsent": [{ "draft": 2, "how": "held", "quote": "I hold that one back" }],
+        "retried": { "failed": "the answer leaves drafts unaccounted", "drafts": [2] }
+    });
+    let mut out = String::new();
+    crate::projection::harness::interpreter_markdown(&mut out, &decision);
+    assert_eq!(out, "**Interpreter: nothing said.**\n\n- unsent draft 2 (held): \"I hold that one back\"\n- retried: the answer leaves drafts unaccounted, drafts 2\n\n");
+    let turn = json!({
+        "report": { "packet": { "in_view": "" }, "renders": [{ "interpreter": { "state": [] } }] },
+        "committed": {
+            "opened": [], "refused": [], "pruned": 2,
+            "closed": [{ "entry": { "id": "c-r1-t1-1", "closedBy": { "act": "said", "event": "9", "words": "Thanks, Deru." } }, "how": "kept", "to_name": "Deru", "by": null }],
+            "reaffirmed": [{ "id": "c-r1-t1-2", "reaffirmed": [{ "at": "2026-11-20T15:00:00Z", "event": "8", "words": "I'll send it tonight" }] }],
+            "blocked": [{ "id": "c-r1-t1-3", "blockedBy": { "act": "read", "n": 1, "what": "GameCult/Bifrost#89 on the forge" } }]
+        }
+    });
+    let mut out = String::new();
+    promises_markdown(&mut out, &turn);
+    assert_eq!(out, "Committed:\n\n- closed c-r1-t1-1 kept by said: \"Thanks, Deru.\"\n- reaffirmed `c-r1-t1-2`: \"I'll send it tonight\"\n- blocked `c-r1-t1-3` by read 1: GameCult/Bifrost#89 on the forge\n- pruned 2 closed entries\n\n");
+}

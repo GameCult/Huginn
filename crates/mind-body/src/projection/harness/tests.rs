@@ -357,7 +357,6 @@ fn soul_k9_each_outcome_fixture_opens_the_packet_with_his_words_verbatim() {
     for (file, told) in [
         ("posted.json", "- !dm-meta:gamecult.org has, from him: \"Missed you too. I'll send the render tonight.\"."),
         ("refused.json", "- Nothing reached !dm-meta:gamecult.org. What he wrote was mostly the words he had just been sent, so none of it was sent."),
-        ("conditional.json", "- Nothing reached !dm-meta:gamecult.org. He wrote this and did not send it, and it is not sent unless he sends it: \"Honestly? Tired. Good tired, mostly.\"."),
         ("missing-affordance.json", "it will not happen by itself. In his thought: \"I want to show her the render, not describe it.\"."),
     ] {
         let record: Value = serde_json::from_str(&std::fs::read_to_string(fixtures().join("outcomes").join(file)).unwrap()).unwrap();
