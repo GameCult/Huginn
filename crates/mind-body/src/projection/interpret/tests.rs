@@ -1092,3 +1092,16 @@ fn r10_a_promise_whose_needs_this_body_cannot_reach_is_blocked_with_a_gap() {
     let words = answered(&packet(), notes, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "release notes by tomorrow morning", "to": null, "doable": true, "reaffirms": null, "needs": "words_only" }] }], "gaps": [] }));
     assert_eq!(words["state"][0]["doable"], true, "{words}");
 }
+
+/// Soul's R10 probe (F.2 r8, Aqua): the one link she heard, quoted in a line, is one link, not two (the quoted copy ended
+/// in `"`), so "the link" anchors it.
+#[test]
+fn r10_one_link_heard_in_a_quoted_line_is_one_link() {
+    let mut aqua = reading_packet();
+    let said = "Aqua, Nibu: found this on physical modelling of plosives and waveguides, thought of you two https://ccrma.stanford.edu/~jos/pasp/";
+    aqua.heard = format!("Said to her:\n- Deru in #minds:gamecult.org: {}", serde_json::to_string(said).unwrap());
+    aqua.bodies = vec![said.to_owned()];
+    let prose = "The link is close to the stop work I just merged. I'll open it before I say more.";
+    let read = asked(&aqua, prose, json!({ "kind": "web", "target": "https://ccrma.stanford.edu/~jos/pasp/", "quote": "I'll open it before I say more" }));
+    assert_eq!(read["read"]["request"], json!({ "kind": "web", "target": "https://ccrma.stanford.edu/~jos/pasp/" }), "{read}");
+}

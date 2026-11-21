@@ -772,7 +772,7 @@ fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake
     // A link is named too by the possessive of the one who posted it ("Deru's link"), when that person posted exactly
     // one link in front of her (Soul's R9).
     if let ReadRequest::Web(url) = &request {
-        let links = |line: &crate::projection::select::Quotable| line.text.split_whitespace().filter(|word| word.starts_with("http://") || word.starts_with("https://")).map(str::to_owned).collect::<BTreeSet<_>>();
+        let links = |line: &crate::projection::select::Quotable| line.text.split_whitespace().filter_map(link_of).map(str::to_owned).collect::<BTreeSet<_>>();
         for line in packet.quotable.iter().filter(|line| links(line).contains(url)) {
             let theirs: BTreeSet<String> = packet.quotable.iter().filter(|other| other.sender == line.sender).flat_map(links).collect();
             if let (1, Some(first)) = (theirs.len(), line.who.split([',', ' ']).next().filter(|first| !first.is_empty())) {
@@ -844,7 +844,7 @@ fn target_words(request: &ReadRequest) -> Vec<String> {
 fn targets_in_view(request: &ReadRequest, packet: &Packet, prose: &str, reached: &[String]) -> BTreeSet<String> {
     let words = || std::iter::once(prose).chain(reached.iter().map(String::as_str)).flat_map(str::split_whitespace);
     match request {
-        ReadRequest::Web(_) => words().filter(|word| word.starts_with("http://") || word.starts_with("https://")).map(|url| ReadRequest::Web(url.to_owned()).normal()).collect(),
+        ReadRequest::Web(_) => words().filter_map(link_of).map(|url| ReadRequest::Web(url.to_owned()).normal()).collect(),
         ReadRequest::Repo(_) | ReadRequest::Campaign(_) => {
             let domain = packet.domain.iter().map(|line| match &line.about {
                 crate::projection::domain::About::Repo(repo) => ReadRequest::Repo(repo.clone()),
@@ -855,6 +855,13 @@ fn targets_in_view(request: &ReadRequest, packet: &Packet, prose: &str, reached:
         }
         ReadRequest::Mind(_) => BTreeSet::new(),
     }
+}
+
+/// The web address a word of text is, without the quotes and punctuation around it (Soul's R10: a line quoted in what
+/// she heard ends its address with `"`, which made one link two).
+fn link_of(word: &str) -> Option<&str> {
+    let link = word.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | '.' | ';' | ':' | '!' | '?' | '\u{201c}' | '\u{201d}' | '\u{2018}' | '\u{2019}'));
+    (link.starts_with("http://") || link.starts_with("https://")).then_some(link)
 }
 
 /// Whether a sentence holds a word that only refers to a thing that can be read: "that page", "the diff".
