@@ -182,3 +182,12 @@ fn r9_one_matcher_stems_for_the_fixture_and_the_live_forge() {
     assert_eq!(repo_read(&Recorded, "GameCult/Bifrost?q=consent receipts"), repo_read(&Recorded, "GameCult/Bifrost?q=consent receipt"));
     assert!(repo_read(&Recorded, "GameCult/Bifrost?q=consent receipts").unwrap().starts_with("- #71 "));
 }
+
+/// Soul's R9: a fixture search lists a change once by its number, even when its recorded text opens with the number.
+#[test]
+fn r9_a_fixture_search_says_the_number_once() {
+    let fixture: ReadFixture = serde_json::from_value(serde_json::json!([{ "kind": "repo", "target": "GameCult/Bifrost#87", "text": "#87 Merge pages and notices (opened by heimdall, merged)
+
+Prove both." }])).unwrap();
+    assert_eq!(fixture.read(&ReadRequest::Repo("GameCult/Bifrost?q=merge pages".into()), Utc::now()), Ok("- #87 Merge pages and notices (opened by heimdall, merged)".into()));
+}

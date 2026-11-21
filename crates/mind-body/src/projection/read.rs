@@ -410,7 +410,9 @@ fn fixture_search(entries: &[ReadEntry], request: &ReadRequest) -> Option<String
         .filter_map(|entry| {
             let (of, number) = entry.target.split_once('#')?;
             let (title, body) = entry.text.as_deref()?.split_once('\n').unwrap_or((entry.text.as_deref()?, ""));
+            // A recorded text that opens with its own number ("#87 Merge pages…") is listed without saying it twice.
             let title = title.trim();
+            let title = title.strip_prefix(&format!("#{number}")).map_or(title, str::trim_start);
             (of.to_lowercase() == repo && (search_finds(words, title) || search_finds(words, body))).then(|| format!("- #{number} {title}"))
         })
         .collect();
