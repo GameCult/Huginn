@@ -911,9 +911,16 @@ fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake
             let start = start.max(wake.from);
             SourceSpan::locate(&prose[start..end], text)
                 .map(|span| (start + span.start_byte(), start + span.end_byte()))
-                // The anchor is looked for across the whole segment, not only the sentence the quote stands in (Soul's
-                // R9): "I'll start with #86. The saga code will say…" names #86.
-                .filter(|_| anchors(&prose[wake.from.min(prose.len())..]))
+                // The anchor is looked for across the paragraph the quote stands in, within this segment: not only its
+                // sentence (Soul's R9: "I'll start with #86. The saga code will say…" names #86), and not a paragraph
+                // apart, where "Meta's notes link asked for nothing" names a link she is not reaching for (Soul's R12
+                // deviation 4, map 16.26).
+                .filter(|(at, to)| {
+                    let from = wake.from.min(prose.len());
+                    let open = prose[from..*at].rfind("\n\n").map_or(from, |gap| from + gap + 2);
+                    let close = prose[*to..].find("\n\n").map_or(prose.len(), |gap| *to + gap);
+                    anchors(&prose[open..close])
+                })
                 .map(|(at, to)| prose[at..to].to_owned())
         })
     };

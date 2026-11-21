@@ -1221,7 +1221,8 @@ fn k30_doable_is_derived() {
 /// link, so "the page" names neither by itself. Her promise anchors the reach for its own target, and only that one.
 ///
 /// The room's lines are in what reached her and among the lines she may reply to, as a real packet has them (K33,
-/// Soul's R12 deviation 4).
+/// Soul's R12 deviation 4). R9's possessive then names Meta's link ("Meta's notes link", in her prose), but a paragraph
+/// apart from the one that reaches ("Open the page"), so it anchors nothing (map 16.26).
 #[test]
 fn k30_f1_r9_promised_read_is_anchored() {
     let prose = "Aqua said she hasn't opened it either. I said I'd read it properly, and I haven't. Same bill, two names on it. Hers is honest about it. Mine was a promise made while it was still unopened.\n\nI don't need to say anything to the room about that. Opening the link is the only thing that pays it. When I've read enough to say which part is about plosives and which about waveguides, I'll speak. Until then, anything I said would just be the promise again.\n\nAqua's question to Heimdall isn't mine to answer. Meta's notes link asked for nothing. Kiko's request to Deru isn't mine either.\n\nOpen the page. Start at the top, not at the plosive part. Find out whether it's a book or a single page. Then I'll know how long \"properly\" is.";
