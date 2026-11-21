@@ -232,6 +232,30 @@ fn repo_target(target: &str) -> Option<String> {
     (plain(name) && suffix_ok).then(|| format!("GameCult/{name}{suffix}"))
 }
 
+/// Words that carry no content of their own: a recall or a search made of these alone names nothing (Soul's R7).
+const STOPWORDS: [&str; 64] = [
+    "a", "an", "the", "and", "or", "but", "of", "to", "in", "on", "at", "for", "with", "by", "from", "about", "as", "into", "is", "are", "was", "were", "be",
+    "been", "it", "its", "this", "that", "these", "those", "i", "me", "my", "we", "our", "you", "your", "he", "him", "his", "she", "her", "they", "them",
+    "their", "what", "which", "who", "how", "when", "where", "why", "do", "does", "did", "not", "no", "so", "if", "then", "there", "here", "just", "some",
+];
+
+/// The words of `text`, lowercased, split at anything that is not a letter or a digit.
+pub(crate) fn word_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// Whether a word carries content: not one of `STOPWORDS`.
+fn content(word: &str) -> bool {
+    !STOPWORDS.contains(&word)
+}
+
+/// The repo a repo target names, lowercased: `GameCult/Bifrost#89` names `bifrost`. None when it is no repo target.
+pub(crate) fn repo_name(target: &str) -> Option<String> {
+    let target = repo_target(target.trim())?;
+    let rest = &target["GameCult/".len()..];
+    Some(rest[..rest.find(['/', '#', '@', '?']).unwrap_or(rest.len())].to_lowercase())
+}
+
 /// What the Interpreter named, resolved, or why not: a domain line's id must be one the packet listed; a web address must
 /// stand verbatim in her prose or in what reached her (`reached`); a repo target must be a public GameCult one; a recall
 /// must say something.
@@ -243,12 +267,25 @@ pub(crate) fn resolve(asked: &Asked, packet: &Packet, prose: &str, reached: &[St
             About::Repo(repo) => ReadRequest::Repo(repo.clone()),
             About::Campaign(slug) => ReadRequest::Campaign(slug.clone()),
         }).ok_or("no_such_domain_line"),
-        Kind::Mind if !target.is_empty() && target.len() <= 200 => Ok(ReadRequest::Mind(target.to_owned())),
-        Kind::Mind => Err("no_recall_words"),
+        // A recall is by her own words (Soul's R7): at least two that carry content, as a run her prose has.
+        Kind::Mind => {
+            let words = word_tokens(target);
+            let said = word_tokens(prose);
+            let run = !words.is_empty() && said.windows(words.len()).any(|window| window == words.as_slice());
+            if target.len() <= 200 && words.iter().filter(|word| content(word)).count() >= 2 && run { Ok(ReadRequest::Mind(target.to_owned())) } else { Err("no_recall_words") }
+        }
         // A digest id resolves only as a domain item, never inside a repo target (`GameCult/Bifrost#d3`, Soul's R5).
         // A search's words must stand in her prose (map 16.24.3), as a quote must.
         Kind::Repo => match repo_target(target) {
-            Some(target) if target.split_once("?q=").is_some_and(|(_, words)| !prose.to_lowercase().contains(&words.trim().to_lowercase())) => Err("search_words_not_in_her_thought"),
+            // A search is by whole words of her prose, at least one that carries content (Soul's R7).
+            Some(target)
+                if target.split_once("?q=").is_some_and(|(_, words)| {
+                    let (words, said) = (word_tokens(words), word_tokens(prose));
+                    !words.iter().all(|word| said.contains(word)) || !words.iter().any(|word| content(word))
+                }) =>
+            {
+                Err("search_words_not_in_her_thought")
+            }
             Some(target) => Ok(ReadRequest::Repo(target)),
             None if target.to_lowercase().starts_with("gamecult/") || digest_id(target) => Err("malformed_target"),
             None => Err("not_a_gamecult_repo"),

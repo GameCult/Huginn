@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 use super::interpret::drafts;
 use super::narrate::words;
+use super::read::ReadRequest;
 
 /// How long a closed promise stays in her state before the commit removes it.
 pub(crate) const CLOSED_KEPT_DAYS: i64 = 7;
@@ -279,14 +280,13 @@ pub(crate) fn apply(state: &Value, record: &Value, prose: &str, key: &str, now: 
 /// read becomes `blocked` when this turn read that target, or searched the same repo, and found nothing. It cites the
 /// read. A read that succeeded leaves the promise open: telling the person is the kept act.
 fn block_on_failed_reads(state: &mut Value, record: &Value, applied: &mut Applied) {
-    let repo_of = |target: &str| target.split(['#', '?', '/', '@']).take(2).collect::<Vec<_>>().join("/");
     let failed: Vec<&Value> = record["interpreter"]["reads"].as_array().into_iter().flatten().filter(|read| read["ok"] == false && read["failure"] == "not_found").collect();
     for entry in state.get_mut("commitments").and_then(Value::as_array_mut).into_iter().flatten().filter(|entry| entry["status"] == "open") {
         let Some(needs) = entry["needs"].as_str().map(str::to_owned) else { continue };
-        let Some(read) = failed.iter().find(|read| {
-            let target = read["request"]["target"].as_str().unwrap_or_default();
-            target == needs || (target.contains("?q=") && repo_of(target) == repo_of(&needs))
-        }) else {
+        // Only a read or search of the needed item itself blocks it (Soul's R7): a search of its repo for something else
+        // does not.
+        let key = ReadRequest::Repo(needs.clone()).normal();
+        let Some(read) = failed.iter().find(|read| read["request"]["target"].as_str().is_some_and(|target| ReadRequest::Repo(target.to_owned()).normal() == key)) else {
             continue;
         };
         entry["status"] = json!("blocked");

@@ -269,8 +269,8 @@ fn k27_a_promise_said_again_reaffirms_the_entry_and_opens_none() {
     assert_eq!((state["commitments"].as_array().unwrap().len(), state["commitments"][0]["reaffirmed"].as_array().unwrap().len()), (1, 3));
 }
 
-/// K28 (map 16.24.3): a promise that needs a read becomes blocked when that read, or a search of the same repo, finds
-/// nothing, citing the read; a read that succeeds leaves it open.
+/// K28 (map 16.24.3), Soul's R7: a promise that needs a read becomes blocked when the read of the needed item itself finds
+/// nothing, citing the read; a search of the same repo for something else blocks nothing, nor does a read that succeeds.
 #[test]
 fn k28_a_promise_whose_read_finds_nothing_is_blocked_citing_the_read() {
     let needs = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(META.into()), doable: true, reaffirms: None, needs: Some("GameCult/Bifrost#89".into()), evidence: Evidence::Draft(1) });
@@ -280,7 +280,8 @@ fn k28_a_promise_whose_read_finds_nothing_is_blocked_citing_the_read() {
         rec["interpreter"]["reads"] = json!([read]);
         apply(&json!({}), &rec, PROSE, "r1-t1", now())
     };
-    let (state, applied) = with_read(false, "GameCult/Bifrost?q=consent receipt");
+    assert_eq!(with_read(false, "GameCult/Bifrost?q=consent receipt").0["commitments"][0]["status"], "open", "a search of the repo for something else");
+    let (state, applied) = with_read(false, "gamecult/bifrost#89");
     let entry = &state["commitments"][0];
     assert_eq!((entry["status"].as_str(), entry["needs"].as_str(), entry["blockedBy"]["n"].as_u64(), applied.blocked.len()), (Some("blocked"), Some("GameCult/Bifrost#89"), Some(1), 1), "{state}");
     assert_eq!(with_read(true, "GameCult/Bifrost#89").0["commitments"][0]["status"], "open", "found: telling is the kept act");

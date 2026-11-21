@@ -36,13 +36,15 @@
 //! composes the edit), and leave Self one note (`suggest`, map 16.18; recorded in the turn's record, never a write to her
 //! Mind). One draft goes one place across all three.
 
+use std::collections::BTreeSet;
+
 use ghostlight_persona_projection::SourceSpan;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Affordance;
 use super::commit::{Evidence, How, Proposal};
-use super::read::{Asked, Kind, QUOTE_MIN_WORDS, ReadRequest, SPAN_MIN_WORDS, resolve};
+use super::read::{self, Asked, Kind, QUOTE_MIN_WORDS, ReadRequest, SPAN_MIN_WORDS, resolve};
 use super::narrate::{Model, heard_overlap, lived_stream, words};
 use super::select::{Forms, Packet, capitalized, named_pronouns, spoken, turn_words, voiced};
 use super::tuning::Tuning;
@@ -575,6 +577,8 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
     let mut unused: Vec<Value> = Vec::new();
     let mut proposals: Vec<Value> = Vec::new();
     let mut to_dropped: Vec<Value> = Vec::new();
+    let in_front = read::word_tokens(&format!("{}\n{}\n{}\n{}", prose, packet.in_view, packet.heard, packet.bodies.join("\n")));
+    let named = |repo: &str| in_front.iter().any(|word| word == repo) || packet.domain.iter().any(|line| line.line.to_lowercase().contains(&format!("gamecult/{repo}")));
     for line in parsed.say {
         let Some(draft) = line.draft.and_then(|n| found.numbered(n)) else {
             refusals.push(refused(Act::Say, None, line.draft, Refusal::NoDraft));
@@ -608,7 +612,7 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
         said_drafts.push(draft.n);
         went.push(draft);
         said.push(json!({ "room": room, "text": draft.text, "mentions": mentions, "in_reply_to": target.map(|line| json!({ "id": line.id, "event": line.event, "who": line.who, "text": line.text })), "rests_on": { "draft": draft.n, "start_byte": draft.start, "end_byte": draft.end }, "dropped": { "mentions": unknown } }));
-        promised(&mut decision, Promising { unused: &mut unused, proposals: &mut proposals, to_dropped: &mut to_dropped }, draft, &line.promises, &shown);
+        promised(&mut decision, Promising { unused: &mut unused, proposals: &mut proposals, to_dropped: &mut to_dropped, named: &named }, draft, &line.promises, &shown);
     }
     // An amendment adds a whole draft after a line of hers listed as one she may add to; the actuator composes it, so
     // nothing here can rewrite the line (map 16.17).
@@ -635,7 +639,7 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
                 went.push(draft);
                 amended_drafts.push(draft.n);
                 amended.push(json!({ "target": line.id, "event": line.event, "room": line.room, "original": line.text, "added": draft.text, "draft": draft.n }));
-                promised(&mut decision, Promising { unused: &mut unused, proposals: &mut proposals, to_dropped: &mut to_dropped }, draft, &proposed.promises, &shown);
+                promised(&mut decision, Promising { unused: &mut unused, proposals: &mut proposals, to_dropped: &mut to_dropped, named: &named }, draft, &proposed.promises, &shown);
             }
             (reason, _) => refusals.push(refused(Act::Amend, Some(draft), None, reason.unwrap_or(Refusal::NotAmendable))),
         }
@@ -747,13 +751,16 @@ fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake
     // read: its repo, pull request, domain item, address or recall words, or a direct reference to it. A common run alone
     // ("I want to") anchors nothing (Soul's R6). When nothing locates, the read is refused, reported, and never told to her.
     let names = target_words(&asked, &request, packet);
+    // A word that only refers ("the page", "that diff") anchors a read only when one thing of its kind is in front of her
+    // (Soul's R7): with two pages there, "the page" names neither.
+    let generic = targets_in_view(&request, packet, prose, &reached) == 1;
     let quote: Vec<&str> = asked.quote.split_whitespace().collect();
     let locate = |text: &str| {
         found.thought(prose).into_iter().filter(|(_, end)| *end > wake.from).find_map(|(start, end)| {
             let start = start.max(wake.from);
             SourceSpan::locate(&prose[start..end], text)
                 .map(|span| (start + span.start_byte(), start + span.end_byte()))
-                .filter(|(at, to)| names_target(sentence_around(prose, *at, *to), &names))
+                .filter(|(at, to)| names_target(sentence_around(prose, *at, *to), &names, generic))
                 .map(|(at, to)| prose[at..to].to_owned())
         })
     };
@@ -800,13 +807,30 @@ fn sentence_around(prose: &str, at: usize, to: usize) -> &str {
     &prose[start..stop]
 }
 
-/// Whether a sentence names what is read: one of its words, or a direct reference to a thing that can be read.
-fn names_target(sentence: &str, names: &[String]) -> bool {
+/// How many things of a read's kind are in front of her: web addresses in her prose and what reached her, for a web read;
+/// her domain's lines and the GameCult repos named in her prose and what reached her, for a repo or campaign read; none
+/// for a recall.
+fn targets_in_view(request: &ReadRequest, packet: &Packet, prose: &str, reached: &[String]) -> usize {
+    let texts = || std::iter::once(prose).chain(reached.iter().map(String::as_str));
+    match request {
+        ReadRequest::Web(_) => texts().flat_map(str::split_whitespace).filter(|word| word.starts_with("http://") || word.starts_with("https://")).collect::<BTreeSet<_>>().len(),
+        ReadRequest::Repo(_) | ReadRequest::Campaign(_) => {
+            let named: BTreeSet<String> = texts().flat_map(str::split_whitespace).filter_map(|word| read::repo_name(word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/'))).collect();
+            let domain: BTreeSet<String> = packet.domain.iter().filter_map(|line| match &line.about { crate::projection::domain::About::Repo(repo) => read::repo_name(repo), crate::projection::domain::About::Campaign(_) => None }).collect();
+            packet.domain.len() + named.difference(&domain).count()
+        }
+        ReadRequest::Mind(_) => 0,
+    }
+}
+
+/// Whether a sentence names what is read: one of its words, or, when `generic`, a direct reference to a thing that can
+/// be read.
+fn names_target(sentence: &str, names: &[String], generic: bool) -> bool {
     const REFERENCES: [&str; 8] = ["link", "page", "diff", "file", "repo", "commit", "pr", "address"];
     let lower = sentence.to_lowercase();
     let tokens: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
     names.iter().any(|name| if name.contains(|c: char| !c.is_alphanumeric()) { lower.contains(name.as_str()) } else { tokens.contains(&name.as_str()) })
-        || tokens.iter().any(|word| REFERENCES.contains(word))
+        || (generic && tokens.iter().any(|word| REFERENCES.contains(word)))
 }
 
 /// What she can read and how the Interpreter names it (map 16.22.3), only on a turn that can read.
@@ -860,6 +884,8 @@ struct Promising<'a> {
     unused: &'a mut Vec<Value>,
     proposals: &'a mut Vec<Value>,
     to_dropped: &'a mut Vec<Value>,
+    /// Whether a repo, by its lowercased name, is named in her prose or in her view: what `needs` may name.
+    named: &'a dyn Fn(&str) -> bool,
 }
 
 /// The promises in a draft she says or adds (map 16.21, 16.22.1, B3): the list is required of every line and every
@@ -870,11 +896,11 @@ struct Promising<'a> {
 /// already gapped on this draft stands for the first of them, so none is recorded twice.
 fn promised(decision: &mut Value, into: Promising, draft: &Draft, promises: &[ProposedPromise], shown: &dyn Fn(&str) -> bool) {
     let answered_reach = decision["gaps"].as_array().is_some_and(|gaps| gaps.iter().any(|gap| gap["kind"] == json!(GapKind::MissingAffordance) && gap["from"] == "draft" && gap["draft"] == json!(draft.n) && gap.get("promises").is_none()));
-    let Promising { unused, proposals, to_dropped } = into;
+    let Promising { unused, proposals, to_dropped, named } = into;
     let mut undoable = 0;
     for promise in promises.iter().filter(|promise| !promise.words.trim().is_empty()) {
         let words = promise.words.trim();
-        if !promised_one(Promising { unused: &mut *unused, proposals: &mut *proposals, to_dropped: &mut *to_dropped }, draft, promise, shown) || promise.doable {
+        if !promised_one(Promising { unused: &mut *unused, proposals: &mut *proposals, to_dropped: &mut *to_dropped, named }, draft, promise, shown) || promise.doable {
             continue;
         }
         undoable += 1;
@@ -904,7 +930,15 @@ fn promised_one(into: Promising, draft: &Draft, promise: &ProposedPromise, shown
         None => None,
     };
     let reaffirms = promise.reaffirms.as_deref().map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned);
-    let needs = promise.needs.as_deref().map(str::trim).filter(|target| !target.is_empty()).map(str::to_owned);
+    // What it needs read names a repo she named or has in front of her (Soul's R7); one that names none is dropped.
+    let needs = match promise.needs.as_deref().map(str::trim).filter(|target| !target.is_empty()) {
+        Some(target) if read::repo_name(target).is_some_and(|repo| (into.named)(&repo)) => Some(target.to_owned()),
+        Some(target) => {
+            into.to_dropped.push(json!({ "draft": draft.n, "needs": target }));
+            None
+        }
+        None => None,
+    };
     into.proposals.push(json!(Proposal::PromiseOpen { words: words.to_owned(), to, doable: promise.doable, reaffirms, needs, evidence: Evidence::Draft(draft.n) }));
     true
 }

@@ -944,3 +944,48 @@ fn k28_a_search_reads_only_words_her_prose_uses() {
     assert_eq!(invented["read_refused"][0]["why"], "search_words_not_in_her_thought", "{invented}");
     assert!(crate::projection::outcome::outcome_of(&json!({ "interpreter": invented, "posted": [] })).unwrap().lines(packet().forms).is_empty());
 }
+
+/// Soul's R7: a recall is by at least two content words of her prose, as a run it has; a search by whole words of her
+/// prose, one at least carrying content.
+#[test]
+fn r7_recall_and_search_words_are_her_own_whole_words() {
+    let reading = reading_packet();
+    let prose = "I keep thinking about the knee reflex Nibu built. I want to find the Bifrost change about the consent receipt.";
+    let quote = "I keep thinking about the knee reflex";
+    let recall = |words: &str| asked(&reading, prose, json!({ "kind": "mind", "target": words, "quote": quote }));
+    assert!(recall("knee reflex")["read_refused"].is_null(), "{}", recall("knee reflex"));
+    for bad in ["knee", "the knee", "reflex knee", "knee reflexes"] {
+        assert_eq!(recall(bad)["read_refused"][0]["why"], "no_recall_words", "{bad}");
+    }
+    let search = |words: &str| asked(&reading, prose, json!({ "kind": "repo", "target": format!("GameCult/Bifrost?q={words}"), "quote": "I want to find the Bifrost change" }));
+    assert!(search("consent receipt")["read_refused"].is_null(), "{}", search("consent receipt"));
+    for bad in ["consent rec", "the about", "consent signature"] {
+        assert_eq!(search(bad)["read_refused"][0]["why"], "search_words_not_in_her_thought", "{bad}");
+    }
+}
+
+/// Soul's R7: a word that only refers ("that page") anchors a read only when one thing of its kind is in front of her.
+#[test]
+fn r7_a_generic_word_anchors_a_read_only_when_one_target_of_its_kind_is_in_view() {
+    let reading = reading_packet();
+    let quote = "I want to open that page and read it";
+    let one = "There is http://a.example/x here. I want to open that page and read it all.";
+    let read = asked(&reading, one, json!({ "kind": "web", "target": "http://a.example/x", "quote": quote }));
+    assert_eq!(read["read"]["request"], json!({ "kind": "web", "target": "http://a.example/x" }), "{read}");
+    let two = "There is http://a.example/x and http://b.example/y here. I want to open that page and read it all.";
+    let either = asked(&reading, two, json!({ "kind": "web", "target": "http://a.example/x", "quote": quote }));
+    assert_eq!(either["read_refused"][0]["why"], "quote_not_located", "{either}");
+}
+
+/// Soul's R7: what a promise needs read names a repo she named or has in front of her; one that names none is dropped.
+#[test]
+fn r7_a_promise_needs_only_a_repo_in_her_prose_or_view() {
+    let reading = reading_packet();
+    let prose = "<typed>Meta, I'll check the Lodur change and tell you.</typed>";
+    let promise = |needs: &str| answered(&reading, prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "I'll check the Lodur change and tell you.", "to": null, "doable": true, "needs": needs }] }], "gaps": [] }));
+    let named = promise("GameCult/Lodur#12");
+    assert_eq!(named["state"].as_array().and_then(|state| state.iter().find(|p| p["kind"] == "promise_open")).map(|p| p["needs"].clone()), Some(json!("GameCult/Lodur#12")), "{named}");
+    let invented = promise("GameCult/Nowhere#3");
+    assert_eq!(invented["promise_to_dropped"][0]["needs"], "GameCult/Nowhere#3", "{invented}");
+    assert!(invented["state"].as_array().into_iter().flatten().all(|p| p["needs"].is_null()), "{invented}");
+}
