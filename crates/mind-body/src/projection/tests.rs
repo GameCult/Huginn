@@ -2812,3 +2812,19 @@ fn r7_a_promise_closed_in_this_conversation_stays_in_view_marked_closed() {
     assert!(!interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning).contains("KEPT-ONE"));
     assert!(!select(&inputs(None), &tuning).in_view.contains("KEPT-ONE"), "no conversation, no closed promise");
 }
+
+/// Soul's R8: no code frame that reaches the Persona says "plain" or "plainly": the speech form's "what her thought makes
+/// plain" fed an "asked plainly, answer plainly" register. Her thought shows what she means; nothing tells her to be plain.
+#[test]
+fn r8_nothing_code_writes_for_the_persona_says_plain() {
+    let tuning = Tuning::default();
+    let form = narrate::persona_speech_form(select::forms(&state()));
+    assert!(form.contains("from what her thought shows.") && !form.to_lowercase().contains("plain"), "{form}");
+    let mut with = promising(1);
+    with["commitments"][0]["reaffirmed"] = json!([{ "at": now().to_rfc3339(), "event": "11", "words": "Still on it." }]);
+    let (operators, minds, history, room) = (operators(), minds(), History::default(), chat_room());
+    let digest = nine();
+    let inputs = Inputs { kind: TurnKind::Chat, state: &with, room: &room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed: 1, affordances: CAN, domain: Some(&digest), exchange: None };
+    let persona = narrate::persona_prompt(&select(&inputs, &tuning), "The room is warm.", &tuning);
+    assert!(!persona.to_lowercase().contains("plain"), "{persona}");
+}

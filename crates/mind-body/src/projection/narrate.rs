@@ -331,7 +331,7 @@ fn room_after(packet: &Packet) -> String {
 pub(crate) fn persona_speech_form(her: Forms) -> String {
     let Forms { subj, obj, poss, s, .. } = her;
     format!(
-        "When {subj} write{s} words {subj} would type to someone (to the room, to one person, or as a note for Self), {subj} set{s} them between {DRAFT_OPEN} and {DRAFT_CLOSE}, exactly as they would be sent, and nothing else inside. Writing them is drafting: whether they go anywhere is decided after {obj}, from what {poss} thought makes plain. Everything outside those marks is {poss} thought and never leaves {obj}."
+        "When {subj} write{s} words {subj} would type to someone (to the room, to one person, or as a note for Self), {subj} set{s} them between {DRAFT_OPEN} and {DRAFT_CLOSE}, exactly as they would be sent, and nothing else inside. Writing them is drafting: whether they go anywhere is decided after {obj}, from what {poss} thought shows. Everything outside those marks is {poss} thought and never leaves {obj}."
     )
 }
 
