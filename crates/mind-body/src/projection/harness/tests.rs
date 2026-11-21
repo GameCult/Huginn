@@ -510,7 +510,7 @@ fn k24_the_reply_after_a_read_gets_her_whole_budget_and_a_runaway_draft_is_cut_b
     assert_eq!(decision["reads"][0]["ok"], true, "a first segment at her whole budget still leaves the reply its own: {decision}");
     assert_eq!(persona["words"].as_u64(), Some(words as u64), "her first segment whole; the runaway draft is not in her stream: {persona}");
     assert!(!persona["prose"].as_str().unwrap().contains("<typed>"), "no unclosed draft in her stream: {persona}");
-    assert!(decision["unfinished"].as_str().is_some_and(|text| text.starts_with("Deru, I opened it")) && decision["cut_by_cap"].is_array(), "{decision}");
+    assert!(decision["cut_by_cap"][0].as_str().is_some_and(|text| text.starts_with("Deru, I opened it")), "{decision}");
     let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] })).unwrap().lines(crate::projection::select::forms(&control()));
     assert!(told.iter().any(|line| line.contains("finished writing")), "she is told: {told:?}");
 }
@@ -560,10 +560,10 @@ fn r5_the_cap_never_cuts_inside_a_draft() {
     let list: String = (1..=60).map(|n| format!("item{n} is fine; ")).collect();
     let answer = format!("Meta asked for the list, so here it is. {}<typed>Meta, the list: {list}that is all.</typed> Done.", "thinking ".repeat(20));
     let capped = crate::projection::narrate::cap_prose(&answer, words);
-    assert!(capped.text.ends_with("that is all.</typed>") && capped.cut_draft.is_none(), "the draft whole: {}", capped.text);
+    assert!(capped.text.ends_with("that is all.</typed>") && capped.cut_drafts.is_empty(), "the draft whole: {}", capped.text);
     let runaway = format!("Lead-in words here. <typed>Meta, {}", "word ".repeat(2 * words + 10));
     let cut = crate::projection::narrate::cap_prose(&format!("{runaway}</typed>"), words);
-    assert_eq!((cut.text.as_str(), cut.cut_draft.as_deref().is_some_and(|draft| draft.starts_with("Meta, word"))), ("Lead-in words here.", true), "{cut:?}");
+    assert_eq!((cut.text.as_str(), cut.cut_drafts.first().is_some_and(|draft| draft.starts_with("Meta, word"))), ("Lead-in words here.", true), "{cut:?}");
     // Through the turn: the list is said whole.
     let fixture = room("operator-warm.toml");
     let reply = answer.clone();
@@ -583,10 +583,10 @@ fn r6_no_draft_is_dropped_silently_at_the_cap() {
     let draft: String = (1..=62).map(|n| format!("w{n} ")).collect();
     let late = format!("{thought} <typed>Meta, {draft}done</typed>");
     let capped = crate::projection::narrate::cap_prose(&late, words);
-    assert!(capped.text.ends_with("done</typed>") && capped.cut_draft.is_none(), "kept whole to its closing mark: {capped:?}");
+    assert!(capped.text.ends_with("done</typed>") && capped.cut_drafts.is_empty(), "kept whole to its closing mark: {capped:?}");
     let after: String = (1..=190).map(|n| format!("t{n} ")).collect();
     let beyond = crate::projection::narrate::cap_prose(&format!("{after}<typed>Meta, later words.</typed>"), words);
-    assert_eq!((beyond.text.contains("<typed>"), beyond.cut_draft.as_deref()), (false, Some("Meta, later words.")), "{beyond:?}");
+    assert_eq!((beyond.text.contains("<typed>"), beyond.cut_drafts.first().map(String::as_str)), (false, Some("Meta, later words.")), "{beyond:?}");
     // Through the turn: she is told the length limit cut it.
     let fixture = room("operator-warm.toml");
     let reply = format!("{after}<typed>Meta, later words.</typed>");
@@ -594,4 +594,21 @@ fn r6_no_draft_is_dropped_silently_at_the_cap() {
     let report = wake_of(&fixture, &model);
     let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": report["renders"][0]["interpreter"], "posted": [] })).unwrap().lines(crate::projection::select::forms(&control()));
     assert!(told.iter().any(|line| line.contains("the length limit cut it before he finished writing it") && line.contains("Meta, later words.")), "{told:?}");
+}
+
+/// Soul's R7: a back-off point inside a closed draft moves to its closing mark, so a short finished draft is said whole;
+/// and every draft the cut leaves out is told, not only the first.
+#[test]
+fn r7_the_cap_never_backs_off_into_a_closed_draft_and_tells_every_draft_it_cuts() {
+    let words = crate::projection::tuning::Tuning::default().persona.words;
+    let thought: String = (1..=150).map(|n| format!("t{n} ")).collect();
+    let tail: String = (1..=60).map(|n| format!("u{n} ")).collect();
+    let text = format!("{thought}<typed>Meta, it went out. The file is there.</typed> {tail}");
+    let capped = crate::projection::narrate::cap_prose(&text, words);
+    assert!(capped.text.ends_with("The file is there.</typed>") && capped.cut_drafts.is_empty(), "the draft whole: {capped:?}");
+    let many: String = (1..=190).map(|n| format!("t{n} ")).collect();
+    let cut = crate::projection::narrate::cap_prose(&format!("{many}<typed>First late one.</typed> and <typed>Second late one.</typed>"), words);
+    assert_eq!(cut.cut_drafts, ["First late one.", "Second late one."]);
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": { "room": "#minds:gamecult.org", "said": [], "refused": [], "gaps": [], "heard": [], "cut_by_cap": cut.cut_drafts }, "posted": [] })).unwrap().lines(crate::projection::select::forms(&control()));
+    assert_eq!(told.iter().filter(|line| line.contains("the length limit cut it")).count(), 2, "{told:?}");
 }

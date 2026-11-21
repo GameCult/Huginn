@@ -422,7 +422,7 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
     // Never cut inside a draft (Soul's R5): a draft the cap cut off is told to her as unfinished, cut by the cap.
     let capped = cap_prose(&first.answer.text, tuning.persona.words);
     let mut prose = capped.text;
-    let mut cut_drafts: Vec<String> = capped.cut_draft.into_iter().collect();
+    let mut cut_drafts: Vec<String> = capped.cut_drafts;
     // Each continuation's call, its usage under `usage` so the report's totals count it (Soul: 72 of 76 calls counted).
     let mut continuations: Vec<Value> = Vec::new();
     render["persona"] = json!({ "words": words(&prose), "cut_at_budget": capped.cut, "usage": first.answer.usage, "prose": prose });
@@ -481,7 +481,7 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
         };
         let capped = cap_prose(&continued.answer.text, tuning.persona.words);
         let segment = capped.text;
-        cut_drafts.extend(capped.cut_draft);
+        cut_drafts.extend(capped.cut_drafts);
         continuations.push(json!({ "usage": continued.answer.usage, "words": words(&segment), "cut_at_budget": capped.cut }));
         turns.push(Turn::Assistant { text: segment.clone(), states: continued.states });
         before = format!("{before}{}\n\n{bridge}\n\n", &prose[from..]);
@@ -499,8 +499,8 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
         decision = next;
     }
     // A draft the cap cut off before it closed: never in her stream, and told to her as unfinished, cut by the cap.
-    if let Some(last) = cut_drafts.last().filter(|_| decision.get("failed").is_none()) {
-        decision["unfinished"] = json!(last);
+    // Every draft the cap cut off: never in her stream, each told to her as cut by the length limit (`outcome`).
+    if !cut_drafts.is_empty() && decision.get("failed").is_none() {
         decision["cut_by_cap"] = json!(cut_drafts);
     }
     if let Some(cap) = ended {
