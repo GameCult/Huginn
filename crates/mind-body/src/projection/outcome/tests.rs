@@ -56,6 +56,7 @@ fn each_gap_is_told_by_its_kind_with_a_draft_as_written_and_a_thought_as_thought
         [
             "- Nothing happened. He reached for something he has no way to do from here, now or later, and it will not happen by itself. In his thought: \"I want to see the shape of that sound.\". That he wanted it is kept in his record; no one has taken it up.",
             "- Nothing reached #minds:gamecult.org. He meant to say something and wrote no words to send. In his thought: \"I'll tell Meta I'm fine, more or less.\".",
+            "- Nothing of this reached #minds:gamecult.org: he held it back, and it was not sent. He wrote: \"Fine, you win.\".",
         ]
     );
     assert!(lines.iter().all(|line| !line.contains("MODEL-DETAIL")), "the model's detail is never what he is told");
@@ -334,4 +335,35 @@ fn a_record_that_does_not_say_what_its_turn_heard_withholds_every_quote() {
     assert!(omitted.is_empty(), "{omitted:?}");
     record["interpreter"]["heard"] = json!([]);
     assert_eq!(told(&record).0, shown, "an empty `heard` says the turn heard nothing");
+}
+
+// ---------------------------------------------------------------------------------------------
+// K33 (map 16.26): a refused close and a held draft are told, by the fixed table.
+
+/// L1: each refused close she can correct is told as her record still showing the promise, and why; L4: a held draft is
+/// told as not sent.
+#[test]
+fn k33_a_refused_close_and_a_held_draft_are_told() {
+    let listed = json!([
+        { "id": "c1", "entry": "e1", "status": "open", "to_name": "Deru", "words": "I'll read it properly.", "needs": { "kind": "read", "request": { "kind": "web", "target": "https://ccrma.stanford.edu/~jos/pasp/" } } },
+        { "id": "c2", "entry": "e2", "status": "open", "to_name": "Meta", "words": "I'll look at #125.", "needs": null },
+    ]);
+    let refused = |promise: &str, reason: &str| json!({ "proposal": { "kind": "promise_close", "promise": promise, "how": "kept", "evidence": { "draft": 1 } }, "reason": reason });
+    let record = json!({
+        "interpreter": { "said": [], "refused": [], "gaps": [], "heard": [], "room": MINDS, "promises": listed, "unsent": [{ "draft": 2, "how": "held", "quote": "I hold that one back", "words": "Deru, the waveguide part first." }, { "draft": 3, "how": "superseded", "quote": "later words", "words": "Deru, never mind." }] },
+        "posted": [],
+        "committed": { "closed": [], "refused": [refused("c1", "close_unquoted"), refused("c1", "needs_unread"), refused("c2", "needs_malformed"), refused("c2", "close_contradicted")] }
+    });
+    let (lines, omitted) = told(&record);
+    assert_eq!(
+        lines,
+        [
+            "- Nothing of this reached #minds:gamecult.org: he held it back, and it was not sent. He wrote: \"Deru, the waveguide part first.\".",
+            "- His record still shows his promise to Deru, \"I'll read it properly.\", open: no words of his own thought that turn, outside what he wrote to send, took the close up, so it was not closed.",
+            "- His record still shows his promise to Deru, \"I'll read it properly.\", open: keeping it needs him to read https://ccrma.stanford.edu/~jos/pasp/, and no read of it had come back to him before he wrote that line, so it was not kept.",
+            "- His record still shows his promise to Meta, \"I'll look at #125.\", open: what keeping it needs was never recorded plainly, so it cannot be kept; he can withdraw it.",
+            "- His record still shows his promise to Meta, \"I'll look at #125.\", open: his own thought held it as still owed, so it was not closed.",
+        ],
+        "{omitted:?}"
+    );
 }

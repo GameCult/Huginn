@@ -2629,7 +2629,7 @@ fn k22_a_closed_promise_is_told_once_in_the_next_outcome() {
     } });
     let told = outcome::outcome_of(&record).unwrap().lines(select::forms(&state()));
     assert_eq!(told, [
-        "- Her promise to Meta, \"I'll send the render tonight.\", is still open: she has no way to do it, so it was not kept.",
+        "- Her record still shows her promise to Meta, \"I'll send the render tonight.\", blocked: she has no way to do it, so it was not kept.",
         "- Meta let her off her promise: \"I'll send the render tonight.\". It is closed.",
     ]);
     let withdrawn = json!({ "interpreter": { "said": [], "heard": [] }, "posted": [], "committed": { "closed": [{ "entry": entry("withdrawn"), "how": "withdrawn", "to_name": "Meta", "by": null }], "refused": [] } });

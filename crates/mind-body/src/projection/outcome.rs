@@ -19,9 +19,9 @@
 
 use serde_json::Value;
 
-use super::commit::{How, Refusal as StateRefusal};
+use super::commit::{How, Needs, Refusal as StateRefusal};
 use super::interpret::{GapKind, MAX_LINES, Refusal};
-use super::read::{ReadFailure, ReadRefusal};
+use super::read::{ReadFailure, ReadRefusal, ReadRequest};
 use super::select::{Forms, capitalized, clip, spoken};
 
 /// A line of hers that went out, as the actuator's receipt names it.
@@ -79,8 +79,11 @@ enum Part {
     /// A promise of hers the commit closed (map 16.22.1, 16.22.7): told once, here, and never again. `by` is who let her
     /// off it, for a release.
     Closed { how: How, to: String, words: String, room: String, by: String },
-    /// A close the commit refused: the promise stands, and why.
-    StillOpen { reason: StateRefusal, to: String, words: String },
+    /// A close the commit refused: the promise stands as her record shows it (`status`, open or blocked), and why;
+    /// `read` is the read keeping it needs, when it needs one.
+    StillOpen { reason: StateRefusal, to: String, words: String, status: String, read: Option<ReadRequest> },
+    /// A draft she held back by her own choice (`unsent`, held): it did not go out (map 16.26).
+    Held { room: Option<String>, text: String },
     /// A read she performed (map 16.22.3): what, in code's words; never its content, which is in her view while the
     /// conversation lasts (K26), and no sentence about what she lacks.
     Read { what: String },
@@ -259,6 +262,14 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     for cut in decision["cut_by_cap"].as_array().into_iter().flatten().filter_map(words) {
         outcome.parts.push(Part::Unfinished { room: room.clone(), text: cut, by_limit: true });
     }
+    // Each draft she held back by her own choice, told as not sent (map 16.26); a superseded one is not, since a later
+    // draft or later prose of hers stands in its place.
+    for unsent in decision["unsent"].as_array().into_iter().flatten().filter(|unsent| unsent["how"] == "held") {
+        match words(&unsent["words"]) {
+            Some(text) => outcome.parts.push(Part::Held { room: room.clone(), text }),
+            None => outcome.omitted.push(format!("a held draft without its words: {unsent}")),
+        }
+    }
     // What the commit did with her promises (`commit::apply`): each close it applied, and each close it refused for a
     // reason she can be told. An open is told by the promise's own section from her next packet on.
     for done in record["committed"]["closed"].as_array().into_iter().flatten() {
@@ -272,8 +283,27 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     for refused in record["committed"]["refused"].as_array().into_iter().flatten() {
         let listed = decision["promises"].as_array().into_iter().flatten().find(|listed| listed["id"] == refused["proposal"]["promise"]);
         match (serde_json::from_value::<StateRefusal>(refused["reason"].clone()), listed) {
-            (Ok(reason @ (StateRefusal::DraftNotSent | StateRefusal::BlockedNotKeepable | StateRefusal::ReleaseNotByPromisee | StateRefusal::ReleaseBeforePromise | StateRefusal::CloseContradicted | StateRefusal::NotWherePromised | StateRefusal::OutsidePutChanged)), Some(listed)) if refused["proposal"]["kind"] == "promise_close" => {
-                outcome.parts.push(Part::StillOpen { reason, to: listed["to_name"].as_str().unwrap_or("the room").to_owned(), words: listed["words"].as_str().unwrap_or_default().to_owned() });
+            (
+                Ok(
+                    reason @ (StateRefusal::DraftNotSent
+                    | StateRefusal::BlockedNotKeepable
+                    | StateRefusal::ReleaseNotByPromisee
+                    | StateRefusal::ReleaseBeforePromise
+                    | StateRefusal::CloseUnquoted
+                    | StateRefusal::CloseContradicted
+                    | StateRefusal::NeedsUnread
+                    | StateRefusal::NeedsMalformed
+                    | StateRefusal::NotWherePromised
+                    | StateRefusal::OutsidePutChanged),
+                ),
+                Some(listed),
+            ) if refused["proposal"]["kind"] == "promise_close" => {
+                let read = match serde_json::from_value::<Needs>(listed["needs"].clone()) {
+                    Ok(Needs::Read { request }) => Some(request),
+                    _ => None,
+                };
+                let status = listed["status"].as_str().unwrap_or("open").to_owned();
+                outcome.parts.push(Part::StillOpen { reason, to: listed["to_name"].as_str().unwrap_or("the room").to_owned(), words: listed["words"].as_str().unwrap_or_default().to_owned(), status, read });
             }
             _ => outcome.omitted.push(format!("a state change the commit refused that she is not told ({}): {}", refused["reason"], refused["proposal"])),
         }
@@ -302,7 +332,7 @@ impl Part {
     fn rank(&self) -> u8 {
         match self {
             Self::Failed => 0,
-            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) | Self::StillOpen { .. } | Self::ReadFailed { .. } | Self::ReadRefused { .. } => 1,
+            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::Held { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) | Self::StillOpen { .. } | Self::ReadFailed { .. } | Self::ReadRefused { .. } => 1,
             Self::Promise { .. } | Self::Amended { promise: true, .. } => 2,
             Self::Said { .. } | Self::Amended { .. } | Self::NoteLeft(_) | Self::Closed { .. } | Self::Read { .. } => 3,
             Self::BrokeAfter { .. } => 4,
@@ -321,7 +351,7 @@ impl Part {
             Self::NoteLeft(text) => format!("{cap_subj} left Self a note: {}.", quoted(text)),
             Self::Refused { reason: Refusal::Echo, room, .. } | Self::Gap { kind: GapKind::Unwritten | GapKind::Unresolved, room, .. } => format!("Nothing reached {}.", place(room)),
             Self::Refused { reason: Refusal::NoRoom, .. } => "Nothing reached anyone.".to_owned(),
-            Self::Refused { room, .. } | Self::Unfinished { room, .. } => format!("Nothing of this reached {}:", place(room)),
+            Self::Refused { room, .. } | Self::Unfinished { room, .. } | Self::Held { room, .. } => format!("Nothing of this reached {}:", place(room)),
             Self::Gap { kind: GapKind::Addressee | GapKind::Elsewhere, .. } => "Nothing reached anyone.".to_owned(),
             Self::Gap { kind: GapKind::MissingAffordance, .. } => "Nothing happened.".to_owned(),
             Self::NotAmended { refusal: None, room, .. } => format!("Nothing changed, and nothing reached {}:", place(room)),
@@ -332,7 +362,7 @@ impl Part {
             Self::BrokeAfter { room } => format!("Nothing more reached {}:", place(room)),
             Self::Closed { how: How::Released, by, words, .. } => format!("{by} let {obj} off {poss} promise: {}.", quoted(words)),
             Self::Closed { to, words, .. } => format!("{} promise to {to}, {}, is closed:", capitalized(poss), quoted(words)),
-            Self::StillOpen { to, words, .. } => format!("{} promise to {to}, {}, is still open:", capitalized(poss), quoted(words)),
+            Self::StillOpen { to, words, status, .. } => format!("{} record still shows {poss} promise to {to}, {}, {status}:", capitalized(poss), quoted(words)),
             Self::Read { what } => format!("{cap_subj} read {what}."),
             Self::ReadFailed { what, .. } => format!("{cap_subj} reached for {what} and could not read it:"),
             Self::ReadRefused { what: Some(what), why: ReadRefusal::InView } => format!("{cap_subj} already read {what} earlier in this conversation."),
@@ -372,6 +402,7 @@ impl Part {
             Self::Gap { quote, .. } => format!(" {cap_subj} meant to say something and wrote no words to send. {}", shown(quote)),
             Self::Unfinished { text, by_limit: false, .. } => format!(" the turn ended before {subj} finished writing it. {}", shown(&Quote::Wrote(text.clone()))),
             Self::Unfinished { text, by_limit: true, .. } => format!(" the length limit cut it before {subj} finished writing it. {}", shown(&Quote::Wrote(text.clone()))),
+            Self::Held { text, .. } => format!(" {subj} held it back, and it was not sent. {}", shown(&Quote::Wrote(text.clone()))),
             Self::NotAmended { refusal: None, added, .. } => format!(" the line {subj} meant to add to is not one {subj} can add to here. {}", shown(&Quote::Wrote(added.clone()))),
             Self::NotAmended { refusal: Some(refusal), added, .. } => {
                 let why = match refusal {
@@ -392,6 +423,12 @@ impl Part {
             Self::StillOpen { reason: StateRefusal::ReleaseNotByPromisee, .. } => format!(" the line read as letting {obj} off it was not from the person {subj} promised."),
             Self::StillOpen { reason: StateRefusal::ReleaseBeforePromise, .. } => format!(" the line read as letting {obj} off it came before {subj} made it."),
             Self::StillOpen { reason: StateRefusal::CloseContradicted, .. } => format!(" {poss} own thought held it as still owed, so it was not closed."),
+            Self::StillOpen { reason: StateRefusal::CloseUnquoted, .. } => format!(" no words of {poss} own thought that turn, outside what {subj} wrote to send, took the close up, so it was not closed."),
+            Self::StillOpen { reason: StateRefusal::NeedsUnread, read, .. } => match read {
+                Some(read) => format!(" keeping it needs {obj} to read {}, and no read of it had come back to {obj} before {subj} wrote that line, so it was not kept.", read.what(her)),
+                None => format!(" keeping it needs a read, and none had come back to {obj} before {subj} wrote that line, so it was not kept."),
+            },
+            Self::StillOpen { reason: StateRefusal::NeedsMalformed, .. } => format!(" what keeping it needs was never recorded plainly, so it cannot be kept; {subj} can withdraw it."),
             Self::StillOpen { reason: StateRefusal::NotWherePromised, .. } => format!(" what {subj} said to close it was not where the person {subj} promised could read it."),
             Self::StillOpen { .. } => format!(" it was changed outside {poss} turn, and stands as it was changed."),
             Self::BrokeAfter { .. } => format!(" the rest of that turn broke off, not by {poss} choice."),

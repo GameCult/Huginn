@@ -1408,3 +1408,19 @@ fn k33_b1_a_repo_name_keeps_its_hyphen_dot_and_underscore() {
     assert_eq!(read::reach(&repo_asked("GameCult/ops"), &eureka, prose, std::slice::from_ref(&heard)), Err("repo_not_in_front_of_her"));
     assert_eq!(read::reach(&repo_asked("GameCult/gamecult"), &eureka, prose, std::slice::from_ref(&heard)), Err("repo_not_in_front_of_her"));
 }
+
+/// L5 (Soul's R12): a read target that is no repo or address ("release notes", a path on a disk) is no read: the promise
+/// opens as what this body lacks, in code's words. A well-formed read not in front of her stays a read, blocked.
+#[test]
+fn k33_l5_a_junk_read_target_opens_as_lacking() {
+    let prose = "<typed>Thanks, Deru. I'll read it properly before I say anything about it.</typed>";
+    for (kind, target) in [("repo", "release notes"), ("repo", "/var/tmp/notes.md"), ("web", "/var/tmp/notes.md"), ("web", "release notes")] {
+        let junk = answered(&reading_packet(), prose, saying_a_promise(json!({ "kind": "read", "read": { "kind": kind, "target": target } })));
+        assert_eq!(junk["gaps"][0]["detail"], "this body has no way to do it", "{kind} {target}: {junk}");
+        let entry = &committed(&junk, prose).0["commitments"][0];
+        assert_eq!((entry["status"].as_str(), entry["needs"].clone()), (Some("blocked"), json!({ "kind": "lacking" })), "{kind} {target}");
+    }
+    let away = answered(&reading_packet(), prose, saying_a_promise(json!({ "kind": "read", "read": { "kind": "repo", "target": "gamecult/Heimdall#3" } })));
+    let entry = &committed(&away, prose).0["commitments"][0];
+    assert_eq!((entry["status"].as_str(), entry["needs"].clone()), (Some("blocked"), json!({ "kind": "read", "request": { "kind": "repo", "target": "GameCult/Heimdall#3" } })), "{away}");
+}

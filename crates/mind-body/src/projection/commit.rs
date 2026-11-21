@@ -138,8 +138,12 @@ pub(crate) enum Refusal {
     CloseUnquoted,
     /// A close her own prose contradicts: it holds the promise as still owed (Soul's R9, map 16.25.2).
     CloseContradicted,
-    /// A kept close of a promise that needs a read, with no read of its target that returned in this conversation.
+    /// A kept close of a promise that needs a read, with no read of its target behind the line: none returned before the
+    /// draft was typed this wake, none in this conversation, and no receipt on the entry (map 16.26).
     NeedsUnread,
+    /// A kept close of a promise whose recorded `needs` is not the typed shape (`Needs`): what keeping it requires is
+    /// unknown, so it is not kept (fail closed, map 16.26).
+    NeedsMalformed,
     /// A reaffirmation naming a promise to someone else.
     ReaffirmsAnother,
     /// A reaffirmation naming a promise that is no longer open or blocked.
@@ -156,7 +160,7 @@ pub(crate) enum Refusal {
 /// | proposal | evidence | needs | bound |
 /// |---|---|---|---|
 /// | `promise_open` | `Draft` | the line went out | one promise per person per draft; `reaffirms` an open one of the same person's opens none |
-/// | `promise_close` kept | `Draft` | the line went out; for a `Read` need, a read of its target returned in this conversation | not a blocked entry; a line in the promise's room or a direct message with the person |
+/// | `promise_close` kept | `Draft` | the line went out; `needs` typed; for a `Read` need, a read of its target behind the line: this wake before the draft was typed, this conversation, or the entry's receipt | not a blocked entry; a line in the promise's room or a direct message with the person |
 /// | `promise_close` withdrawn | `Draft` | the line went out | a blocked entry too: a line telling the person she cannot do it; in the promise's room or a direct message with the person |
 /// | `promise_close` released | `Heard` | — | from the person promised, after the promise |
 fn accepts(proposal: &Proposal, evidence: &Evidence) -> bool {
@@ -261,6 +265,8 @@ pub(crate) struct Applied {
     pub reaffirmed: Vec<Value>,
     /// The entries a failed read blocked (`promise_block`, map 16.24.3), as they now stand.
     pub blocked: Vec<Value>,
+    /// The open entries whose needed read returned this turn, with its receipt (`readAt`, `readId`), as they now stand.
+    pub read: Vec<Value>,
 }
 
 /// The one applier: her state with one turn's proposals applied, as deltas to `state` as it stands at commit, and what
@@ -295,7 +301,24 @@ pub(crate) fn apply(state: &Value, record: &Value, prose: &str, key: &str, now: 
         }
     }
     block_on_failed_reads(&mut state, record, &mut applied);
+    receive_reads(&mut state, record, key, now, &mut applied);
     (state, applied)
+}
+
+/// The receipt of a read on the promise that needs it (map 16.26): when a read of an open promise's target returns, in
+/// any room and at any time, the entry records when (`readAt`) and which read (`readId`, `<turn>-r<n>`). A kept close
+/// later accepts it, so a read made in another room or after the conversation's window still stands behind the keep.
+fn receive_reads(state: &mut Value, record: &Value, key: &str, now: DateTime<Utc>, applied: &mut Applied) {
+    let returned: Vec<&Value> = record["interpreter"]["reads"].as_array().into_iter().flatten().filter(|read| read["ok"] == true).collect();
+    for entry in state.get_mut("commitments").and_then(Value::as_array_mut).into_iter().flatten().filter(|entry| entry["status"] == "open") {
+        let Some(needed) = needed_read(entry) else { continue };
+        let Some(read) = returned.iter().find(|read| read_key(read).as_deref() == Some(needed.as_str())) else {
+            continue;
+        };
+        entry["readAt"] = json!(now.to_rfc3339());
+        entry["readId"] = json!(format!("{key}-r{}", read["n"]));
+        applied.read.push(entry.clone());
+    }
 }
 
 /// `promise_block` (map 16.24.3), a row of the applier with its evidence a read's receipt: an open promise that needs a
@@ -329,12 +352,20 @@ fn read_key(read: &Value) -> Option<String> {
     serde_json::from_value::<ReadRequest>(read["request"].clone()).ok().map(|request| request.normal())
 }
 
-/// Whether a read of `key` returned in this conversation: one of this wake's reads that came back, or one of the
-/// conversation's receipts that found it (`conversation_reads`, from her `already_read`, K26).
-fn read_returned(record: &Value, key: &str) -> bool {
+/// Whether a read of `key` stands behind a keep citing `draft` (map 16.25.2, 16.26): the entry's own receipt of a read
+/// that returned on an earlier turn (`readAt`), one of the conversation's reads that found it (`conversation_reads`, from
+/// her `already_read`, K26), or one of this wake's that came back before she typed the draft: her thought after a read
+/// begins at its `after_byte`, and a draft typed before that was written without it.
+fn read_behind(entry: &Value, key: &str, record: &Value, prose: &str, draft: &Evidence) -> bool {
     let decision = &record["interpreter"];
-    decision["reads"].as_array().into_iter().flatten().any(|read| read["ok"] == true && read_key(read).as_deref() == Some(key))
-        || decision["conversation_reads"].as_array().into_iter().flatten().any(|read| read["found"] == true && read["key"].as_str() == Some(key))
+    if entry["readAt"].is_string() || decision["conversation_reads"].as_array().into_iter().flatten().any(|read| read["found"] == true && read["key"].as_str() == Some(key)) {
+        return true;
+    }
+    let Evidence::Draft(n) = draft else { return false };
+    let Some(typed_at) = drafts(prose).drafts.iter().find(|found| found.n == *n).map(|found| found.start) else {
+        return false;
+    };
+    decision["reads"].as_array().into_iter().flatten().any(|read| read["ok"] == true && read_key(read).as_deref() == Some(key) && read["after_byte"].as_u64().and_then(|at| usize::try_from(at).ok()).is_some_and(|at| at <= typed_at))
 }
 
 fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str, key: &str, now: DateTime<Utc>, applied: &mut Applied) -> Result<(), Refusal> {
@@ -397,7 +428,7 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
             applied.opened.push(entry);
             Ok(())
         }
-        (Proposal::PromiseClose { promise, how, thought, still_stands, .. }, resolved) => {
+        (Proposal::PromiseClose { promise, how, thought, still_stands, evidence }, resolved) => {
             let listed = record["interpreter"]["promises"].as_array().into_iter().flatten().find(|shown| shown["id"].as_str() == Some(promise.trim())).ok_or(Refusal::NoSuchPromise)?;
             let entries = state["commitments"].as_array_mut().expect("commitments is an array");
             let entry = entries.iter_mut().find(|entry| entry["id"] == listed["entry"]).ok_or(Refusal::OutsidePutRemovedTarget)?;
@@ -420,10 +451,20 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
             if *still_stands {
                 return Err(Refusal::CloseContradicted);
             }
+            // A keep rests on what keeping it needs (map 16.25.2, 16.26): not a blocked entry; a typed `needs`, since a
+            // `needs` that does not parse as `Needs`, or none at all, says nothing of what a keep requires; and for a
+            // read, a read of its target behind the line.
+            if *how == How::Kept {
+                if status == "blocked" {
+                    return Err(Refusal::BlockedNotKeepable);
+                }
+                match serde_json::from_value::<Needs>(entry["needs"].clone()) {
+                    Err(_) => return Err(Refusal::NeedsMalformed),
+                    Ok(Needs::Read { request }) if !read_behind(entry, &request.normal(), record, prose, evidence) => return Err(Refusal::NeedsUnread),
+                    Ok(_) => {}
+                }
+            }
             let (act, event, words, who) = match (how, resolved) {
-                (How::Kept, _) if status == "blocked" => return Err(Refusal::BlockedNotKeepable),
-                // A promise that needs a read is kept only with a read of its target behind the line (map 16.25.2).
-                (How::Kept, _) if needed_read(entry).is_some_and(|key| !read_returned(record, &key)) => return Err(Refusal::NeedsUnread),
                 (How::Kept | How::Withdrawn, Resolved::Sent { act, event, text, room, mentions }) => {
                     if !reaches(entry, &room, &mentions, record) {
                         return Err(Refusal::NotWherePromised);

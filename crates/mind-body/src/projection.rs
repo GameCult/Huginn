@@ -487,6 +487,10 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
         before = format!("{before}{}\n\n{bridge}\n\n", &prose[from..]);
         prose = format!("{prose}\n\n{segment}");
         from = prose.len() - segment.len();
+        // Where her thought after the read begins: a draft before it was typed without the read (map 16.26).
+        if let Some(done) = reads.last_mut() {
+            done["after_byte"] = json!(from);
+        }
         decision["reads"] = json!(reads);
         let wake = interpret::Wake { earlier: Some(&decision), from, read: &read_texts, before: &before };
         let next = interpret::decide_in(model, &request_id(instance, "interpreter", &format!("{tag}{}", reads.len()), packet.seed), packet, &narration, &prose, tuning, wake);

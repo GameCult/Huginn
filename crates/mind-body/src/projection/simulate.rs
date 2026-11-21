@@ -515,6 +515,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
             // The commit: her turn's proposals applied to her in-run state on the receipts above, as C3c's will be live, and
             // what it did kept in the record her next outcome reads.
             let (state, applied) = commit::apply(&members[at].state, &record, render["persona"]["prose"].as_str().unwrap_or_default(), &format!("r{}-t{counter}", repeat + 1), now);
+            held_to_schema(&member.entry.name, &id, &state, &format!("r{}-t{counter}", repeat + 1))?;
             record["committed"] = json!(applied);
             last[at] = Some(record.clone());
             records[at].push(record.clone());
@@ -529,6 +530,15 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
     let metrics = metrics(members, &lines, &rounds_of, &causes, opening, &turns, plan.rounds);
     let transcript: Vec<Value> = lines.iter().zip(&rounds_of).zip(&causes).map(|((line, round), cause)| json!({ "round": round, "room": line.room, "from": line.from, "name": line.name, "says": line.says, "mind": cast.contains(&line.from), "woke": cause })).collect();
     Ok(json!({ "repeat": repeat + 1, "seed": seed, "transcript": transcript, "turns": turns, "metrics": metrics, "inbox": inbox }))
+}
+
+/// Her in-run state held to what a put would accept (P1 to P3), after every commit (Soul's R12 B2): a commit that writes
+/// a field the published schema does not carry fails the run here, not at the live put.
+fn held_to_schema(name: &str, id: &str, state: &Value, turn: &str) -> Result<()> {
+    match huginn_mind::persona::validate_document(&eureka_pipeline::Slug(localpart(id).to_owned()), state) {
+        Ok(()) => Ok(()),
+        Err(refusal) => bail!("{name}'s state after the commit of {turn} would be refused by a put: {refusal}"),
+    }
 }
 
 /// The line a reply of hers answers, by the event the room gave it (`$fixture-{index}`, as `harness::Line::delivery` names
@@ -735,18 +745,21 @@ fn promises_markdown(out: &mut String, turn: &Value) {
     // Every field of what the commit applied (map 16.25.7, Low 7): a close is never seen only in a later view.
     let committed = &turn["committed"];
     let list = |key: &str| committed[key].as_array().cloned().unwrap_or_default();
-    let (opened, closed, reaffirmed, blocked, refused) = (list("opened"), list("closed"), list("reaffirmed"), list("blocked"), list("refused"));
+    let (opened, closed, reaffirmed, blocked, read, refused) = (list("opened"), list("closed"), list("reaffirmed"), list("blocked"), list("read"), list("refused"));
     let pruned = committed["pruned"].as_u64().unwrap_or(0);
     let id = |entry: &Value| entry["id"].as_str().unwrap_or_default().to_owned();
-    if [&opened, &closed, &reaffirmed, &blocked, &refused].iter().any(|items| !items.is_empty()) || pruned > 0 {
+    if [&opened, &closed, &reaffirmed, &blocked, &read, &refused].iter().any(|items| !items.is_empty()) || pruned > 0 {
         let _ = writeln!(out, "Committed:\n");
         for entry in &opened {
             let _ = writeln!(out, "- opened `{}` ({}, to {}): {}", id(entry), entry["status"].as_str().unwrap_or_default(), entry["to"].as_str().unwrap_or("the room"), entry["words"].as_str().unwrap_or_default());
         }
         for done in &closed {
             let by = &done["entry"]["closedBy"];
-            let words = by["words"].as_str().map_or_else(|| done["by"].as_str().unwrap_or_default().to_owned(), str::to_owned);
-            let _ = writeln!(out, "- closed {} {} by {}: \"{words}\"", id(&done["entry"]), done["how"].as_str().unwrap_or_default(), by["act"].as_str().unwrap_or_default());
+            // A release is by the person, whose words her state does not copy (Soul's R12 L7); her own act is by its words.
+            let _ = match done["how"].as_str() {
+                Some("released") => writeln!(out, "- closed {} released by {}", id(&done["entry"]), done["by"].as_str().unwrap_or_default()),
+                how => writeln!(out, "- closed {} {} by {}: \"{}\"", id(&done["entry"]), how.unwrap_or_default(), by["act"].as_str().unwrap_or_default(), by["words"].as_str().unwrap_or_default()),
+            };
         }
         for entry in &reaffirmed {
             let again = entry["reaffirmed"].as_array().and_then(|said| said.last()).map_or("", |said| said["words"].as_str().unwrap_or_default());
@@ -754,6 +767,9 @@ fn promises_markdown(out: &mut String, turn: &Value) {
         }
         for entry in &blocked {
             let _ = writeln!(out, "- blocked `{}` by read {}: {}", id(entry), entry["blockedBy"]["n"], entry["blockedBy"]["what"].as_str().unwrap_or_default());
+        }
+        for entry in &read {
+            let _ = writeln!(out, "- read for `{}`: {}", id(entry), entry["readId"].as_str().unwrap_or_default());
         }
         for one in &refused {
             let _ = writeln!(out, "- refused ({}): `{}`", one["reason"].as_str().unwrap_or_default(), one["proposal"]);

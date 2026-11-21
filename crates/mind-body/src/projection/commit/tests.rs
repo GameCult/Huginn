@@ -52,7 +52,7 @@ fn close(how: How, evidence: Evidence) -> Value {
 
 /// Her state holding one entry, as the commit opened it.
 fn holding(status: &str) -> Value {
-    json!({ "commitments": [{ "id": "c-r1-t1-1", "to": META, "room": MINDS, "event": "7", "madeAt": now().to_rfc3339(), "words": "send the render tonight", "status": status, "closedAt": null, "closedBy": null, "extensions": {} }] })
+    json!({ "commitments": [{ "id": "c-r1-t1-1", "to": META, "room": MINDS, "event": "7", "madeAt": now().to_rfc3339(), "words": "send the render tonight", "status": status, "needs": { "kind": "words" }, "closedAt": null, "closedBy": null, "extensions": {} }] })
 }
 
 /// The Interpreter's list as a packet shows the entry `holding(status)` holds: with the whole entry as the turn began.
@@ -410,7 +410,7 @@ fn k30_read_need_kept_only_after_the_read() {
     let (state, applied) = apply(&c1, &turn(), PROSE, "r1-t2", now());
     assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("needs_unread")]));
     let mut read_now = turn();
-    read_now["interpreter"]["reads"] = json!([{ "n": 1, "ok": true, "request": { "kind": "repo", "target": "GameCult/Bifrost#089" }, "what": "GameCult/Bifrost#089 on the forge" }]);
+    read_now["interpreter"]["reads"] = json!([{ "n": 1, "ok": true, "request": { "kind": "repo", "target": "GameCult/Bifrost#089" }, "what": "GameCult/Bifrost#089 on the forge", "after_byte": 0 }]);
     assert_eq!(apply(&c1, &read_now, PROSE, "r1-t2", now()).0["commitments"][0]["status"], "kept");
     let mut failed_now = turn();
     failed_now["interpreter"]["reads"] = json!([{ "n": 1, "ok": false, "failure": "failed", "request": { "kind": "repo", "target": "GameCult/Bifrost#89" }, "what": "it" }]);
@@ -453,4 +453,95 @@ fn k30_block_on_failed_read_any_kind() {
     assert_eq!(apply(&json!({}), &record(json!([open_needing(META, None, false)]), json!([]), true), PROSE, "r1-t1", now()).0["commitments"][0]["status"], "blocked");
     let unreached = Some(Needs::Read { request: ReadRequest::Web("https://x.org/".into()) });
     assert_eq!(apply(&json!({}), &record(json!([open_needing(META, unreached, false)]), json!([]), true), PROSE, "r1-t1", now()).0["commitments"][0]["status"], "blocked");
+}
+
+// ---------------------------------------------------------------------------------------------
+// K33 (map 16.26): Soul's R12 blockers and lows in the applier.
+
+/// B3, Soul's probe 1: a `needs` that is not the typed shape is never kept, whatever line went out: a bare string, a read
+/// with no request, a request given as a string, and none at all. She can still withdraw it.
+#[test]
+fn k33_b3_an_untyped_needs_is_never_kept() {
+    let kept = || closing(How::Kept, Evidence::Draft(1), Some("She can't, not from here"), false);
+    for needs in [json!("GameCult/Bifrost#89"), json!({ "kind": "read" }), json!({ "kind": "read", "request": "GameCult/Bifrost#89" }), Value::Null] {
+        let mut c1 = holding("open");
+        c1["commitments"][0]["needs"] = needs.clone();
+        let (state, applied) = apply(&c1, &record(json!([kept()]), listing(&c1), true), PROSE, "r1-t2", now());
+        assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("needs_malformed")]), "{needs}");
+        let withdrawn = closing(How::Withdrawn, Evidence::Draft(1), Some("She can't, not from here"), false);
+        assert_eq!(apply(&c1, &record(json!([withdrawn]), listing(&c1), true), PROSE, "r1-t2", now()).0["commitments"][0]["status"], "withdrawn", "{needs}");
+    }
+}
+
+/// L2: a read of an open promise's target that returns, on any turn, is received on the entry; a later keep rests on it
+/// with no read that turn and none in the conversation's window.
+#[test]
+fn k33_l2_a_read_is_received_on_the_promise_that_needs_it() {
+    let needs = Needs::Read { request: ReadRequest::Repo("GameCult/Bifrost#89".into()) };
+    let c1 = holding_one(META, "send the render tonight", &needs, "open");
+    let mut elsewhere = record(json!([]), listing(&c1), false);
+    elsewhere["interpreter"]["said"] = json!([]);
+    elsewhere["interpreter"]["reads"] = json!([{ "n": 2, "ok": true, "request": { "kind": "repo", "target": "GameCult/bifrost#089" }, "what": "it", "after_byte": 0 }]);
+    let (read, applied) = apply(&c1, &elsewhere, "She reads it in another room.", "r2-t3", now());
+    let entry = &read["commitments"][0];
+    assert_eq!((entry["status"].as_str(), entry["readAt"].as_str(), entry["readId"].as_str(), applied.read.len()), (Some("open"), Some(now().to_rfc3339().as_str()), Some("r2-t3-r2"), 1), "{read}");
+    // A read of something else is no receipt.
+    let mut other = elsewhere.clone();
+    other["interpreter"]["reads"][0]["request"]["target"] = json!("GameCult/Bifrost#90");
+    assert!(apply(&c1, &other, "x", "r2-t3", now()).0["commitments"][0].get("readAt").is_none());
+    let keep = turn_saying(&read, META, "I'll send the render tonight.", json!([closing(How::Kept, Evidence::Draft(1), Some("She can't, not from here"), false)]));
+    assert_eq!(apply(&read, &keep, PROSE, "r3-t1", now()).0["commitments"][0]["status"], "kept");
+}
+
+/// L3: this wake's read stands behind a keep only when the cited draft was typed after the read returned.
+#[test]
+fn k33_l3_a_draft_typed_before_the_read_keeps_nothing() {
+    let needs = Needs::Read { request: ReadRequest::Repo("GameCult/Bifrost#89".into()) };
+    let c1 = holding_one(META, "send the render tonight", &needs, "open");
+    let before = "She hasn't read it yet. <typed>Meta, it looks fine.</typed>";
+    let prose = format!("{before}\n\nShe has read it now, and it holds. <typed>Meta, I read #89 and it's fine.</typed>");
+    let keep = |n: usize, text: &str| {
+        let mut rec = turn_saying(&c1, META, text, json!([closing(How::Kept, Evidence::Draft(n), Some("She has read it now, and it holds"), false)]));
+        rec["interpreter"]["said"][0]["rests_on"]["draft"] = json!(n);
+        rec["interpreter"]["reads"] = json!([{ "n": 1, "ok": true, "request": { "kind": "repo", "target": "GameCult/Bifrost#89" }, "what": "it", "after_byte": before.len() + 2 }]);
+        apply(&c1, &rec, &prose, "r1-t2", now())
+    };
+    let (state, applied) = keep(1, "Meta, it looks fine.");
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("needs_unread")]), "typed before the read");
+    assert_eq!(keep(2, "Meta, I read #89 and it's fine.").0["commitments"][0]["status"], "kept", "typed after it");
+}
+
+/// B2: a state carrying each kind of `needs`, each kind of read, a block, reaffirmations and a read receipt passes P1,
+/// as the commit writes them; the untyped shapes of probe 1, and a repo read that is no repo, fail it.
+#[test]
+fn k33_b2_the_published_schema_carries_what_the_commit_writes() {
+    let base = crate::projection::harness::tests::control();
+    let me = eureka_pipeline::Slug(base["personaId"].as_str().unwrap().to_owned());
+    let reads = [ReadRequest::Repo("GameCult/gamecult-ops#125".into()), ReadRequest::Web("https://ccrma.stanford.edu/~jos/pasp/".into()), ReadRequest::Mind("the knee reflex".into()), ReadRequest::Campaign("heimdall-body".into())];
+    let kinds: Vec<Needs> = [Needs::Words, Needs::Lacking].into_iter().chain(reads.iter().map(|request| Needs::Read { request: request.clone() })).collect();
+    let mut entries: Vec<Value> = kinds.iter().map(|needs| holding_one(META, "send the render tonight", needs, "open")["commitments"][0].clone()).collect();
+    entries[1]["status"] = json!("blocked");
+    entries[2]["status"] = json!("blocked");
+    entries[2]["blockedBy"] = json!({ "act": "read", "n": 1, "what": "GameCult/gamecult-ops#125 on the forge" });
+    entries[3]["reaffirmed"] = json!([{ "at": now().to_rfc3339(), "event": "8", "words": "I'll read it" }]);
+    entries[3]["readAt"] = json!(now().to_rfc3339());
+    entries[3]["readId"] = json!("r1-t2-r1");
+    for (at, entry) in entries.iter_mut().enumerate() {
+        entry["id"] = json!(format!("c-r1-t1-{at}"));
+    }
+    let mut state = base.clone();
+    state["commitments"] = json!(entries);
+    huginn_mind::persona::validate_document(&me, &state).unwrap();
+    // What the applier itself writes passes too: opens on a read need, and their receipts.
+    let needs = Some(Needs::Read { request: ReadRequest::Repo("GameCult/Bifrost#89".into()) });
+    let mut rec = record(json!([open_needing(META, needs.clone(), true), open_needing(KIKO, needs, true)]), json!([]), true);
+    rec["interpreter"]["reads"] = json!([{ "n": 1, "ok": true, "request": { "kind": "repo", "target": "GameCult/Bifrost#89" }, "what": "it", "after_byte": 0 }]);
+    let (written, done) = apply(&base, &rec, PROSE, "r1-t1", now());
+    assert_eq!(done.read.len(), 2, "{written}");
+    huginn_mind::persona::validate_document(&me, &written).unwrap();
+    for needs in [json!("GameCult/Bifrost#89"), json!({ "kind": "read" }), json!({ "kind": "read", "request": "GameCult/Bifrost#89" }), json!({ "kind": "read", "request": { "kind": "repo", "target": "release notes" } })] {
+        let mut bad = state.clone();
+        bad["commitments"][0]["needs"] = needs.clone();
+        assert!(huginn_mind::persona::validate_document(&me, &bad).is_err(), "{needs}");
+    }
 }

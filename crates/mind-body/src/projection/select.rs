@@ -1885,9 +1885,17 @@ fn open_promises(inputs: &Inputs, her: Forms) -> (Vec<Promised>, String) {
                 ("blocked", _) => format!(" {} {} no way to do it yet.", her.cap_subj, her.has),
                 _ => String::new(),
             };
+            // What an open promise needs read, and whether she has read it: her receipt on the entry (map 16.26).
+            let reading = match (&promise.needs, promise.status.as_str()) {
+                (Some(Needs::Read { request }), "open") => match promise.held["readAt"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()) {
+                    Some(at) => format!(" It needs {} to read {}: {} read it {}.", her.obj, request.what(her), her.subj, coarse(at.with_timezone(&Utc), inputs.now)),
+                    None => format!(" It needs {} to read {}, and {} {} not read it yet.", her.obj, request.what(her), her.subj, her.has),
+                },
+                _ => String::new(),
+            };
             // Each time she said it again, verbatim (map 16.24.2).
             let again: String = promise.held["reaffirmed"].as_array().into_iter().flatten().map(|said| format!(" Said again {}: {}.", said["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map_or_else(|| "since".to_owned(), |at| coarse(at.with_timezone(&Utc), inputs.now)), spoken(said["words"].as_str().unwrap_or_default()))).collect();
-            format!("- to {}, {}, {}, {} promise: {}.{again}{blocked}{closed}", promise.to_name, coarse(promise.made, inputs.now), promise.place, her.poss, spoken(&promise.words))
+            format!("- to {}, {}, {}, {} promise: {}.{again}{reading}{blocked}{closed}", promise.to_name, coarse(promise.made, inputs.now), promise.place, her.poss, spoken(&promise.words))
         })
         .collect();
     let block = format!("{} promises:\n{}", capitalized(her.poss), lines.join("\n"));

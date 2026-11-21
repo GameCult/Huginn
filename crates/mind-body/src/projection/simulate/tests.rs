@@ -850,3 +850,41 @@ fn k32_campaign_cast_read_refused() {
     let harness = Harness { instance: "eureka".into(), persona: None, model: Some(&model), tuning: dir.path().join("persona-tuning.toml") };
     assert!(format!("{:#}", simulate(&harness, &path).unwrap_err()).contains("records a campaign read"));
 }
+
+/// K33 (Soul's R12 B2): after every commit the simulator holds her in-run state to what a put would accept, so a commit
+/// writing a field the published schema does not carry fails the run.
+#[test]
+fn k33_the_simulator_holds_each_commit_to_the_schema() {
+    let mut state = control();
+    let id = "@eureka:gamecult.org";
+    let entry = json!({ "id": "c-r1-t1-1", "to": null, "room": "#minds:gamecult.org", "event": "7", "madeAt": "2026-11-20T15:00:00Z", "words": "I'll read it", "status": "open", "needs": { "kind": "read", "request": { "kind": "repo", "target": "GameCult/gamecult-ops#125" } }, "readAt": "2026-11-20T15:05:00Z", "readId": "r1-t2-r1", "closedAt": null, "closedBy": null, "extensions": {} });
+    state["commitments"] = json!([entry]);
+    held_to_schema("Eureka", id, &state, "r1-t2").unwrap();
+    state["commitments"][0]["needs"] = json!({ "kind": "read", "request": "GameCult/gamecult-ops#125" });
+    let refused = held_to_schema("Eureka", id, &state, "r1-t3").unwrap_err().to_string();
+    assert!(refused.starts_with("Eureka's state after the commit of r1-t3 would be refused by a put"), "{refused}");
+    state["commitments"][0]["needs"] = json!({ "kind": "words" });
+    state["commitments"][0]["unknownField"] = json!(1);
+    assert!(held_to_schema("Eureka", id, &state, "r1-t4").is_err());
+}
+
+/// L7 (Soul's R12): a release renders who released it, never "released by released".
+#[test]
+fn k33_a_release_renders_by_whom() {
+    let turn = json!({
+        "report": { "packet": { "in_view": "" }, "renders": [{ "interpreter": { "state": [] } }] },
+        "committed": {
+            "opened": [], "refused": [], "pruned": 0, "reaffirmed": [], "blocked": [],
+            "closed": [{ "entry": { "id": "c-r1-t1-1", "closedBy": { "act": "released", "event": "$m", "words": null } }, "how": "released", "to_name": "Meta", "by": "Meta" }],
+            "read": [{ "id": "c-r1-t1-2", "readId": "r1-t3-r1" }]
+        }
+    });
+    let mut out = String::new();
+    promises_markdown(&mut out, &turn);
+    assert_eq!(out, "Committed:
+
+- closed c-r1-t1-1 released by Meta
+- read for `c-r1-t1-2`: r1-t3-r1
+
+");
+}

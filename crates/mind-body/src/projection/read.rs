@@ -282,6 +282,18 @@ pub(crate) fn repo_request(target: &str) -> Option<ReadRequest> {
     repo_target(target.trim()).map(ReadRequest::Repo)
 }
 
+/// A read of `kind` and `target` in its own shape, reached or not (map 16.26): a repo target passes `repo_target`, a web
+/// target is one address, a recall says something. None for a domain line, which resolves only against a packet.
+pub(crate) fn well_formed(kind: Kind, target: &str) -> Option<ReadRequest> {
+    let target = target.trim();
+    match kind {
+        Kind::Repo => repo_request(target),
+        Kind::Web => ((target.starts_with("http://") || target.starts_with("https://")) && !target.contains(char::is_whitespace)).then(|| ReadRequest::Web(target.to_owned())),
+        Kind::Mind => (!target.is_empty()).then(|| ReadRequest::Mind(target.to_owned())),
+        Kind::Domain => None,
+    }
+}
+
 /// The repo a repo target names, lowercased: `GameCult/Bifrost#89` names `bifrost`. None when it is no repo target.
 pub(crate) fn repo_name(target: &str) -> Option<String> {
     let target = repo_target(target.trim())?;
@@ -329,7 +341,7 @@ pub(crate) fn resolve(asked: &Asked, packet: &Packet, prose: &str, reached: &[St
             None => Err("not_a_gamecult_repo"),
         },
         Kind::Web => {
-            let url = (target.starts_with("http://") || target.starts_with("https://")) && !target.contains(char::is_whitespace);
+            let url = well_formed(Kind::Web, target).is_some();
             let reached_for = prose.contains(target) || reached.iter().any(|text| text.contains(target));
             if url && reached_for { Ok(ReadRequest::Web(target.to_owned())) } else { Err("web_address_not_in_front_of_her") }
         }
