@@ -876,3 +876,14 @@ fn r6_a_read_is_anchored_only_where_her_thought_names_it() {
     let named = asked(&reading, "I want to see what Nibu changed in Lodur.", json!({ "kind": "domain", "target": "d1", "quote": "I want to see what" }));
     assert_eq!(named["read"]["quote"], "I want to see what", "{named}");
 }
+
+/// Soul's R6 (E r6, Eureka said "him" for Kiko): the Interpreter and the Persona get the pronouns of anyone named, from
+/// the tuning's table, not only the people in view.
+#[test]
+fn r6_anyone_named_gets_their_pronouns_in_view_or_not() {
+    let prose = "Kiko asked if it went out, which tells me something I said left her expecting it.";
+    let speech = speech_prompt(&packet(), "x", prose, &Tuning::default());
+    assert!(speech.contains("Pronouns of the people his prose names:\n- Kiko \u{2014} she/her\n") && !speech.contains("Heimdall \u{2014}"), "{speech}");
+    let persona = crate::projection::narrate::persona_prompt(&packet(), "Kiko is waiting on the file.", &Tuning::default());
+    assert!(persona.contains("Pronouns of the people named here:") && persona.contains("Kiko \u{2014} she/her"), "{persona}");
+}

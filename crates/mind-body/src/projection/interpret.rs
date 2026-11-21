@@ -44,7 +44,7 @@ use super::Affordance;
 use super::commit::{Evidence, How, Proposal};
 use super::read::{Asked, Kind, QUOTE_MIN_WORDS, ReadRequest, SPAN_MIN_WORDS, resolve};
 use super::narrate::{Model, heard_overlap, lived_stream, words};
-use super::select::{Forms, Packet, capitalized, spoken, turn_words, voiced};
+use super::select::{Forms, Packet, capitalized, named_pronouns, spoken, turn_words, voiced};
 use super::tuning::Tuning;
 
 /// The most lines she says in one turn.
@@ -465,6 +465,9 @@ pub(crate) fn speech_prompt_in(packet: &Packet, narration: &str, prose: &str, tu
     // Her earlier segments this wake, already decided on: context, never hers to send again.
     let before = if before.is_empty() { String::new() } else { format!("Earlier in {} moment, already decided on (any draft in it is gone by):\n{before}\n\n", her.poss) };
     let tail = format!("{reading}{}", speech_frame_tail(her));
+    // The pronouns of anyone her prose names, in view or not (Soul's R6, E r6).
+    let named = named_pronouns(&format!("{before}\n{prose}"), tuning, &packet.own_sender);
+    let people = if named.is_empty() { people } else { format!("{people}Pronouns of the people {} prose names:\n{}\n", her.poss, named.iter().map(|line| format!("- {line}\n")).collect::<String>()) };
     format!(
         "{}\n\n{guidance}{}\n\nWho {} {}:\n{}\n\nWhat {} can do here:\n{}.\n\nThe room: {} ({}).\n{conversation}Who is in it, as label \u{2014} Matrix id:\n{people}\nWhat {} know{} privately, none of it to be said here:\n{private}\nLines in this room {} may reply to, as id \u{2014} who: line:\n{quotable}\n{poss} own lines in this room that {} may add to, as id \u{2014} line:\n{amendable}\n{poss} open promises, as id \u{2014} to whom: words:\n{promises}\n{domain}What reached {}:\n{}\n\n{poss} lived moment:\n{}\n\n{before}{poss} prose:\n{prose}\n\n{poss} drafts, by number:\n{numbered}",
         speech_frame_head(her),

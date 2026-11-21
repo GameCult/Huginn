@@ -349,6 +349,8 @@ pub(crate) struct Packet {
     pub promises_over: bool,
     /// When the turn is, unix ms: when the lines she posts this turn were written, for the outcome guard (map 16.23.4).
     pub now_ms: u64,
+    /// Her own Matrix id: her pronouns are not listed among the people named (`named_pronouns`).
+    pub own_sender: String,
     /// What came of her last turn that the outcome's guard left out, whole: counted in the packet's last outcome line and
     /// reported here (map 16.20.5, I16.11), never shown to a model.
     pub unshown: Vec<String>,
@@ -1558,6 +1560,13 @@ fn people_in_view(inputs: &Inputs, tuning: &Tuning) -> Vec<(String, String)> {
     people
 }
 
+/// The pronouns of everyone `text` names by a handle (`Kiko`), from the tuning's table: anyone named, not only the
+/// people in view (Soul's R6, E r6: "Kiko … I've told him"). Hers are not listed. `Kiko — she/her`, in the table's order.
+pub(crate) fn named_pronouns(text: &str, tuning: &Tuning, own: &str) -> Vec<String> {
+    let tokens: BTreeSet<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect();
+    tuning.pronouns.iter().filter(|(id, _)| id.as_str() != own && tokens.contains(&localpart(id).to_lowercase())).map(|(id, pronouns)| format!("{} \u{2014} {pronouns}", capitalized(localpart(id)))).collect()
+}
+
 fn pronoun_line(inputs: &Inputs, tuning: &Tuning) -> Option<String> {
     let parts: Vec<String> = people_in_view(inputs, tuning).iter().map(|(label, id)| format!("{label} \u{2014} {}", tuning.pronouns.get(id).map_or(UNKNOWN_PRONOUNS, String::as_str))).collect();
     (!parts.is_empty()).then(|| clip(&format!("- pronouns: {}", parts.join("; ")), ALSO_HERE_BYTES))
@@ -2192,5 +2201,5 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let mut sections = context.sizes();
     (sections.promises, sections.domain) = (promises_view.len(), domain_view.len());
     let now_ms = u64::try_from(inputs.now.timestamp_millis()).unwrap_or_default();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, quotable, promises, domain, domain_shown, in_view, promises_over, now_ms, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, quotable, promises, domain, domain_shown, in_view, promises_over, now_ms, own_sender: inputs.people.own_sender.to_owned(), arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
 }

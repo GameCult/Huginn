@@ -17,7 +17,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::interpret::{DRAFT_CLOSE, DRAFT_OPEN};
-use super::select::{Forms, Packet, TurnKind, capitalized, voiced};
+use super::select::{Forms, Packet, TurnKind, capitalized, named_pronouns, voiced};
 use super::tuning::Tuning;
 
 /// One tool-less model turn. `KitModel` is the one live owner; a test answers with recorded text.
@@ -343,7 +343,11 @@ pub(crate) fn persona_prompt(packet: &Packet, narration: &str, tuning: &Tuning) 
     let guidance = voiced(tuning.persona.guidance.trim(), packet.forms);
     let form = persona_speech_form(packet.forms);
     let domain_guidance = if guidance.is_empty() { form } else { format!("{form}\n\n{guidance}") };
-    build_persona_prompt(&PersonaPrompt { identity: &packet.name, lived_stream: &lived_stream(narration, &read_after(packet)), domain_guidance: &domain_guidance, word_budget: tuning.persona.words })
+    let after = read_after(packet);
+    // The pronouns of anyone named in what she reads, in view or not (Soul's R6).
+    let named = named_pronouns(&format!("{narration}\n{after}"), tuning, &packet.own_sender);
+    let domain_guidance = if named.is_empty() { domain_guidance } else { format!("{domain_guidance}\n\nPronouns of the people named here: {}.", named.join("; ")) };
+    build_persona_prompt(&PersonaPrompt { identity: &packet.name, lived_stream: &lived_stream(narration, &after), domain_guidance: &domain_guidance, word_budget: tuning.persona.words })
 }
 
 /// The share of the narration's word trigrams that also appear in what she heard: a lexical overlap, cheap and blind to
