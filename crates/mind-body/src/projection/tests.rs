@@ -2748,3 +2748,13 @@ fn b2_her_promise_words_are_never_withheld() {
     let packet = packet_of(TurnKind::Chat, &promising(1), &echoed, &History::default(), 1);
     assert!(packet.in_view.contains("her promise: \"I'll send the render tonight, part 0.\"."), "{}", packet.in_view);
 }
+
+/// K27 (map 16.24.2): her view shows a promise said again once, with its original words and each time she said it again.
+#[test]
+fn k27_her_view_shows_a_reaffirmed_promise_once() {
+    let mut with = promising(1);
+    with["commitments"][0]["reaffirmed"] = json!([{ "at": (now() - chrono::Duration::hours(3)).to_rfc3339(), "event": "11", "words": "I'll send the render tonight, promise." }]);
+    let packet = packet_of(TurnKind::Chat, &with, &chat_room(), &History::default(), 1);
+    assert!(packet.in_view.contains("her promise: \"I'll send the render tonight, part 0.\". Said again 3 h ago: \"I'll send the render tonight, promise.\". She has no way to do it yet."), "{}", packet.in_view);
+    assert_eq!(packet.in_view.matches("render tonight, part 0").count(), 1);
+}

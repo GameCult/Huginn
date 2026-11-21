@@ -27,6 +27,8 @@ use super::narrate::words;
 
 /// How long a closed promise stays in her state before the commit removes it.
 pub(crate) const CLOSED_KEPT_DAYS: i64 = 7;
+/// How many reaffirmations an entry keeps: the newest.
+const REAFFIRMED_KEPT: usize = 3;
 /// The fewest words a passage of her prose cited as evidence may be (section 4.1's `source_quote`).
 const PROSE_MIN_WORDS: usize = 4;
 
@@ -58,7 +60,16 @@ pub(crate) enum How {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Proposal {
-    PromiseOpen { words: String, to: Option<String>, doable: bool, evidence: Evidence },
+    /// `reaffirms` names an open promise of hers, by its id in the Interpreter's list, that these words promise again to
+    /// the same person (map 16.24.2): no entry opens, and the entry gains the words as said again.
+    PromiseOpen {
+        words: String,
+        to: Option<String>,
+        doable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reaffirms: Option<String>,
+        evidence: Evidence,
+    },
     PromiseClose { promise: String, how: How, evidence: Evidence },
 }
 
@@ -97,6 +108,12 @@ pub(crate) enum Refusal {
     ReleaseNotByPromisee,
     /// A release cited to a line said before she made the promise.
     ReleaseBeforePromise,
+    /// A second promise to the same person from one draft (map 16.24.2).
+    OnePerPersonPerDraft,
+    /// A reaffirmation naming a promise to someone else.
+    ReaffirmsAnother,
+    /// A reaffirmation naming a promise that is no longer open or blocked.
+    ReaffirmsClosed,
     /// A keep or a withdrawal said where the person she promised was not: not the promise's room, nor a direct message
     /// with them (B5).
     NotWherePromised,
@@ -106,7 +123,7 @@ pub(crate) enum Refusal {
 ///
 /// | proposal | evidence | needs | bound |
 /// |---|---|---|---|
-/// | `promise_open` | `Draft` | the line went out | one entry per person and words |
+/// | `promise_open` | `Draft` | the line went out | one promise per person per draft; `reaffirms` an open one of the same person's opens none |
 /// | `promise_close` kept | `Draft`, `Read` | the act succeeded | not a blocked entry; a line in the promise's room or a direct message with the person |
 /// | `promise_close` withdrawn | `Draft` | the line went out | a blocked entry too: a line telling the person she cannot do it; in the promise's room or a direct message with the person |
 /// | `promise_close` released | `Heard` | — | from the person promised, after the promise |
@@ -216,6 +233,11 @@ pub(crate) struct Applied {
     pub closed: Vec<Value>,
     pub refused: Vec<Value>,
     pub pruned: usize,
+    /// The entries a line promised again (map 16.24.2), as they now stand.
+    pub reaffirmed: Vec<Value>,
+    /// The (draft, person) pairs that opened or reaffirmed a promise this turn: one each.
+    #[serde(skip)]
+    promised_by: Vec<(usize, Option<String>)>,
 }
 
 /// The one applier: her state with one turn's proposals applied, as deltas to `state` as it stands at commit, and what
@@ -264,7 +286,37 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
         state["commitments"] = json!([]);
     }
     match (proposal, resolved) {
-        (Proposal::PromiseOpen { words: promised, to, doable, .. }, Resolved::Sent { event, room, text: posted, .. }) => {
+        (Proposal::PromiseOpen { words: promised, to, doable, reaffirms, evidence }, Resolved::Sent { event, room, text: posted, .. }) => {
+            // One promise per person per draft (map 16.24.2; F.1's t17 pair).
+            let draft = match evidence {
+                Evidence::Draft(n) => *n,
+                _ => 0,
+            };
+            if applied.promised_by.contains(&(draft, to.clone())) {
+                return Err(Refusal::OnePerPersonPerDraft);
+            }
+            if let Some(id) = reaffirms {
+                let listed = record["interpreter"]["promises"].as_array().into_iter().flatten().find(|shown| shown["id"].as_str() == Some(id.trim())).ok_or(Refusal::NoSuchPromise)?;
+                let entries = state["commitments"].as_array_mut().expect("commitments is an array");
+                let entry = entries.iter_mut().find(|entry| entry["id"] == listed["entry"]).ok_or(Refusal::OutsidePutRemovedTarget)?;
+                if listed["held"] != *entry {
+                    return Err(Refusal::OutsidePutChanged);
+                }
+                if !matches!(entry["status"].as_str(), Some("open" | "blocked")) {
+                    return Err(Refusal::ReaffirmsClosed);
+                }
+                if entry["to"] != json!(to) {
+                    return Err(Refusal::ReaffirmsAnother);
+                }
+                // Said again: the words, verbatim, when and where; the three newest kept.
+                let mut again = entry["reaffirmed"].as_array().cloned().unwrap_or_default();
+                again.push(json!({ "at": now.to_rfc3339(), "event": event, "words": words_of(&posted, promised) }));
+                let keep = again.len().saturating_sub(REAFFIRMED_KEPT);
+                entry["reaffirmed"] = json!(again[keep..]);
+                applied.reaffirmed.push(entry.clone());
+                applied.promised_by.push((draft, to.clone()));
+                return Ok(());
+            }
             let entries = state["commitments"].as_array_mut().expect("commitments is an array");
             // One line can carry several promises (B3): the same words to the same person from the same line open once.
             if entries.iter().any(|entry| entry["event"] == event.as_str() && entry["to"] == json!(to) && entry["words"].as_str().is_some_and(|held| held == words_of(&posted, promised)) && !closed(entry["status"].as_str().unwrap_or_default())) {
@@ -277,6 +329,7 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
             });
             entries.push(entry.clone());
             applied.opened.push(entry);
+            applied.promised_by.push((draft, to.clone()));
             Ok(())
         }
         (Proposal::PromiseClose { promise, how, .. }, resolved) => {

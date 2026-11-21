@@ -1841,7 +1841,9 @@ fn open_promises(inputs: &Inputs, her: Forms) -> (Vec<Promised>, String) {
         .iter()
         .map(|promise| {
             let blocked = if promise.status == "blocked" { format!(" {} {} no way to do it yet.", her.cap_subj, her.has) } else { String::new() };
-            format!("- to {}, {}, {}, {} promise: {}.{blocked}", promise.to_name, promise.made, promise.place, her.poss, spoken(&promise.words))
+            // Each time she said it again, verbatim (map 16.24.2).
+            let again: String = promise.held["reaffirmed"].as_array().into_iter().flatten().map(|said| format!(" Said again {}: {}.", said["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map_or_else(|| "since".to_owned(), |at| ago(inputs.now, at.with_timezone(&Utc))), spoken(said["words"].as_str().unwrap_or_default()))).collect();
+            format!("- to {}, {}, {}, {} promise: {}.{again}{blocked}", promise.to_name, promise.made, promise.place, her.poss, spoken(&promise.words))
         })
         .collect();
     let block = format!("{} open promises:\n{}", capitalized(her.poss), lines.join("\n"));

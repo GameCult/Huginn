@@ -36,7 +36,7 @@ fn record(state: Value, promises: Value, posted: bool) -> Value {
 }
 
 fn open(doable: bool) -> Value {
-    json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(META.into()), doable, evidence: Evidence::Draft(1) })
+    json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(META.into()), doable, reaffirms: None, evidence: Evidence::Draft(1) })
 }
 
 fn close(how: How, evidence: Evidence) -> Value {
@@ -121,7 +121,7 @@ fn a_release_counts_only_from_the_person_promised_after_the_promise() {
 #[test]
 fn an_outside_put_survives_her_commit_and_wins_on_its_entry() {
     let unblocked = holding("open");
-    let to_kiko = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(KIKO.into()), doable: false, evidence: Evidence::Draft(1) });
+    let to_kiko = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(KIKO.into()), doable: false, reaffirms: None, evidence: Evidence::Draft(1) });
     let (state, applied) = apply(&unblocked, &record(json!([to_kiko]), shown("blocked"), true), PROSE, "r1-t2", now());
     assert_eq!((state["commitments"][0]["status"].as_str(), state["commitments"][1]["status"].as_str()), (Some("open"), Some("blocked")), "{applied:?}");
     let (state, applied) = apply(&unblocked, &record(json!([close(How::Withdrawn, Evidence::Draft(1))]), shown("blocked"), true), PROSE, "r1-t2", now());
@@ -147,7 +147,7 @@ fn a_closed_entry_is_removed_seven_days_after_it_closed() {
 /// only for what someone else did, a release.
 #[test]
 fn each_kind_accepts_only_its_rows_evidence() {
-    let heard_open = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: None, doable: true, evidence: Evidence::Heard("q1".into()) });
+    let heard_open = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: None, doable: true, reaffirms: None, evidence: Evidence::Heard("q1".into()) });
     let heard_keep = close(How::Kept, Evidence::Heard("q1".into()));
     let prose_release = close(How::Released, Evidence::Prose("She can't, not from here".into()));
     let read_keep = close(How::Kept, Evidence::Read(1));
@@ -168,14 +168,16 @@ fn b1_telling_the_person_she_cannot_do_it_withdraws_a_blocked_promise() {
     assert_eq!(applied.closed[0]["how"], "withdrawn");
 }
 
-/// B3: two promises in one line to one person open two entries; the same words twice open once.
+/// B3 as K27 bounds it (map 16.24.2): a line can carry several promises, one per person: two to one person from one
+/// draft open one entry, and the second is refused; the same words twice open once.
 #[test]
-fn b3_one_line_opens_one_entry_per_promise() {
-    let other = json!(Proposal::PromiseOpen { words: "the render tonight".into(), to: Some(META.into()), doable: true, evidence: Evidence::Draft(1) });
-    let (state, applied) = apply(&json!({}), &record(json!([open(false), other, open(false)]), json!([]), true), PROSE, "r1-t1", now());
-    let words: Vec<&str> = state["commitments"].as_array().unwrap().iter().map(|entry| entry["words"].as_str().unwrap()).collect();
-    assert_eq!(words, ["send the render tonight", "the render tonight"], "{applied:?}");
-    assert_eq!(reasons(&applied), vec![json!("already_open")]);
+fn b3_one_line_opens_one_entry_per_person() {
+    let other = json!(Proposal::PromiseOpen { words: "the render tonight".into(), to: Some(META.into()), doable: true, reaffirms: None, evidence: Evidence::Draft(1) });
+    let to_kiko = json!(Proposal::PromiseOpen { words: "the render tonight".into(), to: Some(KIKO.into()), doable: true, reaffirms: None, evidence: Evidence::Draft(1) });
+    let (state, applied) = apply(&json!({}), &record(json!([open(false), other, to_kiko]), json!([]), true), PROSE, "r1-t1", now());
+    let opened: Vec<(&str, &str)> = state["commitments"].as_array().unwrap().iter().map(|entry| (entry["words"].as_str().unwrap(), entry["to"].as_str().unwrap())).collect();
+    assert_eq!(opened, [("send the render tonight", META), ("the render tonight", KIKO)], "{applied:?}");
+    assert_eq!(reasons(&applied), vec![json!("one_per_person_per_draft")]);
 }
 
 /// B5: a keep or a withdrawal must reach the person promised: a line in the promise's room, or a direct message with them.
@@ -238,4 +240,31 @@ fn b7_a_closed_entry_without_a_close_time_is_stamped_then_pruned_a_week_later() 
     // A failed turn stamps too: the stamp is the commit's, not the turn's.
     let (failed, _) = apply(&no_at, &json!({ "failed": "x" }), PROSE, "r1-t9", now());
     assert!(failed["commitments"][0]["closedAt"].is_string());
+}
+
+/// K27 (map 16.24.2): a promise said again is the same promise. Reaffirming c1 leaves one entry with the words said
+/// again; reaffirming a promise to someone else, or one that is closed, is refused and opens nothing.
+#[test]
+fn k27_a_promise_said_again_reaffirms_the_entry_and_opens_none() {
+    let again = |to: &str, status: &str| {
+        let state = holding(status);
+        let proposal = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(to.into()), doable: true, reaffirms: Some("c1".into()), evidence: Evidence::Draft(1) });
+        apply(&state, &record(json!([proposal]), shown(status), true), PROSE, "r1-t2", now())
+    };
+    let (state, applied) = again(META, "open");
+    let entries = state["commitments"].as_array().unwrap();
+    assert_eq!((entries.len(), applied.opened.len(), applied.reaffirmed.len()), (1, 0, 1), "{applied:?}");
+    assert_eq!(entries[0]["reaffirmed"], json!([{ "at": now().to_rfc3339(), "event": "7", "words": "send the render tonight" }]));
+    let (state, applied) = again(KIKO, "open");
+    assert_eq!((state["commitments"].as_array().unwrap().len(), reasons(&applied)), (1, vec![json!("reaffirms_another")]), "a refused reaffirmation opens nothing");
+    assert_eq!(reasons(&again(META, "kept").1), vec![json!("reaffirms_closed")]);
+    // Said again over many turns: the three newest kept, one entry throughout (F.1's sequence).
+    let mut state = holding("open");
+    for turn in 2..7 {
+        let proposal = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(META.into()), doable: true, reaffirms: Some("c1".into()), evidence: Evidence::Draft(1) });
+        let mut listing = shown("open");
+        listing[0]["held"] = state["commitments"][0].clone();
+        state = apply(&state, &record(json!([proposal]), listing, true), PROSE, &format!("r1-t{turn}"), now()).0;
+    }
+    assert_eq!((state["commitments"].as_array().unwrap().len(), state["commitments"][0]["reaffirmed"].as_array().unwrap().len()), (1, 3));
 }
