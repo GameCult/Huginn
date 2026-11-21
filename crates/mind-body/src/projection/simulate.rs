@@ -360,6 +360,8 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
     let mut recent: Vec<Vec<Vec<String>>> = vec![Vec::new(); members.len()];
     // Each persona's last turn's record, as the commit's trace will hold it: what came of it opens her next packet.
     let mut last: Vec<Option<Value>> = vec![None; members.len()];
+    // Every turn record of hers, oldest first: what she has said and read in a conversation is read from them (K26).
+    let mut records: Vec<Vec<Value>> = vec![Vec::new(); members.len()];
     let mut turns = Vec::new();
     // Every note to Self the run's turns left, oldest first: what Self's inbox reader (C5) will list from the traces.
     let mut inbox: Vec<Value> = Vec::new();
@@ -419,6 +421,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
                 own_rooms: member.entry.own_rooms.clone(),
                 last_outcome: last[at].take(),
                 last_wake: last_turn[at],
+                records: records[at].clone(),
             };
             let view = View { lines: &lines, viewer: &id, rooms: &member.rooms, seen: &seen[at] };
             let names = Names(&member.addressee);
@@ -490,6 +493,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
             let (state, applied) = commit::apply(&members[at].state, &record, render["persona"]["prose"].as_str().unwrap_or_default(), &format!("r{}-t{counter}", repeat + 1), now);
             record["committed"] = json!(applied);
             last[at] = Some(record.clone());
+            records[at].push(record.clone());
             let line = (!spoken.is_empty()).then(|| spoken.join(" / "));
             let outcome = if failed.is_some() { "failed" } else if line.is_some() { "spoke" } else { "silent" };
             let (how, by) = why.map_or((None, vec![]), |why| (why.how, why.by));

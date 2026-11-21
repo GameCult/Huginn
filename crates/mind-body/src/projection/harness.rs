@@ -366,6 +366,7 @@ pub fn fixture_request(harness: &Harness, fixture: &Fixture, state: Option<Value
         own_rooms: vec![],
         last_outcome: None,
         last_wake: None,
+        records: vec![],
     }
 }
 

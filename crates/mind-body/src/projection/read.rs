@@ -126,6 +126,8 @@ pub(crate) enum ReadRefusal {
     QuoteNotInHerThought,
     QuoteNotLocated,
     MalformedTarget,
+    /// Its latest result is in her view already (K26).
+    InView,
     NoSuchDomainLine,
     NoRecallWords,
     NotAGamecultRepo,
@@ -155,6 +157,7 @@ impl ReadRefusal {
             Self::NotTheContract => "the read could not be named".to_owned(),
             Self::QuoteNotInHerThought | Self::QuoteNotLocated => format!("nothing in {poss} thought reached for it"),
             Self::MalformedTarget => "the read could not be named".to_owned(),
+            Self::InView => format!("it is in front of {obj} already"),
             Self::NoSuchDomainLine => format!("it is no line of what moved in {poss} domain"),
             Self::NoRecallWords => "there was nothing to recall by".to_owned(),
             Self::NotAGamecultRepo => "it is not a public GameCult repo".to_owned(),

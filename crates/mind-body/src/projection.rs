@@ -22,6 +22,7 @@
 pub mod harness;
 mod commit;
 mod domain;
+mod exchange;
 mod interpret;
 mod narrate;
 mod outcome;
@@ -225,6 +226,10 @@ pub struct Request {
     /// When she last woke: her domain's window opens there, held to at least a day and at most a week (map 16.22.2). A
     /// simulation carries each Mind's; none, as live until the commit's trace (C3c) carries it, is a week.
     pub last_wake: Option<DateTime<Utc>>,
+    /// Her earlier turn records, oldest first (the commit's trace live, once C3c writes it; a simulation's own): what she
+    /// has said and read in this conversation is read from them (`exchange::exchange_of`, map 16.24.1). Empty live until
+    /// the trace exists.
+    pub records: Vec<Value>,
 }
 
 /// Her addressee: the heartbeat's row for her when its table holds one, else her own names (handle and public name).
@@ -448,11 +453,13 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
         let Ok(request) = serde_json::from_value::<ReadRequest>(read["request"].clone()) else { break };
         let what = read["what"].as_str().unwrap_or_default().to_owned();
         let result = reading.source.read(&request, reading.since).map(|text| read::clipped(&text, tuning.interpreter.read_bytes.min(bytes_left)));
-        let mut done = json!({ "n": reads.len() + 1, "kind": read["kind"], "target": read["target"], "what": what, "quote": read["quote"] });
+        let mut done = json!({ "n": reads.len() + 1, "kind": read["kind"], "target": read["target"], "request": read["request"], "what": what, "quote": read["quote"] });
         match &result {
             Ok(text) => {
                 done["ok"] = json!(true);
                 done["bytes"] = json!(text.len());
+                // What it returned rides in the record: her side of the conversation shows it (K26).
+                done["text"] = json!(text);
                 read_bytes += text.len();
                 read_texts.push(text.clone());
             }
@@ -548,7 +555,10 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
     let people = People { operators: &request.operators, minds: &request.minds, own_sender: &request.own_sender };
     let names = domain::Names::of(&state, &people, &request.instance);
     let (digest, domain_report) = read_domain(organs.domain, request.last_wake, now, &names);
-    let inputs = Inputs { kind: request.kind, state: &state, room: &room, history: &history, observation: None, people, now, seed: request.seed, affordances: &[], domain: digest.as_ref() };
+    let inputs = Inputs { kind: request.kind, state: &state, room: &room, history: &history, observation: None, people, now, seed: request.seed, affordances: &[], domain: digest.as_ref(), exchange: None };
+    // Her side of this conversation, from her turn records (K26).
+    let exchange = turn_room(&inputs).map(|here| exchange::exchange_of(&request.records, here, now, select::forms(&state)));
+    let inputs = Inputs { exchange: exchange.as_ref(), ..inputs };
     let can = affordances(organs, room_report["read"] == true, turn_room(&inputs), request.through);
     let inputs = Inputs { affordances: &can, ..inputs };
 

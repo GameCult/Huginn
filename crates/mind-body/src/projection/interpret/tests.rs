@@ -26,7 +26,7 @@ fn packet_in(kind: TurnKind, state: &Value, room: &Room, seed: u64) -> Packet {
     let minds = vec![HER.to_owned(), NIBU.to_owned(), VOID.to_owned(), LIBBY.to_owned(), KIKO.to_owned()];
     let operators = vec!["@meta:gamecult.org".to_owned()];
     let history = History::default();
-    select(&Inputs { kind, state, room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: HER }, now: now(), seed, affordances: &[Affordance::Perceive, Affordance::Speak], domain: None }, &Tuning::default())
+    select(&Inputs { kind, state, room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: HER }, now: now(), seed, affordances: &[Affordance::Perceive, Affordance::Speak], domain: None, exchange: None }, &Tuning::default())
 }
 
 /// Heimdall: the control state, he/him.
@@ -901,4 +901,18 @@ fn r6_anyone_named_gets_their_pronouns_in_view_or_not() {
     assert!(speech.contains("Pronouns of the people his prose names:\n- Kiko \u{2014} she/her\n") && !speech.contains("Heimdall \u{2014}"), "{speech}");
     let persona = crate::projection::narrate::persona_prompt(&packet(), "Kiko is waiting on the file.", &Tuning::default());
     assert!(persona.contains("Pronouns of the people named here:") && persona.contains("Kiko \u{2014} she/her"), "{persona}");
+}
+
+/// K26: what is in her view is never read again. A read whose latest result her view shows is refused as `in_view`,
+/// reported and not told; the Interpreter is shown which targets those are.
+#[test]
+fn k26_a_read_already_in_her_view_is_not_read_again() {
+    let mut reading = reading_packet();
+    reading.in_view_reads = vec![crate::projection::read::ReadRequest::Repo("GameCult/Lodur".into())];
+    let prose = "I want to see what Nibu changed in Lodur.";
+    let again = asked(&reading, prose, json!({ "kind": "domain", "target": "d1", "quote": "I want to see what Nibu changed in Lodur" }));
+    assert_eq!((again["read"].clone(), again["read_refused"][0]["why"].as_str()), (Value::Null, Some("in_view")), "{again}");
+    let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": again, "posted": [] })).unwrap();
+    assert!(outcome.lines(packet().forms).is_empty(), "reported, never told");
+    assert!(speech_prompt(&reading, "x", prose, &Tuning::default()).contains("Already in his view, so never named as a read: GameCult/Lodur on the forge."));
 }

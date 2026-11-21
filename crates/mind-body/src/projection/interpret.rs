@@ -460,8 +460,10 @@ pub(crate) fn speech_prompt_in(packet: &Packet, narration: &str, prose: &str, tu
     // The tuning's guidance, as a paragraph of its own; an empty one leaves no gap in the frame.
     let guidance = voiced(tuning.interpreter.guidance.trim(), her);
     let guidance = if guidance.is_empty() { String::new() } else { format!("{guidance}\n\n") };
-    // What she can read, and how to name it, only when this turn can read (map 16.22.3).
-    let reading = if packet.affordances.contains(&Affordance::Read) { format!("{}\n\n", read_frame(her)) } else { String::new() };
+    // What she can read, and how to name it, only when this turn can read (map 16.22.3); and what is already in her view,
+    // not to be read again (K26).
+    let in_view = if packet.in_view_reads.is_empty() { String::new() } else { format!(" Already in {} view, so never named as a read: {}.", her.poss, packet.in_view_reads.iter().map(|read| read.what(her)).collect::<Vec<_>>().join("; ")) };
+    let reading = if packet.affordances.contains(&Affordance::Read) { format!("{}{in_view}\n\n", read_frame(her)) } else { String::new() };
     // Her earlier segments this wake, already decided on: context, never hers to send again.
     // Her earlier segments this wake and what she read between them. Her drafts are numbered across the whole moment, and
     // a draft from earlier is sent only if nothing she wrote after it says it is superseded or wrong (Soul's R6).
@@ -725,6 +727,11 @@ fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake
     // (Soul's p1b), so no page can steer her to the next.
     let reached: Vec<String> = packet.bodies.iter().cloned().chain(std::iter::once(packet.heard.clone())).collect();
     let request = resolve(&asked, packet, prose, &reached)?;
+    // What is in her view is not read again (K26): its latest result is there, from this conversation or this wake.
+    let read_this_wake = wake.earlier.into_iter().flat_map(|earlier| earlier["reads"].as_array().cloned().unwrap_or_default()).any(|done| done["ok"] == true && serde_json::from_value::<ReadRequest>(done["request"].clone()).is_ok_and(|done| done == request));
+    if packet.in_view_reads.contains(&request) || read_this_wake {
+        return Err("in_view");
+    }
     // The reach is located in her thought in this segment: the Interpreter's quote, or failing that the longest run of at
     // least `SPAN_MIN_WORDS` of its words found there (Soul's R5), and only where the sentence it stands in names what is
     // read: its repo, pull request, domain item, address or recall words, or a direct reference to it. A common run alone

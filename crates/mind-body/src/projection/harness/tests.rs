@@ -443,7 +443,8 @@ fn k24_her_wake_reads_by_intent_from_a_fixture_and_stops_at_the_cap() {
     // Her next packet opens with what she read, without its content.
     let record = json!({ "interpreter": decision, "posted": [] });
     let told = crate::projection::outcome::outcome_of(&record).unwrap().lines(crate::projection::select::forms(&control()));
-    assert!(told.iter().any(|line| line.starts_with("- He read GameCult/Lodur#12 on the forge, because of his thought: \"I want to see what changed\". It is not in front of him now.")), "{told:?}");
+    assert!(told.contains(&"- He read GameCult/Lodur#12 on the forge.".to_owned()) && !told.join("
+").contains("in front of him now"), "{told:?}");
     assert!(told.iter().any(|line| line == "- He reached for http://example.org/private and could not read it: it is private."), "{told:?}");
     assert!(!told.join("\n").contains("READ-SENTINEL"), "no content in the outcome");
 }

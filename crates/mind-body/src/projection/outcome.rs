@@ -81,9 +81,9 @@ enum Part {
     Closed { how: How, to: String, words: String, room: String, by: String },
     /// A close the commit refused: the promise stands, and why.
     StillOpen { reason: StateRefusal, to: String, words: String },
-    /// A read she performed (map 16.22.3): what, in code's words, and the passage of her thought that reached for it;
-    /// never its content.
-    Read { what: String, quote: String },
+    /// A read she performed (map 16.22.3): what, in code's words; never its content, which is in her view while the
+    /// conversation lasts (K26), and no sentence about what she lacks.
+    Read { what: String },
     /// A read that returned nothing, and why, from code's table.
     ReadFailed { what: String, failure: ReadFailure },
     /// A read she reached for that a rule or a cap refused, and why; what it was only when a cap refused it, since a
@@ -240,7 +240,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     // What she read last wake, without its content: what she made of it is in her memories if her commit wrote one.
     for read in decision["reads"].as_array().into_iter().flatten() {
         match (words(&read["what"]), read["ok"].as_bool(), words(&read["quote"]), serde_json::from_value::<ReadFailure>(read["failure"].clone())) {
-            (Some(what), Some(true), Some(quote), _) => outcome.parts.push(Part::Read { what, quote }),
+            (Some(what), Some(true), _, _) => outcome.parts.push(Part::Read { what }),
             (Some(what), Some(false), _, Ok(failure)) => outcome.parts.push(Part::ReadFailed { what, failure }),
             _ => outcome.omitted.push(format!("a read she cannot be told truly: {read}")),
         }
@@ -330,7 +330,7 @@ impl Part {
             Self::Closed { how: How::Released, by, words, .. } => format!("{by} let {obj} off {poss} promise: {}.", quoted(words)),
             Self::Closed { to, words, .. } => format!("{} promise to {to}, {}, is closed:", capitalized(poss), quoted(words)),
             Self::StillOpen { to, words, .. } => format!("{} promise to {to}, {}, is still open:", capitalized(poss), quoted(words)),
-            Self::Read { what, quote } => format!("{cap_subj} read {what}, because of {poss} thought: {}.", quoted(quote)),
+            Self::Read { what } => format!("{cap_subj} read {what}."),
             Self::ReadFailed { what, .. } => format!("{cap_subj} reached for {what} and could not read it:"),
             Self::ReadRefused { what: Some(what), .. } => format!("{cap_subj} reached for {what} and it was not read:"),
             Self::ReadRefused { what: None, .. } => format!("{cap_subj} reached for something to read and it was not read:"),
@@ -390,7 +390,7 @@ impl Part {
             Self::StillOpen { reason: StateRefusal::NotWherePromised, .. } => format!(" what {subj} said to close it was not where the person {subj} promised could read it."),
             Self::StillOpen { .. } => format!(" it was changed outside {poss} turn, and stands as it was changed."),
             Self::BrokeAfter { .. } => format!(" the rest of that turn broke off, not by {poss} choice."),
-            Self::Read { .. } => format!(" It is not in front of {obj} now."),
+            Self::Read { .. } => String::new(),
             Self::ReadFailed { failure, .. } => format!(" {}.", failure.words()),
             Self::ReadRefused { why, .. } => format!(" {}.", why.words(her)),
         }

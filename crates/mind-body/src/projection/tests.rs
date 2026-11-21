@@ -101,7 +101,7 @@ fn packet_of(kind: TurnKind, state: &Value, room: &Room, history: &History, seed
 fn packet_tuned(kind: TurnKind, state: &Value, room: &Room, history: &History, seed: u64, tuning: &Tuning) -> Packet {
     let operators = operators();
     let minds = minds();
-    let inputs = Inputs { kind, state, room, history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed, affordances: CAN, domain: None };
+    let inputs = Inputs { kind, state, room, history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed, affordances: CAN, domain: None, exchange: None };
     select(&inputs, tuning)
 }
 
@@ -575,7 +575,7 @@ fn reflection_and_follow_up_stimuli() {
     let operators = operators();
     let room = Room::default();
     let history = History::default();
-    let inputs = Inputs { kind: TurnKind::FollowUp, state: &state(), room: &room, history: &history, observation: Some("Libby's change deleted 40 lines."), people: People { operators: &operators, minds: &[], own_sender: OWN }, now: now(), seed: 1, affordances: CAN, domain: None };
+    let inputs = Inputs { kind: TurnKind::FollowUp, state: &state(), room: &room, history: &history, observation: Some("Libby's change deleted 40 lines."), people: People { operators: &operators, minds: &[], own_sender: OWN }, now: now(), seed: 1, affordances: CAN, domain: None, exchange: None };
     let state_value = state();
     let follow = select(&Inputs { state: &state_value, ..inputs }, &Tuning::default());
     assert_eq!(follow.stimulus, "She just found: Libby's change deleted 40 lines.");
@@ -942,7 +942,7 @@ impl PersonaSource for Stored {
 }
 
 fn request(dir: &std::path::Path, renders: Option<usize>, judge_against: Option<Value>) -> Request {
-    Request { instance: INSTANCE.into(), kind: TurnKind::Chat, state: None, room: Some("#swarm:gamecult.org".into()), seed: 5, renders, judge_against, operators: operators(), minds: minds(), own_sender: OWN.into(), tuning: dir.join(TUNING_FILE), through: Through::Projector, last_heard: vec![], recent: vec![], own_rooms: vec![], last_outcome: None, last_wake: None }
+    Request { instance: INSTANCE.into(), kind: TurnKind::Chat, state: None, room: Some("#swarm:gamecult.org".into()), seed: 5, renders, judge_against, operators: operators(), minds: minds(), own_sender: OWN.into(), tuning: dir.join(TUNING_FILE), through: Through::Projector, last_heard: vec![], recent: vec![], own_rooms: vec![], last_outcome: None, last_wake: None, records: vec![] }
 }
 
 /// A human's line in her own room is to her (the humans_pace ruling: it always wakes her), with no name and no tag: the arrival
@@ -2641,7 +2641,7 @@ fn k22_a_closed_promise_is_told_once_in_the_next_outcome() {
 
 fn packet_with_domain(digest: Option<&domain::Digest>, tuning: &Tuning) -> Packet {
     let (operators, minds, history, room) = (operators(), minds(), History::default(), chat_room());
-    let inputs = Inputs { kind: TurnKind::Chat, state: &state(), room: &room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed: 1, affordances: CAN, domain: digest };
+    let inputs = Inputs { kind: TurnKind::Chat, state: &state(), room: &room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed: 1, affordances: CAN, domain: digest, exchange: None };
     select(&inputs, tuning)
 }
 
@@ -2721,7 +2721,7 @@ fn k25_the_outcome_guard_withholds_only_others_words() {
     let (operators, minds, history) = (operators(), minds(), History::default());
     let earlier = now() - chrono::Duration::minutes(30);
     let first_room = Room { messages: vec![message(SW, OPERATOR, "Meta", "the blue lantern sways at midnight over the harbour", 40, true)], here: Some(SW.into()), ..Room::default() };
-    let first = select(&Inputs { kind: TurnKind::Chat, state: &state(), room: &first_room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: earlier, seed: 1, affordances: CAN, domain: None }, &Tuning::default());
+    let first = select(&Inputs { kind: TurnKind::Chat, state: &state(), room: &first_room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: earlier, seed: 1, affordances: CAN, domain: None, exchange: None }, &Tuning::default());
     let echo = "Yes, the blue lantern sways at midnight.";
     let mine = "I'll send the render tonight, after the boil.";
     let model = crate::projection::harness::tests::Scripted::new(|_| String::new()).interpreting(|_| json!({ "say": [{ "draft": 1 }, { "draft": 2 }], "gaps": [] }).to_string());

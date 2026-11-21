@@ -228,6 +228,7 @@ fn run_project(args: &[String]) -> Result<String> {
         own_rooms: vec![],
         last_outcome,
         last_wake: None,
+        records: vec![],
     };
     let report = project(&organs, &request, chrono::Utc::now())?;
     let addressing = &report["addressing"];
