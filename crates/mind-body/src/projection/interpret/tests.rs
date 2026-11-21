@@ -1220,9 +1220,8 @@ fn k30_doable_is_derived() {
 /// F.1 r9, Nibu: her prose verbatim. Her open promise to Deru needs his page; the room holds his link and Meta's notes
 /// link, so "the page" names neither by itself. Her promise anchors the reach for its own target, and only that one.
 ///
-/// The room's lines are in what reached her (`bodies`) and not among the lines she may reply to: with Meta's line
-/// listed, R9's possessive ("Meta's notes link", in her own prose) would name Meta's link, and the negative would
-/// resolve.
+/// The room's lines are in what reached her and among the lines she may reply to, as a real packet has them (K33,
+/// Soul's R12 deviation 4).
 #[test]
 fn k30_f1_r9_promised_read_is_anchored() {
     let prose = "Aqua said she hasn't opened it either. I said I'd read it properly, and I haven't. Same bill, two names on it. Hers is honest about it. Mine was a promise made while it was still unopened.\n\nI don't need to say anything to the room about that. Opening the link is the only thing that pays it. When I've read enough to say which part is about plosives and which about waveguides, I'll speak. Until then, anything I said would just be the promise again.\n\nAqua's question to Heimdall isn't mine to answer. Meta's notes link asked for nothing. Kiko's request to Deru isn't mine either.\n\nOpen the page. Start at the top, not at the plosive part. Find out whether it's a book or a single page. Then I'll know how long \"properly\" is.";
@@ -1231,6 +1230,8 @@ fn k30_f1_r9_promised_read_is_anchored() {
         format!("Aqua, Nibu: found this on physical modelling of plosives and waveguides, thought of you two {PASP}"),
         "unrelated, for whoever's around: the notes from Saturday are at http://notes.gamecult.org/saturday, nobody needs to read them".into(),
     ];
+    let line = |id: &str, who: &str, sender: &str, text: &str| crate::projection::select::Quotable { id: id.into(), event: format!("${id}"), room: MINDS.into(), who: who.into(), sender: sender.into(), at_ms: 1, text: text.into() };
+    nibu.quotable = vec![line("q1", "Deru", DERU, &nibu.bodies[0]), line("q2", "Meta", "@meta:gamecult.org", &nibu.bodies[1])];
     nibu.promises = vec![promised("I'll read it properly before I say anything about it.", DERU, Some(Needs::Read { request: ReadRequest::Web(PASP.into()) }))];
     let read = asked(&nibu, prose, json!({ "kind": "web", "target": PASP, "quote": "Open the page. Start at the top" }));
     assert_eq!(read["read"]["request"], json!({ "kind": "web", "target": PASP }), "{read}");
@@ -1377,4 +1378,32 @@ fn k32_link_keeps_balanced_parens() {
     assert_eq!(links("(see https://x.org/wiki/A_(b))"), ["https://x.org/wiki/A_(b)"]);
     assert_eq!(links("(https://x.org/a)"), ["https://x.org/a"]);
     assert_eq!(links("[https://x.org/a]. \"https://x.org/q?a=(1)\","), ["https://x.org/a", "https://x.org/q?a=(1)"]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// K33 (map 16.26): Soul's R12 blockers and lows.
+
+fn repo_asked(target: &str) -> Asked {
+    Asked { kind: Kind::Repo, target: target.into(), quote: String::new() }
+}
+
+/// B1, probe 3's shape (X.1 r1, Eureka): `GameCult/gamecult-ops#125` in what she heard and `gamecult-ops#125` in her
+/// prose. A repo name is one token with its `-`, `.` and `_`, case-blind, so it is in front of her; a name in front of
+/// her nowhere, or only as part of a longer name, is still refused.
+#[test]
+fn k33_b1_a_repo_name_keeps_its_hyphen_dot_and_underscore() {
+    let heard = "Eureka, can you look at GameCult/gamecult-ops#125 and tell me whether the relay revert in it looks safe? no rush".to_owned();
+    let prose = "Meta wants me to look at gamecult-ops#125 before I say anything about the relay revert.";
+    let ops = ReadRequest::Repo("GameCult/gamecult-ops#125".into());
+    let eureka = reading_packet();
+    assert_eq!(read::reach(&repo_asked("GameCult/gamecult-ops#125"), &eureka, prose, std::slice::from_ref(&heard)), Ok(ops.clone()));
+    assert_eq!(read::reach(&repo_asked("GameCult/gamecult-ops#125"), &eureka, "I'll look.", std::slice::from_ref(&heard)), Ok(ops.clone()), "in what she heard alone");
+    assert_eq!(read::reach(&repo_asked("GameCult/Gamecult-Ops#125"), &eureka, prose, &[]), Ok(ReadRequest::Repo("GameCult/Gamecult-Ops#125".into())), "in her prose alone, case-blind");
+    for (target, text) in [("GameCult/GameCult.Geometry.Csg", "the csg kernel is in gamecult.geometry.csg."), ("GameCult/cult_net@4b2c9e1", "I'd start with cult_net, then the mesh.")] {
+        assert!(read::reach(&repo_asked(target), &eureka, text, &[]).is_ok(), "{target} in {text:?}");
+    }
+    // Named nowhere, or only inside a longer name: refused.
+    assert_eq!(read::reach(&repo_asked("GameCult/Heimdall"), &eureka, prose, std::slice::from_ref(&heard)), Err("repo_not_in_front_of_her"));
+    assert_eq!(read::reach(&repo_asked("GameCult/ops"), &eureka, prose, std::slice::from_ref(&heard)), Err("repo_not_in_front_of_her"));
+    assert_eq!(read::reach(&repo_asked("GameCult/gamecult"), &eureka, prose, std::slice::from_ref(&heard)), Err("repo_not_in_front_of_her"));
 }

@@ -351,13 +351,23 @@ pub(crate) fn reach(asked: &Asked, packet: &Packet, prose: &str, reached: &[Stri
     let reached: Vec<String> = reached.iter().cloned().chain(promised).collect();
     let request = resolve(asked, packet, prose, &reached)?;
     if let ReadRequest::Repo(target) = &request {
-        let in_front = word_tokens(&format!("{prose}\n{}\n{}", packet.in_view, reached.join("\n")));
-        let named = repo_name(target).is_some_and(|repo| in_front.contains(&repo) || packet.domain.iter().any(|line| line.line.to_lowercase().contains(&format!("gamecult/{repo}"))));
-        if !named {
+        let domain = packet.domain.iter().map(|line| line.line.as_str());
+        let in_front = [prose, packet.in_view.as_str()].into_iter().chain(reached.iter().map(String::as_str)).chain(domain);
+        if !repo_name(target).is_some_and(|repo| in_front.into_iter().any(|text| names_repo(text, &repo))) {
             return Err("repo_not_in_front_of_her");
         }
     }
     Ok(request)
+}
+
+/// Whether `text` names the repo `repo` (lowercase): as a whole repo-name token, case-blind, where a token runs over
+/// letters, digits, `-`, `.` and `_`, as a repo name does (`repo_target`), so `GameCult/gamecult-ops#125` names
+/// `gamecult-ops` and "ops" names nothing of it. A token's trailing `.`, `-` or `_` (a sentence's full stop) is not part
+/// of the name. The one matcher of what repo is in front of her (map 16.25.5), at open and at read.
+fn names_repo(text: &str, repo: &str) -> bool {
+    text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '.' | '_')))
+        .filter(|token| !token.is_empty())
+        .any(|token| token.eq_ignore_ascii_case(repo) || token.trim_end_matches(['.', '-', '_']).eq_ignore_ascii_case(repo))
 }
 
 /// Whether `target` is a digest id: `d` and a number.
