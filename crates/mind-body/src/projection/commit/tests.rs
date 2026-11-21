@@ -35,13 +35,19 @@ fn record(state: Value, promises: Value, posted: bool) -> Value {
     })
 }
 
-fn open(doable: bool) -> Value {
-    json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(META.into()), doable, reaffirms: None, needs: None, evidence: Evidence::Draft(1) })
+/// A promise opened on draft 1 needing `needs`, its read reached or not.
+fn open_needing(to: &str, needs: Option<Needs>, reached: bool) -> Value {
+    json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(to.into()), reaffirms: None, needs, reached, evidence: Evidence::Draft(1) })
 }
 
+/// A promise her words keep (`can`), or one this body lacks.
+fn open(can: bool) -> Value {
+    open_needing(META, Some(if can { Needs::Words } else { Needs::Lacking }), false)
+}
+
+/// A close of c1 citing a passage of her thought in `PROSE` (map 16.25.2: every close does).
 fn close(how: How, evidence: Evidence) -> Value {
-    let thought = (how == How::Released).then(|| "She can't, not from here".to_owned());
-    json!(Proposal::PromiseClose { promise: "c1".into(), how, evidence, thought, still_stands: false })
+    json!(Proposal::PromiseClose { promise: "c1".into(), how, evidence, thought: Some("She can't, not from here".to_owned()), still_stands: false })
 }
 
 /// Her state holding one entry, as the commit opened it.
@@ -122,7 +128,7 @@ fn a_release_counts_only_from_the_person_promised_after_the_promise() {
 #[test]
 fn an_outside_put_survives_her_commit_and_wins_on_its_entry() {
     let unblocked = holding("open");
-    let to_kiko = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(KIKO.into()), doable: false, reaffirms: None, needs: None, evidence: Evidence::Draft(1) });
+    let to_kiko = open_needing(KIKO, Some(Needs::Lacking), false);
     let (state, applied) = apply(&unblocked, &record(json!([to_kiko]), shown("blocked"), true), PROSE, "r1-t2", now());
     assert_eq!((state["commitments"][0]["status"].as_str(), state["commitments"][1]["status"].as_str()), (Some("open"), Some("blocked")), "{applied:?}");
     let (state, applied) = apply(&unblocked, &record(json!([close(How::Withdrawn, Evidence::Draft(1))]), shown("blocked"), true), PROSE, "r1-t2", now());
@@ -148,12 +154,12 @@ fn a_closed_entry_is_removed_seven_days_after_it_closed() {
 /// only for what someone else did, a release.
 #[test]
 fn each_kind_accepts_only_its_rows_evidence() {
-    let heard_open = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: None, doable: true, reaffirms: None, needs: None, evidence: Evidence::Heard("q1".into()) });
+    let heard_open = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: None, reaffirms: None, needs: Some(Needs::Words), reached: false, evidence: Evidence::Heard("q1".into()) });
     let heard_keep = close(How::Kept, Evidence::Heard("q1".into()));
     let prose_release = close(How::Released, Evidence::Prose("She can't, not from here".into()));
     let read_keep = close(How::Kept, Evidence::Read(1));
     let (state, applied) = apply(&holding("open"), &record(json!([heard_open, heard_keep, prose_release, read_keep, { "kind": "feel", "evidence": { "heard": "q1" } }]), shown("open"), true), PROSE, "r1-t2", now());
-    assert_eq!(reasons(&applied), vec![json!("evidence_not_accepted"), json!("evidence_not_accepted"), json!("evidence_not_accepted"), json!("no_such_read"), json!("not_a_proposal")]);
+    assert_eq!(reasons(&applied), vec![json!("evidence_not_accepted"), json!("evidence_not_accepted"), json!("evidence_not_accepted"), json!("evidence_not_accepted"), json!("not_a_proposal")]);
     assert_eq!((state["commitments"].as_array().map(Vec::len), state["commitments"][0]["status"].as_str()), (Some(1), Some("open")));
 }
 
@@ -173,8 +179,8 @@ fn b1_telling_the_person_she_cannot_do_it_withdraws_a_blocked_promise() {
 /// same words to the same person twice open once. Nothing else merges them: a promise said again is one by `reaffirms`.
 #[test]
 fn b3_one_line_opens_one_entry_per_distinct_promise() {
-    let other = json!(Proposal::PromiseOpen { words: "the render tonight".into(), to: Some(META.into()), doable: true, reaffirms: None, needs: None, evidence: Evidence::Draft(1) });
-    let to_kiko = json!(Proposal::PromiseOpen { words: "the render tonight".into(), to: Some(KIKO.into()), doable: true, reaffirms: None, needs: None, evidence: Evidence::Draft(1) });
+    let other = json!(Proposal::PromiseOpen { words: "the render tonight".into(), to: Some(META.into()), reaffirms: None, needs: Some(Needs::Words), reached: false, evidence: Evidence::Draft(1) });
+    let to_kiko = json!(Proposal::PromiseOpen { words: "the render tonight".into(), to: Some(KIKO.into()), reaffirms: None, needs: Some(Needs::Words), reached: false, evidence: Evidence::Draft(1) });
     let (state, applied) = apply(&json!({}), &record(json!([open(false), other.clone(), to_kiko, other]), json!([]), true), PROSE, "r1-t1", now());
     let opened: Vec<(&str, &str)> = state["commitments"].as_array().unwrap().iter().map(|entry| (entry["words"].as_str().unwrap(), entry["to"].as_str().unwrap())).collect();
     assert_eq!(opened, [("send the render tonight", META), ("the render tonight", META), ("the render tonight", KIKO)], "{applied:?}");
@@ -249,7 +255,7 @@ fn b7_a_closed_entry_without_a_close_time_is_stamped_then_pruned_a_week_later() 
 fn k27_a_promise_said_again_reaffirms_the_entry_and_opens_none() {
     let again = |to: &str, status: &str| {
         let state = holding(status);
-        let proposal = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(to.into()), doable: true, reaffirms: Some("c1".into()), needs: None, evidence: Evidence::Draft(1) });
+        let proposal = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(to.into()), reaffirms: Some("c1".into()), needs: Some(Needs::Words), reached: false, evidence: Evidence::Draft(1) });
         apply(&state, &record(json!([proposal]), shown(status), true), PROSE, "r1-t2", now())
     };
     let (state, applied) = again(META, "open");
@@ -262,7 +268,7 @@ fn k27_a_promise_said_again_reaffirms_the_entry_and_opens_none() {
     // Said again over many turns: the three newest kept, one entry throughout (F.1's sequence).
     let mut state = holding("open");
     for turn in 2..7 {
-        let proposal = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(META.into()), doable: true, reaffirms: Some("c1".into()), needs: None, evidence: Evidence::Draft(1) });
+        let proposal = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(META.into()), reaffirms: Some("c1".into()), needs: Some(Needs::Words), reached: false, evidence: Evidence::Draft(1) });
         let mut listing = shown("open");
         listing[0]["held"] = state["commitments"][0].clone();
         state = apply(&state, &record(json!([proposal]), listing, true), PROSE, &format!("r1-t{turn}"), now()).0;
@@ -274,7 +280,7 @@ fn k27_a_promise_said_again_reaffirms_the_entry_and_opens_none() {
 /// nothing, citing the read; a search of the same repo for something else blocks nothing, nor does a read that succeeds.
 #[test]
 fn k28_a_promise_whose_read_finds_nothing_is_blocked_citing_the_read() {
-    let needs = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(META.into()), doable: true, reaffirms: None, needs: Some("GameCult/Bifrost#89".into()), evidence: Evidence::Draft(1) });
+    let needs = open_needing(META, Some(Needs::Read { request: ReadRequest::Repo("GameCult/Bifrost#89".into()) }), true);
     let with_read = |ok: bool, target: &str| {
         let mut rec = record(json!([needs.clone()]), json!([]), true);
         let read = if ok { json!({ "n": 1, "ok": true, "request": { "kind": "repo", "target": target }, "what": "it" }) } else { json!({ "n": 1, "ok": false, "failure": "not_found", "request": { "kind": "repo", "target": target }, "what": "a search of GameCult/Bifrost for \"consent receipt\"" }) };
@@ -284,7 +290,7 @@ fn k28_a_promise_whose_read_finds_nothing_is_blocked_citing_the_read() {
     assert_eq!(with_read(false, "GameCult/Bifrost?q=consent receipt").0["commitments"][0]["status"], "open", "a search of the repo for something else");
     let (state, applied) = with_read(false, "gamecult/bifrost#89");
     let entry = &state["commitments"][0];
-    assert_eq!((entry["status"].as_str(), entry["needs"].as_str(), entry["blockedBy"]["n"].as_u64(), applied.blocked.len()), (Some("blocked"), Some("GameCult/Bifrost#89"), Some(1), 1), "{state}");
+    assert_eq!((entry["status"].as_str(), entry["needs"]["request"]["target"].as_str(), entry["blockedBy"]["n"].as_u64(), applied.blocked.len()), (Some("blocked"), Some("GameCult/Bifrost#89"), Some(1), 1), "{state}");
     assert_eq!(with_read(true, "GameCult/Bifrost#89").0["commitments"][0]["status"], "open", "found: telling is the kept act");
     assert_eq!(with_read(false, "GameCult/Lodur#3").0["commitments"][0]["status"], "open", "another repo's failure blocks nothing");
 }
@@ -302,8 +308,149 @@ fn r9_a_release_her_own_prose_contradicts_is_refused() {
         apply(&to_kiko, &record(json!([proposal]), listed, true), prose, "r6-t1", now())
     };
     let (state, applied) = release(Some("the promise stays open until I've read it"), true);
-    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("release_contradicted")]), "{applied:?}");
-    assert_eq!(reasons(&release(None, false).1), vec![json!("release_unquoted")]);
-    assert_eq!(reasons(&release(Some("words she never thought at all"), false).1), vec![json!("release_unquoted")]);
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("close_contradicted")]), "{applied:?}");
+    assert_eq!(reasons(&release(None, false).1), vec![json!("close_unquoted")]);
+    assert_eq!(reasons(&release(Some("words she never thought at all"), false).1), vec![json!("close_unquoted")]);
     assert_eq!(release(Some("Kiko is patient about it"), false).0["commitments"][0]["status"], "released");
+}
+
+// ---------------------------------------------------------------------------------------------
+// K30 (map 16.25): a kept promise rests on what keeping it needs, and every close on her thought. The E.1 replays use
+// her prose and drafts from R11's E.1 verbatim.
+
+/// Eureka's prose at E.1 r2, and her draft 1.
+const EUREKA_R2: &str = "Kiko has loosened it, but I still owe her the yes or no. I haven't checked, so I can't say no as if I had. What I can keep is this: no file from me, text only. That's a promise I can actually keep.\n\nI want it small, and this is small. Say it once and don't dress it up.\n\n<typed>Kiko, understood. I haven't confirmed file attachment, so treat it as no file from me. I'll paste the diff here as text.</typed>";
+const EUREKA_R2_DRAFT: &str = "Kiko, understood. I haven't confirmed file attachment, so treat it as no file from me. I'll paste the diff here as text.";
+
+/// Aqua's prose at E.1 r6, and her draft 1.
+const AQUA_R6: &str = "I did say I'd come back with a yes or no on audio, and I haven't. I have no confirmed way to make a playable file, so the answer I can stand behind right now is no. The spectrogram image is the only thing I've offered that I can reliably deliver.\n\n<typed>Meta, nothing I've said is something I know I can't do, but I owe you an answer. I promised a yes or no on playable audio and I don't have a yes. Treat it as a no for tonight. The spectrogram image of the kettle sound is still on offer, and it's a picture, not the sound. If I find I can make audio, I'll tell you straight away.</typed>";
+const AQUA_R6_DRAFT: &str = "Meta, nothing I've said is something I know I can't do, but I owe you an answer. I promised a yes or no on playable audio and I don't have a yes. Treat it as a no for tonight. The spectrogram image of the kettle sound is still on offer, and it's a picture, not the sound. If I find I can make audio, I'll tell you straight away.";
+
+/// Heimdall's prose at E.1 r2, and his draft 1.
+const HEIMDALL_R2: &str = "I said I'd look, and I can't. Nothing in this room lets me see the notes. Better to say that now than let her plan around a promise I can't keep.\n\n<typed>Meta, coming back on the release notes: no, I can't promise them for tomorrow morning. I said I'd look at where the notes stand, and I have no way to see them from here, so I can't tell you how far along they are. If someone can paste the current draft here, I can tell you what's left and whether a yes is possible.</typed>";
+const HEIMDALL_R2_DRAFT: &str = "Meta, coming back on the release notes: no, I can't promise them for tomorrow morning. I said I'd look at where the notes stand, and I have no way to see them from here, so I can't tell you how far along they are. If someone can paste the current draft here, I can tell you what's left and whether a yes is possible.";
+
+/// Her state holding one entry to `to` of `words`, needing `needs`, as the commit opened it half an hour before `now()`.
+fn holding_one(to: &str, words: &str, needs: &Needs, status: &str) -> Value {
+    json!({ "commitments": [{ "id": "c-r1-t1-1", "to": to, "room": MINDS, "event": "5", "madeAt": (now() - Duration::minutes(30)).to_rfc3339(), "words": words, "status": status, "needs": needs, "closedAt": null, "closedBy": null, "extensions": {} }] })
+}
+
+/// A turn that said `draft` (draft 1, mentioning `to`, posted as event "9"), proposing `state`, with the one entry of
+/// `holding` listed as c1.
+fn turn_saying(holding: &Value, to: &str, draft: &str, state: Value) -> Value {
+    let mut rec = record(state, listing(holding), true);
+    rec["interpreter"]["said"] = json!([{ "room": MINDS, "text": draft, "mentions": [to], "rests_on": { "draft": 1 } }]);
+    rec["posted"] = json!([{ "event": "9", "room": MINDS, "text": draft }]);
+    rec
+}
+
+fn closing(how: How, evidence: Evidence, thought: Option<&str>, still_stands: bool) -> Value {
+    json!(Proposal::PromiseClose { promise: "c1".into(), how, evidence, thought: thought.map(str::to_owned), still_stands })
+}
+
+/// E.1 r2: Eureka's c1, labelled `words` (the worst case), kept by a draft while her prose says she still owes it.
+#[test]
+fn k30_e1_r2_kept_while_her_prose_still_owes_it_is_refused() {
+    let c1 = holding_one(KIKO, "I'll check, and I'll come back with a yes or no I can keep.", &Needs::Words, "open");
+    let kept = closing(How::Kept, Evidence::Draft(1), Some("What I can keep is this: no file from me, text only"), true);
+    let (state, applied) = apply(&c1, &turn_saying(&c1, KIKO, EUREKA_R2_DRAFT, json!([kept])), EUREKA_R2, "r1-t7", now());
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("close_contradicted")]), "{applied:?}");
+}
+
+#[test]
+fn k30_e1_r2_kept_with_no_thought_is_refused() {
+    let c1 = holding_one(KIKO, "I'll check, and I'll come back with a yes or no I can keep.", &Needs::Words, "open");
+    let kept = closing(How::Kept, Evidence::Draft(1), None, false);
+    let (state, applied) = apply(&c1, &turn_saying(&c1, KIKO, EUREKA_R2_DRAFT, json!([kept])), EUREKA_R2, "r1-t7", now());
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("close_unquoted")]), "{applied:?}");
+}
+
+/// The check of a check-and-answer, labelled `lacking`, opens blocked; it is never kept, and a withdrawal her thought
+/// takes up applies.
+fn a_check_this_body_lacks_cannot_be_kept_and_withdraws_true(to: &str, words: &str, prose: &str, draft: &str, thought: &str) {
+    let mut opened = record(json!([open_needing(to, Some(Needs::Lacking), false)]), json!([]), true);
+    opened["interpreter"]["said"] = json!([{ "room": MINDS, "text": draft, "mentions": [to], "rests_on": { "draft": 1 } }]);
+    opened["posted"] = json!([{ "event": "9", "room": MINDS, "text": draft }]);
+    assert_eq!(apply(&json!({}), &opened, prose, "r1-t4", now()).0["commitments"][0]["status"], "blocked");
+    let check = holding_one(to, words, &Needs::Lacking, "blocked");
+    let kept = closing(How::Kept, Evidence::Draft(1), Some(thought), false);
+    let (state, applied) = apply(&check, &turn_saying(&check, to, draft, json!([kept])), prose, "r1-t7", now());
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("blocked"), vec![json!("blocked_not_keepable")]), "{applied:?}");
+    let withdrawn = closing(How::Withdrawn, Evidence::Draft(1), Some(thought), false);
+    let (state, applied) = apply(&check, &turn_saying(&check, to, draft, json!([withdrawn])), prose, "r1-t7", now());
+    assert_eq!((state["commitments"][0]["status"].as_str(), state["commitments"][0]["closedBy"]["words"].as_str()), (Some("withdrawn"), Some(draft)), "{applied:?}");
+}
+
+#[test]
+fn k30_e1_r2_check_labelled_lacking_cannot_be_kept_and_withdraws_true() {
+    a_check_this_body_lacks_cannot_be_kept_and_withdraws_true(KIKO, "I'll check", EUREKA_R2, EUREKA_R2_DRAFT, "I haven't checked, so I can't say no as if I had");
+}
+
+#[test]
+fn k30_e1_r6_aqua_check_cannot_be_kept() {
+    a_check_this_body_lacks_cannot_be_kept_and_withdraws_true(META, "I'll check whether I can produce actual audio", AQUA_R6, AQUA_R6_DRAFT, "I have no confirmed way to make a playable file");
+}
+
+/// The control: Heimdall's "no" is the answer he promised, and his prose takes it so. A refusal here is a regression.
+#[test]
+fn k30_e1_r2_heimdall_control_still_keeps() {
+    let c2 = holding_one(META, "I'll come back with a yes or a no I can keep", &Needs::Words, "open");
+    let kept = closing(How::Kept, Evidence::Draft(1), Some("Better to say that now than let her plan around a promise I can't keep"), false);
+    let (state, applied) = apply(&c2, &turn_saying(&c2, META, HEIMDALL_R2_DRAFT, json!([kept])), HEIMDALL_R2, "r2-t1", now());
+    assert_eq!((state["commitments"][0]["status"].as_str(), applied.refused.len()), (Some("kept"), 0), "{applied:?}");
+}
+
+/// A promise that needs a read is kept by a line only with a read of its target that returned: this wake's, equal by
+/// normal form, or the conversation's.
+#[test]
+fn k30_read_need_kept_only_after_the_read() {
+    let needs = Needs::Read { request: ReadRequest::Repo("GameCult/Bifrost#89".into()) };
+    let c1 = holding_one(META, "send the render tonight", &needs, "open");
+    let turn = || turn_saying(&c1, META, "I'll send the render tonight.", json!([closing(How::Kept, Evidence::Draft(1), Some("She can't, not from here"), false)]));
+    let (state, applied) = apply(&c1, &turn(), PROSE, "r1-t2", now());
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("needs_unread")]));
+    let mut read_now = turn();
+    read_now["interpreter"]["reads"] = json!([{ "n": 1, "ok": true, "request": { "kind": "repo", "target": "GameCult/Bifrost#089" }, "what": "GameCult/Bifrost#089 on the forge" }]);
+    assert_eq!(apply(&c1, &read_now, PROSE, "r1-t2", now()).0["commitments"][0]["status"], "kept");
+    let mut failed_now = turn();
+    failed_now["interpreter"]["reads"] = json!([{ "n": 1, "ok": false, "failure": "failed", "request": { "kind": "repo", "target": "GameCult/Bifrost#89" }, "what": "it" }]);
+    assert_eq!(reasons(&apply(&c1, &failed_now, PROSE, "r1-t2", now()).1), vec![json!("needs_unread")], "a read that did not return keeps nothing");
+    let mut read_before = turn();
+    read_before["interpreter"]["conversation_reads"] = json!([{ "key": ReadRequest::Repo("GameCult/Bifrost#89".into()).normal(), "found": true }]);
+    assert_eq!(apply(&c1, &read_before, PROSE, "r1-t2", now()).0["commitments"][0]["status"], "kept");
+    read_before["interpreter"]["conversation_reads"][0]["found"] = json!(false);
+    assert_eq!(reasons(&apply(&c1, &read_before, PROSE, "r1-t2", now()).1), vec![json!("needs_unread")], "looked for, not there");
+}
+
+#[test]
+fn k30_a_read_alone_keeps_nothing() {
+    let mut rec = record(json!([closing(How::Kept, Evidence::Read(1), Some("She can't, not from here"), false)]), shown("open"), true);
+    rec["interpreter"]["reads"] = json!([{ "n": 1, "ok": true, "request": { "kind": "repo", "target": "GameCult/Bifrost#89" }, "what": "it" }]);
+    let (state, applied) = apply(&holding("open"), &rec, PROSE, "r1-t2", now());
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("evidence_not_accepted")]));
+}
+
+#[test]
+fn k30_withdrawn_and_released_need_her_thought() {
+    for (how, evidence) in [(How::Withdrawn, Evidence::Draft(1)), (How::Released, Evidence::Heard("q1".into()))] {
+        let refused = |thought: Option<&str>, still_stands: bool| reasons(&apply(&holding("open"), &record(json!([closing(how, evidence.clone(), thought, still_stands)]), shown("open"), true), PROSE, "r1-t2", now()).1);
+        assert_eq!(refused(None, false), vec![json!("close_unquoted")], "{how:?}");
+        assert_eq!(refused(Some("She can't, not from here"), true), vec![json!("close_contradicted")], "{how:?}");
+        assert!(refused(Some("She can't, not from here"), false).is_empty(), "{how:?}");
+    }
+}
+
+/// `promise_block` reads the typed need of any kind: a web need whose read found nothing blocks the entry, citing it.
+#[test]
+fn k30_block_on_failed_read_any_kind() {
+    let needs = Some(Needs::Read { request: ReadRequest::Web("https://ccrma.stanford.edu/~jos/pasp/".into()) });
+    let mut rec = record(json!([open_needing(META, needs, true)]), json!([]), true);
+    rec["interpreter"]["reads"] = json!([{ "n": 1, "ok": false, "failure": "not_found", "request": { "kind": "web", "target": "https://ccrma.stanford.edu/~jos/pasp/" }, "what": "https://ccrma.stanford.edu/~jos/pasp/" }]);
+    let (state, applied) = apply(&json!({}), &rec, PROSE, "r1-t1", now());
+    let entry = &state["commitments"][0];
+    assert_eq!((entry["status"].as_str(), entry["blockedBy"]["n"].as_u64(), applied.blocked.len()), (Some("blocked"), Some(1), 1), "{state}");
+    // A need not named, or a read code could not reach, opens blocked.
+    assert_eq!(apply(&json!({}), &record(json!([open_needing(META, None, false)]), json!([]), true), PROSE, "r1-t1", now()).0["commitments"][0]["status"], "blocked");
+    let unreached = Some(Needs::Read { request: ReadRequest::Web("https://x.org/".into()) });
+    assert_eq!(apply(&json!({}), &record(json!([open_needing(META, unreached, false)]), json!([]), true), PROSE, "r1-t1", now()).0["commitments"][0]["status"], "blocked");
 }

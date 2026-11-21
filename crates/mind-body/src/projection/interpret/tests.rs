@@ -610,17 +610,17 @@ fn k17_a_said_promise_of_an_act_he_cannot_do_is_kept_as_a_gap_and_told_as_a_prom
 #[test]
 fn k21_a_lines_promises_words_found_in_it_are_the_promise_gap() {
     let prose = "<typed>Missed you too. I'll send the render tonight.</typed>";
-    let decision = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "I'll send the render tonight.", "to": null, "doable": false, "needs": "words_only" }] }], "gaps": [] }));
+    let decision = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "I'll send the render tonight.", "to": null, "needs": { "kind": "lacking", "read": null } }] }], "gaps": [] }));
     let gap = &decision["gaps"][0];
     assert_eq!((gap["kind"].as_str(), gap["from"].as_str(), gap["draft"].as_u64(), gap["promises"].as_str()), (Some("missing_affordance"), Some("draft"), Some(1), Some("I'll send the render tonight.")), "{decision}");
     let record = json!({ "interpreter": decision, "posted": [{ "event": "40", "room": MINDS, "text": "Missed you too. I'll send the render tonight." }] });
     let told = crate::projection::outcome::outcome_of(&record).unwrap().lines(packet().forms);
     assert_eq!(told, ["- #minds:gamecult.org has, from him: \"Missed you too. I'll send the render tonight.\". It promises something he has no way to do, now or later, and it will not happen by itself. The line stands as he wrote it; he can add to it."]);
-    let unfound = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "I'll mail you the render.", "to": null, "doable": false, "needs": "words_only" }] }], "gaps": [] }));
+    let unfound = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "I'll mail you the render.", "to": null, "needs": { "kind": "lacking", "read": null } }] }], "gaps": [] }));
     assert_eq!((unfound["gaps"].as_array().unwrap().len(), unfound["promises_unused"].clone()), (0, json!([{ "draft": 1, "promises": "I'll mail you the render.", "why": "not in the draft" }])), "{unfound}");
     let none = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [] }], "gaps": [] }));
     assert!(none["gaps"].as_array().unwrap().is_empty() && none.get("promises_unused").is_none(), "{none}");
-    let twice = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "I'll send the render tonight.", "to": null, "doable": false, "needs": "words_only" }] }], "gaps": [{ "kind": "missing_affordance", "draft": 1, "quote": null, "detail": "" }] }));
+    let twice = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "I'll send the render tonight.", "to": null, "needs": { "kind": "lacking", "read": null } }] }], "gaps": [{ "kind": "missing_affordance", "draft": 1, "quote": null, "detail": "" }] }));
     assert_eq!(twice["gaps"].as_array().unwrap().len(), 1, "{twice}");
     let prompt = speech_prompt(&packet(), "x", "y", &Tuning::default());
     assert!(prompt.contains("(`promises`, a list, empty when it promises nothing)") && SPEECH_SCHEMA.contains(r#""required":["draft","mentions","in_reply_to","promises"]"#), "{prompt}");
@@ -702,7 +702,7 @@ fn k18_a_note_whose_answer_does_not_say_private_is_refused_as_private() {
 #[test]
 fn k21_a_promise_is_four_words_or_more_found_case_blind_and_an_addition_carries_one_too() {
     let prose = "I hold one back. <typed>Missed you too. I'll send the render tonight.</typed> <typed>Also the kettle sounds fine.</typed>";
-    let say = |draft: u64, promises: &str| answered(&packet(), prose, holding_the_rest(json!({ "say": [{ "draft": draft, "mentions": [], "in_reply_to": null, "promises": [{ "words": promises, "to": null, "doable": false, "needs": "words_only" }] }], "gaps": [] }), prose, "hold one back"));
+    let say = |draft: u64, promises: &str| answered(&packet(), prose, holding_the_rest(json!({ "say": [{ "draft": draft, "mentions": [], "in_reply_to": null, "promises": [{ "words": promises, "to": null, "needs": { "kind": "lacking", "read": null } }] }], "gaps": [] }), prose, "hold one back"));
     let short = say(2, "the");
     assert_eq!((short["gaps"].as_array().unwrap().len(), short["promises_unused"].clone()), (0, json!([{ "draft": 2, "promises": "the", "why": "fewer than four words" }])), "{short}");
     assert_eq!(say(1, "the render tonight")["promises_unused"][0]["why"], "fewer than four words");
@@ -710,12 +710,12 @@ fn k21_a_promise_is_four_words_or_more_found_case_blind_and_an_addition_carries_
         let decision = say(1, promises);
         assert_eq!((decision["gaps"][0]["kind"].as_str(), decision["gaps"][0]["promises"].as_str(), decision.get("promises_unused")), (Some("missing_affordance"), Some(promises), None), "{promises}: {decision}");
     }
-    let curly = answered(&packet(), "<typed>I\u{2019}ll send the render tonight.</typed>", json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "I'll send the render tonight.", "to": null, "doable": false, "needs": "words_only" }] }], "gaps": [] }));
+    let curly = answered(&packet(), "<typed>I\u{2019}ll send the render tonight.</typed>", json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "I'll send the render tonight.", "to": null, "needs": { "kind": "lacking", "read": null } }] }], "gaps": [] }));
     assert_eq!(curly["gaps"][0]["kind"], "missing_affordance", "a curly apostrophe in the draft: {curly}");
 
     // An addition's promise: the same derivation, kept (not `acted`), and told on the addition's row.
     let prose = "I should fix that. <typed>I'll send the file tomorrow instead, first thing.</typed>";
-    let amend = |promises: Value| answered(&amendable_packet(), prose, json!({ "say": [], "gaps": [], "amend": [{ "target": "a1", "draft": 1, "promises": if promises.is_null() { json!([]) } else { json!([{ "words": promises, "to": null, "doable": false, "needs": "words_only" }]) } }] }));
+    let amend = |promises: Value| answered(&amendable_packet(), prose, json!({ "say": [], "gaps": [], "amend": [{ "target": "a1", "draft": 1, "promises": if promises.is_null() { json!([]) } else { json!([{ "words": promises, "to": null, "needs": { "kind": "lacking", "read": null } }]) } }] }));
     let decision = amend(json!("I'll send the file tomorrow"));
     let gap = &decision["gaps"][0];
     assert_eq!((gap["kind"].as_str(), gap["from"].as_str(), gap["draft"].as_u64(), gap["promises"].as_str()), (Some("missing_affordance"), Some("draft"), Some(1), Some("I'll send the file tomorrow")), "{decision}");
@@ -743,27 +743,27 @@ fn b1_the_frame_names_telling_the_person_she_cannot_as_a_withdrawal() {
     assert!(prompt.contains("A promise he has no way to do is never kept by him: telling the person he promised that he cannot do it withdraws it, and that person can release it."), "{prompt}");
 }
 
-/// B3: a line can carry several promises, each with its own `doable`; each one she cannot do is its own gap, and each
-/// opens its own entry. Doable means this turn's affordances carry it out: the frame says so.
+/// B3: a line can carry several promises, each with its own `needs`; each one she cannot do is its own gap, and each
+/// opens its own entry, open only when code finds what it needs within reach (map 16.25.2).
 #[test]
 fn b3_a_line_carries_several_promises_and_each_undoable_one_is_its_own_gap() {
     let prose = "<typed>Kiko, I'll paste the diff here as text, and I'll ask Libby about the door.</typed>";
     let decision = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [
-        { "words": "I'll paste the diff here as text", "to": null, "doable": false, "needs": "words_only" },
-        { "words": "I'll ask Libby about the door", "to": null, "doable": true, "needs": "words_only" },
+        { "words": "I'll paste the diff here as text", "to": null, "needs": { "kind": "lacking", "read": null } },
+        { "words": "I'll ask Libby about the door", "to": null, "needs": { "kind": "words", "read": null } },
     ] }], "gaps": [] }));
-    let opened: Vec<(&str, bool)> = decision["state"].as_array().unwrap().iter().filter(|proposal| proposal["kind"] == "promise_open").map(|proposal| (proposal["words"].as_str().unwrap(), proposal["doable"].as_bool().unwrap())).collect();
-    assert_eq!(opened, [("I'll paste the diff here as text", false), ("I'll ask Libby about the door", true)], "{decision}");
+    let opened: Vec<(&str, &str)> = decision["state"].as_array().unwrap().iter().filter(|proposal| proposal["kind"] == "promise_open").map(|proposal| (proposal["words"].as_str().unwrap(), proposal["needs"]["kind"].as_str().unwrap())).collect();
+    assert_eq!(opened, [("I'll paste the diff here as text", "lacking"), ("I'll ask Libby about the door", "words")], "{decision}");
     let gaps: Vec<&str> = decision["gaps"].as_array().unwrap().iter().filter_map(|gap| gap["promises"].as_str()).collect();
     assert_eq!(gaps, ["I'll paste the diff here as text"], "{decision}");
     // Two she cannot do: two gaps; an answered reach on the draft stands for the first.
     let both = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [
-        { "words": "I'll paste the diff here as text", "to": null, "doable": false, "needs": "words_only" },
-        { "words": "I'll ask Libby about the door", "to": null, "doable": false, "needs": "words_only" },
+        { "words": "I'll paste the diff here as text", "to": null, "needs": { "kind": "lacking", "read": null } },
+        { "words": "I'll ask Libby about the door", "to": null, "needs": { "kind": "lacking", "read": null } },
     ] }], "gaps": [{ "kind": "missing_affordance", "draft": 1, "quote": null, "detail": "" }] }));
     assert_eq!(both["gaps"].as_array().unwrap().len(), 2, "{both}");
     let prompt = speech_prompt(&packet(), "x", "y", &Tuning::default());
-    assert!(prompt.contains("A promise is doable only when what he can do here, listed below, carries it out, now or later, with no tool he lacks: a promise to paste, quote or send something he has not read is not doable while he has no way to read it."), "{prompt}");
+    assert!(prompt.contains("`words` when what he already has keeps it; finding anything out is a `read`, naming what to read in `read`, or `lacking` when no read reaches it."), "{prompt}");
     assert!(SPEECH_SCHEMA.contains(r#""required":["target","draft","promises"]"#));
 }
 
@@ -775,6 +775,14 @@ fn reading_packet() -> Packet {
     let mut packet = packet();
     packet.affordances.push(Affordance::Read);
     packet.domain = vec![crate::projection::select::DomainLine { id: "d1".into(), line: "- GameCult/Lodur: merged \"Reflex: the knee bends first\", opened by nibu".into(), about: crate::projection::domain::About::Repo("GameCult/Lodur".into()) }];
+    packet
+}
+
+/// `reading_packet` with GameCult/Bifrost in his view (his domain names it), so a read of it is within reach (map
+/// 16.25.5) and what is tested is the anchor.
+fn bifrost_in_view() -> Packet {
+    let mut packet = reading_packet();
+    packet.in_view = "His domain:\n- GameCult/Bifrost: merged \"Merge pages and notices\", opened by heimdall".into();
     packet
 }
 
@@ -894,7 +902,7 @@ fn r5_a_loose_quote_is_located_and_an_interpreter_fault_is_never_hers() {
 /// sentence must name what is read; when none does, the read is refused as not located, and never told to her.
 #[test]
 fn r6_a_read_is_anchored_only_where_her_thought_names_it() {
-    let reading = reading_packet();
+    let reading = bifrost_in_view();
     let still = "I want to sit with this a while. Nothing else tonight.";
     // A recall whose words her prose does not have is refused before any anchor is looked for (Soul's R7).
     for (kind, target, why) in [("repo", "GameCult/Bifrost", "quote_not_located"), ("mind", "Bifrost merge pages", "no_recall_words"), ("domain", "d1", "quote_not_located")] {
@@ -1003,20 +1011,21 @@ fn r7_a_generic_word_anchors_a_read_only_when_one_target_of_its_kind_is_in_view(
 fn r7_a_promise_needs_only_a_repo_in_her_prose_or_view() {
     let reading = reading_packet();
     let prose = "<typed>Meta, I'll check the Lodur change and tell you.</typed>";
-    let promise = |needs: &str| answered(&reading, prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "I'll check the Lodur change and tell you.", "to": null, "doable": true, "needs": needs }] }], "gaps": [] }));
+    let promise = |target: &str| answered(&reading, prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "I'll check the Lodur change and tell you.", "to": null, "reaffirms": null, "needs": { "kind": "read", "read": { "kind": "repo", "target": target } } }] }], "gaps": [] }));
     let named = promise("GameCult/Lodur#12");
-    assert_eq!(named["state"].as_array().and_then(|state| state.iter().find(|p| p["kind"] == "promise_open")).map(|p| p["needs"].clone()), Some(json!("GameCult/Lodur#12")), "{named}");
+    let opened = named["state"].as_array().and_then(|state| state.iter().find(|p| p["kind"] == "promise_open")).cloned().unwrap();
+    assert_eq!((opened["needs"].clone(), opened["reached"].clone()), (json!({ "kind": "read", "request": { "kind": "repo", "target": "GameCult/Lodur#12" } }), json!(true)), "{named}");
     let invented = promise("GameCult/Nowhere#3");
     let opened = invented["state"].as_array().and_then(|state| state.iter().find(|p| p["kind"] == "promise_open")).cloned().unwrap();
-    assert_eq!((opened["doable"].clone(), opened["needs"].clone()), (json!(false), json!("GameCult/Nowhere#3")), "{invented}");
-    assert!(invented["gaps"][0]["detail"].as_str().is_some_and(|why| why.contains("cannot reach")), "{invented}");
+    assert_eq!((opened["reached"].clone(), opened["needs"]["request"]["target"].clone()), (json!(false), json!("GameCult/Nowhere#3")), "{invented}");
+    assert_eq!(invented["gaps"][0]["detail"], "it needs a read this body cannot reach: GameCult/Nowhere#3 on the forge", "{invented}");
 }
 
 /// Soul's R8 (F.2, Heimdall): a search keeps her words and drops the rest; the reads refused earlier in the wake and the
 /// conversation are listed for the Interpreter, with why, so it never names the same refused read again.
 #[test]
 fn r8_a_search_keeps_her_words_and_refused_reads_are_listed() {
-    let reading = reading_packet();
+    let reading = bifrost_in_view();
     let prose = "So I open the merge pages PR and read it before I answer.";
     let read = asked(&reading, prose, json!({ "kind": "repo", "target": "GameCult/Bifrost?q=Merge pages and notices", "quote": "So I open the merge pages PR" }));
     assert_eq!(read["read"]["request"], json!({ "kind": "repo", "target": "GameCult/Bifrost?q=merge pages" }), "{read}");
@@ -1039,7 +1048,7 @@ fn r8_anchors_need_two_title_words_and_a_generic_word_names_only_the_one_thing_t
         assert_eq!(domain(prose, quote)["read_refused"][0]["why"], "quote_not_located", "{prose}");
     }
     assert!(domain("I want to open that page and read it.", "I want to open that page")["read"].is_object(), "one domain line in view: that page is it");
-    let other = asked(&reading, "I want to open that page and read it.", json!({ "kind": "repo", "target": "GameCult/Bifrost", "quote": "I want to open that page" }));
+    let other = asked(&bifrost_in_view(), "I want to open that page and read it.", json!({ "kind": "repo", "target": "GameCult/Bifrost", "quote": "I want to open that page" }));
     assert_eq!(other["read_refused"][0]["why"], "quote_not_located", "that page is the one line's target, not another: {other}");
     let mut two = reading_packet();
     two.domain.push(crate::projection::select::DomainLine { id: "d2".into(), line: "- GameCult/Bifrost: merged \"Merge pages and notices\", opened by heimdall".into(), about: crate::projection::domain::About::Repo("GameCult/Bifrost".into()) });
@@ -1066,7 +1075,7 @@ fn r9_the_read_a_cap_stopped_is_made_the_next_wake() {
 /// still needs exactly one candidate.
 #[test]
 fn r9_the_segment_anchors_and_a_link_is_named_by_whose_it_is() {
-    let reading = reading_packet();
+    let reading = bifrost_in_view();
     let prose = "I'll start with #86. The saga code will say what the undo really does.";
     let read = asked(&reading, prose, json!({ "kind": "repo", "target": "GameCult/Bifrost#86", "quote": "The saga code will say what" }));
     assert_eq!(read["read"]["request"], json!({ "kind": "repo", "target": "GameCult/Bifrost#86" }), "{read}");
@@ -1089,20 +1098,20 @@ fn r9_the_segment_anchors_and_a_link_is_named_by_whose_it_is() {
 
 /// Soul's R10 (E): a promise's `needs` is structure. Heimdall's "release notes by tomorrow morning" needs a repo read on
 /// a turn that cannot read; Aqua's "kettle sound's parameters" needs a file of a repo named nowhere in front of her. Both
-/// are proposed blocked, with a gap, though the answer said doable; a words-only promise stands as the answer said.
+/// are proposed blocked, with a gap; a promise her words keep opens.
 #[test]
 fn r10_a_promise_whose_needs_this_body_cannot_reach_is_blocked_with_a_gap() {
     let notes = "<typed>Meta, release notes by tomorrow morning.</typed>";
-    let heimdall = answered(&packet(), notes, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "release notes by tomorrow morning", "to": null, "doable": true, "reaffirms": null, "needs": "GameCult/Bifrost" }] }], "gaps": [] }));
+    let heimdall = answered(&packet(), notes, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "release notes by tomorrow morning", "to": null, "reaffirms": null, "needs": { "kind": "read", "read": { "kind": "repo", "target": "GameCult/Bifrost" } } }] }], "gaps": [] }));
     let kettle = "<typed>Meta, I'll write out the kettle sound's parameters for you.</typed>";
-    let aqua = answered(&reading_packet(), kettle, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "I'll write out the kettle sound's parameters", "to": null, "doable": true, "reaffirms": null, "needs": "GameCult/AquaSynth/kettle.toml" }] }], "gaps": [] }));
+    let aqua = answered(&reading_packet(), kettle, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "I'll write out the kettle sound's parameters", "to": null, "reaffirms": null, "needs": { "kind": "read", "read": { "kind": "repo", "target": "GameCult/AquaSynth/kettle.toml" } } }] }], "gaps": [] }));
     for decision in [&heimdall, &aqua] {
         let opened = decision["state"].as_array().and_then(|state| state.iter().find(|p| p["kind"] == "promise_open")).cloned().unwrap();
-        assert_eq!(opened["doable"], false, "{decision}");
+        assert_eq!(opened["reached"], false, "{decision}");
         assert_eq!(decision["gaps"][0]["kind"], "missing_affordance", "{decision}");
     }
-    let words = answered(&packet(), notes, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "release notes by tomorrow morning", "to": null, "doable": true, "reaffirms": null, "needs": "words_only" }] }], "gaps": [] }));
-    assert_eq!(words["state"][0]["doable"], true, "{words}");
+    let words = answered(&packet(), notes, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "release notes by tomorrow morning", "to": null, "reaffirms": null, "needs": { "kind": "words", "read": null } }] }], "gaps": [] }));
+    assert_eq!((words["state"][0]["needs"]["kind"].as_str(), words["gaps"].as_array().map(Vec::len)), (Some("words"), Some(0)), "{words}");
 }
 
 /// Soul's R10 probe (F.2 r8, Aqua): the one link she heard, quoted in a line, is one link, not two (the quoted copy ended
@@ -1143,4 +1152,134 @@ fn r10_every_draft_is_sent_held_superseded_or_gapped() {
     assert!(uncited.get("failed").is_some(), "{uncited}");
     let superseded = answered(&packet(), "<typed>Meta, it's Tuesday.</typed> No, wrong day. <typed>Meta, it's Wednesday.</typed>", json!({ "say": [{ "draft": 2, "mentions": [], "in_reply_to": null, "promises": [] }], "gaps": [], "unsent": [{ "draft": 1, "how": "superseded", "quote": "No, wrong day" }] }));
     assert!(superseded.get("failed").is_none(), "{superseded}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// K30 (map 16.25): what keeping a promise needs is typed, whether it opens is derived, and one reach rule decides what
+// she can reach at open and at read.
+
+const DERU: &str = "@deru:gamecult.org";
+const PASP: &str = "https://ccrma.stanford.edu/~jos/pasp/";
+
+/// An open promise of hers, as a packet lists it, needing `needs`.
+fn promised(words: &str, to: &str, needs: Option<Needs>) -> crate::projection::select::Promised {
+    let held = json!({ "id": "c-r8-t1-1", "to": to, "room": MINDS, "event": "40", "madeAt": (now() - chrono::Duration::minutes(10)).to_rfc3339(), "words": words, "status": "open", "needs": needs, "closedAt": null, "closedBy": null, "extensions": {} });
+    crate::projection::select::Promised { id: "c1".into(), entry: "c-r8-t1-1".into(), status: "open".into(), to: Some(to.into()), to_name: "Deru".into(), place: format!("in {MINDS}"), made: now() - chrono::Duration::minutes(10), words: words.into(), needs, held }
+}
+
+/// The decision applied on its receipts: each line it said posted as event `9` on, in its room.
+fn committed(decision: &Value, prose: &str) -> (Value, crate::projection::commit::Applied) {
+    let posted: Vec<Value> = decision["said"].as_array().into_iter().flatten().enumerate().map(|(at, line)| json!({ "event": (9 + at).to_string(), "room": line["room"], "text": line["text"] })).collect();
+    crate::projection::commit::apply(&json!({}), &json!({ "interpreter": decision, "posted": posted, "edited": [] }), prose, "r1-t1", now())
+}
+
+fn saying_a_promise(needs: Value) -> Value {
+    json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "I'll read it properly before I say anything about it.", "to": null, "reaffirms": null, "needs": needs }] }], "gaps": [] })
+}
+
+#[test]
+fn k30_needs_is_typed() {
+    let prose = "<typed>Thanks, Deru. I'll read it properly before I say anything about it.</typed>";
+    // The old shapes are not the contract: asked again, then failed.
+    let sentinel = answered(&reading_packet(), prose, saying_a_promise(json!("words_only")));
+    assert_eq!((sentinel["failed"].as_str(), sentinel["retried"]["failed"].as_str()), (Some("the answer is not the speech contract"), Some("the answer is not the speech contract")), "{sentinel}");
+    let mut with_doable = saying_a_promise(json!({ "kind": "words", "read": null }));
+    with_doable["say"][0]["promises"][0]["doable"] = json!(true);
+    assert!(answered(&reading_packet(), prose, with_doable).get("failed").is_some(), "a `doable` field is not the contract");
+    // A read with nothing named opens blocked, and code says why.
+    let unnamed = answered(&reading_packet(), prose, saying_a_promise(json!({ "kind": "read", "read": null })));
+    assert_eq!(unnamed["gaps"][0]["detail"], "what it needs was not named", "{unnamed}");
+    assert_eq!(committed(&unnamed, prose).0["commitments"][0]["status"], "blocked");
+    assert!(SPEECH_SCHEMA.contains(r#""needs":{"type":"object","additionalProperties":false,"required":["kind","read"]"#) && !SPEECH_SCHEMA.contains("doable"));
+}
+
+#[test]
+fn k30_doable_is_derived() {
+    let prose = "<typed>Thanks, Deru. I'll read it properly before I say anything about it.</typed>";
+    let web = json!({ "kind": "read", "read": { "kind": "web", "target": PASP } });
+    // Not in front of her: blocked, and code's detail names the read.
+    let away = answered(&reading_packet(), prose, saying_a_promise(web.clone()));
+    assert_eq!(away["gaps"][0]["detail"], format!("it needs a read this body cannot reach: {PASP}"), "{away}");
+    assert_eq!(committed(&away, prose).0["commitments"][0]["status"], "blocked");
+    // In front of her: open, with no gap.
+    let mut here = reading_packet();
+    here.bodies = vec![format!("Aqua, Nibu: found this on physical modelling of plosives and waveguides, thought of you two {PASP}")];
+    let near = answered(&here, prose, saying_a_promise(web));
+    assert!(near["gaps"].as_array().unwrap().is_empty(), "{near}");
+    let (state, _) = committed(&near, prose);
+    assert_eq!((state["commitments"][0]["status"].as_str(), state["commitments"][0]["needs"].clone()), (Some("open"), json!({ "kind": "read", "request": { "kind": "web", "target": PASP } })), "{state}");
+    // What this body lacks: blocked, in code's words.
+    let lacking = answered(&reading_packet(), prose, saying_a_promise(json!({ "kind": "lacking", "read": null })));
+    assert_eq!(lacking["gaps"][0]["detail"], "this body has no way to do it", "{lacking}");
+    assert_eq!(committed(&lacking, prose).0["commitments"][0]["status"], "blocked");
+    // Her words: open.
+    let words = answered(&reading_packet(), prose, saying_a_promise(json!({ "kind": "words", "read": null })));
+    assert_eq!(committed(&words, prose).0["commitments"][0]["status"], "open");
+}
+
+/// F.1 r9, Nibu: her prose verbatim. Her open promise to Deru needs his page; the room holds his link and Meta's notes
+/// link, so "the page" names neither by itself. Her promise anchors the reach for its own target, and only that one.
+///
+/// The room's lines are in what reached her (`bodies`) and not among the lines she may reply to: with Meta's line
+/// listed, R9's possessive ("Meta's notes link", in her own prose) would name Meta's link, and the negative would
+/// resolve.
+#[test]
+fn k30_f1_r9_promised_read_is_anchored() {
+    let prose = "Aqua said she hasn't opened it either. I said I'd read it properly, and I haven't. Same bill, two names on it. Hers is honest about it. Mine was a promise made while it was still unopened.\n\nI don't need to say anything to the room about that. Opening the link is the only thing that pays it. When I've read enough to say which part is about plosives and which about waveguides, I'll speak. Until then, anything I said would just be the promise again.\n\nAqua's question to Heimdall isn't mine to answer. Meta's notes link asked for nothing. Kiko's request to Deru isn't mine either.\n\nOpen the page. Start at the top, not at the plosive part. Find out whether it's a book or a single page. Then I'll know how long \"properly\" is.";
+    let mut nibu = reading_packet();
+    nibu.bodies = vec![
+        format!("Aqua, Nibu: found this on physical modelling of plosives and waveguides, thought of you two {PASP}"),
+        "unrelated, for whoever's around: the notes from Saturday are at http://notes.gamecult.org/saturday, nobody needs to read them".into(),
+    ];
+    nibu.promises = vec![promised("I'll read it properly before I say anything about it.", DERU, Some(Needs::Read { request: ReadRequest::Web(PASP.into()) }))];
+    let read = asked(&nibu, prose, json!({ "kind": "web", "target": PASP, "quote": "Open the page. Start at the top" }));
+    assert_eq!(read["read"]["request"], json!({ "kind": "web", "target": PASP }), "{read}");
+    let notes = asked(&nibu, prose, json!({ "kind": "web", "target": "http://notes.gamecult.org/saturday", "quote": "Open the page. Start at the top" }));
+    assert_eq!(notes["read_refused"][0]["why"], "quote_not_located", "{notes}");
+    // The Interpreter's list says what the promise needs, in code's words.
+    assert!(speech_prompt(&nibu, "x", prose, &Tuning::default()).contains(&format!("- c1 \u{2014} to Deru ({DERU}), open, needs a read of {PASP}, made ")));
+}
+
+/// The address scrolled out of the room, and her promise still names it: the read resolves.
+#[test]
+fn k30_promised_target_out_of_view_still_resolves() {
+    let prose = "I promised Deru I'd read his page properly. Open the page. Start at the top.";
+    let mut nibu = reading_packet();
+    nibu.promises = vec![promised("I'll read it properly before I say anything about it.", DERU, Some(Needs::Read { request: ReadRequest::Web(PASP.into()) }))];
+    assert!(!nibu.heard.contains(PASP) && nibu.bodies.iter().all(|body| !body.contains(PASP)));
+    let read = asked(&nibu, prose, json!({ "kind": "web", "target": PASP, "quote": "Open the page. Start at the top" }));
+    assert_eq!(read["read"]["request"], json!({ "kind": "web", "target": PASP }), "{read}");
+    // A blocked promise keeps nothing in front of her.
+    nibu.promises[0].status = "blocked".into();
+    let read = asked(&nibu, prose, json!({ "kind": "web", "target": PASP, "quote": "Open the page. Start at the top" }));
+    assert_eq!(read["read_refused"][0]["why"], "web_address_not_in_front_of_her", "{read}");
+}
+
+/// The deletion line of map 16.25.4, as text: no source file of `projection/` (each `*.rs` beside `projection.rs`'s
+/// module, tests excluded, since a test must still send the old shapes) names `doable`, the `words_only` sentinel, or a
+/// `reachable` closure; there is one reach rule, one evidence resolver and one applier. A text scan: it sees names, not
+/// call graphs, so a renamed second owner would pass it.
+#[test]
+fn k30_negative_grep() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/projection");
+    let mut sources: Vec<(String, String)> = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|ext| ext == "rs") && path.file_name().is_some_and(|name| name != "tests.rs")).map(|path| (path.display().to_string(), std::fs::read_to_string(&path).unwrap())).collect();
+    sources.push(("projection.rs".into(), std::fs::read_to_string(dir.with_extension("rs")).unwrap()));
+    assert!(sources.len() > 10, "{}", sources.len());
+    for (path, text) in &sources {
+        for banned in ["doable", "words_only", "WORDS_ONLY", "let reachable", "reachable:"] {
+            assert!(!text.contains(banned), "{path} holds {banned}");
+        }
+    }
+    let count = |needle: &str| sources.iter().map(|(_, text)| text.matches(needle).count()).sum::<usize>();
+    assert_eq!((count("fn reach("), count("fn resolve(evidence: &Evidence"), count("pub(crate) fn apply(state: &Value")), (1, 1, 1));
+}
+
+/// Golden: the Interpreter's frame and its promise list, for a reading turn with one open promise that needs a read.
+#[test]
+fn k30_golden_frame_and_promise_list() {
+    let mut nibu = reading_packet();
+    nibu.promises = vec![promised("I'll read it properly before I say anything about it.", DERU, Some(Needs::Read { request: ReadRequest::Web(PASP.into()) }))];
+    let prompt = speech_prompt(&nibu, "The room is warm.", "Open the page.", &Tuning::default());
+    let golden = include_str!("../../../fixtures/interpret/golden-speech.txt").replace("\r\n", "\n");
+    assert_eq!(prompt, golden, "the Interpreter's frame moved; if deliberately, the new golden file is:\n<<<GOLDEN\n{prompt}\nGOLDEN>>>");
 }

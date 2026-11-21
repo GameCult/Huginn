@@ -35,6 +35,7 @@ use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::Affordance;
+use super::commit::Needs;
 use super::domain::{About, Digest, Item, floor_minute};
 use super::exchange::{self, Exchange};
 use super::outcome::Outcome;
@@ -406,6 +407,9 @@ pub(crate) struct Promised {
     pub place: String,
     pub made: DateTime<Utc>,
     pub words: String,
+    /// What keeping it needs, as her state holds it (map 16.25.2): the Interpreter's list says it in code's words, and a
+    /// read target of an open one stays in front of her (`read::reach`).
+    pub needs: Option<Needs>,
     /// The entry whole, as her state held it when the packet was built: the turn's starting copy, which the commit
     /// compares the entry against, so an outside put wins on any field it changed (4.4, B6). Never shown to a model.
     pub held: Value,
@@ -1856,6 +1860,7 @@ fn open_promises(inputs: &Inputs, her: Forms) -> (Vec<Promised>, String) {
                 place: if room_kind(inputs, room) == RoomKind::Direct { "in a direct message".to_owned() } else { format!("in {room}") },
                 made: *made,
                 words: text(entry, &["words"]).to_owned(),
+                needs: serde_json::from_value(entry["needs"].clone()).ok(),
                 held: (*entry).clone(),
             }
         })

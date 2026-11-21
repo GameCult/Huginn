@@ -272,7 +272,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     for refused in record["committed"]["refused"].as_array().into_iter().flatten() {
         let listed = decision["promises"].as_array().into_iter().flatten().find(|listed| listed["id"] == refused["proposal"]["promise"]);
         match (serde_json::from_value::<StateRefusal>(refused["reason"].clone()), listed) {
-            (Ok(reason @ (StateRefusal::DraftNotSent | StateRefusal::BlockedNotKeepable | StateRefusal::ReleaseNotByPromisee | StateRefusal::ReleaseBeforePromise | StateRefusal::ReleaseContradicted | StateRefusal::NotWherePromised | StateRefusal::OutsidePutChanged)), Some(listed)) if refused["proposal"]["kind"] == "promise_close" => {
+            (Ok(reason @ (StateRefusal::DraftNotSent | StateRefusal::BlockedNotKeepable | StateRefusal::ReleaseNotByPromisee | StateRefusal::ReleaseBeforePromise | StateRefusal::CloseContradicted | StateRefusal::NotWherePromised | StateRefusal::OutsidePutChanged)), Some(listed)) if refused["proposal"]["kind"] == "promise_close" => {
                 outcome.parts.push(Part::StillOpen { reason, to: listed["to_name"].as_str().unwrap_or("the room").to_owned(), words: listed["words"].as_str().unwrap_or_default().to_owned() });
             }
             _ => outcome.omitted.push(format!("a state change the commit refused that she is not told ({}): {}", refused["reason"], refused["proposal"])),
@@ -392,7 +392,7 @@ impl Part {
             Self::StillOpen { reason: StateRefusal::BlockedNotKeepable, .. } => format!(" {subj} {has} no way to do it, so it was not kept."),
             Self::StillOpen { reason: StateRefusal::ReleaseNotByPromisee, .. } => format!(" the line read as letting {obj} off it was not from the person {subj} promised."),
             Self::StillOpen { reason: StateRefusal::ReleaseBeforePromise, .. } => format!(" the line read as letting {obj} off it came before {subj} made it."),
-            Self::StillOpen { reason: StateRefusal::ReleaseContradicted, .. } => format!(" {poss} own thought held it as still standing, so it was not released."),
+            Self::StillOpen { reason: StateRefusal::CloseContradicted, .. } => format!(" {poss} own thought held it as still owed, so it was not closed."),
             Self::StillOpen { reason: StateRefusal::NotWherePromised, .. } => format!(" what {subj} said to close it was not where the person {subj} promised could read it."),
             Self::StillOpen { .. } => format!(" it was changed outside {poss} turn, and stands as it was changed."),
             Self::BrokeAfter { .. } => format!(" the rest of that turn broke off, not by {poss} choice."),

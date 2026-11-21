@@ -34,7 +34,8 @@ const REAFFIRMED_KEPT: usize = 3;
 const PROSE_MIN_WORDS: usize = 4;
 
 /// What a proposal rests on (map 16.22.7): a passage of her thought, one of her drafts this wake, a line she heard, by
-/// its id in the Interpreter's list, or a read performed this wake (16.22.3).
+/// its id in the Interpreter's list, or a read performed this wake (16.22.3). No row accepts a read (16.25.2 rule 3): a
+/// read alone keeps nothing, so `Read` is refused as not accepted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Evidence {
@@ -57,26 +58,38 @@ pub(crate) enum How {
     Released,
 }
 
+/// What keeping a promise needs (map 16.25.2): her words alone, from what she already has; a read of `request`; or
+/// something this body has no way to do. Code owns what each kind requires of a kept close (`apply_one`), and derives
+/// whether the promise opens or is blocked from it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Needs {
+    Words,
+    Read { request: ReadRequest },
+    Lacking,
+}
+
 /// One state change the Interpreter proposes. `promise` names an open promise by its id in the Interpreter's list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Proposal {
     /// `reaffirms` names an open promise of hers, by its id in the Interpreter's list, that these words promise again to
-    /// the same person (map 16.24.2): no entry opens, and the entry gains the words as said again.
+    /// the same person (map 16.24.2): no entry opens, and the entry gains the words as said again. `needs` is what keeping
+    /// it needs, none when the answer named a read and no target; `reached` is code's verdict that a `Read` need's target
+    /// is one she can reach (`read::reach`). The status is derived from the two, never proposed.
     PromiseOpen {
         words: String,
         to: Option<String>,
-        doable: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reaffirms: Option<String>,
-        /// What she must read to keep it (map 16.24.3): a read target.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        needs: Option<String>,
+        needs: Option<Needs>,
+        #[serde(default)]
+        reached: bool,
         evidence: Evidence,
     },
-    /// A release also cites `thought`, a passage of her prose this turn that takes the release up, and says whether that
-    /// prose holds the promise as still standing (`still_stands`, Soul's R9): a release her own prose contradicts is
-    /// refused.
+    /// Every close cites `thought`, a passage of her prose this turn that takes the close up, and says whether her prose
+    /// this turn holds the promise as still owed (`still_stands`, Soul's R9, map 16.25.2): a close with no located thought,
+    /// or one her own prose contradicts, is refused.
     PromiseClose {
         promise: String,
         how: How,
@@ -104,8 +117,6 @@ pub(crate) enum Refusal {
     ProseNotFound,
     /// The line id is none the Interpreter listed.
     NoSuchLine,
-    /// No read was performed this wake.
-    NoSuchRead,
     /// The promise id is none the Interpreter listed.
     NoSuchPromise,
     /// The entry is gone from her state: an outside put removed it (4.4 rule 4).
@@ -123,10 +134,12 @@ pub(crate) enum Refusal {
     ReleaseNotByPromisee,
     /// A release cited to a line said before she made the promise.
     ReleaseBeforePromise,
-    /// A release that cites no passage of her prose this turn (Soul's R9).
-    ReleaseUnquoted,
-    /// A release her own prose contradicts: it says the promise still stands (Soul's R9).
-    ReleaseContradicted,
+    /// A close that cites no passage of her prose this turn (Soul's R9, map 16.25.2).
+    CloseUnquoted,
+    /// A close her own prose contradicts: it holds the promise as still owed (Soul's R9, map 16.25.2).
+    CloseContradicted,
+    /// A kept close of a promise that needs a read, with no read of its target that returned in this conversation.
+    NeedsUnread,
     /// A reaffirmation naming a promise to someone else.
     ReaffirmsAnother,
     /// A reaffirmation naming a promise that is no longer open or blocked.
@@ -138,17 +151,19 @@ pub(crate) enum Refusal {
 
 /// Which evidence each kind accepts: the table of map 16.22.7, one row per kind (and per close).
 ///
+/// Every close also rests on her thought this turn (`thought`, located, and not held as still owed: map 16.25.2).
+///
 /// | proposal | evidence | needs | bound |
 /// |---|---|---|---|
 /// | `promise_open` | `Draft` | the line went out | one promise per person per draft; `reaffirms` an open one of the same person's opens none |
-/// | `promise_close` kept | `Draft`, `Read` | the act succeeded | not a blocked entry; a line in the promise's room or a direct message with the person |
+/// | `promise_close` kept | `Draft` | the line went out; for a `Read` need, a read of its target returned in this conversation | not a blocked entry; a line in the promise's room or a direct message with the person |
 /// | `promise_close` withdrawn | `Draft` | the line went out | a blocked entry too: a line telling the person she cannot do it; in the promise's room or a direct message with the person |
 /// | `promise_close` released | `Heard` | — | from the person promised, after the promise |
 fn accepts(proposal: &Proposal, evidence: &Evidence) -> bool {
     matches!(
         (proposal, evidence),
         (Proposal::PromiseOpen { .. }, Evidence::Draft(_))
-            | (Proposal::PromiseClose { how: How::Kept, .. }, Evidence::Draft(_) | Evidence::Read(_))
+            | (Proposal::PromiseClose { how: How::Kept, .. }, Evidence::Draft(_))
             | (Proposal::PromiseClose { how: How::Withdrawn, .. }, Evidence::Draft(_))
             | (Proposal::PromiseClose { how: How::Released, .. }, Evidence::Heard(_))
     )
@@ -162,8 +177,6 @@ enum Resolved {
     /// A draft whose act went out, by the actuator's receipt: the act (`said`, `amended`), the line's event, its room, her
     /// words that went out, and whom the line mentioned.
     Sent { act: &'static str, event: String, room: String, text: String, mentions: Vec<String> },
-    /// A read she performed this wake that returned: what it was, in code's words.
-    Read { what: String },
     /// A line she heard: its event, sender, room and time.
     Heard { event: String, sender: String, room: String, at_ms: u64, who: String },
 }
@@ -204,14 +217,8 @@ fn resolve(evidence: &Evidence, record: &Value, prose: &str) -> Result<Resolved,
             .find(|line| line["id"].as_str() == Some(id.trim()))
             .map(|line| Resolved::Heard { event: text(&line["event"]), sender: text(&line["sender"]), room: text(&line["room"]), at_ms: line["at_ms"].as_u64().unwrap_or_default(), who: text(&line["who"]) })
             .ok_or(Refusal::NoSuchLine),
-        // A read resolves only when it returned (map 16.22.3): one that failed did nothing.
-        Evidence::Read(k) => decision["reads"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|read| read["n"].as_u64() == Some(*k as u64) && read["ok"] == true)
-            .map(|read| Resolved::Read { what: text(&read["what"]) })
-            .ok_or(Refusal::NoSuchRead),
+        // No row accepts a read (`accepts`), so none is resolved.
+        Evidence::Read(_) => Err(Refusal::EvidenceNotAccepted),
     }
 }
 
@@ -292,22 +299,42 @@ pub(crate) fn apply(state: &Value, record: &Value, prose: &str, key: &str, now: 
 }
 
 /// `promise_block` (map 16.24.3), a row of the applier with its evidence a read's receipt: an open promise that needs a
-/// read becomes `blocked` when this turn read that target, or searched the same repo, and found nothing. It cites the
-/// read. A read that succeeded leaves the promise open: telling the person is the kept act.
+/// read becomes `blocked` when this turn read that target, of any kind, and found nothing. It cites the read. A read that
+/// succeeded leaves the promise open: telling the person is the kept act.
 fn block_on_failed_reads(state: &mut Value, record: &Value, applied: &mut Applied) {
     let failed: Vec<&Value> = record["interpreter"]["reads"].as_array().into_iter().flatten().filter(|read| read["ok"] == false && read["failure"] == "not_found").collect();
     for entry in state.get_mut("commitments").and_then(Value::as_array_mut).into_iter().flatten().filter(|entry| entry["status"] == "open") {
-        let Some(needs) = entry["needs"].as_str().map(str::to_owned) else { continue };
+        let Some(key) = needed_read(entry) else { continue };
         // Only a read or search of the needed item itself blocks it (Soul's R7): a search of its repo for something else
         // does not.
-        let key = ReadRequest::Repo(needs.clone()).normal();
-        let Some(read) = failed.iter().find(|read| read["request"]["target"].as_str().is_some_and(|target| ReadRequest::Repo(target.to_owned()).normal() == key)) else {
+        let Some(read) = failed.iter().find(|read| read_key(read).as_deref() == Some(key.as_str())) else {
             continue;
         };
         entry["status"] = json!("blocked");
         entry["blockedBy"] = json!({ "act": "read", "n": read["n"], "what": read["what"] });
         applied.blocked.push(entry.clone());
     }
+}
+
+/// The normal form of the read an entry needs, when it needs one.
+fn needed_read(entry: &Value) -> Option<String> {
+    match serde_json::from_value::<Needs>(entry["needs"].clone()).ok()? {
+        Needs::Read { request } => Some(request.normal()),
+        Needs::Words | Needs::Lacking => None,
+    }
+}
+
+/// The normal form of what a read's receipt read.
+fn read_key(read: &Value) -> Option<String> {
+    serde_json::from_value::<ReadRequest>(read["request"].clone()).ok().map(|request| request.normal())
+}
+
+/// Whether a read of `key` returned in this conversation: one of this wake's reads that came back, or one of the
+/// conversation's receipts that found it (`conversation_reads`, from her `already_read`, K26).
+fn read_returned(record: &Value, key: &str) -> bool {
+    let decision = &record["interpreter"];
+    decision["reads"].as_array().into_iter().flatten().any(|read| read["ok"] == true && read_key(read).as_deref() == Some(key))
+        || decision["conversation_reads"].as_array().into_iter().flatten().any(|read| read["found"] == true && read["key"].as_str() == Some(key))
 }
 
 fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str, key: &str, now: DateTime<Utc>, applied: &mut Applied) -> Result<(), Refusal> {
@@ -322,7 +349,7 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
         state["commitments"] = json!([]);
     }
     match (proposal, resolved) {
-        (Proposal::PromiseOpen { words: promised, to, doable, reaffirms, needs, .. }, Resolved::Sent { event, room, text: posted, .. }) => {
+        (Proposal::PromiseOpen { words: promised, to, reaffirms, needs, reached, .. }, Resolved::Sent { event, room, text: posted, .. }) => {
             // Distinct promises to one person each open their own entry (Soul's R7); a promise said again is one only by
             // `reaffirms`.
             if let Some(id) = reaffirms {
@@ -352,11 +379,17 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
                 return Err(Refusal::AlreadyOpen);
             }
             let words = words_of(&posted, promised);
-            let entry = json!({
+            // Whether it opens is derived (map 16.25.2): words open; a read opens when code found its target within reach;
+            // something lacking, or a need not named, is blocked.
+            let open = match needs {
+                Some(Needs::Words) => true,
+                Some(Needs::Read { .. }) => *reached,
+                Some(Needs::Lacking) | None => false,
+            };
+            let mut entry = json!({
                 "id": format!("c-{key}-{}", applied.opened.len() + 1), "to": to, "room": room, "event": event, "madeAt": now.to_rfc3339(),
-                "words": words, "status": if *doable { "open" } else { "blocked" }, "closedAt": null, "closedBy": null, "extensions": {}
+                "words": words, "status": if open { "open" } else { "blocked" }, "closedAt": null, "closedBy": null, "extensions": {}
             });
-            let mut entry = entry;
             if let Some(needs) = needs {
                 entry["needs"] = json!(needs);
             }
@@ -377,16 +410,26 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
             if listed["held"] != *entry {
                 return Err(Refusal::OutsidePutChanged);
             }
+            // Every close rests on her own thought this turn (Soul's R9, map 16.25.2): a passage of her prose, and one that
+            // does not hold the promise as still owed. Patience is not a release, and a line that went out is not a keep
+            // while her prose says she still owes it.
+            let cited = thought.as_ref().is_some_and(|thought| resolve(&Evidence::Prose(thought.clone()), record, prose).is_ok());
+            if !cited {
+                return Err(Refusal::CloseUnquoted);
+            }
+            if *still_stands {
+                return Err(Refusal::CloseContradicted);
+            }
             let (act, event, words, who) = match (how, resolved) {
                 (How::Kept, _) if status == "blocked" => return Err(Refusal::BlockedNotKeepable),
+                // A promise that needs a read is kept only with a read of its target behind the line (map 16.25.2).
+                (How::Kept, _) if needed_read(entry).is_some_and(|key| !read_returned(record, &key)) => return Err(Refusal::NeedsUnread),
                 (How::Kept | How::Withdrawn, Resolved::Sent { act, event, text, room, mentions }) => {
                     if !reaches(entry, &room, &mentions, record) {
                         return Err(Refusal::NotWherePromised);
                     }
                     (act, json!(event), json!(text), Value::Null)
                 }
-                // A read that kept a promise closes it (map 16.22.3): it reached no room, so no room bound applies.
-                (How::Kept, Resolved::Read { what }) => ("read", Value::Null, json!(what), Value::Null),
                 (How::Released, Resolved::Heard { event, sender, room, at_ms, who }) => {
                     let by_promisee = match entry["to"].as_str() {
                         Some(to) => sender == to,
@@ -398,15 +441,6 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
                     let made = entry["madeAt"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| millis(at.with_timezone(&Utc)));
                     if made.is_none_or(|made| at_ms <= made) {
                         return Err(Refusal::ReleaseBeforePromise);
-                    }
-                    // Her own prose this turn is the evidence it is a release (Soul's R9): a passage of it, and one that
-                    // does not hold the promise as still standing. Patience is not a release.
-                    let cited = thought.as_ref().is_some_and(|thought| resolve(&Evidence::Prose(thought.clone()), record, prose).is_ok());
-                    if !cited {
-                        return Err(Refusal::ReleaseUnquoted);
-                    }
-                    if *still_stands {
-                        return Err(Refusal::ReleaseContradicted);
                     }
                     // The person's words are not copied into her state: the event points to them.
                     ("released", json!(event), Value::Null, json!(who))

@@ -23,6 +23,8 @@ use huginn_mind::{HuginnMindRequest, HuginnMindResponse, PipelineFacts, Pipeline
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::Affordance;
+use super::commit::Needs;
 use super::domain::{About, ForgeGet, HttpForge};
 use super::select::{Forms, Packet, spoken};
 use crate::queue::{any_of, of_kind};
@@ -159,6 +161,8 @@ pub(crate) enum ReadRefusal {
     NoRecallWords,
     NotAGamecultRepo,
     WebAddressNotInFrontOfHer,
+    /// A GameCult repo named nowhere in front of her nor in her domain (map 16.25.5).
+    RepoNotInFrontOfHer,
     ReadsPerWake,
     WakeReadBytes,
     ProseWords,
@@ -169,7 +173,7 @@ impl ReadRefusal {
     /// GameCult. A refusal that is the Interpreter's fault (a quote it could not locate, a malformed or unknown target, an
     /// answer off the contract) is reported and never told to her as hers (Soul's R5).
     pub(crate) fn told(self) -> bool {
-        matches!(self, Self::ReadsPerWake | Self::WakeReadBytes | Self::ProseWords | Self::NoReadHere | Self::WebAddressNotInFrontOfHer | Self::NotAGamecultRepo | Self::InView | Self::InViewNotFound)
+        matches!(self, Self::ReadsPerWake | Self::WakeReadBytes | Self::ProseWords | Self::NoReadHere | Self::WebAddressNotInFrontOfHer | Self::RepoNotInFrontOfHer | Self::NotAGamecultRepo | Self::InView | Self::InViewNotFound)
     }
 
     /// Whether a cap refused it: then the read was resolved, and what it was can be told.
@@ -196,6 +200,7 @@ impl ReadRefusal {
             Self::NoRecallWords => "there was nothing to recall by".to_owned(),
             Self::NotAGamecultRepo => "it is not a public GameCult repo".to_owned(),
             Self::WebAddressNotInFrontOfHer => format!("the address was not in front of {obj}"),
+            Self::RepoNotInFrontOfHer => format!("the repo was not in front of {obj}"),
             Self::ReadsPerWake => format!("{subj} {has} read as much as one turn reads"),
             Self::WakeReadBytes => format!("{subj} {has} read as much as one turn holds"),
             Self::ProseWords => format!("{poss} thought {has} run as long as one turn runs"),
@@ -329,6 +334,30 @@ pub(crate) fn resolve(asked: &Asked, packet: &Packet, prose: &str, reached: &[St
             if url && reached_for { Ok(ReadRequest::Web(target.to_owned())) } else { Err("web_address_not_in_front_of_her") }
         }
     }
+}
+
+/// The one rule for what she can reach (map 16.25.5), at open and at read: a turn that can read, what she named resolved
+/// (`resolve`), and a repo only when it is named in front of her or in her domain. In front of her is her prose, her
+/// view, what reached her (`reached`), and the read targets of her open promises: a promise carries its address, so what
+/// was reachable when she made it stays reachable while it is open.
+pub(crate) fn reach(asked: &Asked, packet: &Packet, prose: &str, reached: &[String]) -> Result<ReadRequest, &'static str> {
+    if !packet.affordances.contains(&Affordance::Read) {
+        return Err("no_read_here");
+    }
+    let promised = packet.promises.iter().filter(|promise| promise.status == "open").filter_map(|promise| match &promise.needs {
+        Some(Needs::Read { request: ReadRequest::Repo(target) | ReadRequest::Web(target) }) => Some(target.clone()),
+        _ => None,
+    });
+    let reached: Vec<String> = reached.iter().cloned().chain(promised).collect();
+    let request = resolve(asked, packet, prose, &reached)?;
+    if let ReadRequest::Repo(target) = &request {
+        let in_front = word_tokens(&format!("{prose}\n{}\n{}", packet.in_view, reached.join("\n")));
+        let named = repo_name(target).is_some_and(|repo| in_front.contains(&repo) || packet.domain.iter().any(|line| line.line.to_lowercase().contains(&format!("gamecult/{repo}"))));
+        if !named {
+            return Err("repo_not_in_front_of_her");
+        }
+    }
+    Ok(request)
 }
 
 /// Whether `target` is a digest id: `d` and a number.
