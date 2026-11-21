@@ -1105,3 +1105,30 @@ fn r10_one_link_heard_in_a_quoted_line_is_one_link() {
     let read = asked(&aqua, prose, json!({ "kind": "web", "target": "https://ccrma.stanford.edu/~jos/pasp/", "quote": "I'll open it before I say more" }));
     assert_eq!(read["read"]["request"], json!({ "kind": "web", "target": "https://ccrma.stanford.edu/~jos/pasp/" }), "{read}");
 }
+
+/// Soul's R10 (F.2 r5): Heimdall drafted to Meta after "Meta first, short." and to Kiko; an answer sending only Kiko's
+/// leaves Meta's unaccounted, is asked again once, and fails if again it accounts for nothing. A draft held by her
+/// choice cites her thought; one superseded cites what replaced it.
+#[test]
+fn r10_every_draft_is_sent_held_superseded_or_gapped() {
+    let prose = "Meta first, short. <typed>Thanks, Meta. Understood, Deru is off my list.</typed> Then Kiko. <typed>Kiko, I'll read the merge pages change and come back.</typed>";
+    let only_kiko = json!({ "say": [{ "draft": 2, "mentions": [], "in_reply_to": null, "promises": [] }], "gaps": [] });
+    let both = json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [] }, { "draft": 2, "mentions": [], "in_reply_to": null, "promises": [] }], "gaps": [] });
+    let asked = std::cell::Cell::new(0);
+    let answers = [only_kiko.to_string(), both.to_string()];
+    let model = Scripted::new(|_| String::new()).interpreting(move |_| {
+        asked.set(asked.get() + 1);
+        answers[(asked.get() - 1).min(1)].clone()
+    });
+    let decision = decide(&model, "test", &packet(), "The room is warm.", prose, &Tuning::default());
+    assert_eq!(texts(&decision), ["Thanks, Meta. Understood, Deru is off my list.", "Kiko, I'll read the merge pages change and come back."], "{decision}");
+    assert_eq!((decision["retried"]["failed"].as_str(), decision["retried"]["drafts"].clone()), (Some("the answer leaves drafts unaccounted"), json!([1])), "{decision}");
+    let never = answered(&packet(), prose, only_kiko.clone());
+    assert_eq!((never["failed"].as_str(), never["retried"]["drafts"].clone()), (Some("the answer leaves drafts unaccounted"), json!([1])), "{never}");
+    let held = answered(&packet(), "I'll keep this one back for now. <typed>Meta, sorry.</typed>", json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "held", "quote": "keep this one back for now" }] }));
+    assert!(held.get("failed").is_none() && held["unsent"][0]["how"] == "held", "{held}");
+    let uncited = answered(&packet(), "I'll keep this one back for now. <typed>Meta, sorry.</typed>", json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "held", "quote": "words she never wrote" }] }));
+    assert!(uncited.get("failed").is_some(), "{uncited}");
+    let superseded = answered(&packet(), "<typed>Meta, it's Tuesday.</typed> No, wrong day. <typed>Meta, it's Wednesday.</typed>", json!({ "say": [{ "draft": 2, "mentions": [], "in_reply_to": null, "promises": [] }], "gaps": [], "unsent": [{ "draft": 1, "how": "superseded", "quote": "No, wrong day" }] }));
+    assert!(superseded.get("failed").is_none(), "{superseded}");
+}
