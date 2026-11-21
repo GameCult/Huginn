@@ -630,7 +630,7 @@ fn k22_a_promise_persists_across_silent_turns_until_the_person_releases_it() {
     let opened = &his[0]["committed"]["opened"][0];
     assert_eq!((opened["status"].as_str(), opened["to"].as_str(), opened["words"].as_str()), (Some("blocked"), Some("@meta:gamecult.org"), Some("I'll send the render tonight.")), "{}", his[0]["committed"]);
     let context = |turn: &Value| turn["report"]["packet"]["in_view"].as_str().unwrap().to_owned();
-    let shown = "His open promises:\n- to Meta";
+    let shown = "His promises:\n- to Meta";
     assert_eq!((his[1]["outcome"].as_str(), context(his[1]).contains(shown), context(his[2]).contains(shown)), (Some("silent"), true, true), "it stays in front of him through a silent turn: {}", context(his[1]));
     assert!(context(his[1]).contains("his promise: \"I'll send the render tonight.\". He has no way to do it yet."), "{}", context(his[1]));
     assert_eq!(his[2]["committed"]["closed"][0]["entry"]["status"], "released", "{}", his[2]["committed"]);
@@ -696,7 +696,7 @@ says = "good afternoon, everyone"
 fn b4_a_turns_details_show_her_promises_the_proposals_and_the_commit() {
     let turn = json!({
         "report": {
-            "packet": { "in_view": "His open promises:\n- to Meta, earlier this afternoon, in #minds:gamecult.org, his promise: \"I'll send the render tonight.\". He has no way to do it yet.\n\nHis domain, as he looks at it now:" },
+            "packet": { "in_view": "His promises:\n- to Meta, earlier this afternoon, in #minds:gamecult.org, his promise: \"I'll send the render tonight.\". He has no way to do it yet.\n\nHis domain, as he looks at it now:" },
             "renders": [{ "interpreter": { "state": [{ "kind": "promise_close", "promise": "c1", "how": "withdrawn", "evidence": { "draft": 1 } }] } }]
         },
         "committed": {
@@ -707,7 +707,7 @@ fn b4_a_turns_details_show_her_promises_the_proposals_and_the_commit() {
     let mut out = String::new();
     promises_markdown(&mut out, &turn);
     for part in [
-        "Open promises, as her packet showed them:\n\n````text\nHis open promises:\n- to Meta, earlier this afternoon, in #minds:gamecult.org, his promise: \"I'll send the render tonight.\". He has no way to do it yet.\n````",
+        "Promises, as her packet showed them:\n\n````text\nHis promises:\n- to Meta, earlier this afternoon, in #minds:gamecult.org, his promise: \"I'll send the render tonight.\". He has no way to do it yet.\n````",
         "State proposed:\n\n- `{",
         "\"how\":\"withdrawn\"",
         "- opened `c-r1-t2-1` (blocked, to @meta:gamecult.org): send the render tonight",

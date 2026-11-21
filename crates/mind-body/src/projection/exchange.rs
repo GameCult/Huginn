@@ -37,6 +37,8 @@ pub(crate) struct Exchange {
     pub(crate) lines: Vec<Did>,
     pub(crate) reads: Vec<Shown>,
     pub(crate) tried: Vec<Tried>,
+    /// When the conversation began: her first turn in it. What she closed since is still listed (Soul's R7).
+    pub(crate) since: Option<DateTime<Utc>>,
 }
 
 /// A read's latest result as her view shows it.
@@ -76,7 +78,7 @@ pub(crate) fn exchange_of(records: &[Value], room: &str, now: DateTime<Utc>, her
         next = at;
     }
     kept.reverse();
-    let mut exchange = Exchange::default();
+    let mut exchange = Exchange { since: kept.first().map(|(_, at)| *at), ..Exchange::default() };
     for (record, at) in &kept {
         let decision = &record["interpreter"];
         for receipt in record["posted"].as_array().into_iter().flatten() {

@@ -2598,7 +2598,7 @@ fn promising(entries: usize) -> Value {
 #[test]
 fn k22_her_open_promises_are_in_her_view_whole_and_the_interpreters_list() {
     let packet = packet_of(TurnKind::Chat, &promising(1), &chat_room(), &History::default(), 1);
-    let line = "Her open promises:\n- to Meta, the operator, Tuesday afternoon, in #swarm:gamecult.org, her promise: \"I'll send the render tonight, part 0.\". She has no way to do it yet.";
+    let line = "Her promises:\n- to Meta, the operator, Tuesday afternoon, in #swarm:gamecult.org, her promise: \"I'll send the render tonight, part 0.\". She has no way to do it yet.";
     assert!(packet.in_view.starts_with(line) && !packet.in_view.contains("KEPT-ONE"), "{}", packet.in_view);
     assert!(!packet.context.contains("open promises") && !narrate::projector_prompt(&packet, &Tuning::default()).contains("render tonight"), "the Projector gets nothing of them");
     assert_eq!((packet.promises.len(), packet.promises[0].id.as_str(), packet.promises[0].entry.as_str()), (1, "c1", "c-r1-t1-0"));
@@ -2607,7 +2607,7 @@ fn k22_her_open_promises_are_in_her_view_whole_and_the_interpreters_list() {
     let persona = narrate::persona_prompt(&packet, "The room is warm.", &Tuning::default());
     assert!(persona.contains(line) && !persona.contains("c1") && !persona.contains("c-r1-t1-0"), "in her view, with no id: {persona}");
     // A beat shows them too: they are facts about her, not about the turn.
-    assert!(packet_of(TurnKind::Beat, &promising(1), &chat_room(), &History::default(), 1).in_view.contains("Her open promises:"));
+    assert!(packet_of(TurnKind::Beat, &promising(1), &chat_room(), &History::default(), 1).in_view.contains("Her promises:"));
     // Past the guard: every one shown, oldest first, none dropped, and the overflow reported.
     let mut tight = Tuning::default();
     tight.select.promises_bytes = 300;
@@ -2792,4 +2792,23 @@ fn r7_no_clock_time_appears_anywhere_in_the_persona_prompt() {
     for (minutes, words) in [(0, "just now"), (5, "a few minutes ago"), (30, "about half an hour ago"), (60, "about an hour ago"), (120, "earlier this afternoon"), (300, "this morning"), (60 * 13, "last night"), (60 * 20, "yesterday evening"), (60 * 17, "late yesterday evening"), (60 * 24 * 3, "Monday afternoon"), (60 * 24 * 9, "10 November")] {
         assert_eq!(select::coarse(now() - chrono::Duration::minutes(minutes), now()), words, "{minutes} min before");
     }
+}
+
+/// Soul's R7: a promise closed in this conversation stays in her view, marked closed and how, while the conversation
+/// lasts; one closed before it began is gone, and the Interpreter never lists a closed one.
+#[test]
+fn r7_a_promise_closed_in_this_conversation_stays_in_view_marked_closed() {
+    let tuning = Tuning::default();
+    let mut with = promising(1);
+    with["commitments"][1]["closedAt"] = json!((now() - chrono::Duration::minutes(5)).to_rfc3339());
+    with["commitments"].as_array_mut().unwrap().push(json!({ "id": "c-old", "to": OPERATOR, "room": "#swarm:gamecult.org", "event": "7", "madeAt": (now() - chrono::Duration::days(1)).to_rfc3339(), "words": "WITHDRAWN-LONG-AGO", "status": "withdrawn", "closedAt": (now() - chrono::Duration::hours(2)).to_rfc3339(), "closedBy": null, "extensions": {} }));
+    let (operators, minds, history, room) = (operators(), minds(), History::default(), chat_room());
+    let exchange = crate::projection::exchange::Exchange { since: Some(now() - chrono::Duration::minutes(20)), ..Default::default() };
+    let inputs = |exchange| Inputs { kind: TurnKind::Chat, state: &with, room: &room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed: 1, affordances: CAN, domain: None, exchange };
+    let packet = select(&inputs(Some(&exchange)), &tuning);
+    assert!(packet.in_view.contains("her promise: \"KEPT-ONE\". Closed: she kept it a few minutes ago."), "{}", packet.in_view);
+    assert!(!packet.in_view.contains("WITHDRAWN-LONG-AGO"), "closed before the conversation began: gone");
+    assert_eq!(packet.promises.iter().map(|promise| promise.id.as_str()).collect::<Vec<_>>(), ["c1"], "the Interpreter lists only what is open");
+    assert!(!interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning).contains("KEPT-ONE"));
+    assert!(!select(&inputs(None), &tuning).in_view.contains("KEPT-ONE"), "no conversation, no closed promise");
 }

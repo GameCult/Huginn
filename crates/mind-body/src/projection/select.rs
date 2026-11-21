@@ -1820,25 +1820,33 @@ fn part_of_day(at: DateTime<Utc>) -> &'static str {
     }
 }
 
-/// Her open promises in her view (map 16.22.1, 16.23.1): every `open` or `blocked` entry of her state's `commitments`,
-/// oldest first, whole, with her own words, never withheld and never dropped. A dropped promise is what produced the r6
-/// denials, so past `promises_bytes` every one is still rendered and the overflow is reported. The Interpreter lists
-/// them all, by id.
+/// Her promises in her view (map 16.22.1, 16.23.1): every `open` or `blocked` entry of her state's `commitments`, oldest
+/// first, whole, with her own words, never withheld and never dropped. A dropped promise is what produced the r6 denials,
+/// so past `promises_bytes` every one is still rendered and the overflow is reported. A promise closed in this
+/// conversation (K26's window) stays listed, marked closed and how, until the conversation ends (Soul's R7). The
+/// Interpreter lists the open and blocked ones, by id.
 fn open_promises(inputs: &Inputs, her: Forms) -> (Vec<Promised>, String) {
+    let open = |entry: &Value| matches!(text(entry, &["status"]), "open" | "blocked");
+    let conversation = inputs.exchange.and_then(|exchange| exchange.since);
+    let closed_in_it = |entry: &Value| {
+        matches!(text(entry, &["status"]), "kept" | "withdrawn" | "released")
+            && conversation.zip(DateTime::parse_from_rfc3339(text(entry, &["closedAt"])).ok()).is_some_and(|(since, at)| at.with_timezone(&Utc) >= since)
+    };
     let mut entries: Vec<(DateTime<Utc>, &Value)> = items(inputs.state, &["commitments"])
         .iter()
-        .filter(|entry| matches!(text(entry, &["status"]), "open" | "blocked"))
+        .filter(|entry| open(entry) || closed_in_it(entry))
         .map(|entry| (DateTime::parse_from_rfc3339(text(entry, &["madeAt"])).map_or(inputs.now, |at| at.with_timezone(&Utc)), entry))
         .collect();
     entries.sort_by_key(|(at, _)| *at);
-    let promised: Vec<Promised> = entries
+    let mut listed = 0;
+    let shown: Vec<Promised> = entries
         .iter()
-        .enumerate()
-        .map(|(at, (made, entry))| {
+        .map(|(made, entry)| {
             let to = entry.get("to").and_then(Value::as_str).map(str::to_owned);
             let room = text(entry, &["room"]);
+            listed += usize::from(open(entry));
             Promised {
-                id: format!("c{}", at + 1),
+                id: if open(entry) { format!("c{listed}") } else { String::new() },
                 entry: text(entry, &["id"]).to_owned(),
                 status: text(entry, &["status"]).to_owned(),
                 to_name: to.as_deref().map_or_else(|| "the room".to_owned(), |to| sender_name(to, inputs)),
@@ -1850,12 +1858,20 @@ fn open_promises(inputs: &Inputs, her: Forms) -> (Vec<Promised>, String) {
             }
         })
         .collect();
-    if promised.is_empty() {
-        return (promised, String::new());
+    if shown.is_empty() {
+        return (Vec::new(), String::new());
     }
-    let lines: Vec<String> = promised
+    let lines: Vec<String> = shown
         .iter()
         .map(|promise| {
+            // Closed in this conversation, and how.
+            let closed_at = || promise.held["closedAt"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map_or_else(String::new, |at| format!(" {}", coarse(at.with_timezone(&Utc), inputs.now)));
+            let closed = match promise.status.as_str() {
+                "kept" => format!(" Closed: {} kept it{}.", her.subj, closed_at()),
+                "withdrawn" => format!(" Closed: {} withdrew it{}.", her.subj, closed_at()),
+                "released" => format!(" Closed: {} released {} from it{}.", promise.to_name, her.obj, closed_at()),
+                _ => String::new(),
+            };
             // Blocked by a read that found nothing (map 16.24.3), or by having no way to do it.
             let blocked = match (promise.status.as_str(), promise.held["blockedBy"]["act"].as_str()) {
                 ("blocked", Some("read")) => format!(" {} looked and could not find it.", her.cap_subj),
@@ -1864,11 +1880,11 @@ fn open_promises(inputs: &Inputs, her: Forms) -> (Vec<Promised>, String) {
             };
             // Each time she said it again, verbatim (map 16.24.2).
             let again: String = promise.held["reaffirmed"].as_array().into_iter().flatten().map(|said| format!(" Said again {}: {}.", said["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map_or_else(|| "since".to_owned(), |at| coarse(at.with_timezone(&Utc), inputs.now)), spoken(said["words"].as_str().unwrap_or_default()))).collect();
-            format!("- to {}, {}, {}, {} promise: {}.{again}{blocked}", promise.to_name, coarse(promise.made, inputs.now), promise.place, her.poss, spoken(&promise.words))
+            format!("- to {}, {}, {}, {} promise: {}.{again}{blocked}{closed}", promise.to_name, coarse(promise.made, inputs.now), promise.place, her.poss, spoken(&promise.words))
         })
         .collect();
-    let block = format!("{} open promises:\n{}", capitalized(her.poss), lines.join("\n"));
-    (promised, block)
+    let block = format!("{} promises:\n{}", capitalized(her.poss), lines.join("\n"));
+    (shown.into_iter().filter(|promise| !promise.id.is_empty()).collect(), block)
 }
 
 

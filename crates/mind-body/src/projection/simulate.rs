@@ -692,13 +692,13 @@ fn transcript_line(line: &Value) -> String {
     format!("- r{} {} **{who}**{woke}: {}", line["round"], line["room"].as_str().unwrap_or_default(), one_line(line["says"].as_str().unwrap_or_default()))
 }
 
-/// What a turn did to her promises, as the report shows it (B4): the open-promises section her packet showed her, the
+/// What a turn did to her promises, as the report shows it (B4): the promises section her packet showed her, the
 /// state changes the Interpreter proposed, and what the commit opened and refused.
 fn promises_markdown(out: &mut String, turn: &Value) {
     let view = turn["report"]["packet"]["in_view"].as_str().unwrap_or_default();
-    let section: Vec<&str> = view.lines().skip_while(|line| !line.ends_with(" open promises:")).take_while(|line| line.ends_with(" open promises:") || line.starts_with("- ")).collect();
+    let section: Vec<&str> = view.lines().skip_while(|line| !line.ends_with(" promises:")).take_while(|line| line.ends_with(" promises:") || line.starts_with("- ")).collect();
     if !section.is_empty() {
-        let _ = writeln!(out, "Open promises, as her packet showed them:\n\n````text\n{}\n````\n", section.join("\n"));
+        let _ = writeln!(out, "Promises, as her packet showed them:\n\n````text\n{}\n````\n", section.join("\n"));
     }
     let proposed = turn["report"]["renders"][0]["interpreter"]["state"].as_array().cloned().unwrap_or_default();
     if !proposed.is_empty() {
