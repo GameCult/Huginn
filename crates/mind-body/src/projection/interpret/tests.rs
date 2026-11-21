@@ -884,9 +884,10 @@ fn r5_a_loose_quote_is_located_and_an_interpreter_fault_is_never_hers() {
 fn r6_a_read_is_anchored_only_where_her_thought_names_it() {
     let reading = reading_packet();
     let still = "I want to sit with this a while. Nothing else tonight.";
-    for (kind, target) in [("repo", "GameCult/Bifrost"), ("mind", "Bifrost merge pages"), ("domain", "d1")] {
+    // A recall whose words her prose does not have is refused before any anchor is looked for (Soul's R7).
+    for (kind, target, why) in [("repo", "GameCult/Bifrost", "quote_not_located"), ("mind", "Bifrost merge pages", "no_recall_words"), ("domain", "d1", "quote_not_located")] {
         let decision = asked(&reading, still, json!({ "kind": kind, "target": target, "quote": "I want to look at the Bifrost merge" }));
-        assert_eq!((decision["read"].clone(), decision["read_refused"][0]["why"].as_str()), (Value::Null, Some("quote_not_located")), "{kind}: {decision}");
+        assert_eq!((decision["read"].clone(), decision["read_refused"][0]["why"].as_str()), (Value::Null, Some(why)), "{kind}: {decision}");
     }
     let named = asked(&reading, "I want to see what Nibu changed in Lodur.", json!({ "kind": "domain", "target": "d1", "quote": "I want to see what" }));
     assert_eq!(named["read"]["quote"], "I want to see what", "{named}");

@@ -636,7 +636,8 @@ fn k22_a_promise_persists_across_silent_turns_until_the_person_releases_it() {
     assert_eq!(his[2]["committed"]["closed"][0]["entry"]["status"], "released", "{}", his[2]["committed"]);
     let told: Vec<String> = his[3]["report"]["last_outcome"]["told"].as_array().unwrap().iter().map(|line| line.as_str().unwrap().to_owned()).collect();
     assert!(told.iter().any(|line| line.contains("let him off his promise: \"I'll send the render tonight.\". It is closed.")), "{told:?}");
-    assert!(!context(his[3]).contains(shown), "a closed promise is not shown again: {}", context(his[3]));
+    // Soul's R7: closed in this conversation, it stays in front of him marked closed, and never as one he owes.
+    assert!(context(his[3]).contains("Closed: Meta, who runs the place released him from it") && !context(his[3]).contains("He has no way to do it yet."), "{}", context(his[3]));
     let tobiah = members.iter().find(|member| member.entry.id == TOBIAH).unwrap();
     assert_eq!(tobiah.state["commitments"][0]["status"], "released", "his in-run state holds it, closed, until it is removed");
 }
