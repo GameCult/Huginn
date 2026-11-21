@@ -839,7 +839,7 @@ fn r6_a_draft_the_later_prose_supersedes_is_not_sent() {
 /// The prompt a decision on `wake` sends.
 fn model_prompt(packet: &Packet, prose: &str, wake: Wake) -> String {
     let found = drafts(prose);
-    speech_prompt_in(packet, "The room is warm.", &prose[wake.from..], &Tuning::default(), wake.before, &found)
+    speech_prompt_in(packet, "The room is warm.", &prose[wake.from..], &Tuning::default(), wake.before, &found, &[])
 }
 
 /// Soul's p1b: an address that stands only in a page she read is not in front of her, so no read chains from a read.
@@ -960,7 +960,11 @@ fn r7_recall_and_search_words_are_her_own_whole_words() {
     }
     let search = |words: &str| asked(&reading, prose, json!({ "kind": "repo", "target": format!("GameCult/Bifrost?q={words}"), "quote": "I want to find the Bifrost change" }));
     assert!(search("consent receipt")["read_refused"].is_null(), "{}", search("consent receipt"));
-    for bad in ["consent rec", "the about", "consent signature"] {
+    // Soul's R8: words she never wrote are dropped, hers kept; only a query with none of hers left is refused.
+    for (asked_for, searched) in [("consent rec", "consent"), ("consent signature", "consent"), ("Receipt CONSENT", "receipt consent")] {
+        assert_eq!(search(asked_for)["read"]["request"]["target"], format!("GameCult/Bifrost?q={searched}"), "{asked_for}");
+    }
+    for bad in ["the about", "signature gate"] {
         assert_eq!(search(bad)["read_refused"][0]["why"], "search_words_not_in_her_thought", "{bad}");
     }
 }
@@ -989,4 +993,19 @@ fn r7_a_promise_needs_only_a_repo_in_her_prose_or_view() {
     let invented = promise("GameCult/Nowhere#3");
     assert_eq!(invented["promise_to_dropped"][0]["needs"], "GameCult/Nowhere#3", "{invented}");
     assert!(invented["state"].as_array().into_iter().flatten().all(|p| p["needs"].is_null()), "{invented}");
+}
+
+/// Soul's R8 (F.2, Heimdall): a search keeps her words and drops the rest; the reads refused earlier in the wake and the
+/// conversation are listed for the Interpreter, with why, so it never names the same refused read again.
+#[test]
+fn r8_a_search_keeps_her_words_and_refused_reads_are_listed() {
+    let reading = reading_packet();
+    let prose = "So I open the merge pages PR and read it before I answer.";
+    let read = asked(&reading, prose, json!({ "kind": "repo", "target": "GameCult/Bifrost?q=Merge pages and notices", "quote": "So I open the merge pages PR" }));
+    assert_eq!(read["read"]["request"], json!({ "kind": "repo", "target": "GameCult/Bifrost?q=merge pages" }), "{read}");
+    let mut seen = reading_packet();
+    seen.refused_reads = vec!["repo GameCult/Bifrost?q=sign-in gate (search_words_not_in_her_thought)".into()];
+    let wake_refused = [json!({ "read": { "kind": "repo", "target": "GameCult/Lodur#3", "quote": "x" }, "why": "quote_not_located" })];
+    let prompt = speech_prompt_in(&seen, "x", prose, &Tuning::default(), "", &drafts(prose), &wake_refused);
+    assert!(prompt.contains(" Refused earlier, so never named again as it was: repo GameCult/Bifrost?q=sign-in gate (search_words_not_in_her_thought); repo GameCult/Lodur#3 (quote_not_located)."), "{prompt}");
 }

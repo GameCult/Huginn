@@ -295,16 +295,21 @@ pub(crate) fn resolve(asked: &Asked, packet: &Packet, prose: &str, reached: &[St
         // A digest id resolves only as a domain item, never inside a repo target (`GameCult/Bifrost#d3`, Soul's R5).
         // A search's words must stand in her prose (map 16.24.3), as a quote must.
         Kind::Repo => match repo_target(target) {
-            // A search is by whole words of her prose, at least one that carries content (Soul's R7).
-            Some(target)
-                if target.split_once("?q=").is_some_and(|(_, words)| {
-                    let (words, said) = (word_tokens(words), word_tokens(prose));
-                    !words.iter().all(|word| said.contains(word)) || !words.iter().any(|word| content(word))
-                }) =>
-            {
-                Err("search_words_not_in_her_thought")
-            }
-            Some(target) => Ok(ReadRequest::Repo(target)),
+            // A search is by her own words (Soul's R8): the query keeps, in its order, the words carrying content that her
+            // prose has, and searches with those; only when none remain is it refused.
+            Some(target) => match target.split_once("?q=") {
+                Some((repo, words)) => {
+                    let said = word_tokens(prose);
+                    let mut kept: Vec<String> = Vec::new();
+                    for word in word_tokens(words).into_iter().filter(|word| content(word) && said.contains(word)) {
+                        if !kept.contains(&word) {
+                            kept.push(word);
+                        }
+                    }
+                    if kept.is_empty() { Err("search_words_not_in_her_thought") } else { Ok(ReadRequest::Repo(format!("{repo}?q={}", kept.join(" ")))) }
+                }
+                None => Ok(ReadRequest::Repo(target)),
+            },
             None if target.to_lowercase().starts_with("gamecult/") || digest_id(target) => Err("malformed_target"),
             None => Err("not_a_gamecult_repo"),
         },

@@ -410,12 +410,13 @@ struct Proposed {
 
 #[cfg(test)]
 pub(crate) fn speech_prompt(packet: &Packet, narration: &str, prose: &str, tuning: &Tuning) -> String {
-    speech_prompt_in(packet, narration, prose, tuning, "", &drafts(prose))
+    speech_prompt_in(packet, narration, prose, tuning, "", &drafts(prose), &[])
 }
 
 /// The speech prompt for one segment of her wake: `prose` is the new segment, `before` her earlier segments and the
-/// bridges between them (none on her first), and `found` the drafts this call may send, numbered across the wake.
-pub(crate) fn speech_prompt_in(packet: &Packet, narration: &str, prose: &str, tuning: &Tuning, before: &str, found: &Drafts) -> String {
+/// bridges between them (none on her first), `found` the drafts this call may send, numbered across the wake, and
+/// `wake_refused` the reads refused by this wake's earlier calls.
+pub(crate) fn speech_prompt_in(packet: &Packet, narration: &str, prose: &str, tuning: &Tuning, before: &str, found: &Drafts, wake_refused: &[Value]) -> String {
     let her = packet.forms;
     let mut people = String::new();
     for (label, id) in &packet.people {
@@ -471,7 +472,16 @@ pub(crate) fn speech_prompt_in(packet: &Packet, narration: &str, prose: &str, tu
     // What she can read, and how to name it, only when this turn can read (map 16.22.3); and what is already in her view,
     // not to be read again (K26).
     let in_view = if packet.already_read.is_empty() { String::new() } else { format!(" Already read in this conversation, so never named as a read: {}.", packet.already_read.iter().map(|tried| if tried.found { tried.what.clone() } else { format!("{} (nothing was there)", tried.what) }).collect::<Vec<_>>().join("; ")) };
-    let reading = if packet.affordances.contains(&Affordance::Read) { format!("{}{in_view}\n\n", read_frame(her)) } else { String::new() };
+    // The reads refused earlier in this conversation and this wake, with why, so the same refused read is never named
+    // again (Soul's R8).
+    let mut refused: Vec<String> = packet.refused_reads.clone();
+    for read in wake_refused.iter().map(crate::projection::exchange::refused_read) {
+        if !refused.contains(&read) {
+            refused.push(read);
+        }
+    }
+    let refused = if refused.is_empty() { String::new() } else { format!(" Refused earlier, so never named again as it was: {}.", refused.join("; ")) };
+    let reading = if packet.affordances.contains(&Affordance::Read) { format!("{}{in_view}{refused}\n\n", read_frame(her)) } else { String::new() };
     // Her earlier segments this wake, already decided on: context, never hers to send again.
     // Her earlier segments this wake and what she read between them. Her drafts are numbered across the whole moment, and
     // a draft from earlier is sent only if nothing she wrote after it says it is superseded or wrong (Soul's R6).
@@ -533,7 +543,7 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
 pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, narration: &str, prose: &str, tuning: &Tuning, wake: Wake) -> Value {
     let found = drafts(prose);
     let segment = prose.get(wake.from..).unwrap_or_default();
-    let answer = match model.ask(request_id, &tuning.interpreter.model, &speech_prompt_in(packet, narration, segment, tuning, wake.before, &found), Some(SPEECH_SCHEMA)) {
+    let answer = match model.ask(request_id, &tuning.interpreter.model, &speech_prompt_in(packet, narration, segment, tuning, wake.before, &found, &wake.earlier.and_then(|earlier| earlier["read_refused"].as_array()).cloned().unwrap_or_default()), Some(SPEECH_SCHEMA)) {
         Ok(answer) => answer,
         Err(failed) => return json!({ "failed": failed.reason, "usage": failed.usage }),
     };

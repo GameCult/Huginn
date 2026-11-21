@@ -66,3 +66,12 @@ fn r7_a_not_found_read_is_remembered_and_a_broken_one_is_not() {
     let exchange = exchange_of(&[turn(10, MINDS, &[], json!([missing, broken]), json!([]), json!([]))], MINDS, now(), her());
     assert_eq!(exchange.tried, [Tried { key: "repo:gamecult/bifrost?q=consent receipt".into(), found: false, what: "a search".into() }]);
 }
+
+/// Soul's R8: the reads refused in the conversation are carried, once each, as `kind target (why)`.
+#[test]
+fn r8_the_conversation_carries_its_refused_reads() {
+    let mut record = turn(10, MINDS, &[], json!([]), json!([]), json!([]));
+    record["interpreter"]["read_refused"] = json!([{ "read": { "kind": "repo", "target": "GameCult/Bifrost?q=Merge pages and notices" }, "why": "search_words_not_in_her_thought" }]);
+    let exchange = exchange_of(&[record.clone(), record], MINDS, now(), her());
+    assert_eq!(exchange.refused, ["repo GameCult/Bifrost?q=Merge pages and notices (search_words_not_in_her_thought)"]);
+}

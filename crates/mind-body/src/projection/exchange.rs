@@ -39,6 +39,14 @@ pub(crate) struct Exchange {
     pub(crate) tried: Vec<Tried>,
     /// When the conversation began: her first turn in it. What she closed since is still listed (Soul's R7).
     pub(crate) since: Option<DateTime<Utc>>,
+    /// Every read refused in it, as `kind target (why)`, once each: shown to the Interpreter so it never names the same
+    /// refused read again (Soul's R8).
+    pub(crate) refused: Vec<String>,
+}
+
+/// A refused read as the Interpreter is shown it: `kind target (why)`.
+pub(crate) fn refused_read(refused: &Value) -> String {
+    format!("{} {} ({})", refused["read"]["kind"].as_str().unwrap_or("?"), refused["read"]["target"].as_str().unwrap_or("?").trim(), refused["why"].as_str().unwrap_or("?"))
 }
 
 /// A read's latest result as her view shows it.
@@ -95,6 +103,11 @@ pub(crate) fn exchange_of(records: &[Value], room: &str, now: DateTime<Utc>, her
                 .filter_map(|amended| amended["added"].as_str().map(|added| format!(" ({} added: {})", her.subj, spoken(added))))
                 .collect();
             exchange.lines.push(Did { at: *at, text: format!("- {}{reply}: {}{}", coarse(*at, now), spoken(text), added.join("")) });
+        }
+        for refused in decision["read_refused"].as_array().into_iter().flatten().map(refused_read) {
+            if !exchange.refused.contains(&refused) {
+                exchange.refused.push(refused);
+            }
         }
         for read in decision["reads"].as_array().into_iter().flatten() {
             let Ok(request) = serde_json::from_value::<ReadRequest>(read["request"].clone()) else { continue };
