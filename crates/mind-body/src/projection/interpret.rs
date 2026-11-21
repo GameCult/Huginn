@@ -440,7 +440,7 @@ pub(crate) fn speech_prompt_in(packet: &Packet, narration: &str, prose: &str, tu
         .map(|promise| {
             let to = promise.to.as_deref().map_or_else(String::new, |to| format!(" ({to})"));
             let status = if promise.status == "blocked" { format!("which {} {} no way to do", her.subj, her.has) } else { "open".to_owned() };
-            format!("- {} \u{2014} to {}{to}, {status}, made {} {}: {}\n", promise.id, promise.to_name, promise.made, promise.place, spoken(&promise.words))
+            format!("- {} \u{2014} to {}{to}, {status}, made {} {}: {}\n", promise.id, promise.to_name, promise.made.format("%Y-%m-%d %H:%M UTC"), promise.place, spoken(&promise.words))
         })
         .collect();
     if promises.is_empty() {

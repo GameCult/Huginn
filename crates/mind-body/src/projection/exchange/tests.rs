@@ -37,7 +37,7 @@ fn k26_her_side_of_the_conversation_is_her_lines_and_her_reads_while_it_lasts() 
     ];
     let exchange = exchange_of(&records, MINDS, now(), her());
     let view = render(&exchange, her(), 3000, now());
-    assert_eq!(view, "What he has said and read in this conversation:\n- 14:10 UTC, replying to Meta: \"The knee bends first, I think.\" (he added: \"Checked: it does.\")\nHe read GameCult/Bifrost on the forge (14:35 UTC):\n````\nNEW Bifrost list\n````\nHe read GameCult/Lodur#12 on the forge (14:35 UTC):\n````\nReflex: the knee bends first.\n````");
+    assert_eq!(view, "What he has said and read in this conversation:\n- about an hour ago, replying to Meta: \"The knee bends first, I think.\" (he added: \"Checked: it does.\")\nHe read GameCult/Bifrost on the forge (about half an hour ago):\n````\nNEW Bifrost list\n````\nHe read GameCult/Lodur#12 on the forge (about half an hour ago):\n````\nReflex: the knee bends first.\n````");
     assert!(!view.contains("LONG-AGO") && !view.contains("OTHER-ROOM") && !view.contains("OLD Bifrost"), "past the pause, another room, and an older result of the same read are not shown");
     let keys: Vec<&str> = exchange.tried.iter().map(|tried| tried.key.as_str()).collect();
     assert_eq!(keys, ["repo:gamecult/bifrost", "repo:gamecult/lodur#12"], "every read made, once, by its normal form");
@@ -52,8 +52,8 @@ fn k26_past_its_budget_the_window_shrinks_and_nothing_is_counted() {
         turn(20, MINDS, &[("e2", "SECOND line of mine.", None)], json!([]), json!([]), json!([])),
     ];
     let exchange = exchange_of(&records, MINDS, now(), her());
-    let view = render(&exchange, her(), 110, now());
-    assert_eq!(view, "What he has said and read in this conversation since 14:21 UTC:\n- 14:40 UTC: \"SECOND line of mine.\"");
+    let view = render(&exchange, her(), 140, now());
+    assert_eq!(view, "What he has said and read in this conversation since about half an hour ago:\n- about half an hour ago: \"SECOND line of mine.\"");
     assert!(render(&exchange, her(), 20, now()).is_empty(), "not even the newest fits: none");
 }
 

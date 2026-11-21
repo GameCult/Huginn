@@ -29,7 +29,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
@@ -399,9 +399,10 @@ pub(crate) struct Promised {
     /// Whom to: a Matrix id, none for the room; and as the packet names them.
     pub to: Option<String>,
     pub to_name: String,
-    /// Where she made it, as the packet says it ("in #minds:gamecult.org", "in a direct message"), and how long ago.
+    /// Where she made it, as the packet says it ("in #minds:gamecult.org", "in a direct message"), and when: exact, for
+    /// the Interpreter; her view says it coarsely (`coarse`).
     pub place: String,
-    pub made: String,
+    pub made: DateTime<Utc>,
     pub words: String,
     /// The entry whole, as her state held it when the packet was built: the turn's starting copy, which the commit
     /// compares the entry against, so an outside put wins on any field it changed (4.4, B6). Never shown to a model.
@@ -826,7 +827,7 @@ fn sender_name(sender: &str, inputs: &Inputs) -> String {
 /// A reply as every line renders it (map 16.20.8 (D), K20): the line it answers, above it, by who said it and in the words
 /// the mouth quoted (`> {other}: "…"`), and `, replying to {other}` after the speaker's name. Both empty for a line that
 /// replies to nothing. When the page lists the answered line whole (`listed`), the reply names it by who and when
-/// (`, replying to a line shown here ({other}, 15 min ago)`) and quotes it no second time, wherever the name is no longer
+/// (`, replying to a line shown here ({other}, a few minutes ago)`) and quotes it no second time, wherever the name is no longer
 /// than the quote: a selection made on quoted lines then still fits.
 fn reply_parts(line: &RoomLine, inputs: &Inputs, listed: &[&RoomLine]) -> (String, String) {
     let Some(replied) = &line.reply else {
@@ -855,14 +856,9 @@ fn excerpt(replied: &Replied) -> String {
     }
 }
 
-/// When a listed line was said, as the page says it of its lines: a beat's in hours, a chat turn's new lines "just now",
-/// its earlier ones in minutes.
+/// When a listed line was said, as she reads it: a chat turn's new lines "just now", every other one coarsely (`coarse`).
 fn when(line: &RoomLine, inputs: &Inputs) -> String {
-    match inputs.kind {
-        TurnKind::Beat => format!("{} h ago", hours(inputs.now, line.at_ms)),
-        _ if inputs.room.messages.iter().any(|message| std::ptr::eq(message, line)) => "just now".to_owned(),
-        _ => format!("{} min ago", minutes(inputs.now, line.at_ms)),
-    }
+    if inputs.kind != TurnKind::Beat && inputs.room.messages.iter().any(|message| std::ptr::eq(message, line)) { "just now".to_owned() } else { coarse_ms(inputs.now, line.at_ms) }
 }
 
 /// The words of a line she was shown: its own, and the words it quotes of another's line when it is a reply to someone
@@ -1149,7 +1145,7 @@ fn earlier_lines<'a>(inputs: &'a Inputs, listed: &[&RoomLine]) -> Vec<(String, &
         .map(|line| {
             let name = if line.sender == inputs.people.own_sender && !own.is_empty() { clip(&one_line(own), NAME_BYTES) } else { name_of(line, inputs) };
             let (above, replying) = reply_parts(line, inputs, listed);
-            (format!("{above}{name}{replying}, {} min ago: {}", minutes(inputs.now, line.at_ms), spoken(&line.text)), line)
+            (format!("{above}{name}{replying}, {}: {}", coarse_ms(inputs.now, line.at_ms), spoken(&line.text)), line)
         })
         .collect()
 }
@@ -1170,10 +1166,6 @@ fn newest_that_fit(lines: &[String], budget: usize) -> (Vec<String>, usize) {
     (kept, dropped)
 }
 
-fn hours(now: DateTime<Utc>, at_ms: u64) -> i64 {
-    let at = i64::try_from(at_ms).ok().and_then(DateTime::<Utc>::from_timestamp_millis).unwrap_or(now);
-    (now - at).num_hours().max(0)
-}
 
 /// A beat: nothing addressed her; when she last heard from each person she is bound to (the relatedness cue, most
 /// recently heard first, in at most two thirds of the cap, a note counting any left out); then the newest lines of her
@@ -1188,7 +1180,7 @@ fn beat_stimulus<'a>(inputs: &'a Inputs, tuning: &Tuning, listed: &[&RoomLine]) 
         .iter()
         .map(|line| {
             let (above, replying) = reply_parts(line, inputs, listed);
-            format!("{above}- {}{replying} in {}, {} h ago: {}", name_of(line, inputs), line.room, hours(inputs.now, line.at_ms), spoken(&words(line)))
+            format!("{above}- {}{replying} in {}, {}: {}", name_of(line, inputs), line.room, coarse_ms(inputs.now, line.at_ms), spoken(&words(line)))
         })
         .collect();
     let (section, shown) = newest_section(&format!("Lately in {} rooms:", her.poss), &lines, cap.saturating_sub(out.out.len() + 2));
@@ -1217,7 +1209,7 @@ fn beat_contacts(inputs: &Inputs, tuning: &Tuning) -> String {
         let heard = inputs.room.tail.iter().map(|line| (line.sender.as_str(), line.at_ms)).chain(inputs.room.last_heard.iter().map(|(sender, at)| (sender.as_str(), *at)));
         let last = heard.filter(|(sender, _)| inputs.people.person_of(sender) == person).map(|(_, at)| at).max();
         contacts.push((last, match last {
-            Some(at) => format!("- last heard from {label} {} h ago", hours(inputs.now, at)),
+            Some(at) => format!("- last heard from {label} {}", coarse_ms(inputs.now, at)),
             None => format!("- nothing from {label} in {} rooms lately", forms(inputs.state).poss),
         }));
     }
@@ -1247,7 +1239,7 @@ fn beat_heard<'a>(inputs: &'a Inputs, tuning: &Tuning, listed: &[&RoomLine]) -> 
         .iter()
         .map(|line| {
             let (above, replying) = reply_parts(line, inputs, listed);
-            format!("{above}{}{replying}, in {}, {} h ago: {}", name_of(line, inputs), line.room, hours(inputs.now, line.at_ms), spoken(&line.text))
+            format!("{above}{}{replying}, in {}, {}: {}", name_of(line, inputs), line.room, coarse_ms(inputs.now, line.at_ms), spoken(&line.text))
         })
         .collect();
     let (kept, dropped) = newest_that_fit(&lines, tuning.select.heard_bytes);
@@ -1536,7 +1528,7 @@ fn conversation(inputs: &Inputs, tuning: &Tuning) -> Conversation {
         speaking.push(format!("{} asked the room a question, and {} answered it", label_of(window[asked], inputs), answered.join("; ")));
     }
     if let Some(line) = window.iter().rev().find(|line| !is_mind(inputs, &line.sender)) {
-        speaking.push(format!("{} last spoke {} min ago", label_of(line, inputs), minutes(inputs.now, line.at_ms)));
+        speaking.push(format!("{} last spoke {}", label_of(line, inputs), coarse_ms(inputs.now, line.at_ms)));
     }
     let minds_in_a_row = window.iter().rev().take_while(|line| is_mind(inputs, &line.sender)).count();
     if minds_in_a_row >= 2 {
@@ -1668,10 +1660,6 @@ fn sentence(part: &str) -> String {
 /// The pronouns of a person nobody listed.
 const UNKNOWN_PRONOUNS: &str = "they/them";
 
-fn minutes(now: DateTime<Utc>, at_ms: u64) -> i64 {
-    let at = i64::try_from(at_ms).ok().and_then(DateTime::<Utc>::from_timestamp_millis).unwrap_or(now);
-    (now - at).num_minutes().max(0)
-}
 
 // ---------------------------------------------------------------------------------------------
 // Her body.
@@ -1793,14 +1781,42 @@ fn guards(tuning: &Tuning, her: Forms) -> [usize; SECTIONS] {
 }
 
 /// How long ago a promise was made, in words.
-fn ago(now: DateTime<Utc>, at: DateTime<Utc>) -> String {
-    let minutes = (now - at).num_minutes().max(0);
-    match minutes {
-        0 => "just now".to_owned(),
-        1..60 => format!("{minutes} min ago"),
-        60..1440 => format!("{} h ago", minutes / 60),
-        1440..2880 => "a day ago".to_owned(),
-        _ => format!("{} days ago", minutes / 1440),
+/// A moment as she reads it (Soul's R7 timestamp ledger): coarse and relative, never a clock time, so nothing she reads
+/// gives her a time to recite. "just now", "a few minutes ago", "about half an hour ago", "about an hour ago", "earlier
+/// this afternoon", "this morning", "last night", "yesterday evening", "Thursday afternoon", "13 November". Exact times
+/// stay in the records and in the Interpreter's prompt.
+pub(crate) fn coarse(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let part = part_of_day(at);
+    match (now - at).num_minutes().max(0) {
+        0..2 => "just now".to_owned(),
+        2..15 => "a few minutes ago".to_owned(),
+        15..45 => "about half an hour ago".to_owned(),
+        45..90 => "about an hour ago".to_owned(),
+        _ => match (now.date_naive() - at.date_naive()).num_days() {
+            ..=0 if at.hour() < 5 && now.hour() >= 5 => "last night".to_owned(),
+            ..=0 if part == part_of_day(now) => if part == "night" { "earlier tonight".to_owned() } else { format!("earlier this {part}") },
+            ..=0 => format!("this {part}"),
+            1 if at.hour() >= 21 => "late yesterday evening".to_owned(),
+            1 if at.hour() < 5 => "early yesterday morning".to_owned(),
+            1 => format!("yesterday {part}"),
+            2..7 => format!("{} {part}", at.format("%A")),
+            _ => at.format("%-d %B").to_string(),
+        },
+    }
+}
+
+/// `coarse` of a moment in Unix milliseconds.
+fn coarse_ms(now: DateTime<Utc>, at_ms: u64) -> String {
+    coarse(i64::try_from(at_ms).ok().and_then(DateTime::<Utc>::from_timestamp_millis).unwrap_or(now), now)
+}
+
+/// The part of the day a moment falls in, by UTC: morning, afternoon, evening or night.
+fn part_of_day(at: DateTime<Utc>) -> &'static str {
+    match at.hour() {
+        5..12 => "morning",
+        12..17 => "afternoon",
+        17..21 => "evening",
+        _ => "night",
     }
 }
 
@@ -1828,7 +1844,7 @@ fn open_promises(inputs: &Inputs, her: Forms) -> (Vec<Promised>, String) {
                 to_name: to.as_deref().map_or_else(|| "the room".to_owned(), |to| sender_name(to, inputs)),
                 to,
                 place: if room_kind(inputs, room) == RoomKind::Direct { "in a direct message".to_owned() } else { format!("in {room}") },
-                made: ago(inputs.now, *made),
+                made: *made,
                 words: text(entry, &["words"]).to_owned(),
                 held: (*entry).clone(),
             }
@@ -1847,23 +1863,14 @@ fn open_promises(inputs: &Inputs, her: Forms) -> (Vec<Promised>, String) {
                 _ => String::new(),
             };
             // Each time she said it again, verbatim (map 16.24.2).
-            let again: String = promise.held["reaffirmed"].as_array().into_iter().flatten().map(|said| format!(" Said again {}: {}.", said["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map_or_else(|| "since".to_owned(), |at| ago(inputs.now, at.with_timezone(&Utc))), spoken(said["words"].as_str().unwrap_or_default()))).collect();
-            format!("- to {}, {}, {}, {} promise: {}.{again}{blocked}", promise.to_name, promise.made, promise.place, her.poss, spoken(&promise.words))
+            let again: String = promise.held["reaffirmed"].as_array().into_iter().flatten().map(|said| format!(" Said again {}: {}.", said["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map_or_else(|| "since".to_owned(), |at| coarse(at.with_timezone(&Utc), inputs.now)), spoken(said["words"].as_str().unwrap_or_default()))).collect();
+            format!("- to {}, {}, {}, {} promise: {}.{again}{blocked}", promise.to_name, coarse(promise.made, inputs.now), promise.place, her.poss, spoken(&promise.words))
         })
         .collect();
     let block = format!("{} open promises:\n{}", capitalized(her.poss), lines.join("\n"));
     (promised, block)
 }
 
-/// A moment in words from where `now` stands: "14:00 UTC today", "yesterday, 21:30 UTC", "Tuesday 17 November, 09:00 UTC".
-fn time_words(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let time = at.format("%H:%M UTC");
-    match (now.date_naive() - at.date_naive()).num_days() {
-        ..=0 => format!("{time} today"),
-        1 => format!("yesterday, {time}"),
-        _ => format!("{}, {time}", at.format("%A %-d %B")),
-    }
-}
 
 /// Her domain in her view (map 16.23.1, 16.23.3, 16.23.5): every item of the window, whole, newest first, under headings
 /// that state the window: `New since {she} last looked ({time}):` for what came after her last wake, `Earlier, since
@@ -1892,13 +1899,13 @@ fn domain_view(inputs: &Inputs, her: Forms, room: usize) -> (Vec<DomainLine>, St
             Some(look) if start <= look => {
                 let (new, earlier): (Vec<&&Item>, Vec<&&Item>) = kept.iter().partition(|item| item.at > look);
                 if !new.is_empty() {
-                    parts.push(format!("New since {} last looked ({}):\n{}", her.subj, time_words(look, digest.now), lines(&new)));
+                    parts.push(format!("New since {} last looked ({}):\n{}", her.subj, coarse(look, digest.now), lines(&new)));
                 }
                 if !earlier.is_empty() {
-                    parts.push(format!("Earlier, since {}:\n{}", time_words(start, digest.now), lines(&earlier)));
+                    parts.push(format!("Earlier, since {}:\n{}", coarse(start, digest.now), lines(&earlier)));
                 }
             }
-            _ => parts.push(format!("New since {}:\n{}", time_words(start, digest.now), lines(&kept.iter().collect::<Vec<_>>()))),
+            _ => parts.push(format!("New since {}:\n{}", coarse(start, digest.now), lines(&kept.iter().collect::<Vec<_>>()))),
         }
         let block = parts.join("\n");
         if block.len() <= room {
@@ -2084,7 +2091,7 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let (promises, promises_view) = open_promises(inputs, her);
     let present_ids: BTreeSet<String> = present.iter().map(|(id, _)| id.clone()).collect();
     let bonds = items(inputs.state, &["affect", "socialBonds"]);
-    context.force(Section::Here, format!("- now: {}", inputs.now.format("%A %-d %B, %H:%M UTC")));
+    context.force(Section::Here, format!("- now: {}, {}", inputs.now.format("%A %-d %B"), part_of_day(inputs.now)));
     if let Some(mood) = mood_line(inputs.state, inputs.history.previous.as_ref()) {
         context.force(Section::Here, mood);
     }

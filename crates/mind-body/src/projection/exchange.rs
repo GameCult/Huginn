@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use super::domain::floor_minute;
 use super::read::ReadRequest;
-use super::select::{Forms, capitalized, spoken};
+use super::select::{Forms, capitalized, coarse, spoken};
 
 /// How long a pause ends a conversation (Q-G (a)): her turns in a room belong to one conversation while each is within
 /// this many minutes of the next.
@@ -59,10 +59,6 @@ fn at_of(record: &Value) -> Option<DateTime<Utc>> {
     record["interpreter"]["at_ms"].as_i64().and_then(DateTime::from_timestamp_millis)
 }
 
-fn time_of(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    if at.date_naive() == now.date_naive() { at.format("%H:%M UTC").to_string() } else { at.format("%A %-d %B, %H:%M UTC").to_string() }
-}
-
 /// Her side of the conversation in `room` as `records` (her turn records, oldest first) hold it, at `now`.
 pub(crate) fn exchange_of(records: &[Value], room: &str, now: DateTime<Utc>, her: Forms) -> Exchange {
     // Her turns in this room, newest first, while each is within the window of the one after it (now, for the newest).
@@ -96,7 +92,7 @@ pub(crate) fn exchange_of(records: &[Value], room: &str, now: DateTime<Utc>, her
                 .filter(|amended| amended["event"].as_str() == Some(event))
                 .filter_map(|amended| amended["added"].as_str().map(|added| format!(" ({} added: {})", her.subj, spoken(added))))
                 .collect();
-            exchange.lines.push(Did { at: *at, text: format!("- {}{reply}: {}{}", time_of(*at, now), spoken(text), added.join("")) });
+            exchange.lines.push(Did { at: *at, text: format!("- {}{reply}: {}{}", coarse(*at, now), spoken(text), added.join("")) });
         }
         for read in decision["reads"].as_array().into_iter().flatten() {
             let Ok(request) = serde_json::from_value::<ReadRequest>(read["request"].clone()) else { continue };
@@ -112,7 +108,7 @@ pub(crate) fn exchange_of(records: &[Value], room: &str, now: DateTime<Utc>, her
             exchange.reads.retain(|done| done.key != request.normal());
             let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
             let fence = "`".repeat(longest.max(3) + 1);
-            exchange.reads.push(Shown { at: *at, key: request.normal(), text: format!("{} read {what} ({}):\n{fence}\n{text}\n{fence}", capitalized(her.subj), time_of(*at, now)) });
+            exchange.reads.push(Shown { at: *at, key: request.normal(), text: format!("{} read {what} ({}):\n{fence}\n{text}\n{fence}", capitalized(her.subj), coarse(*at, now)) });
         }
     }
     exchange
@@ -130,7 +126,7 @@ pub(crate) fn render(exchange: &Exchange, her: Forms, budget: usize, now: DateTi
         if lines.is_empty() && reads.is_empty() {
             return String::new();
         }
-        let since = if shrunk { format!(" since {}", time_of(start, now)) } else { String::new() };
+        let since = if shrunk { format!(" since {}", coarse(start, now)) } else { String::new() };
         let heading = format!("What {} {} said and read in this conversation{since}:", her.subj, her.has);
         let block = std::iter::once(heading).chain(lines.iter().map(|did| did.text.clone())).chain(reads.iter().map(|shown| shown.text.clone())).collect::<Vec<_>>().join("\n");
         if block.len() <= budget {

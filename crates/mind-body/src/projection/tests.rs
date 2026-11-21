@@ -2598,12 +2598,12 @@ fn promising(entries: usize) -> Value {
 #[test]
 fn k22_her_open_promises_are_in_her_view_whole_and_the_interpreters_list() {
     let packet = packet_of(TurnKind::Chat, &promising(1), &chat_room(), &History::default(), 1);
-    let line = "Her open promises:\n- to Meta, the operator, 2 days ago, in #swarm:gamecult.org, her promise: \"I'll send the render tonight, part 0.\". She has no way to do it yet.";
+    let line = "Her open promises:\n- to Meta, the operator, Tuesday afternoon, in #swarm:gamecult.org, her promise: \"I'll send the render tonight, part 0.\". She has no way to do it yet.";
     assert!(packet.in_view.starts_with(line) && !packet.in_view.contains("KEPT-ONE"), "{}", packet.in_view);
     assert!(!packet.context.contains("open promises") && !narrate::projector_prompt(&packet, &Tuning::default()).contains("render tonight"), "the Projector gets nothing of them");
     assert_eq!((packet.promises.len(), packet.promises[0].id.as_str(), packet.promises[0].entry.as_str()), (1, "c1", "c-r1-t1-0"));
     let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &Tuning::default());
-    assert!(speech.contains("Her open promises, as id \u{2014} to whom: words:\n- c1 \u{2014} to Meta, the operator (@meta:gamecult.org), which she has no way to do, made 2 days ago in #swarm:gamecult.org: \"I'll send the render tonight, part 0.\""), "{speech}");
+    assert!(speech.contains("Her open promises, as id \u{2014} to whom: words:\n- c1 \u{2014} to Meta, the operator (@meta:gamecult.org), which she has no way to do, made 2026-11-17 14:05 UTC in #swarm:gamecult.org: \"I'll send the render tonight, part 0.\""), "{speech}");
     let persona = narrate::persona_prompt(&packet, "The room is warm.", &Tuning::default());
     assert!(persona.contains(line) && !persona.contains("c1") && !persona.contains("c-r1-t1-0"), "in her view, with no id: {persona}");
     // A beat shows them too: they are facts about her, not about the turn.
@@ -2671,10 +2671,9 @@ fn k25_her_domain_is_in_her_view_whole_in_a_stated_window_that_shrinks_and_never
     let shown = domain_section(&packet);
     let texts: Vec<String> = digest.items.iter().map(|item| item.text.clone()).collect();
     let look = now() - chrono::Duration::minutes(270);
-    let earlier_start = now() - chrono::Duration::days(2);
-    let mut expected = vec![format!("New since she last looked ({} today):", look.format("%H:%M UTC"))];
+    let mut expected = vec!["New since she last looked (this morning):".to_owned()];
     expected.extend(texts[..4].iter().cloned());
-    expected.push(format!("Earlier, since {}:", earlier_start.format("%A %-d %B, %H:%M UTC")));
+    expected.push("Earlier, since Tuesday afternoon:".to_owned());
     expected.extend(texts[4..].iter().cloned());
     assert_eq!(shown, expected, "{}", packet.in_view);
     assert!(!packet.context.contains("GameCult/Repo") && !narrate::projector_prompt(&packet, &tuning).contains("Change 1"), "the Projector gets nothing of it");
@@ -2691,7 +2690,7 @@ fn k25_her_domain_is_in_her_view_whole_in_a_stated_window_that_shrinks_and_never
     let shown = domain_section(&bound);
     let start = DateTime::parse_from_rfc3339(bound.domain_shown.since.as_deref().unwrap()).unwrap().with_timezone(&Utc);
     let inside: Vec<String> = digest.items.iter().filter(|item| item.at >= start).map(|item| item.text.clone()).collect();
-    assert!(start > look && shown[0] == format!("New since {} today:", start.format("%H:%M UTC")) && shown[1..] == inside[..] && !inside.is_empty(), "{shown:?}");
+    assert!(start > look && shown[0] == "New since this morning:" && shown[1..] == inside[..] && !inside.is_empty(), "{shown:?}");
     assert_eq!(bound.domain_shown.left_out, 9 - inside.len());
     assert_eq!(bound.domain.len(), 9, "every item fetched still resolves for the Interpreter");
 
@@ -2755,7 +2754,7 @@ fn k27_her_view_shows_a_reaffirmed_promise_once() {
     let mut with = promising(1);
     with["commitments"][0]["reaffirmed"] = json!([{ "at": (now() - chrono::Duration::hours(3)).to_rfc3339(), "event": "11", "words": "I'll send the render tonight, promise." }]);
     let packet = packet_of(TurnKind::Chat, &with, &chat_room(), &History::default(), 1);
-    assert!(packet.in_view.contains("her promise: \"I'll send the render tonight, part 0.\". Said again 3 h ago: \"I'll send the render tonight, promise.\". She has no way to do it yet."), "{}", packet.in_view);
+    assert!(packet.in_view.contains("her promise: \"I'll send the render tonight, part 0.\". Said again this morning: \"I'll send the render tonight, promise.\". She has no way to do it yet."), "{}", packet.in_view);
     assert_eq!(packet.in_view.matches("render tonight, part 0").count(), 1);
 }
 
@@ -2766,4 +2765,31 @@ fn k28_her_view_says_she_looked_and_could_not_find_it() {
     with["commitments"][0]["blockedBy"] = json!({ "act": "read", "n": 1, "what": "GameCult/Bifrost#89 on the forge" });
     let packet = packet_of(TurnKind::Chat, &with, &chat_room(), &History::default(), 1);
     assert!(packet.in_view.contains("\"I'll send the render tonight, part 0.\". She looked and could not find it."), "{}", packet.in_view);
+}
+
+/// Whether `text` holds a clock time: a digit, a colon, two digits ("15:10", "9:05").
+fn has_clock_time(text: &str) -> bool {
+    text.as_bytes().windows(4).any(|w| w[0].is_ascii_digit() && w[1] == b':' && w[2].is_ascii_digit() && w[3].is_ascii_digit())
+}
+
+/// Soul's R7 timestamp ledger: nothing she reads carries a clock time, so she has none to recite. Her promises (made,
+/// said again), her domain's headings, the room's lines and the hour itself are coarse and relative; the Interpreter's
+/// prompt keeps the exact time.
+#[test]
+fn r7_no_clock_time_appears_anywhere_in_the_persona_prompt() {
+    let tuning = Tuning::default();
+    let mut with = promising(2);
+    with["commitments"][1]["reaffirmed"] = json!([{ "at": (now() - chrono::Duration::minutes(40)).to_rfc3339(), "event": "11", "words": "Still on it." }]);
+    let (operators, minds, history, room) = (operators(), minds(), History::default(), chat_room());
+    let digest = nine();
+    let inputs = Inputs { kind: TurnKind::Chat, state: &with, room: &room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed: 1, affordances: CAN, domain: Some(&digest), exchange: None };
+    let packet = select(&inputs, &tuning);
+    let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
+    assert!(persona.contains("Said again about half an hour ago: \"Still on it.\"") && persona.contains("New since she last looked (this morning):"), "{persona}");
+    assert!(!has_clock_time(&persona), "{persona}");
+    assert!(!has_clock_time(&narrate::projector_prompt(&packet, &tuning)), "nor in the narration she reads");
+    assert!(interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning).contains("made 2026-11-17 14:05 UTC"), "the Interpreter keeps the exact time");
+    for (minutes, words) in [(0, "just now"), (5, "a few minutes ago"), (30, "about half an hour ago"), (60, "about an hour ago"), (120, "earlier this afternoon"), (300, "this morning"), (60 * 13, "last night"), (60 * 20, "yesterday evening"), (60 * 17, "late yesterday evening"), (60 * 24 * 3, "Monday afternoon"), (60 * 24 * 9, "10 November")] {
+        assert_eq!(select::coarse(now() - chrono::Duration::minutes(minutes), now()), words, "{minutes} min before");
+    }
 }
