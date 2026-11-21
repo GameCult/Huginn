@@ -760,17 +760,34 @@ fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake
     // least `SPAN_MIN_WORDS` of its words found there (Soul's R5), and only where the sentence it stands in names what is
     // read: its repo, pull request, domain item, address or recall words, or a direct reference to it. A common run alone
     // ("I want to") anchors nothing (Soul's R6). When nothing locates, the read is refused, reported, and never told to her.
-    let names = target_words(&asked, &request, packet);
+    let names = target_words(&request);
     // A word that only refers ("the page", "that diff") anchors a read only when one thing of its kind is in front of her
-    // (Soul's R7): with two pages there, "the page" names neither.
-    let generic = targets_in_view(&request, packet, prose, &reached) == 1;
+    // and that thing is what is read (Soul's R7, R8): with two pages there, "the page" names neither, and with one domain
+    // line there it names that line's own target and nothing else.
+    let in_view = targets_in_view(&request, packet, prose, &reached);
+    let generic = in_view.len() == 1 && in_view.contains(&request.normal());
+    // A domain item is named by its title (Soul's R8): at least two of the title's words that carry content, in the
+    // sentence; a stopword such as "with" never counts.
+    let title: Option<Vec<String>> = (asked.kind == Kind::Domain).then(|| {
+        let line = packet.domain.iter().find(|line| line.id == asked.target.trim()).map_or("", |line| line.line.split('"').nth(1).unwrap_or_default());
+        let mut words: Vec<String> = read::word_tokens(line).into_iter().filter(|word| read::content(word)).collect();
+        words.dedup();
+        words
+    });
+    let anchors = |sentence: &str| match &title {
+        Some(title) => {
+            let said = read::word_tokens(sentence);
+            title.iter().filter(|word| said.contains(word)).collect::<BTreeSet<_>>().len() >= 2 || (generic && refers(sentence))
+        }
+        None => names_target(sentence, &names, generic),
+    };
     let quote: Vec<&str> = asked.quote.split_whitespace().collect();
     let locate = |text: &str| {
         found.thought(prose).into_iter().filter(|(_, end)| *end > wake.from).find_map(|(start, end)| {
             let start = start.max(wake.from);
             SourceSpan::locate(&prose[start..end], text)
                 .map(|span| (start + span.start_byte(), start + span.end_byte()))
-                .filter(|(at, to)| names_target(sentence_around(prose, *at, *to), &names, generic))
+                .filter(|(at, to)| anchors(sentence_around(prose, *at, *to)))
                 .map(|(at, to)| prose[at..to].to_owned())
         })
     };
@@ -781,11 +798,11 @@ fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake
     Ok(json!({ "kind": asked.kind, "target": asked.target.trim(), "request": request, "what": request.what(packet.forms), "quote": located }))
 }
 
-/// The words that name what a read reads (Soul's R6): a repo's name, a pull request's number, a file's name; a domain
-/// item's repo or campaign, its title's words and who opened it; an address and its host; a recall's words. Lowercase.
-fn target_words(asked: &Asked, request: &ReadRequest, packet: &Packet) -> Vec<String> {
+/// The words that name what a read reads (Soul's R6): a repo's name, a pull request's number, a file's name; a campaign;
+/// an address and its host; a recall's words. Lowercase. A domain item is named by its title instead (`reading`).
+fn target_words(request: &ReadRequest) -> Vec<String> {
     let long = |text: &str| -> Vec<String> { text.split(|c: char| !c.is_alphanumeric()).filter(|word| word.chars().count() >= 4).map(str::to_lowercase).collect() };
-    let mut names = match request {
+    match request {
         ReadRequest::Repo(target) => {
             let (target, searched) = target.split_once("?q=").unwrap_or((target, ""));
             let rest = target.trim_start_matches("GameCult/");
@@ -797,15 +814,7 @@ fn target_words(asked: &Asked, request: &ReadRequest, packet: &Packet) -> Vec<St
         ReadRequest::Campaign(slug) => std::iter::once(slug.to_lowercase()).chain(long(slug)).collect(),
         ReadRequest::Web(url) => std::iter::once(url.to_lowercase()).chain(url.split("://").nth(1).and_then(|rest| rest.split('/').next()).map(str::to_lowercase)).collect(),
         ReadRequest::Mind(words) => long(words),
-    };
-    if asked.kind == Kind::Domain
-        && let Some(line) = packet.domain.iter().find(|line| line.id == asked.target.trim())
-    {
-        let title = line.line.split('"').nth(1).unwrap_or_default();
-        names.extend(long(title));
-        names.extend(line.line.split("opened by ").nth(1).map(str::to_lowercase));
     }
-    names
 }
 
 /// The sentence of `prose` that holds the span `at..to`: back to the last sentence end or line break before it, on to the
@@ -817,30 +826,38 @@ fn sentence_around(prose: &str, at: usize, to: usize) -> &str {
     &prose[start..stop]
 }
 
-/// How many things of a read's kind are in front of her: web addresses in her prose and what reached her, for a web read;
-/// her domain's lines and the GameCult repos named in her prose and what reached her, for a repo or campaign read; none
-/// for a recall.
-fn targets_in_view(request: &ReadRequest, packet: &Packet, prose: &str, reached: &[String]) -> usize {
-    let texts = || std::iter::once(prose).chain(reached.iter().map(String::as_str));
+/// The things of a read's kind in front of her, by normal form: web addresses in her prose and what reached her, for a
+/// web read; her domain's lines' targets and the GameCult repo targets named in her prose and what reached her, for a
+/// repo or campaign read; none for a recall.
+fn targets_in_view(request: &ReadRequest, packet: &Packet, prose: &str, reached: &[String]) -> BTreeSet<String> {
+    let words = || std::iter::once(prose).chain(reached.iter().map(String::as_str)).flat_map(str::split_whitespace);
     match request {
-        ReadRequest::Web(_) => texts().flat_map(str::split_whitespace).filter(|word| word.starts_with("http://") || word.starts_with("https://")).collect::<BTreeSet<_>>().len(),
+        ReadRequest::Web(_) => words().filter(|word| word.starts_with("http://") || word.starts_with("https://")).map(|url| ReadRequest::Web(url.to_owned()).normal()).collect(),
         ReadRequest::Repo(_) | ReadRequest::Campaign(_) => {
-            let named: BTreeSet<String> = texts().flat_map(str::split_whitespace).filter_map(|word| read::repo_name(word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/'))).collect();
-            let domain: BTreeSet<String> = packet.domain.iter().filter_map(|line| match &line.about { crate::projection::domain::About::Repo(repo) => read::repo_name(repo), crate::projection::domain::About::Campaign(_) => None }).collect();
-            packet.domain.len() + named.difference(&domain).count()
+            let domain = packet.domain.iter().map(|line| match &line.about {
+                crate::projection::domain::About::Repo(repo) => ReadRequest::Repo(repo.clone()),
+                crate::projection::domain::About::Campaign(slug) => ReadRequest::Campaign(slug.clone()),
+            });
+            let named = words().filter_map(|word| read::repo_request(word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/')));
+            domain.chain(named).map(|request| request.normal()).collect()
         }
-        ReadRequest::Mind(_) => 0,
+        ReadRequest::Mind(_) => BTreeSet::new(),
     }
+}
+
+/// Whether a sentence holds a word that only refers to a thing that can be read: "that page", "the diff".
+fn refers(sentence: &str) -> bool {
+    const REFERENCES: [&str; 8] = ["link", "page", "diff", "file", "repo", "commit", "pr", "address"];
+    read::word_tokens(sentence).iter().any(|word| REFERENCES.contains(&word.as_str()))
 }
 
 /// Whether a sentence names what is read: one of its words, or, when `generic`, a direct reference to a thing that can
 /// be read.
 fn names_target(sentence: &str, names: &[String], generic: bool) -> bool {
-    const REFERENCES: [&str; 8] = ["link", "page", "diff", "file", "repo", "commit", "pr", "address"];
     let lower = sentence.to_lowercase();
     let tokens: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
     names.iter().any(|name| if name.contains(|c: char| !c.is_alphanumeric()) { lower.contains(name.as_str()) } else { tokens.contains(&name.as_str()) })
-        || (generic && tokens.iter().any(|word| REFERENCES.contains(word)))
+        || (generic && refers(sentence))
 }
 
 /// What she can read and how the Interpreter names it (map 16.22.3), only on a turn that can read.

@@ -233,11 +233,15 @@ fn repo_target(target: &str) -> Option<String> {
     (plain(name) && suffix_ok).then(|| format!("GameCult/{name}{suffix}"))
 }
 
-/// Words that carry no content of their own: a recall or a search made of these alone names nothing (Soul's R7).
-const STOPWORDS: [&str; 64] = [
+/// Words that carry no content of their own: a recall, a search or an anchor made of these alone names nothing (Soul's
+/// R7, R8). The function words, and the light verbs and fillers a thought reaches with ("want to sit", "go look").
+const STOPWORDS: [&str; 111] = [
     "a", "an", "the", "and", "or", "but", "of", "to", "in", "on", "at", "for", "with", "by", "from", "about", "as", "into", "is", "are", "was", "were", "be",
     "been", "it", "its", "this", "that", "these", "those", "i", "me", "my", "we", "our", "you", "your", "he", "him", "his", "she", "her", "they", "them",
     "their", "what", "which", "who", "how", "when", "where", "why", "do", "does", "did", "not", "no", "so", "if", "then", "there", "here", "just", "some",
+    "am", "has", "have", "had", "will", "would", "can", "could", "should", "may", "might", "must", "want", "need", "like", "get", "got", "go", "going",
+    "see", "look", "sit", "think", "know", "make", "take", "let", "say", "tell", "come", "thing", "things", "something", "really", "still", "while", "now",
+    "again", "also", "more", "very", "all", "any", "one", "out", "up", "over",
 ];
 
 /// The words of `text`, lowercased, split at anything that is not a letter or a digit.
@@ -255,7 +259,7 @@ fn stem(word: &str) -> String {
 }
 
 /// Whether a word carries content: not one of `STOPWORDS`.
-fn content(word: &str) -> bool {
+pub(crate) fn content(word: &str) -> bool {
     !STOPWORDS.contains(&word)
 }
 
@@ -265,6 +269,11 @@ fn search_finds(query: &str, text: &str) -> bool {
     let wanted: Vec<String> = word_tokens(query).into_iter().filter(|word| content(word)).collect();
     let held = word_tokens(text);
     !wanted.is_empty() && wanted.iter().all(|word| held.contains(word))
+}
+
+/// A repo target as a read, when it is one.
+pub(crate) fn repo_request(target: &str) -> Option<ReadRequest> {
+    repo_target(target.trim()).map(ReadRequest::Repo)
 }
 
 /// The repo a repo target names, lowercased: `GameCult/Bifrost#89` names `bifrost`. None when it is no repo target.

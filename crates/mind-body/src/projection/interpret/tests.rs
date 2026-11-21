@@ -762,7 +762,7 @@ fn b3_a_line_carries_several_promises_and_each_undoable_one_is_its_own_gap() {
 fn reading_packet() -> Packet {
     let mut packet = packet();
     packet.affordances.push(Affordance::Read);
-    packet.domain = vec![crate::projection::select::DomainLine { id: "d1".into(), line: "- GameCult/Lodur: merged \"Reflex\", opened by nibu".into(), about: crate::projection::domain::About::Repo("GameCult/Lodur".into()) }];
+    packet.domain = vec![crate::projection::select::DomainLine { id: "d1".into(), line: "- GameCult/Lodur: merged \"Reflex: the knee bends first\", opened by nibu".into(), about: crate::projection::domain::About::Repo("GameCult/Lodur".into()) }];
     packet
 }
 
@@ -775,7 +775,7 @@ fn asked(packet: &Packet, prose: &str, read: Value) -> Value {
 /// read, are refused and reported; the answer otherwise stands.
 #[test]
 fn k24_a_read_is_what_her_thought_reaches_for_and_nothing_a_model_made_up() {
-    let prose = "I want to see what Nibu actually changed in the knee. And that page at http://example.org/knee too.";
+    let prose = "I want to see what Nibu actually changed in the knee reflex. And that page at http://example.org/knee too.";
     let reading = reading_packet();
     let domain = asked(&reading, prose, json!({ "kind": "domain", "target": "d1", "quote": "I want to see what Nibu actually changed" }));
     assert_eq!((domain["read"]["request"].clone(), domain["read"]["what"].as_str()), (json!({ "kind": "repo", "target": "GameCult/Lodur" }), Some("GameCult/Lodur on the forge")), "{domain}");
@@ -862,7 +862,7 @@ fn k24_a_read_never_chains_from_what_she_read() {
 /// it there, and a malformed target (a digest id inside a repo target), are refused and never told to her as hers.
 #[test]
 fn r5_a_loose_quote_is_located_and_an_interpreter_fault_is_never_hers() {
-    let prose = "I want to see what Nibu actually changed in the knee. And GameCult/Bifrost too.";
+    let prose = "I want to see what Nibu actually changed in the knee reflex. And GameCult/Bifrost too.";
     let reading = reading_packet();
     let loose = asked(&reading, prose, json!({ "kind": "domain", "target": "d1", "quote": "she wants to see what Nibu actually changed today" }));
     assert_eq!(loose["read"]["quote"], "to see what Nibu actually changed", "the longest run found: {loose}");
@@ -889,8 +889,8 @@ fn r6_a_read_is_anchored_only_where_her_thought_names_it() {
         let decision = asked(&reading, still, json!({ "kind": kind, "target": target, "quote": "I want to look at the Bifrost merge" }));
         assert_eq!((decision["read"].clone(), decision["read_refused"][0]["why"].as_str()), (Value::Null, Some(why)), "{kind}: {decision}");
     }
-    let named = asked(&reading, "I want to see what Nibu changed in Lodur.", json!({ "kind": "domain", "target": "d1", "quote": "I want to see what" }));
-    assert_eq!(named["read"]["quote"], "I want to see what", "{named}");
+    let named = asked(&reading, "I want to see how the knee bends now.", json!({ "kind": "domain", "target": "d1", "quote": "I want to see how" }));
+    assert_eq!(named["read"]["quote"], "I want to see how", "{named}");
 }
 
 /// Soul's R6 (E r6, Eureka said "him" for Kiko): the Interpreter and the Persona get the pronouns of anyone named, from
@@ -1008,4 +1008,26 @@ fn r8_a_search_keeps_her_words_and_refused_reads_are_listed() {
     let wake_refused = [json!({ "read": { "kind": "repo", "target": "GameCult/Lodur#3", "quote": "x" }, "why": "quote_not_located" })];
     let prompt = speech_prompt_in(&seen, "x", prose, &Tuning::default(), "", &drafts(prose), &wake_refused);
     assert!(prompt.contains(" Refused earlier, so never named again as it was: repo GameCult/Bifrost?q=sign-in gate (search_words_not_in_her_thought); repo GameCult/Lodur#3 (quote_not_located)."), "{prompt}");
+}
+
+/// Soul's R8: a domain item anchors only where her sentence carries two of its title's content words, a stopword never
+/// counting; a generic "that page" with one domain line in view anchors that line's own target and nothing else; a
+/// recall needs two content words ("want to sit" is none).
+#[test]
+fn r8_anchors_need_two_title_words_and_a_generic_word_names_only_the_one_thing_there() {
+    let reading = reading_packet();
+    let domain = |prose: &str, quote: &str| asked(&reading, prose, json!({ "kind": "domain", "target": "d1", "quote": quote }));
+    assert!(domain("I keep thinking the knee bends wrong.", "I keep thinking the knee")["read"].is_object());
+    for (prose, quote) in [("I keep thinking about Nibu and Lodur today.", "I keep thinking about Nibu"), ("I keep thinking about the knee with care.", "I keep thinking about the knee"), ("I keep thinking with the first of them.", "I keep thinking with the first")] {
+        assert_eq!(domain(prose, quote)["read_refused"][0]["why"], "quote_not_located", "{prose}");
+    }
+    assert!(domain("I want to open that page and read it.", "I want to open that page")["read"].is_object(), "one domain line in view: that page is it");
+    let other = asked(&reading, "I want to open that page and read it.", json!({ "kind": "repo", "target": "GameCult/Bifrost", "quote": "I want to open that page" }));
+    assert_eq!(other["read_refused"][0]["why"], "quote_not_located", "that page is the one line's target, not another: {other}");
+    let mut two = reading_packet();
+    two.domain.push(crate::projection::select::DomainLine { id: "d2".into(), line: "- GameCult/Bifrost: merged \"Merge pages and notices\", opened by heimdall".into(), about: crate::projection::domain::About::Repo("GameCult/Bifrost".into()) });
+    let either = asked(&two, "I want to open that page and read it.", json!({ "kind": "domain", "target": "d1", "quote": "I want to open that page" }));
+    assert_eq!(either["read_refused"][0]["why"], "quote_not_located", "{either}");
+    let sit = asked(&reading, "I want to sit with this a while.", json!({ "kind": "mind", "target": "want to sit", "quote": "I want to sit with this" }));
+    assert_eq!(sit["read_refused"][0]["why"], "no_recall_words", "{sit}");
 }
