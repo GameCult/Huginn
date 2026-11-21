@@ -121,7 +121,27 @@ fn r7_a_fixture_search_matches_the_titles_of_its_recorded_changes() {
     let since = Utc::now();
     let search = |target: &str| fixture.read(&ReadRequest::Repo(target.into()), since);
     assert_eq!(search("GameCult/Bifrost?q=consent receipt"), Ok("- #89 Consent receipt for door grants".into()));
+    assert_eq!(search("GameCult/Bifrost?q=body"), Ok("- #89 Consent receipt for door grants".into()), "the body counts as the forge's does");
+    assert_eq!(search("GameCult/Bifrost?q=consent rec"), Err(ReadFailure::NotFound), "whole words only");
     assert_eq!(search("gamecult/bifrost?q=Consent"), Ok("- #89 Consent receipt for door grants".into()), "the repo's own changes only, case-blind");
     assert_eq!(search("GameCult/Bifrost?q=consent signature"), Err(ReadFailure::NotFound));
     assert_eq!(search("gamecult/BIFROST#90"), Ok("Sign-in gate".into()), "a recorded read by its normal form");
+}
+
+/// Soul's R7, against a recorded copy of the live forge's answer to `GameCult/Bifrost?q=consent` (2026-11-21): the forge
+/// returned ten; only a result whose title or body holds every word of hers counts. Two bodies say "consent" (#87, #71);
+/// the other eight are dropped. "consent receipt" leaves #71 alone, and words none of them hold are an honest not-found.
+#[test]
+fn r7_a_live_search_keeps_only_results_that_hold_her_words() {
+    struct Recorded;
+    impl ForgeGet for Recorded {
+        fn get(&self, _path: &str) -> anyhow::Result<(u16, String)> {
+            Ok((200, include_str!("../fixtures/forge-bifrost-q-consent.json").to_owned()))
+        }
+    }
+    let kept = repo_read(&Recorded, "GameCult/Bifrost?q=consent").unwrap();
+    assert!(kept.starts_with("- #87 ") && kept.lines().count() == 2 && kept.lines().nth(1).is_some_and(|line| line.starts_with("- #71 ")), "{kept}");
+    assert!(repo_read(&Recorded, "GameCult/Bifrost?q=CONSENT receipt").unwrap().starts_with("- #71 "));
+    assert_eq!(repo_read(&Recorded, "GameCult/Bifrost?q=consent signature"), Err(ReadFailure::NotFound));
+    assert_eq!(repo_read(&Recorded, "GameCult/Bifrost?q=sealion"), Err(ReadFailure::NotFound));
 }

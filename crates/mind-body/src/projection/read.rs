@@ -240,6 +240,14 @@ fn content(word: &str) -> bool {
     !STOPWORDS.contains(&word)
 }
 
+/// Whether a search's words find `text`: every word of the query that carries content stands in it as a whole word, case
+/// blind (Soul's R7). One matcher for the live forge and the fixture, so the harness and the live path agree.
+fn search_finds(query: &str, text: &str) -> bool {
+    let wanted: Vec<String> = word_tokens(query).into_iter().filter(|word| content(word)).collect();
+    let held = word_tokens(text);
+    !wanted.is_empty() && wanted.iter().all(|word| held.contains(word))
+}
+
 /// The repo a repo target names, lowercased: `GameCult/Bifrost#89` names `bifrost`. None when it is no repo target.
 pub(crate) fn repo_name(target: &str) -> Option<String> {
     let target = repo_target(target.trim())?;
@@ -352,20 +360,20 @@ impl ReadSource for ReadFixture {
     }
 }
 
-/// A search of a repo by the titles of its recorded pull requests and issues: each whose title holds every word, as
-/// `- #n title`; none, and nothing was found.
+/// A search of a repo by its recorded pull requests and issues: each whose title (first line) or body (the rest) the
+/// search finds (`search_finds`), as `- #n title`; none, and nothing was found.
 fn fixture_search(entries: &[ReadEntry], request: &ReadRequest) -> Option<String> {
     let ReadRequest::Repo(target) = request else { return None };
     let (repo, words) = target.split_once("?q=")?;
-    let (repo, words) = (repo.to_lowercase(), word_tokens(words));
+    let repo = repo.to_lowercase();
     let listed: Vec<String> = entries
         .iter()
         .filter(|entry| entry.kind == "repo")
         .filter_map(|entry| {
             let (of, number) = entry.target.split_once('#')?;
-            let title = entry.text.as_deref()?.lines().next()?.trim();
-            let held = word_tokens(title);
-            (of.to_lowercase() == repo && words.iter().all(|word| held.contains(word))).then(|| format!("- #{number} {title}"))
+            let (title, body) = entry.text.as_deref()?.split_once('\n').unwrap_or((entry.text.as_deref()?, ""));
+            let title = title.trim();
+            (of.to_lowercase() == repo && (search_finds(words, title) || search_finds(words, body))).then(|| format!("- #{number} {title}"))
         })
         .collect();
     (!listed.is_empty()).then(|| listed.join("\n"))
@@ -509,6 +517,9 @@ fn search(forge: &dyn ForgeGet, name: &str, words: &str) -> Result<String, ReadF
         .as_array()
         .into_iter()
         .flatten()
+        // The forge's own search matches loosely (Soul's R7: `q=consent` on Bifrost returned ten, most without the word);
+        // only a result whose title or body holds every word of hers counts, and none is an honest not-found.
+        .filter(|item| search_finds(words, item["title"].as_str().unwrap_or_default()) || search_finds(words, item["body"].as_str().unwrap_or_default()))
         .map(|item| {
             let pull = item.get("pull_request").is_some_and(|pull| !pull.is_null());
             let state = if item["pull_request"]["merged"].as_bool() == Some(true) { "merged" } else { item["state"].as_str().unwrap_or("?") };
