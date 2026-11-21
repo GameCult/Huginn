@@ -795,10 +795,11 @@ fn k24_a_read_is_what_her_thought_reaches_for_and_nothing_a_model_made_up() {
     assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","read"]"#));
 }
 
-/// A later call judges only the new segment: drafts are numbered across the wake, an earlier one cannot be sent again,
-/// the earlier acts carry over whole with the caps across the wake, and a draft that copies what she read is an echo.
+/// Soul's R6: a later call decides over the whole wake. Drafts are numbered across it and an earlier one may still be
+/// sent; what earlier calls decided is not carried, so a draft the later prose supersedes goes out only if this call says
+/// so; and a draft that copies what she read is an echo.
 #[test]
-fn k24_a_later_segment_is_judged_alone_and_what_she_read_joins_the_echo_check() {
+fn k24_a_later_call_decides_over_the_whole_wake_and_what_she_read_joins_the_echo_check() {
     let packet = reading_packet();
     let read = "Reflex: the knee bends first, before the hip, so the fall reads as a fall and not as a fold.".to_owned();
     let first = "I want to see it. <typed>Looking now.</typed>";
@@ -813,17 +814,31 @@ fn k24_a_later_segment_is_judged_alone_and_what_she_read_joins_the_echo_check() 
     let wake = Wake { earlier: Some(&earlier), from, read: &reads, before: &before };
     let decision = decide_in(&model, "test", &packet, "The room is warm.", &prose, &Tuning::default(), wake);
     assert_eq!(texts(&decision), ["Looking now.", "Nibu, the knee goes first. That is lovely."], "{decision}");
-    let why: Vec<(String, String)> = refusals(&decision);
-    assert!(why.contains(&("say".to_owned(), "no_draft".to_owned())) && why.contains(&("say".to_owned(), "echo".to_owned())), "draft 1 was the earlier segment's; draft 2 copies the read: {why:?}");
+    assert_eq!(refusals(&decision), [("say".to_owned(), "echo".to_owned())], "draft 2 copies the read: {decision}");
     assert!(decision["heard"].as_array().unwrap().iter().any(|body| body == read.as_str()), "what she read is what her outcome's quotes are guarded against");
     let prompt = model_prompt(&packet, &prose, wake);
-    assert!(prompt.contains("Earlier in his moment, already decided on") && prompt.contains("His drafts, by number:\n2. ") && !prompt.contains("1. Looking now."), "{prompt}");
+    assert!(prompt.contains("Earlier in his moment, before what follows") && prompt.contains("A draft from earlier in it is sent only if nothing he wrote after it says it is superseded or wrong.") && prompt.contains("His drafts, by number:\n1. Looking now.\n2. "), "{prompt}");
+}
+
+/// Soul's R6: a draft written before a read that the later prose says is wrong is not sent when the later call does not
+/// say it; the earlier call's decision to send it is not carried.
+#[test]
+fn r6_a_draft_the_later_prose_supersedes_is_not_sent() {
+    let packet = reading_packet();
+    let first = "I want to see what changed in Lodur. <typed>Meta, my read came back empty.</typed>";
+    let earlier = answered(&packet, first, json!({ "say": [{ "draft": 1 }], "gaps": [] }));
+    assert_eq!(texts(&earlier), ["Meta, my read came back empty."]);
+    let prose = format!("{first}\n\nNo, the read worked; that draft is wrong. <typed>Meta, the read worked: the knee bends first.</typed>");
+    let reply = json!({ "say": [{ "draft": 2 }], "gaps": [] }).to_string();
+    let model = Scripted::new(|_| String::new()).interpreting(move |_| reply.clone());
+    let reads = ["The knee bends first.".to_owned()];
+    let decision = decide_in(&model, "test", &packet, "The room is warm.", &prose, &Tuning::default(), Wake { earlier: Some(&earlier), from: first.len() + 2, read: &reads, before: first });
+    assert_eq!(texts(&decision), ["Meta, the read worked: the knee bends first."], "{decision}");
 }
 
 /// The prompt a decision on `wake` sends.
 fn model_prompt(packet: &Packet, prose: &str, wake: Wake) -> String {
-    let whole = drafts(prose);
-    let found = Drafts { drafts: whole.drafts.iter().filter(|draft| draft.start >= wake.from).cloned().collect(), unfinished: whole.unfinished, regions: whole.regions.clone() };
+    let found = drafts(prose);
     speech_prompt_in(packet, "The room is warm.", &prose[wake.from..], &Tuning::default(), wake.before, &found)
 }
 
