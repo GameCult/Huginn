@@ -2827,6 +2827,25 @@ fn k56_every_covering_hold_holds_and_each_asker_is_told() {
     assert!(told.contains(&format!("{} and {} asked him to hold it", names[0], names[1])), "{told}");
 }
 
+/// The same in one wake: Meta's and Kiko's holds are open over #minds, carrying nothing like the welcome; she declines
+/// the welcome and says "Kiko, here it is: {welcome}". The unsent welcome is held words under both holds, so the line is
+/// held for both. This pins `s-first-covering-hold-only`, the same-wake shape of Soul's mutant.
+#[test]
+fn k56_an_unsent_draft_is_held_for_every_covering_hold_in_its_wake() {
+    let mut packet = x1_packet();
+    let at = u64::try_from(now().timestamp_millis()).unwrap();
+    packet.quotable.push(crate::projection::select::Quotable { id: "q7".into(), event: "$q7".into(), room: MINDS.into(), who: "Kiko".into(), sender: KIKO.into(), at_ms: at - 100_000, text: "Libby, keep that welcome to yourself for now, don't post it in here yet.".into() });
+    let prose = "Both asked me to hold it. <typed>Meta, Kiko: holding it.</typed>";
+    let holds = json!([{ "line": "q3", "words": "hold it, don't post it in here yet", "where": "here" }, { "line": "q7", "words": "don't post it in here yet", "where": "here" }]);
+    let (state, _) = committed(&answered(&packet, prose, json!({ "say": [say_holding(1, json!([]))], "gaps": [], "hold": holds })), prose);
+    let p2 = kiko_asks(&state["holds"]);
+    assert_eq!(p2.holds.len(), 2, "{state}");
+    let prose = format!("Kiko asked. <typed>{K45_WELCOME}</typed> I'll give it to Kiko. <typed>Kiko, here it is: {K45_WELCOME}</typed>");
+    let d = answered(&p2, &prose, json!({ "say": [say_holding(2, json!([]))], "gaps": [], "unsent": [{ "draft": 1, "how": "superseded", "quote": "I'll give it to Kiko" }] }));
+    let ids: Vec<&str> = d["refused"][0]["holds"].as_array().unwrap().iter().filter_map(|hold| hold["id"].as_str()).collect();
+    assert_eq!((texts(&d), reasons(&d), ids), (Vec::<String>::new(), vec![Some("held")], vec!["h1", "h2"]), "{d}");
+}
+
 /// Her listed line in the covered room whose time is unknown counts toward the measure, and one posted at the very
 /// instant the hold was made does not: the split welcome's second half is held over the first, and goes out over the
 /// second. This pins Soul's surviving mutants `s-listed-unknown-time-excluded` and `s-listed-at-made-counts`.

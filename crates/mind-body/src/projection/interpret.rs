@@ -1445,10 +1445,12 @@ fn held_gate(lines: &[GateLine], packet: &Packet, opening: &[(String, Option<Str
         }
         let going: Vec<usize> = lines.iter().filter(|line| line.say && live(line) && !held.contains_key(&(line.into.clone(), line.draft.n))).map(|line| line.draft.n).collect();
         let cut: Vec<usize> = going.into_iter().skip(MAX_LINES).collect();
-        let settled = cut.is_empty() && held == gate.held;
+        // Settled when this round held and cut nothing new: both only grow, so the gate ends.
+        let settled = held == gate.held;
         gate.held = held;
+        let over = gate.over.len();
         gate.over.extend(cut);
-        if settled {
+        if settled && gate.over.len() == over {
             return gate;
         }
     }
