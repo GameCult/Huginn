@@ -191,7 +191,6 @@ pub struct PoolCaps {
     pub incubation: usize,
     pub stance: usize,
     pub value: usize,
-    pub said: usize,
 }
 
 /// The weighted draw of the lens a turn begins from.
@@ -274,7 +273,7 @@ impl Default for SelectTuning {
 
 impl Default for PoolCaps {
     fn default() -> Self {
-        Self { memories_about_present: 2, other_memories: 2, needs: 1, incubation: 1, stance: 1, value: 1, said: 1 }
+        Self { memories_about_present: 2, other_memories: 2, needs: 1, incubation: 1, stance: 1, value: 1 }
     }
 }
 
@@ -305,7 +304,7 @@ impl Tuning {
             bail!("select.addressed_bytes must be from {} to {}, not {}", ADDRESSED_RANGE.start(), ADDRESSED_RANGE.end(), select.addressed_bytes);
         }
         let caps = &select.caps;
-        if [caps.memories_about_present, caps.other_memories, caps.needs, caps.incubation, caps.stance, caps.value, caps.said].iter().all(|cap| *cap == 0) {
+        if [caps.memories_about_present, caps.other_memories, caps.needs, caps.incubation, caps.stance, caps.value].iter().all(|cap| *cap == 0) {
             bail!("select.caps are all 0: a packet could hold nothing of her");
         }
         positive("select.inclusion_score", select.inclusion_score)?;

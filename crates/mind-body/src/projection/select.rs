@@ -165,24 +165,15 @@ impl RoomKind {
     }
 }
 
-/// One thing she said, from the trace.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Said {
-    pub id: String,
-    pub room: String,
-    pub text: String,
-    pub at: DateTime<Utc>,
-}
-
-/// What earlier turns left: the ids each of the last projections selected, oldest first, what she said, her state at her
-/// last turn (movement is measured against it), and what came of her last turn (`outcome`, from its record). The commit's
+/// What earlier turns left: the ids each of the last projections selected, oldest first, her state at her last turn
+/// (movement is measured against it), and what came of her last turn (`outcome`, from its record). Her past lines are
+/// not here: in this conversation they reach her through the exchange block of her view, and never the Projector, since
+/// a line of hers can carry someone else's words (map 16.30.10, Soul's finding 9). The commit's
 /// trace v2 (C3c) is its source; until then only what a caller carried: the simulation's earlier turns, a harness
 /// fixture's record.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct History {
     pub recent: Vec<Vec<String>>,
-    /// Each line's `id` is the event its receipt named, the one the outcome's `posted` carries.
-    pub said: Vec<Said>,
     pub previous: Option<Value>,
     pub last: Option<Outcome>,
 }
@@ -266,7 +257,6 @@ pub(crate) enum Pool {
     Incubation,
     Stance,
     Value,
-    Said,
 }
 
 /// One selected item: its id goes to the trace, never to the narration.
@@ -370,8 +360,7 @@ pub(crate) struct Packet {
     pub unshown: Vec<String>,
 }
 
-/// A line of hers she may add to (map 16.17): one her last turn posted, or a `Said` line this packet shows, in the turn's
-/// room only. The Interpreter cites it by `id` (`a1`, `a2`); `event` is the actuator's handle on it, never shown to a model.
+/// A line of hers she may add to (map 16.17): one her last turn posted, in the turn's room only. The Interpreter cites it by `id` (`a1`, `a2`); `event` is the actuator's handle on it, never shown to a model.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Amendable {
     pub id: String,
@@ -782,16 +771,6 @@ fn candidates(inputs: &Inputs, tuning: &Tuning, present: &BTreeSet<String>, touc
         let relevance = relevance_log(&format!("{} {}", text(value, &["label"]), text(value, &["summary"])), touching);
         push(id, Pool::Value, Scope::Plain, &one_line(text(value, &["summary"])), &line, number(value, &["priority"]).unwrap_or(SALIENCE_UNSTATED), relevance, TOUCH_ELSE, 1.0);
     }
-
-    // Her last turn's lines are the outcome's to show, not this pool's.
-    let last_posted = |said: &&Said| inputs.history.last.as_ref().is_none_or(|last| !last.posted.iter().any(|posted| posted.event == said.id));
-    for said in inputs.history.said.iter().filter(last_posted) {
-        let touch = if Some(said.room.as_str()) == here { TOUCH_ROOM } else { TOUCH_ELSE };
-        // What she said in a direct message is private about its partner: shown only there, still only the two of them.
-        let partner = direct(inputs, &said.room).then(|| Concerns::Partner(said.room.clone()));
-        let line = |words: &str| format!("- {} said [{}] in {}: {}", her.subj, said.id, said.room, spoken(words));
-        push(&said.id, Pool::Said, scope(inputs, partner.as_ref(), present), &said.text, &line, SALIENCE_UNSTATED, recency_log(Some(said.at), inputs.now, tuning.select.memory_tau_h), touch, 1.0);
-    }
     out
 }
 
@@ -823,7 +802,6 @@ fn cap_of(pool: Pool, tuning: &Tuning) -> usize {
         Pool::Incubation => caps.incubation,
         Pool::Stance => caps.stance,
         Pool::Value => caps.value,
-        Pool::Said => caps.said,
     }
 }
 
@@ -2347,15 +2325,13 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     ids.extend(taken.iter().map(|candidate| candidate.id.clone()));
     private.extend(taken.iter().filter_map(|candidate| candidate.private.clone()));
     clipped.extend(taken.iter().filter(|candidate| candidate.clipped).map(|candidate| candidate.id.clone()));
-    // What she may add to: her last turn's lines, then the Said lines this packet shows, in the turn's room only.
+    // What she may add to: her last turn's lines, in the turn's room only.
     let here = turn_room(inputs);
-    let last_lines = inputs.history.last.iter().flat_map(|last| &last.posted).map(|posted| (&posted.event, &posted.room, &posted.text));
-    let shown_said = taken.iter().filter(|candidate| candidate.pool == Pool::Said).filter_map(|candidate| inputs.history.said.iter().find(|said| said.id == candidate.id)).map(|said| (&said.id, &said.room, &said.text));
-    let amendable = last_lines
-        .chain(shown_said)
-        .filter(|(_, room, _)| Some(room.as_str()) == here)
+    let amendable = inputs.history.last.iter()
+        .flat_map(|last| &last.posted)
+        .filter(|posted| Some(posted.room.as_str()) == here)
         .enumerate()
-        .map(|(at, (event, room, text))| Amendable { id: format!("a{}", at + 1), event: event.clone(), room: room.clone(), text: text.clone() })
+        .map(|(at, posted)| Amendable { id: format!("a{}", at + 1), event: posted.event.clone(), room: posted.room.clone(), text: posted.text.clone() })
         .collect();
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
     // Her view (map 16.23.1, 16.29.10): what came of her last turn, then her promises, then her domain; the room follows

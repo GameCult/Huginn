@@ -1528,7 +1528,7 @@ fn every_range_is_validated_on_its_own() {
     refused(&|t| t.select.temperature = 11.0, "select.temperature");
     refused(&|t| t.select.addressed_bytes = 512, "select.addressed_bytes");
     refused(&|t| t.select.addressed_bytes = 300 * 1024, "select.addressed_bytes");
-    refused(&|t| t.select.caps = tuning::PoolCaps { memories_about_present: 0, other_memories: 0, needs: 0, incubation: 0, stance: 0, value: 0, said: 0 }, "select.caps");
+    refused(&|t| t.select.caps = tuning::PoolCaps { memories_about_present: 0, other_memories: 0, needs: 0, incubation: 0, stance: 0, value: 0 }, "select.caps");
     let mut edge = Tuning::default();
     // Each guard at its floor, and no guard measured against another's: a large identity beside small sections is fine.
     edge.select.body_bytes = tuning::BODY_ROOM_MIN;
@@ -2006,18 +2006,6 @@ fn soul_q5c_a_direct_message_with_a_third_person_is_not_a_direct_message_with_he
     assert!(packet_of(TurnKind::Chat, &marked, &alone, &History::default(), 1).context.contains("Libby holds the sounds"), "plain with Libby alone");
 }
 
-#[test]
-fn what_she_said_in_a_direct_message_stays_in_it() {
-    let said = |room: &str| super::select::Said { id: "said-dm".into(), room: room.into(), text: "SAIDDM I'm tired of the pipeline.".into(), at: now() - chrono::Duration::minutes(5) };
-    let history = History { said: vec![said(DM_DERU)], ..History::default() };
-    let shown = |room: &Room| (1..=60).any(|seed| packet_of(TurnKind::Chat, &state(), room, &history, seed).context.contains("SAIDDM"));
-    assert!(!shown(&chat_room()), "never in a public packet");
-    let with_deru = Room { messages: vec![message(DM_DERU, DERU, "Deru", "and?", 2, true)], here: Some(DM_DERU.into()), direct: vec![DM_DERU.into()], ..Room::default() };
-    assert!(shown(&with_deru), "in its own direct message");
-    let public = History { said: vec![said("#swarm:gamecult.org")], ..History::default() };
-    assert!((1..=60).any(|seed| packet_of(TurnKind::Chat, &state(), &chat_room(), &public, seed).context.contains("SAIDDM")), "a public line is shared");
-}
-
 /// A record of her last turn: one line that went out in #swarm, and a reach for what her body cannot do.
 fn last_turn(said: &str) -> Value {
     json!({
@@ -2083,24 +2071,16 @@ fn a_chosen_silence_opens_no_section_and_no_record_none() {
 }
 
 #[test]
-fn her_last_turns_line_is_the_outcomes_and_not_the_said_pools() {
-    let said = super::select::Said { id: "said-last".into(), room: "#swarm:gamecult.org".into(), text: "SAIDLAST the file is coming.".into(), at: now() - chrono::Duration::minutes(5) };
-    let pooled = |history: &History| (1..=60).any(|seed| packet_of(TurnKind::Chat, &state(), &chat_room(), history, seed).selected.iter().any(|pick| pick.id == "said-last"));
-    assert!(pooled(&History { said: vec![said.clone()], ..History::default() }), "a line of hers is in the pool");
-    assert!(!pooled(&History { said: vec![said], ..with_last(&last_turn("SAIDLAST the file is coming.")) }), "her last turn's line is the outcome's to show");
-}
-
-#[test]
-fn what_she_may_add_to_is_her_last_turns_lines_and_the_said_lines_shown_in_this_room_only() {
+/// Map 16.30.10: her past lines are no pool of the Projector's, so what she may add to is her last turn's lines alone,
+/// in this room.
+fn what_she_may_add_to_is_her_last_turns_lines_in_this_room_only() {
     let record = json!({ "interpreter": { "heard": [], "room": "#swarm:gamecult.org", "said": [], "refused": [], "gaps": [] }, "posted": [
         { "event": "ev-here", "room": "#swarm:gamecult.org", "text": "I'll send it." },
         { "event": "ev-there", "room": "#elsewhere:gamecult.org", "text": "Elsewhere line." },
     ] });
-    let said = super::select::Said { id: "said-older".into(), room: "#swarm:gamecult.org".into(), text: "SAIDOLDER the pipeline is fine.".into(), at: now() - chrono::Duration::minutes(50) };
-    let history = History { said: vec![said], ..with_last(&record) };
-    let packet = (1..=60).map(|seed| packet_of(TurnKind::Chat, &state(), &chat_room(), &history, seed)).find(|packet| packet.selected.iter().any(|pick| pick.id == "said-older")).expect("the Said line is drawn on some seed");
+    let packet = packet_of(TurnKind::Chat, &state(), &chat_room(), &with_last(&record), 1);
     let amendable = |id: &str, event: &str, text: &str| super::select::Amendable { id: id.into(), event: event.into(), room: "#swarm:gamecult.org".into(), text: text.into() };
-    assert_eq!(packet.amendable, [amendable("a1", "ev-here", "I'll send it."), amendable("a2", "said-older", "SAIDOLDER the pipeline is fine.")]);
+    assert_eq!(packet.amendable, [amendable("a1", "ev-here", "I'll send it.")]);
     assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("- a1 "), "the Projector never sees the ids");
     assert_eq!(packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1).amendable, []);
 }
