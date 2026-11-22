@@ -859,6 +859,8 @@ fn k36_no_close_and_reopen_in_one_turn() {
     assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("kept"), vec![json!("closed_this_turn")]), "{applied:?}");
     let mut kept = holding("kept");
     kept["commitments"][0]["closedAt"] = json!(now().to_rfc3339());
+    // Her own line closed it (K40: only such a close is hers to reopen).
+    kept["commitments"][0]["closedBy"] = json!({ "act": "said", "event": "8", "words": "Sent it." });
     let (state, applied) = apply(&kept, &record(json!([reopen, close(How::Kept, Evidence::Draft(1))]), listing(&kept), true), PROSE, "r1-t2", now());
     assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("already_closed")]), "{applied:?}");
 }
