@@ -253,6 +253,7 @@ mind_body::projection: pub use tuning :: { TUNING_FILE , TUNING_ROOT } ;
 mind_body::projection: struct HuginnPersonaSource  pub-fields[]
 mind_body::projection: struct Organs< 'a >  pub-fields[persona: Option < & 'a dyn PersonaSource >, chat: Option < & 'a dyn MouthReader >, addressing: Option < & 'a dyn HeartbeatView >, model: Option < & 'a dyn Model >, domain: Option < & 'a dyn DomainSource >, reads: Option < & 'a dyn ReadSource >]
 mind_body::projection: struct Request  pub-fields[instance: String, kind: TurnKind, state: Option < Value >, room: Option < String >, seed: u64, renders: Option < usize >, judge_against: Option < Value >, operators: Vec < String >, minds: Vec < String >, own_sender: String, tuning: PathBuf, through: Through, last_heard: Vec < (String , u64) >, recent: Vec < Vec < String > >, own_rooms: Vec < String >, last_outcome: Option < Value >, last_wake: Option < DateTime < Utc > >, records: Vec < Value >]
+mind_body::projection::commit: impl TryFrom < NeedsShape > for Needs
 mind_body::projection::domain: impl DomainSource for DomainFacts
 mind_body::projection::domain: impl DomainSource for MindDomain
 mind_body::projection::domain: impl ForgeGet for HttpForge
@@ -301,7 +302,7 @@ mind_body::projection::narrate: struct Spent # [derive (Clone , Debug , PartialE
 mind_body::projection::outcome: impl Outcome
 mind_body::projection::outcome: impl Part
 mind_body::projection::read: # [derive (Clone , Copy , Debug , PartialEq , Eq , Serialize , Deserialize)] # [serde (rename_all = "snake_case")] pub enum ReadFailure { NotFound , Private , TooLarge , Failed , }
-mind_body::projection::read: # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] # [serde (tag = "kind" , content = "target" , rename_all = "snake_case")] pub enum ReadRequest { Mind (String) , Campaign (String) , Repo (String) , Web (String) , }
+mind_body::projection::read: # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] # [serde (tag = "kind" , content = "target" , rename_all = "snake_case" , deny_unknown_fields)] pub enum ReadRequest { Mind (String) , Campaign (String) , Repo (String) , Web (String) , }
 mind_body::projection::read: impl LiveReads
 mind_body::projection::read: impl LiveReads: fn new (client : HuginnClient , forge : Option < HttpForge >) -> Self
 mind_body::projection::read: impl ReadFailure
