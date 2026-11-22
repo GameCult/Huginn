@@ -1167,6 +1167,17 @@ fn promised(words: &str, to: &str, needs: Option<Needs>) -> crate::projection::s
     crate::projection::select::Promised { id: "c1".into(), entry: "c-r8-t1-1".into(), status: "open".into(), to: Some(to.into()), to_name: "Deru".into(), place: format!("in {MINDS}"), made: now() - chrono::Duration::minutes(10), words: words.into(), needs, held }
 }
 
+/// A promise to Deru as the packet lists one closed five minutes ago in this conversation: `how`, by a line of `by`.
+fn closed_promise(id: &str, words: &str, how: &str, by: &str) -> crate::projection::select::Promised {
+    let mut listed = promised(words, DERU, Some(Needs::Words));
+    listed.id = id.into();
+    listed.status = how.into();
+    listed.held["status"] = json!(how);
+    listed.held["closedAt"] = json!((now() - chrono::Duration::minutes(5)).to_rfc3339());
+    listed.held["closedBy"] = json!({ "act": "said", "event": "41", "words": by });
+    listed
+}
+
 /// The decision applied on its receipts: each line it said posted as event `9` on, in its room.
 fn committed(decision: &Value, prose: &str) -> (Value, crate::projection::commit::Applied) {
     let posted: Vec<Value> = decision["said"].as_array().into_iter().flatten().enumerate().map(|(at, line)| json!({ "event": (9 + at).to_string(), "room": line["room"], "text": line["text"] })).collect();
@@ -1263,10 +1274,7 @@ fn k30_promised_target_out_of_view_still_resolves() {
 /// call graphs, so a renamed second owner would pass it.
 #[test]
 fn k30_negative_grep() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/projection");
-    let mut sources: Vec<(String, String)> = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|ext| ext == "rs") && path.file_name().is_some_and(|name| name != "tests.rs")).map(|path| (path.display().to_string(), std::fs::read_to_string(&path).unwrap())).collect();
-    sources.push(("projection.rs".into(), std::fs::read_to_string(dir.with_extension("rs")).unwrap()));
-    assert!(sources.len() > 10, "{}", sources.len());
+    let sources = projection_sources();
     for (path, text) in &sources {
         for banned in ["doable", "words_only", "WORDS_ONLY", "let reachable", "reachable:"] {
             assert!(!text.contains(banned), "{path} holds {banned}");
@@ -1276,11 +1284,32 @@ fn k30_negative_grep() {
     assert_eq!((count("fn reach("), count("fn resolve(evidence: &Evidence"), count("pub(crate) fn apply(state: &Value")), (1, 1, 1));
 }
 
-/// Golden: the Interpreter's frame and its promise list, for a reading turn with one open promise that needs a read.
+/// The source files of `projection/`, tests excluded, since a test must still send the old shapes.
+fn projection_sources() -> Vec<(String, String)> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/projection");
+    let mut sources: Vec<(String, String)> = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|ext| ext == "rs") && path.file_name().is_some_and(|name| name != "tests.rs")).map(|path| (path.display().to_string(), std::fs::read_to_string(&path).unwrap())).collect();
+    sources.push(("projection.rs".into(), std::fs::read_to_string(dir.with_extension("rs")).unwrap()));
+    assert!(sources.len() > 10, "{}", sources.len());
+    sources
+}
+
+/// The deletion line of map 16.28.6, as text: no source of `projection/` names `PromiseNeed`, `surfaced`, `need_of` or
+/// `readme`. A text scan, as K30's.
+#[test]
+fn k35_negative_grep() {
+    for (path, text) in &projection_sources() {
+        for banned in ["PromiseNeed", "surfaced", "need_of", "readme"] {
+            assert!(!text.contains(banned), "{path} holds {banned}");
+        }
+    }
+}
+
+/// Golden: the Interpreter's frame and its promise list, for a reading turn with one open promise that needs a read and
+/// one kept in this conversation (K36: listed by id, with what closed it).
 #[test]
 fn k30_golden_frame_and_promise_list() {
     let mut nibu = reading_packet();
-    nibu.promises = vec![promised("I'll read it properly before I say anything about it.", DERU, Some(Needs::Read { request: ReadRequest::Web(PASP.into()) }))];
+    nibu.promises = vec![promised("I'll read it properly before I say anything about it.", DERU, Some(Needs::Read { request: ReadRequest::Web(PASP.into()) })), closed_promise("c2", "I'll tell you what I hear in it.", "kept", "It's a plucked string, then a long decay.")];
     let prompt = speech_prompt(&nibu, "The room is warm.", "Open the page.", &Tuning::default());
     let golden = include_str!("../../../fixtures/interpret/golden-speech.txt").replace("\r\n", "\n");
     assert_eq!(prompt, golden, "the Interpreter's frame moved; if deliberately, the new golden file is:\n<<<GOLDEN\n{prompt}\nGOLDEN>>>");
@@ -1487,4 +1516,27 @@ fn k35_no_read_evidence() {
     }
     assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","read","unsent"]"#) && SPEECH_SCHEMA.contains(r#""evidence":{"type":"object","additionalProperties":false,"required":["draft","line"],"#));
     assert!(!SPEECH_SCHEMA.contains(r#""need":"#));
+}
+
+/// K36 (map 16.28.3): the answer's `reopen` becomes a `promise_reopen` proposal after the closes, its `needs` typed as at
+/// open; one that is not the contract is reported and proposes nothing. The frame defines the field.
+#[test]
+fn k36_the_answer_carries_reopen() {
+    let prose = "That was wrong of me: I read only the description, not the diff.";
+    let mut nibu = reading_packet();
+    nibu.promises = vec![closed_promise("c1", "I'll tell you what I hear in it.", "kept", "It's a plucked string.")];
+    let reply = json!({ "say": [], "gaps": [], "reopen": [
+        { "promise": "c1", "words": "I read only the description, not the diff", "needs": { "kind": "lacking", "read": null } },
+        { "promise": "c1", "words": "I read only the description", "needs": null },
+        { "promise": "c1", "words": "x", "needs": null, "why": "stray" }
+    ] }).to_string();
+    let model = Scripted::new(|_| String::new()).interpreting(move |_| reply.clone());
+    let decision = decide(&model, "test", &nibu, "The room is warm.", prose, &Tuning::default());
+    assert_eq!(decision["state"], json!([
+        { "kind": "promise_reopen", "promise": "c1", "words": "I read only the description, not the diff", "needs": { "kind": "lacking" }, "reached": false },
+        { "kind": "promise_reopen", "promise": "c1", "words": "I read only the description", "needs": null, "reached": false }
+    ]), "{decision}");
+    assert_eq!(decision["state_unused"].as_array().map(Vec::len), Some(1), "{decision}");
+    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","reopen","read","unsent"]"#));
+    assert!(speech_prompt(&nibu, "x", prose, &Tuning::default()).contains("`reopen` names a promise listed below as closed whose close his own words here say was wrong"));
 }

@@ -9,8 +9,8 @@
 //! amended), with the actuator's receipts beside it (`posted`, `edited`). Her prose is the turn's, for `Prose` evidence.
 //! The simulator applies it to each Mind's in-run state copy; live, C3c's commit applies the same record before its put.
 //!
-//! Built rows: `promise_open` and `promise_close` (K22). C3b adds rows to `accepts` and arms to `apply_one`; there is no
-//! second path. Inner-state kinds will accept her own prose only: how an event lands is her appraisal, so `Heard` is
+//! Built rows: `promise_open` and `promise_close` (K22), `promise_reopen` (K36). C3b adds rows to `accepts` and arms to
+//! `apply_one`; there is no second path. Inner-state kinds will accept her own prose only: how an event lands is her appraisal, so `Heard` is
 //! accepted only for a fact about what someone else did (a release).
 //!
 //! Open promises (`commitments`, map 16.22.1) open only from a line that went out, close only on an act of hers that
@@ -28,7 +28,7 @@ use super::read::{ReadRequest, answers, repo_name};
 
 /// How long a closed promise stays in her state before the commit removes it.
 pub(crate) const CLOSED_KEPT_DAYS: i64 = 7;
-/// How many reaffirmations an entry keeps: the newest.
+/// How many reaffirmations, and how many reopenings, an entry keeps: the newest.
 const REAFFIRMED_KEPT: usize = 3;
 /// The fewest words a passage of her prose cited as evidence may be (section 4.1's `source_quote`).
 const PROSE_MIN_WORDS: usize = 4;
@@ -133,6 +133,16 @@ pub(crate) enum Proposal {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         still_stands: bool,
     },
+    /// Her own words this turn say a close listed to the Interpreter was wrong, that it is not done (map 16.28.3): `words`
+    /// is where they stand in her prose, her thought or any draft. `needs` retypes what keeping it needs, none to keep the
+    /// entry's own; `reached` is code's verdict on that need's read (`read::reach`). The status is derived (`opens`).
+    PromiseReopen {
+        promise: String,
+        words: String,
+        needs: Option<Needs>,
+        #[serde(default)]
+        reached: bool,
+    },
 }
 
 /// Why the commit applied nothing of a proposal: what the outcome and the report say.
@@ -158,9 +168,9 @@ pub(crate) enum Refusal {
     /// The entry changed outside her turn after she was shown it, in any field: the outside put wins this turn (4.4 rule
     /// 3, B6).
     OutsidePutChanged,
-    /// Closed already, this turn.
+    /// A close or a reaffirmation naming an entry she was shown closed, or one closed already this turn.
     AlreadyClosed,
-    /// The same promise to the same person from the same line is open already.
+    /// The same promise to the same person from the same line is open already; or a reopen naming an entry that is open.
     AlreadyOpen,
     /// A blocked promise is not hers to keep: nothing she has can do it.
     BlockedNotKeepable,
@@ -180,11 +190,15 @@ pub(crate) enum Refusal {
     NeedsMalformed,
     /// A reaffirmation naming a promise to someone else.
     ReaffirmsAnother,
-    /// A reaffirmation naming a promise that is no longer open or blocked.
-    ReaffirmsClosed,
     /// A keep or a withdrawal said where the person she promised was not: not the promise's room, nor a direct message
     /// with them (B5).
     NotWherePromised,
+    /// A reopen whose words are not at least `PROSE_MIN_WORDS` words standing in her prose this turn (map 16.28.3).
+    ReopenUnquoted,
+    /// A reopen of a release: the other person's act, never hers to undo (map 16.28.3).
+    ReleasedNotReopenable,
+    /// A reopen of an entry closed earlier in the same turn.
+    ClosedThisTurn,
 }
 
 /// Which evidence each kind accepts: the table of map 16.22.7, one row per kind (and per close).
@@ -197,6 +211,7 @@ pub(crate) enum Refusal {
 /// | `promise_close` kept | `Draft` | the line went out; `needs` typed; for a `Read` need, a read of its target behind the line: this wake before the draft was typed, this conversation, or the entry's receipt | not a blocked entry; a line in the promise's room or a direct message with the person |
 /// | `promise_close` withdrawn | `Draft` | the line went out | a blocked entry too: a line telling the person she cannot do it; in the promise's room or a direct message with the person |
 /// | `promise_close` released | `Heard` | — | from the person promised, after the promise |
+/// | `promise_reopen` | her words, located in her prose (no `Evidence`) | at least `PROSE_MIN_WORDS` words | a `kept` or `withdrawn` entry listed to her, not closed this turn |
 fn accepts(proposal: &Proposal, evidence: &Evidence) -> bool {
     matches!(
         (proposal, evidence),
@@ -300,6 +315,8 @@ pub(crate) struct Applied {
     /// The open entries whose needed read returned this turn, with its receipt (`readAt`, `readId`, `readOf`), as they
     /// now stand.
     pub read: Vec<Value>,
+    /// The entries her own words reopened (`promise_reopen`, map 16.28.3), as they now stand.
+    pub reopened: Vec<Value>,
 }
 
 /// The one applier: her state with one turn's proposals applied, as deltas to `state` as it stands at commit, and what
@@ -452,6 +469,7 @@ fn held(listed: &Value, started: &Value) -> bool {
 fn apply_one(state: &mut Value, started: &Value, proposal: &Proposal, record: &Value, prose: &str, key: &str, now: DateTime<Utc>, applied: &mut Applied) -> Result<(), Refusal> {
     let evidence = match proposal {
         Proposal::PromiseOpen { evidence, .. } | Proposal::PromiseClose { evidence, .. } => evidence,
+        Proposal::PromiseReopen { promise, words, needs, reached } => return reopen(state, started, record, prose, now, applied, Reopen { promise, words, needs: needs.as_ref(), reached: *reached }),
     };
     if !accepts(proposal, evidence) {
         return Err(Refusal::EvidenceNotAccepted);
@@ -468,8 +486,8 @@ fn apply_one(state: &mut Value, started: &Value, proposal: &Proposal, record: &V
                 let listed = record["interpreter"]["promises"].as_array().into_iter().flatten().find(|shown| shown["id"].as_str() == Some(id.trim())).ok_or(Refusal::NoSuchPromise)?;
                 let entries = state["commitments"].as_array_mut().expect("commitments is an array");
                 let entry = entries.iter_mut().find(|entry| entry["id"] == listed["entry"]).ok_or(Refusal::OutsidePutRemovedTarget)?;
-                if !matches!(entry["status"].as_str(), Some("open" | "blocked")) {
-                    return Err(Refusal::ReaffirmsClosed);
+                if closed(entry["status"].as_str().unwrap_or_default()) || closed(listed["status"].as_str().unwrap_or_default()) {
+                    return Err(Refusal::AlreadyClosed);
                 }
                 if !held(listed, started) {
                     return Err(Refusal::OutsidePutChanged);
@@ -500,11 +518,7 @@ fn apply_one(state: &mut Value, started: &Value, proposal: &Proposal, record: &V
             let words = words_of(&posted, promised);
             // Whether it opens is derived (map 16.25.2): words open; a read opens when code found its target within reach;
             // something lacking, or a need not named, is blocked.
-            let open = match needs {
-                Some(Needs::Words) => true,
-                Some(Needs::Read { .. }) => *reached,
-                Some(Needs::Lacking) | None => false,
-            };
+            let open = opens(needs.as_ref(), *reached);
             let mut entry = json!({
                 "id": format!("c-{key}-{}", applied.opened.len() + 1), "to": to, "room": room, "event": event, "madeAt": now.to_rfc3339(),
                 "words": words, "status": if open { "open" } else { "blocked" }, "closedAt": null, "closedBy": null, "extensions": {}
@@ -521,7 +535,8 @@ fn apply_one(state: &mut Value, started: &Value, proposal: &Proposal, record: &V
             let entries = state["commitments"].as_array_mut().expect("commitments is an array");
             let entry = entries.iter_mut().find(|entry| entry["id"] == listed["entry"]).ok_or(Refusal::OutsidePutRemovedTarget)?;
             let status = entry["status"].as_str().unwrap_or_default().to_owned();
-            if closed(&status) && applied.closed.iter().any(|done| done["entry"]["id"] == entry["id"]) {
+            // Closed already: as she was shown it, or this turn. A reopened entry is not closed again in the turn it reopened.
+            if closed(&status) || closed(listed["status"].as_str().unwrap_or_default()) {
                 return Err(Refusal::AlreadyClosed);
             }
             // The whole entry against the turn's starting copy: an outside put wins on any field it changed (B6).
@@ -586,7 +601,64 @@ fn apply_one(state: &mut Value, started: &Value, proposal: &Proposal, record: &V
             Ok(())
         }
         (Proposal::PromiseOpen { .. }, _) => Err(Refusal::EvidenceNotAccepted),
+        (Proposal::PromiseReopen { .. }, _) => unreachable!("a reopen returns before its evidence is resolved"),
     }
+}
+
+/// Whether a promise needing `needs` is open rather than blocked (map 16.25.2): words open; a read opens when code found
+/// its target within reach; something lacking, or a need not named, is blocked. One derivation, at open and at reopen.
+pub(crate) fn opens(needs: Option<&Needs>, reached: bool) -> bool {
+    match needs {
+        Some(Needs::Words) => true,
+        Some(Needs::Read { .. }) => reached,
+        Some(Needs::Lacking) | None => false,
+    }
+}
+
+/// A reopen as the applier takes it.
+struct Reopen<'a> {
+    promise: &'a str,
+    words: &'a str,
+    needs: Option<&'a Needs>,
+    reached: bool,
+}
+
+/// `promise_reopen` (map 16.28.3): her own words this turn say a close she can see was wrong. Code checks only what it can
+/// see: the words stand in her prose, the entry is listed to her as closed, she closed it herself, and not this turn. The
+/// entry goes back to open or blocked by `opens`, its close and its receipt are cleared, so the read that kept it falsely
+/// keeps it no more, and `reopened` records her words. Whether the words say "not done" is the Interpreter's reading.
+fn reopen(state: &mut Value, started: &Value, record: &Value, prose: &str, now: DateTime<Utc>, applied: &mut Applied, proposed: Reopen) -> Result<(), Refusal> {
+    let listed = record["interpreter"]["promises"].as_array().into_iter().flatten().find(|shown| shown["id"].as_str() == Some(proposed.promise.trim())).ok_or(Refusal::NoSuchPromise)?;
+    let entries = state["commitments"].as_array_mut().ok_or(Refusal::OutsidePutRemovedTarget)?;
+    let entry = entries.iter_mut().find(|entry| entry["id"] == listed["entry"]).ok_or(Refusal::OutsidePutRemovedTarget)?;
+    if applied.closed.iter().any(|done| done["entry"]["id"] == entry["id"]) {
+        return Err(Refusal::ClosedThisTurn);
+    }
+    if !held(listed, started) {
+        return Err(Refusal::OutsidePutChanged);
+    }
+    match entry["status"].as_str().unwrap_or_default() {
+        "kept" | "withdrawn" => {}
+        "released" => return Err(Refusal::ReleasedNotReopenable),
+        _ => return Err(Refusal::AlreadyOpen),
+    }
+    let quote = proposed.words.trim();
+    let located = (words(quote) >= PROSE_MIN_WORDS).then(|| SourceSpan::locate(prose, quote)).flatten().ok_or(Refusal::ReopenUnquoted)?;
+    let said = &prose[located.start_byte()..located.end_byte()];
+    if let Some(needs) = proposed.needs {
+        entry["needs"] = json!(needs);
+    }
+    let needs = serde_json::from_value::<Needs>(entry["needs"].clone()).ok();
+    entry["status"] = json!(if opens(needs.as_ref(), proposed.reached) { "open" } else { "blocked" });
+    entry["closedAt"] = Value::Null;
+    entry["closedBy"] = Value::Null;
+    clear_receipt(entry);
+    let mut again = entry["reopened"].as_array().cloned().unwrap_or_default();
+    again.push(json!({ "at": now.to_rfc3339(), "words": said }));
+    let keep = again.len().saturating_sub(REAFFIRMED_KEPT);
+    entry["reopened"] = json!(again[keep..]);
+    applied.reopened.push(entry.clone());
+    Ok(())
 }
 
 #[cfg(test)]

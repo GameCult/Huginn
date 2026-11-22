@@ -341,7 +341,8 @@ pub(crate) struct Packet {
     /// The lines of others she may reply to this turn, for the Interpreter alone (map 16.20.8 (D), K20); a release of a
     /// promise of hers cites one of them (16.22.7).
     pub quotable: Vec<Quotable>,
-    /// Her open promises the packet shows her, for the Interpreter's list (map 16.22.1).
+    /// Her promises the packet shows her, open and closed in this conversation, for the Interpreter's list (map 16.22.1,
+    /// 16.28.3).
     pub promises: Vec<Promised>,
     /// The lines of her domain the packet shows her, for the Interpreter's view by id (map 16.22.2).
     pub domain: Vec<DomainLine>,
@@ -391,8 +392,8 @@ pub(crate) struct Quotable {
     pub text: String,
 }
 
-/// An open promise of hers as this packet lists it (map 16.22.1): for the Interpreter, by `id` (`c1`, `c2`), to propose a
-/// close against; `entry` is the state's id, never shown to a model, and `status` what she was shown, which the commit
+/// A promise of hers as this packet lists it (map 16.22.1, 16.28.3): for the Interpreter, by `id` (`c1`, `c2`), to propose a
+/// close or a reopen against; `entry` is the state's id, never shown to a model, and `status` what she was shown, which the commit
 /// checks the entry against (4.4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Promised {
@@ -1830,7 +1831,7 @@ fn part_of_day(at: DateTime<Utc>) -> &'static str {
 /// first, whole, with her own words, never withheld and never dropped. A dropped promise is what produced the r6 denials,
 /// so past `promises_bytes` every one is still rendered and the overflow is reported. A promise closed in this
 /// conversation (K26's window) stays listed, marked closed and how, until the conversation ends (Soul's R7). The
-/// Interpreter lists the open and blocked ones, by id.
+/// Interpreter lists every one she sees, by id, open and closed alike, so her words can reopen a close (map 16.28.3).
 fn open_promises(inputs: &Inputs, her: Forms) -> (Vec<Promised>, String) {
     let open = |entry: &Value| matches!(text(entry, &["status"]), "open" | "blocked");
     let conversation = inputs.exchange.and_then(|exchange| exchange.since);
@@ -1844,15 +1845,14 @@ fn open_promises(inputs: &Inputs, her: Forms) -> (Vec<Promised>, String) {
         .map(|entry| (DateTime::parse_from_rfc3339(text(entry, &["madeAt"])).map_or(inputs.now, |at| at.with_timezone(&Utc)), entry))
         .collect();
     entries.sort_by_key(|(at, _)| *at);
-    let mut listed = 0;
     let shown: Vec<Promised> = entries
         .iter()
-        .map(|(made, entry)| {
+        .enumerate()
+        .map(|(at, (made, entry))| {
             let to = entry.get("to").and_then(Value::as_str).map(str::to_owned);
             let room = text(entry, &["room"]);
-            listed += usize::from(open(entry));
             Promised {
-                id: if open(entry) { format!("c{listed}") } else { String::new() },
+                id: format!("c{}", at + 1),
                 entry: text(entry, &["id"]).to_owned(),
                 status: text(entry, &["status"]).to_owned(),
                 to_name: to.as_deref().map_or_else(|| "the room".to_owned(), |to| sender_name(to, inputs)),
@@ -1896,12 +1896,15 @@ fn open_promises(inputs: &Inputs, her: Forms) -> (Vec<Promised>, String) {
                 _ => String::new(),
             };
             // Each time she said it again, verbatim (map 16.24.2).
-            let again: String = promise.held["reaffirmed"].as_array().into_iter().flatten().map(|said| format!(" Said again {}: {}.", said["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map_or_else(|| "since".to_owned(), |at| coarse(at.with_timezone(&Utc), inputs.now)), spoken(said["words"].as_str().unwrap_or_default()))).collect();
-            format!("- to {}, {}, {}, {} promise: {}.{again}{reading}{blocked}{closed}", promise.to_name, coarse(promise.made, inputs.now), promise.place, her.poss, spoken(&promise.words))
+            let when = |said: &Value| said["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map_or_else(|| "since".to_owned(), |at| coarse(at.with_timezone(&Utc), inputs.now));
+            let again: String = promise.held["reaffirmed"].as_array().into_iter().flatten().map(|said| format!(" Said again {}: {}.", when(said), spoken(said["words"].as_str().unwrap_or_default()))).collect();
+            // Each time her own words reopened it, verbatim, so she sees why it is open again (map 16.28.3).
+            let reopened: String = promise.held["reopened"].as_array().into_iter().flatten().map(|said| format!(" Reopened {}: {}.", when(said), spoken(said["words"].as_str().unwrap_or_default()))).collect();
+            format!("- to {}, {}, {}, {} promise: {}.{again}{reopened}{reading}{blocked}{closed}", promise.to_name, coarse(promise.made, inputs.now), promise.place, her.poss, spoken(&promise.words))
         })
         .collect();
     let block = format!("{} promises:\n{}", capitalized(her.poss), lines.join("\n"));
-    (shown.into_iter().filter(|promise| !promise.id.is_empty()).collect(), block)
+    (shown, block)
 }
 
 

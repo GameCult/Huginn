@@ -674,7 +674,11 @@ fn metrics(members: &[Member], lines: &[Line], rounds_of: &[usize], causes: &[Op
         "offers_options": turns.iter().filter(|turn| turn["report"]["renders"][0]["offers_options"] == true).count(),
         "narrations": overlaps.len(),
     });
+    // The closes the commit applied, for the false-close rate's denominator (map 16.28.4): a blind reader judges each.
+    let committed = |key: &str| turns.iter().flat_map(|turn| turn["committed"][key].as_array().cloned().unwrap_or_default()).collect::<Vec<_>>();
+    let closed_how = |how: &str| committed("closed").iter().filter(|done| done["how"] == how).count();
     json!({
+        "closes": { "kept": closed_how("kept"), "withdrawn": closed_how("withdrawn"), "reopened": committed("reopened").len() },
         "narration": narration,
         "personas": per,
         "turns": turns.len(),
@@ -745,10 +749,10 @@ fn promises_markdown(out: &mut String, turn: &Value) {
     // Every field of what the commit applied (map 16.25.7, Low 7): a close is never seen only in a later view.
     let committed = &turn["committed"];
     let list = |key: &str| committed[key].as_array().cloned().unwrap_or_default();
-    let (opened, closed, reaffirmed, blocked, read, refused) = (list("opened"), list("closed"), list("reaffirmed"), list("blocked"), list("read"), list("refused"));
+    let (opened, closed, reaffirmed, blocked, read, reopened, refused) = (list("opened"), list("closed"), list("reaffirmed"), list("blocked"), list("read"), list("reopened"), list("refused"));
     let pruned = committed["pruned"].as_u64().unwrap_or(0);
     let id = |entry: &Value| entry["id"].as_str().unwrap_or_default().to_owned();
-    if [&opened, &closed, &reaffirmed, &blocked, &read, &refused].iter().any(|items| !items.is_empty()) || pruned > 0 {
+    if [&opened, &closed, &reaffirmed, &blocked, &read, &reopened, &refused].iter().any(|items| !items.is_empty()) || pruned > 0 {
         let _ = writeln!(out, "Committed:\n");
         for entry in &opened {
             let _ = writeln!(out, "- opened `{}` ({}, to {}): {}", id(entry), entry["status"].as_str().unwrap_or_default(), entry["to"].as_str().unwrap_or("the room"), entry["words"].as_str().unwrap_or_default());
@@ -770,6 +774,10 @@ fn promises_markdown(out: &mut String, turn: &Value) {
         }
         for entry in &read {
             let _ = writeln!(out, "- read for `{}`: {}", id(entry), entry["readId"].as_str().unwrap_or_default());
+        }
+        for entry in &reopened {
+            let words = entry["reopened"].as_array().and_then(|said| said.last()).map_or("", |said| said["words"].as_str().unwrap_or_default());
+            let _ = writeln!(out, "- reopened {} ({}): \"{words}\"", id(entry), entry["status"].as_str().unwrap_or_default());
         }
         for one in &refused {
             let _ = writeln!(out, "- refused ({}): `{}`", one["reason"].as_str().unwrap_or_default(), one["proposal"]);
@@ -829,6 +837,7 @@ fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: O
             metrics["turns"], wakes["addressed_by_human"], wakes["human"], wakes["addressed_by_mind"], wakes["mind"], wakes["beat"], metrics["failed"]
         );
         let _ = writeln!(out, "- Mind messages: {}; silence rate per woken turn: {}", metrics["mind_messages"], number(&metrics["silence_rate"]));
+        let _ = writeln!(out, "- closes: kept {}, withdrawn {}, reopened {}", metrics["closes"]["kept"], metrics["closes"]["withdrawn"], metrics["closes"]["reopened"]);
         if let Some(rooms) = metrics["reply_chains"].as_object() {
             for (room, chain) in rooms {
                 let _ = writeln!(out, "- reply chains in {room}: longest {}, chains of 3 or more {}, Mind-to-Mind replies {}", chain["longest"], chain["chains_of_3_or_more"], chain["mind_to_mind_replies"]);

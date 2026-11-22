@@ -263,7 +263,7 @@ fn k27_a_promise_said_again_reaffirms_the_entry_and_opens_none() {
     assert_eq!(entries[0]["reaffirmed"], json!([{ "at": now().to_rfc3339(), "event": "7", "words": "send the render tonight" }]));
     let (state, applied) = again(KIKO, "open");
     assert_eq!((state["commitments"].as_array().unwrap().len(), reasons(&applied)), (1, vec![json!("reaffirms_another")]), "a refused reaffirmation opens nothing");
-    assert_eq!(reasons(&again(META, "kept").1), vec![json!("reaffirms_closed")]);
+    assert_eq!(reasons(&again(META, "kept").1), vec![json!("already_closed")]);
     // Said again over many turns: the three newest kept, one entry throughout (F.1's sequence).
     let mut state = holding("open");
     for turn in 2..7 {
@@ -764,4 +764,113 @@ fn k35_a_readme_answers_no_bare_need() {
         assert_eq!(kept(read), "open", "{read}");
     }
     assert_eq!(kept("GameCult/Bifrost"), "kept");
+}
+
+// ---------------------------------------------------------------------------------------------
+// K36 (map 16.28.3): her own words reopen a close she can see. F.2 r8 and r9 are R13's verbatim
+// (`variants/R13/sims/F.2.md` lines 1178-1213 and 1380-1398).
+
+const F2_R8_DRAFT: &str = "Kiko, I read #85. During the 48 hours the new passkey is listed on the account with the cooling-off shown, and it can be revoked. It only counts as a strong proof once 48 hours have passed. Enrolment is only allowed right after a fresh ordinary sign-in. That is from the PR description, not the code, so I can't tell you the exact wording or layout of what someone sees. The description also says no real browser or authenticator was exercised, and it isn't deployed yet. The protection against someone adding their own passkey is still my inference, since the description doesn't state a purpose.";
+const F2_R9_PROSE: &str = "Kiko's summary is right, and I wouldn't change any of it. Something else belongs next to it. I read the PR description, not the diff, and the PR was opened by heimdall, so I'm not an independent check on it. Whether the code does what the description says is still unread by me.\n\n<typed>Kiko, that summary matches what I know. Two things to add: it isn't deployed yet, and I read only the description, not the diff. The PR is also one heimdall opened, so my reading isn't an independent check. Someone running it in a real browser would settle more than I can.</typed>";
+const F2_R9_DRAFT: &str = "Kiko, that summary matches what I know. Two things to add: it isn't deployed yet, and I read only the description, not the diff. The PR is also one heimdall opened, so my reading isn't an independent check. Someone running it in a real browser would settle more than I can.";
+const F2_R9_WORDS: &str = "I read only the description, not the diff";
+
+/// c-r1-t9-1 after r8: kept by his r8 line, needing #85, with #85's receipt, closed a few minutes ago in this
+/// conversation; its status `status`.
+fn f2_after_r8(status: &str) -> Value {
+    let mut c1 = holding_one(KIKO, F2_PROMISE, &read_need("GameCult/Bifrost#85"), status);
+    let entry = &mut c1["commitments"][0];
+    entry["id"] = json!("c-r1-t9-1");
+    entry["readAt"] = json!((now() - Duration::minutes(6)).to_rfc3339());
+    entry["readId"] = json!("r1-t16-r1");
+    entry["readOf"] = json!("repo:gamecult/bifrost#85");
+    entry["closedAt"] = json!((now() - Duration::minutes(5)).to_rfc3339());
+    entry["closedBy"] = if status == "released" { json!({ "act": "released", "event": "$k", "words": null }) } else { json!({ "act": "said", "event": "8", "words": F2_R8_DRAFT }) };
+    c1
+}
+
+fn reopening(words: &str, needs: Option<Needs>, reached: bool) -> Value {
+    json!(Proposal::PromiseReopen { promise: "c1".into(), words: words.into(), needs, reached })
+}
+
+/// His r9 turn over `state`, said draft 1 to Kiko, proposing `proposals`.
+fn f2_r9(state: &Value, proposals: Value) -> (Value, Applied) {
+    apply(state, &turn_saying(state, KIKO, F2_R9_DRAFT, proposals), F2_R9_PROSE, "r1-t18", now())
+}
+
+#[test]
+fn k36_f2_r9_kept_close_reopens_from_his_draft() {
+    let (state, applied) = f2_r9(&f2_after_r8("kept"), json!([reopening(F2_R9_WORDS, Some(Needs::Lacking), false)]));
+    let entry = &state["commitments"][0];
+    assert_eq!((entry["status"].as_str(), applied.reopened.len(), applied.refused.len()), (Some("blocked"), 1, 0), "{applied:?}");
+    assert_eq!((entry["closedAt"].clone(), entry["closedBy"].clone(), entry["needs"].clone()), (Value::Null, Value::Null, json!(Needs::Lacking)), "{state}");
+    assert!(RECEIPT.iter().all(|field| entry.get(*field).is_none()), "{state}");
+    assert_eq!(entry["reopened"], json!([{ "at": now().to_rfc3339(), "words": F2_R9_WORDS }]));
+}
+
+/// Reopened with its own need, it is open and has no receipt: the next keep needs #85 read again.
+#[test]
+fn k36_f2_r9_reopen_keeping_its_need_opens_and_needs_a_new_read() {
+    let (state, applied) = f2_r9(&f2_after_r8("kept"), json!([reopening(F2_R9_WORDS, None, true)]));
+    let entry = &state["commitments"][0];
+    assert_eq!((entry["status"].as_str(), entry["needs"].clone(), applied.reopened.len()), (Some("open"), json!(read_need("GameCult/Bifrost#85")), 1), "{applied:?}");
+    assert!(RECEIPT.iter().all(|field| entry.get(*field).is_none()), "{state}");
+    let (state, kept) = apply(&state, &keeping_c1(&state, json!([])), F2_PROSE, "r1-t19", now());
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&kept)), (Some("open"), vec![json!("needs_unread")]));
+    // An entry whose own need is unreached reopens blocked.
+    assert_eq!(f2_r9(&f2_after_r8("kept"), json!([reopening(F2_R9_WORDS, None, false)])).0["commitments"][0]["status"], "blocked");
+}
+
+/// Her words, located in her prose this turn, of at least four words: Kiko's words, or three of his, reopen nothing.
+#[test]
+fn k36_reopen_words_must_be_hers_this_turn() {
+    for words in ["Listed, revocable, strong only after 48 hours", "not the diff", "I read the whole diff"] {
+        let (state, applied) = f2_r9(&f2_after_r8("kept"), json!([reopening(words, Some(Needs::Lacking), false)]));
+        assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("kept"), vec![json!("reopen_unquoted")]), "{words}");
+    }
+    // Her thought counts as her drafts do.
+    let thought = "I read the PR description, not the diff";
+    assert_eq!(f2_r9(&f2_after_r8("kept"), json!([reopening(thought, Some(Needs::Lacking), false)])).0["commitments"][0]["status"], "blocked");
+}
+
+#[test]
+fn k36_a_release_is_not_reopened() {
+    let (state, applied) = f2_r9(&f2_after_r8("released"), json!([reopening(F2_R9_WORDS, None, true)]));
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("released"), vec![json!("released_not_reopenable")]));
+    // A withdrawal reopens.
+    assert_eq!(f2_r9(&f2_after_r8("withdrawn"), json!([reopening(F2_R9_WORDS, None, true)])).0["commitments"][0]["status"], "open");
+}
+
+/// A close closed before the conversation began is not listed to the Interpreter, so nothing names it.
+#[test]
+fn k36_only_a_close_she_can_see_reopens() {
+    let c1 = f2_after_r8("kept");
+    let mut rec = turn_saying(&c1, KIKO, F2_R9_DRAFT, json!([reopening(F2_R9_WORDS, None, true)]));
+    rec["interpreter"]["promises"] = json!([]);
+    let (state, applied) = apply(&c1, &rec, F2_R9_PROSE, "r1-t18", now());
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("kept"), vec![json!("no_such_promise")]));
+}
+
+#[test]
+fn k36_no_close_and_reopen_in_one_turn() {
+    let reopen = reopening("She can't, not from here", None, true);
+    let (state, applied) = apply(&holding("open"), &record(json!([close(How::Kept, Evidence::Draft(1)), reopen.clone()]), shown("open"), true), PROSE, "r1-t2", now());
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("kept"), vec![json!("closed_this_turn")]), "{applied:?}");
+    let mut kept = holding("kept");
+    kept["commitments"][0]["closedAt"] = json!(now().to_rfc3339());
+    let (state, applied) = apply(&kept, &record(json!([reopen, close(How::Kept, Evidence::Draft(1))]), listing(&kept), true), PROSE, "r1-t2", now());
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("already_closed")]), "{applied:?}");
+}
+
+/// With closed entries listed, a close or a reaffirmation naming one is refused `AlreadyClosed`, in any turn; a reopen
+/// naming an open one is refused `AlreadyOpen`.
+#[test]
+fn k36_a_closed_entry_is_closed_once() {
+    let mut kept = holding("kept");
+    kept["commitments"][0]["closedAt"] = json!(now().to_rfc3339());
+    for how in [How::Kept, How::Withdrawn] {
+        let (state, applied) = apply(&kept, &record(json!([close(how, Evidence::Draft(1))]), listing(&kept), true), PROSE, "r1-t3", now());
+        assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("kept"), vec![json!("already_closed")]), "{how:?}");
+    }
+    assert_eq!(reasons(&apply(&holding("open"), &record(json!([reopening("She can't, not from here", None, true)]), shown("open"), true), PROSE, "r1-t3", now()).1), vec![json!("already_open")]);
 }

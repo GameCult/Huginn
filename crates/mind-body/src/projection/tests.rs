@@ -2603,7 +2603,7 @@ fn k22_her_open_promises_are_in_her_view_whole_and_the_interpreters_list() {
     assert!(!packet.context.contains("open promises") && !narrate::projector_prompt(&packet, &Tuning::default()).contains("render tonight"), "the Projector gets nothing of them");
     assert_eq!((packet.promises.len(), packet.promises[0].id.as_str(), packet.promises[0].entry.as_str()), (1, "c1", "c-r1-t1-0"));
     let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &Tuning::default());
-    assert!(speech.contains("Her open promises, as id \u{2014} to whom: words:\n- c1 \u{2014} to Meta, the operator (@meta:gamecult.org), which she has no way to do, made 2026-11-17 14:05 UTC in #swarm:gamecult.org: \"I'll send the render tonight, part 0.\""), "{speech}");
+    assert!(speech.contains("Her promises, open and closed in this conversation, as id \u{2014} to whom: words:\n- c1 \u{2014} to Meta, the operator (@meta:gamecult.org), which she has no way to do, made 2026-11-17 14:05 UTC in #swarm:gamecult.org: \"I'll send the render tonight, part 0.\""), "{speech}");
     let persona = narrate::persona_prompt(&packet, "The room is warm.", &Tuning::default());
     assert!(persona.contains(line) && !persona.contains("c1") && !persona.contains("c-r1-t1-0"), "in her view, with no id: {persona}");
     // A beat shows them too: they are facts about her, not about the turn.
@@ -2795,7 +2795,8 @@ fn r7_no_clock_time_appears_anywhere_in_the_persona_prompt() {
 }
 
 /// Soul's R7: a promise closed in this conversation stays in her view, marked closed and how, while the conversation
-/// lasts; one closed before it began is gone, and the Interpreter never lists a closed one.
+/// lasts; one closed before it began is gone. K36 (map 16.28.3): the Interpreter lists the closed one too, by id, with
+/// what closed it, so her words can reopen it.
 #[test]
 fn r7_a_promise_closed_in_this_conversation_stays_in_view_marked_closed() {
     let tuning = Tuning::default();
@@ -2808,8 +2809,10 @@ fn r7_a_promise_closed_in_this_conversation_stays_in_view_marked_closed() {
     let packet = select(&inputs(Some(&exchange)), &tuning);
     assert!(packet.in_view.contains("her promise: \"KEPT-ONE\". Closed: she kept it a few minutes ago."), "{}", packet.in_view);
     assert!(!packet.in_view.contains("WITHDRAWN-LONG-AGO"), "closed before the conversation began: gone");
-    assert_eq!(packet.promises.iter().map(|promise| promise.id.as_str()).collect::<Vec<_>>(), ["c1"], "the Interpreter lists only what is open");
-    assert!(!interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning).contains("KEPT-ONE"));
+    assert_eq!(packet.promises.iter().map(|promise| (promise.id.as_str(), promise.entry.as_str())).collect::<Vec<_>>(), [("c1", "c-r1-t1-0"), ("c2", "c-kept")], "the Interpreter lists what she sees");
+    let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning);
+    assert!(speech.contains("- c2 \u{2014} to Meta, the operator (@meta:gamecult.org), closed: kept 2026-11-19 14:00 UTC, by \"done\", made 2026-11-17 14:05 UTC in #swarm:gamecult.org: \"KEPT-ONE\""), "{speech}");
+    assert!(!speech.contains("WITHDRAWN-LONG-AGO"), "a close she cannot see is not listed");
     assert!(!select(&inputs(None), &tuning).in_view.contains("KEPT-ONE"), "no conversation, no closed promise");
 }
 
@@ -2853,4 +2856,17 @@ fn k34_her_view_shows_the_exact_need_and_whether_it_was_read() {
     let search = json!({ "kind": "read", "request": { "kind": "repo", "target": "GameCult/Bifrost?q=passkey cooling" } });
     let shown = view(search, Some((&earlier, "repo:gamecult/bifrost?q=cooling passkey")));
     assert!(shown.contains("It needs her to read what a search of GameCult/Bifrost for \"passkey cooling\" finds, and she has not read that yet."), "{shown}");
+}
+
+/// K36 (map 16.28.3): a promise her own words reopened says why it is open again, in her words, and its old close and
+/// receipt are gone from her view.
+#[test]
+fn k36_her_view_says_why_it_is_open_again() {
+    let mut with = promising(1);
+    with["commitments"][0]["status"] = json!("blocked");
+    with["commitments"][0]["needs"] = json!({ "kind": "lacking" });
+    with["commitments"][0]["reopened"] = json!([{ "at": (now() - chrono::Duration::minutes(5)).to_rfc3339(), "words": "I read only the description, not the diff" }]);
+    let view = packet_of(TurnKind::Chat, &with, &chat_room(), &History::default(), 1).in_view;
+    let line = "- to Meta, the operator, Tuesday afternoon, in #swarm:gamecult.org, her promise: \"I'll send the render tonight, part 0.\". Reopened a few minutes ago: \"I read only the description, not the diff\". She has no way to do it yet.";
+    assert!(view.lines().any(|shown| shown == line), "{view}");
 }
