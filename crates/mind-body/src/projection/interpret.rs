@@ -727,16 +727,26 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
     // one paragraph in code's words naming that answer's fault (Low 5). The gaps are resolved before the accounting (Low
     // 3): a draft is accounted for by a gap only where the resolved gap names it. After the one retry every fault is per
     // item and fails closed for that item (K44, K48): a hold fault holds the drafts naming it, and a draft still accounted
-    // for nowhere is refused `Undecided`. A turn fails only on a model error, or on an answer that is not the contract
-    // twice.
+    // for nowhere is refused `Undecided`. The last answer that parsed stands (map 16.31.6, K54): when the retry is off
+    // the contract or its call fails, the first answer is decided with its faults, and `retried` reports how the retry
+    // failed. A turn fails only when no answer parsed: a model error on the first call, or no answer the contract.
     let mut retried: Option<Value> = None;
     let mut asking = prompt.clone();
+    let mut parsed_first: Option<(Answer, Vec<Value>, Vec<String>, Vec<usize>)> = None;
     let (parsed, gaps, unopened, undecided) = loop {
         let answer = match model.ask(request_id, &tuning.interpreter.model, &asking, Some(SPEECH_SCHEMA)) {
             Ok(answer) => answer,
             Err(failed) => {
                 calls.push(json!({ "usage": failed.usage, "retry": false }));
-                return json!({ "failed": failed.reason, "calls": calls, "retried": retried });
+                let mut fault = json!({ "failed": failed.reason });
+                if let Some(first) = parsed_first.take() {
+                    fault["retried"] = retried.take().unwrap_or_default();
+                    retried = Some(fault);
+                    break first;
+                }
+                fault["calls"] = json!(calls);
+                fault["retried"] = json!(retried);
+                return fault;
             }
         };
         let (fault, missed) = match serde_json::from_str::<Answer>(&answer.text) {
@@ -766,6 +776,7 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
                     }
                     fault["holds"] = json!(unopened);
                 }
+                parsed_first = Some((parsed, gaps, unopened, missing));
                 (fault, missed.join("\n\n"))
             }
             Err(error) => {
@@ -779,6 +790,11 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
             calls.push(json!({ "usage": answer.usage, "retry": false }));
             let mut fault = fault;
             fault["retried"] = retried.take().unwrap_or_default();
+            // A failed retry is a report on the decision, not the decision: an earlier answer that parsed stands.
+            if let Some(first) = parsed_first.take() {
+                retried = Some(fault);
+                break first;
+            }
             fault["calls"] = json!(calls);
             return fault;
         }

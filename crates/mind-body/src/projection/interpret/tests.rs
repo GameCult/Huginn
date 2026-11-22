@@ -2464,3 +2464,58 @@ fn k51_a_revision_beside_a_superseded_draft_is_held_under_an_open_hold() {
     assert!(held_for_meta(&d), "{d}");
     assert_eq!(d["refused"][0]["draft"].as_u64(), Some(2), "{d}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// K54 (map 16.31.6): the last answer that parsed stands. A failed retry is a report on the decision, not the decision.
+
+/// Soul's `soul_e`, inverted: a first answer that is the contract but forgets draft 2, then a retry that is not the
+/// contract. The first answer stands: draft 1 is said to Meta, draft 2 is `undecided`, and `retried` says how the retry
+/// failed, with the first answer's fault under it.
+#[test]
+fn k54_soul_e_a_usable_first_answer_stands() {
+    let forgets = json!({ "say": [say_holding(1, json!([]))], "gaps": [] }).to_string();
+    let model = answering(vec![forgets, "not the contract".to_owned()]);
+    let decision = decide(&model, "test", &x1_packet(), "The room is warm.", P3_PROSE, &Tuning::default());
+    assert!(decision.get("failed").is_none(), "{decision}");
+    assert_eq!((texts(&decision), decision["undecided"].clone()), (vec!["Meta, the two lines are ready and held.".to_owned()], json!([2])), "{decision}");
+    assert_eq!((decision["retried"]["failed"].as_str(), decision["retried"]["raw"].as_str(), decision["retried"]["retried"]["drafts"].clone()), (Some("the answer is not the speech contract"), Some("not the contract"), json!([2])), "{decision}");
+    assert_eq!((speech_prompts(&model).len(), decision["calls"].as_array().map(Vec::len)), (2, Some(2)), "{decision}");
+}
+
+/// A model error on the retry keeps the first answer, and `retried` carries the model's reason.
+#[test]
+fn k54_a_model_error_on_retry_keeps_the_first_answer() {
+    struct Once(std::cell::Cell<usize>);
+    impl Model for Once {
+        fn ask(&self, _request_id: &str, _model: &str, _prompt: &str, _schema: Option<&str>) -> std::result::Result<super::super::Answer, super::super::Failed> {
+            self.0.set(self.0.get() + 1);
+            if self.0.get() == 1 {
+                Ok(super::super::Answer { text: json!({ "say": [say_holding(1, json!([]))], "gaps": [] }).to_string(), usage: None })
+            } else {
+                Err(super::super::Failed { reason: "the connector timed out".into(), usage: None })
+            }
+        }
+    }
+    let decision = decide(&Once(std::cell::Cell::new(0)), "test", &x1_packet(), "The room is warm.", P3_PROSE, &Tuning::default());
+    assert!(decision.get("failed").is_none(), "{decision}");
+    assert_eq!((texts(&decision), decision["undecided"].clone(), decision["retried"]["failed"].as_str()), (vec!["Meta, the two lines are ready and held.".to_owned()], json!([2]), Some("the connector timed out")), "{decision}");
+    // Negative: a model error on the first call, with no answer before it, still fails the turn.
+    struct Never;
+    impl Model for Never {
+        fn ask(&self, _request_id: &str, _model: &str, _prompt: &str, _schema: Option<&str>) -> std::result::Result<super::super::Answer, super::super::Failed> {
+            Err(super::super::Failed { reason: "the connector timed out".into(), usage: None })
+        }
+    }
+    let failed = decide(&Never, "test", &x1_packet(), "The room is warm.", P3_PROSE, &Tuning::default());
+    assert_eq!((failed["failed"].as_str(), failed.get("said")), (Some("the connector timed out"), None), "{failed}");
+    // Negative: an answer off the contract, then a retry whose call fails, fails the turn: no answer parsed.
+    struct OffThenError(std::cell::Cell<usize>);
+    impl Model for OffThenError {
+        fn ask(&self, _request_id: &str, _model: &str, _prompt: &str, _schema: Option<&str>) -> std::result::Result<super::super::Answer, super::super::Failed> {
+            self.0.set(self.0.get() + 1);
+            if self.0.get() == 1 { Ok(super::super::Answer { text: "not the contract".into(), usage: None }) } else { Err(super::super::Failed { reason: "the connector timed out".into(), usage: None }) }
+        }
+    }
+    let failed = decide(&OffThenError(std::cell::Cell::new(0)), "test", &x1_packet(), "The room is warm.", P3_PROSE, &Tuning::default());
+    assert_eq!((failed["failed"].as_str(), failed["retried"]["failed"].as_str(), failed.get("said")), (Some("the connector timed out"), Some("the answer is not the speech contract"), None), "{failed}");
+}
