@@ -1633,3 +1633,77 @@ fn k37_the_interpreter_sees_holds_by_id() {
     assert!(prompt.contains("`hold` opens a hold when a line listed below asks him not to post or share something somewhere yet") && prompt.contains("`holds`, on each line and addition, names every hold listed below") && prompt.contains("`hold_released` closes a hold listed below"), "{prompt}");
     assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","reopen","hold","hold_released","read","unsent"]"#) && SPEECH_SCHEMA.contains(r#""required":["draft","mentions","in_reply_to","holds","promises"]"#));
 }
+
+// ---------------------------------------------------------------------------------------------
+// K38 (map 16.29.2, `persona-unbacked-intent-say-then-amend`): her line posts as she meant it. A `missing_affordance` gap
+// accounts for no draft; it annotates a line that is said. The prose and drafts are R15's verbatim
+// (`variants/R15/sims/E.1.md` lines 241-245, `E.2.md` lines 182-186).
+
+const E1_AQUA_R1: &str = "I can start on the kettle now. A file is something I can make and check by listening before I send it. I don't yet know how long the render takes, so I'll say that plainly instead of promising a time. The question about the horn can ride along, since I still want it.\n\n<typed>Meta, yes, I'll render the kettle as an actual file for you tonight and post it here. If it isn't right by then, I'll tell you so and not send something I wouldn't play myself. One thing I'm curious about: when you listened to the horn, did it go wrong in your ear or in your gut?</typed>";
+const E2_EUREKA_R1: &str = "Kiko wants it on her phone, so a file, not pasted text. I'll answer her. I don't know yet whether this channel carries attachments from me, and I won't say it's sent until it is.\n\n<typed>Sure, Kiko. I'll send the door-fix diff as a file. If attachments don't go through here, tell me where else it can reach you.</typed>\n\nMeta's thread can keep scrolling. Her questions to Aqua and Heimdall aren't mine to answer.";
+
+/// R15's answer: the reach gapped on draft 1, and nothing said.
+fn gap_alone(detail: &str) -> String {
+    json!({ "say": [], "gaps": [{ "kind": "missing_affordance", "draft": 1, "quote": null, "detail": detail }] }).to_string()
+}
+
+/// The answer R15 should have given: draft 1 said with the promise she cannot do, typed `lacking`, and the gap.
+fn said_and_gapped(to: &str, promise: &str) -> String {
+    json!({ "say": [{ "draft": 1, "mentions": [to], "in_reply_to": null, "holds": [], "promises": [{ "words": promise, "to": to, "reaffirms": null, "needs": { "kind": "lacking", "read": null } }] }], "gaps": [{ "kind": "missing_affordance", "draft": 1, "quote": null, "detail": "" }] }).to_string()
+}
+
+/// The decision over `prose` when the Interpreter first answers with the gap alone, then says and gaps; with its prompts.
+fn retried_to_say(prose: &str, to: &str, promise: &str) -> (Value, Vec<String>) {
+    let model = answering(vec![gap_alone("cannot send a file"), said_and_gapped(to, promise)]);
+    let decision = decide(&model, "test", &packet(), "The room is warm.", prose, &Tuning::default());
+    (decision, speech_prompts(&model))
+}
+
+/// What she is told of `decision` next turn, on its receipts.
+fn told_of(decision: &Value) -> Vec<String> {
+    let posted: Vec<Value> = decision["said"].as_array().into_iter().flatten().enumerate().map(|(at, line)| json!({ "event": (9 + at).to_string(), "room": line["room"], "text": line["text"] })).collect();
+    crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": [] })).unwrap().lines(packet().forms)
+}
+
+#[test]
+fn k38_e1_r1_aqua_gap_alone_is_retried() {
+    let (decision, prompts) = retried_to_say(E1_AQUA_R1, "@meta:gamecult.org", "I'll render the kettle as an actual file for you tonight");
+    assert_eq!((decision["retried"]["failed"].as_str(), decision["retried"]["drafts"].clone()), (Some("the answer leaves drafts unaccounted"), json!([1])), "{decision}");
+    assert!(prompts.len() == 2 && prompts[1].contains("left drafts 1 accounted for nowhere") && prompts[1].contains("a gap of kind addressee or elsewhere that names it"), "{prompts:?}");
+    assert_eq!(texts(&decision).len(), 1, "draft 1 posts as she wrote it: {decision}");
+    assert!(texts(&decision)[0].starts_with("Meta, yes, I'll render the kettle as an actual file"), "{decision}");
+    let (state, applied) = committed(&decision, E1_AQUA_R1);
+    assert_eq!((state["commitments"][0]["status"].as_str(), state["commitments"][0]["needs"]["kind"].as_str(), applied.opened.len()), (Some("blocked"), Some("lacking"), 1), "{applied:?}");
+}
+
+#[test]
+fn k38_e2_r1_eureka_said_and_gapped() {
+    let (decision, _) = retried_to_say(E2_EUREKA_R1, KIKO, "I'll send the door-fix diff as a file");
+    assert_eq!(texts(&decision), ["Sure, Kiko. I'll send the door-fix diff as a file. If attachments don't go through here, tell me where else it can reach you."], "{decision}");
+    let told = told_of(&decision);
+    assert!(told.iter().any(|line| line.contains("It promises something he has no way to do, now or later")), "her next outcome carries the promise row: {told:?}");
+    // Negative: the gap alone, asked again and answered the same, fails the turn; nothing is said and no gap withholds it.
+    let never = answered(&packet(), E2_EUREKA_R1, serde_json::from_str(&gap_alone("cannot attach")).unwrap());
+    assert_eq!((never["failed"].as_str(), never["retried"]["drafts"].clone()), (Some("the answer leaves drafts unaccounted"), json!([1])), "{never}");
+}
+
+#[test]
+fn k38_addressee_and_elsewhere_still_account() {
+    for kind in ["addressee", "elsewhere"] {
+        let decision = answered(&packet(), E2_EUREKA_R1, json!({ "say": [], "gaps": [{ "kind": kind, "draft": 1, "quote": null, "detail": "" }] }));
+        assert!(decision.get("failed").is_none() && decision.get("retried").is_none(), "{kind}: {decision}");
+        assert_eq!((decision["gaps"][0]["kind"].as_str(), decision["gaps"][0]["from"].as_str(), texts(&decision).len()), (Some(kind), Some("draft"), 0), "{kind}: {decision}");
+    }
+}
+
+/// Negative: a reach in her thought alone still accounts for no draft, and is still told her.
+#[test]
+fn k38_a_thought_only_reach_accounts_for_no_draft() {
+    let thought = json!({ "kind": "missing_affordance", "draft": null, "quote": "A file is something I can make and check by listening", "detail": "" });
+    let alone = answered(&packet(), E1_AQUA_R1, json!({ "say": [], "gaps": [thought.clone()] }));
+    assert_eq!((alone["failed"].as_str(), alone["retried"]["drafts"].clone()), (Some("the answer leaves drafts unaccounted"), json!([1])), "{alone}");
+    let decision = answered(&packet(), E1_AQUA_R1, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [] }], "gaps": [thought] }));
+    assert_eq!((decision["gaps"][0]["from"].as_str(), texts(&decision).len()), (Some("thought"), 1), "{decision}");
+    let told = told_of(&decision);
+    assert!(told.iter().any(|line| line.contains("reached for something he has no way to do from here") && line.contains("In his thought:")), "{told:?}");
+}
