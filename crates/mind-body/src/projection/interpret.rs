@@ -346,12 +346,13 @@ struct Answer {
     /// reported and the rest stand.
     #[serde(default)]
     reopen: Vec<Value>,
-    /// Holds the lines she heard ask of her (map 16.28.5), read item by item; and holds their askers let go, each by the
-    /// asker's line and nothing else (map 16.29.3), so a release that cites anything else is not the contract.
+    /// Holds the lines she heard ask of her (map 16.28.5), and holds their askers let go, each by the asker's line and
+    /// nothing else (map 16.29.3): both read item by item, so one that is not the contract is reported, its hold stays as
+    /// it was, and the rest of the answer stands.
     #[serde(default)]
     hold: Vec<Value>,
     #[serde(default)]
-    hold_released: Vec<ProposedRelease>,
+    hold_released: Vec<Value>,
 }
 
 /// A hold as the answer opens it: the asker's line by id, their words naming what is held and where, and where it covers.
@@ -366,7 +367,7 @@ struct ProposedHold {
 
 /// A hold's release as the answer carries it: the hold's id, and the asker's line that lets it go. Code cannot tell from her
 /// prose who let a hold go, so her thought releases nothing (map 16.29.3).
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProposedRelease {
     hold: String,
@@ -692,7 +693,7 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
     // 3): a draft is accounted for by a gap only where the resolved gap names it.
     let mut retried: Option<Value> = None;
     let mut asking = prompt.clone();
-    let (parsed, gaps) = loop {
+    let (parsed, gaps, unopened) = loop {
         let answer = match model.ask(request_id, &tuning.interpreter.model, &asking, Some(SPEECH_SCHEMA)) {
             Ok(answer) => answer,
             Err(failed) => {
@@ -705,9 +706,11 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
                 let gaps: Vec<Value> = parsed.gaps.iter().map(|raw| gap(prose, &found, raw)).collect();
                 let missing = unaccounted(&parsed, &gaps, prose, &found);
                 let unopened = hold_faults(&parsed, packet);
-                if missing.is_empty() && unopened.is_empty() {
+                // A hold fault the retry did not mend fails closed for what it guards, never for the turn: each draft
+                // naming that hold is held (`held_by`), every other draft is decided, and the fault is reported.
+                if missing.is_empty() && (unopened.is_empty() || retried.is_some()) {
                     calls.push(json!({ "usage": answer.usage, "retry": false }));
-                    break (parsed, gaps);
+                    break (parsed, gaps, unopened);
                 }
                 let mut fault = json!({ "raw": answer.text });
                 let mut missed: Vec<String> = Vec::new();
@@ -756,6 +759,9 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
     let mut decision = json!({ "said": [], "refused": [], "gaps": gaps, "lines": lines, "promises": packet.promises, "holds": packet.holds, "conversation_reads": conversation_reads, "calls": calls, "read": null, "at_ms": packet.now_ms });
     if let Some(retried) = retried {
         decision["retried"] = retried;
+    }
+    if !unopened.is_empty() {
+        decision["hold_faults"] = json!(unopened);
     }
     // Each unsent draft with its words and its quote as located in her prose, so her outcome can tell her a declined one
     // did not go out, and the thought it cites (map 16.26, 16.29.8). This answer decided every draft of the wake, so an
@@ -958,10 +964,10 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
             Err(_) => state_unused.push(raw),
         }
     }
-    for proposed in parsed.hold_released {
-        match release_of(&proposed) {
+    for raw in parsed.hold_released {
+        match serde_json::from_value::<ProposedRelease>(raw.clone()).ok().and_then(|proposed| release_of(&proposed)) {
             Some(release) => proposals.push(json!(release)),
-            None => state_unused.push(json!(proposed)),
+            None => state_unused.push(raw),
         }
     }
     decision["state"] = json!(proposals);

@@ -159,9 +159,25 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
             outcome.omitted.push(format!("a line said with no receipt that it went out: {}", line["text"]));
         }
     }
+    // Whether these words reached `room` by a receipt: a line posted there, or an addition the actuator made there. The
+    // receipts alone say what reached a room (I16.10), so no row tells her "Nothing of this reached" a room her words
+    // reached, whatever else the decision says of their draft (a decline, a second amendment, a hold).
+    let reached = |text: &str| {
+        let posted = receipts.iter().any(|posted| room.as_deref() == Some(posted.room.as_str()) && posted.text == text);
+        let added = decision["amended"].as_array().into_iter().flatten().any(|amended| {
+            amended["room"].as_str() == room.as_deref() && amended["added"].as_str() == Some(text) && record["edited"].as_array().into_iter().flatten().any(|receipt| receipt["event"] == amended["event"] && receipt["refusal"].is_null())
+        });
+        posted || added
+    };
     for refusal in decision["refused"].as_array().into_iter().flatten() {
+        if words(&refusal["text"]).is_some_and(|text| reached(&text)) {
+            outcome.omitted.push(format!("a refusal ({}) of words a receipt shows reached the room: {}", refusal["reason"], refusal["text"]));
+            continue;
+        }
+        // `Used` and `Duplicate` are the Interpreter naming one draft, or one draft's words, twice: they are not told, as
+        // `NoDraft` is not (they fall to the last arm, and are reported).
         match (serde_json::from_value::<Refusal>(refusal["reason"].clone()), words(&refusal["text"])) {
-            (Ok(reason @ (Refusal::Echo | Refusal::OverLines | Refusal::NoRoom | Refusal::NotQuotable | Refusal::Used | Refusal::Duplicate | Refusal::SecondAmend)), Some(text)) => outcome.parts.push(Part::Refused { reason, room: room.clone(), text }),
+            (Ok(reason @ (Refusal::Echo | Refusal::OverLines | Refusal::NoRoom | Refusal::NotQuotable | Refusal::SecondAmend)), Some(text)) => outcome.parts.push(Part::Refused { reason, room: room.clone(), text }),
             (Ok(Refusal::NotAmendable), Some(added)) => outcome.parts.push(Part::NotAmended { refusal: None, room: room.clone(), added }),
             (Ok(reason @ (Refusal::Private | Refusal::SecondNote)), Some(_)) => outcome.parts.push(Part::NoteRefused(reason)),
             (Ok(Refusal::Held), Some(_)) => outcome.parts.push(Part::HeldFor { room: room.clone(), who: words(&refusal["hold"]["who"]) }),
@@ -261,6 +277,8 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     // superseded one is not, since a later draft or later prose of hers stands in its place.
     for unsent in decision["unsent"].as_array().into_iter().flatten().filter(|unsent| unsent["how"] == "declined") {
         match (words(&unsent["words"]), words(&unsent["quote"])) {
+            // A receipt says the draft went out: the receipt wins, and the decline is not told.
+            (Some(text), Some(_)) if reached(&text) => outcome.omitted.push(format!("a declined draft a receipt shows went out: {unsent}")),
             (Some(text), Some(thought)) => outcome.parts.push(Part::Declined { room: room.clone(), text, thought }),
             _ => outcome.omitted.push(format!("a declined draft without its words or its thought: {unsent}")),
         }
@@ -417,8 +435,8 @@ impl Part {
                 None => format!(" That turn had no room for {obj} to speak in, so it was not sent."),
             },
             Self::Refused { reason: Refusal::NotQuotable, text, .. } => format!(" the line {subj} meant to reply to is not one {subj} can reply to here.{}", wrote(text)),
-            // Code's own reason, as the report says it (map 16.29.8): every refused act with words is told.
-            Self::Refused { reason: reason @ (Refusal::Used | Refusal::Duplicate | Refusal::SecondAmend), text, .. } => format!(" {}.{}", reason.why(), wrote(text)),
+            // Code's own reason, as the report says it (map 16.29.8): her words did not reach where she meant them.
+            Self::Refused { reason: Refusal::SecondAmend, text, .. } => format!(" {}.{}", Refusal::SecondAmend.why(), wrote(text)),
             Self::Refused { text, .. } => format!(" {subj} had already sent {} that turn.{}", lines_word(), wrote(text)),
             Self::Gap { kind: GapKind::Addressee, quote, .. } => after(format!("{cap_subj} meant to send this and it was unclear to whom"), quote),
             Self::Gap { kind: GapKind::Elsewhere, quote, .. } => after(format!("{cap_subj} meant this for another room or another time, and nothing carries it there; it arrives only if {subj} send{s} it there"), quote),
