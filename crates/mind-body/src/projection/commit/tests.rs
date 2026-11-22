@@ -526,6 +526,7 @@ fn k33_b2_the_published_schema_carries_what_the_commit_writes() {
     entries[3]["reaffirmed"] = json!([{ "at": now().to_rfc3339(), "event": "8", "words": "I'll read it" }]);
     entries[3]["readAt"] = json!(now().to_rfc3339());
     entries[3]["readId"] = json!("r1-t2-r1");
+    entries[3]["readOf"] = json!("web:https://ccrma.stanford.edu/~jos/pasp/");
     for (at, entry) in entries.iter_mut().enumerate() {
         entry["id"] = json!(format!("c-r1-t1-{at}"));
     }
@@ -544,4 +545,191 @@ fn k33_b2_the_published_schema_carries_what_the_commit_writes() {
         bad["commitments"][0]["needs"] = needs.clone();
         assert!(huginn_mind::persona::validate_document(&me, &bad).is_err(), "{needs}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// K34 (map 16.27): a read need is kept only by a read of what the promise asks for.
+
+/// Heimdall's promise in F.2, and the search it needed as R13 recorded it.
+const PASSKEY_SEARCH: &str = "GameCult/Bifrost?q=passkey enrolment cooling off";
+const F2_PROMISE: &str = "Let me read the enrolment code and come back with what it does.";
+const F2_PROSE: &str = "I'll open the pull request now and read what the enrolment code does. That answers part of it, from the PR description rather than the code itself. <typed>Kiko, I read #85. That is from the PR description, not the code.</typed>";
+
+/// A turn of `holding`'s c1 (to Kiko) that says the one draft of `F2_PROSE`, keeping c1, with `reads` this wake.
+fn keeping_c1(holding: &Value, reads: Value) -> Value {
+    let mut rec = turn_saying(holding, KIKO, "Kiko, I read #85. That is from the PR description, not the code.", json!([closing(How::Kept, Evidence::Draft(1), Some("That answers part of it, from the PR description rather than the code itself"), false)]));
+    rec["interpreter"]["reads"] = reads;
+    rec
+}
+
+fn returned(n: usize, target: &str, text: &str, after: Option<usize>) -> Value {
+    let mut read = json!({ "n": n, "ok": true, "request": { "kind": "repo", "target": target }, "what": "it", "text": text });
+    if let Some(after) = after {
+        read["after_byte"] = json!(after);
+    }
+    read
+}
+
+/// F.2 r6 to r8, replayed: the promise needs a search; the search returned and left a receipt (as R13's commit wrote
+/// it, and with `readOf`); the conversation holds the search as found; this wake read #85; the Interpreter judged
+/// `still_stands` false. A search reads nothing, so the keep is refused `needs_unread`.
+#[test]
+fn k34_f2_a_search_receipt_never_keeps_the_promise() {
+    let needs = Needs::Read { request: ReadRequest::Repo(PASSKEY_SEARCH.into()) };
+    let search_key = ReadRequest::Repo(PASSKEY_SEARCH.into()).normal();
+    for read_of in [None, Some(search_key.clone())] {
+        let mut c1 = holding_one(KIKO, F2_PROMISE, &needs, "open");
+        c1["commitments"][0]["readAt"] = json!((now() - Duration::minutes(10)).to_rfc3339());
+        c1["commitments"][0]["readId"] = json!("r1-t13-r1");
+        if let Some(of) = &read_of {
+            c1["commitments"][0]["readOf"] = json!(of);
+        }
+        let mut rec = keeping_c1(&c1, json!([returned(1, "GameCult/Bifrost#85", "#85 Passkeys (opened by heimdall, merged)\n\nDuring the 48 hours", Some(0))]));
+        rec["interpreter"]["conversation_reads"] = json!([{ "key": search_key, "found": true }]);
+        let (state, applied) = apply(&c1, &rec, F2_PROSE, "r1-t16", now());
+        assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("needs_unread")]), "{read_of:?}: {state}");
+        // The search's receipt answers nothing, so it is cleared.
+        assert!(RECEIPT.iter().all(|field| state["commitments"][0].get(*field).is_none()), "{state}");
+    }
+}
+
+/// A read of a repo's listing (its pull requests) answers no need for a file, pull request or commit in it; a bare repo
+/// is answered by its root or its README; anything else by itself, in normal form.
+#[test]
+fn k34_only_the_thing_itself_answers_a_need() {
+    let kept = |need: &str, read: &str| {
+        let c1 = holding_one(KIKO, F2_PROMISE, &Needs::Read { request: ReadRequest::Repo(need.into()) }, "open");
+        apply(&c1, &keeping_c1(&c1, json!([returned(1, read, "x", Some(0))])), F2_PROSE, "r1-t2", now()).0["commitments"][0]["status"].as_str().unwrap().to_owned()
+    };
+    for (need, read) in [
+        ("GameCult/Bifrost/src/passkey.rs", "GameCult/Bifrost"),
+        ("GameCult/Bifrost#85", "GameCult/Bifrost"),
+        ("GameCult/Bifrost@abcdef1", "GameCult/Bifrost"),
+        ("GameCult/Bifrost#85", "GameCult/Bifrost?q=passkey"),
+        ("GameCult/Bifrost", "GameCult/Bifrost/src/lib.rs"),
+        ("GameCult/Bifrost", "GameCult/Bifrost?q=passkey"),
+        ("GameCult/Bifrost#85", "GameCult/Bifrost#86"),
+    ] {
+        assert_eq!(kept(need, read), "open", "{need} by {read}");
+    }
+    for (need, read) in [
+        ("GameCult/Bifrost#85", "GameCult/bifrost#085"),
+        ("GameCult/Bifrost/src/passkey.rs", "GameCult/Bifrost/src/passkey.rs"),
+        ("GameCult/Bifrost", "GameCult/bifrost"),
+        ("GameCult/Bifrost", "GameCult/Bifrost/README.md"),
+        ("GameCult/Bifrost", "GameCult/Bifrost/readme"),
+    ] {
+        assert_eq!(kept(need, read), "kept", "{need} by {read}");
+    }
+}
+
+/// An exact read writes a receipt that names what it read, and a later keep rests on it.
+#[test]
+fn k34_an_exact_read_keeps_on_its_receipt() {
+    let c1 = holding_one(KIKO, F2_PROMISE, &Needs::Read { request: ReadRequest::Repo("GameCult/Bifrost#85".into()) }, "open");
+    let mut elsewhere = record(json!([]), listing(&c1), false);
+    elsewhere["interpreter"]["said"] = json!([]);
+    elsewhere["interpreter"]["reads"] = json!([returned(1, "GameCult/Bifrost#85", "x", Some(0))]);
+    let (read, _) = apply(&c1, &elsewhere, "He reads it.", "r1-t2", now());
+    assert_eq!(read["commitments"][0]["readOf"], "repo:gamecult/bifrost#85", "{read}");
+    assert_eq!(apply(&read, &keeping_c1(&read, json!([])), F2_PROSE, "r1-t3", now()).0["commitments"][0]["status"], "kept");
+}
+
+/// A read whose continuation failed (no `after_byte`) writes no receipt, and a search writes none either.
+#[test]
+fn k34_a_failed_continuation_writes_no_receipt() {
+    let c1 = holding_one(KIKO, F2_PROMISE, &Needs::Read { request: ReadRequest::Repo("GameCult/Bifrost#85".into()) }, "open");
+    let mut rec = record(json!([]), listing(&c1), false);
+    rec["interpreter"]["said"] = json!([]);
+    rec["interpreter"]["reads"] = json!([returned(1, "GameCult/Bifrost#85", "x", None)]);
+    let (state, applied) = apply(&c1, &rec, "x", "r1-t2", now());
+    assert!(state["commitments"][0].get("readAt").is_none() && applied.read.is_empty(), "{state}");
+    let search = holding_one(KIKO, F2_PROMISE, &Needs::Read { request: ReadRequest::Repo(PASSKEY_SEARCH.into()) }, "open");
+    let mut rec = record(json!([]), listing(&search), false);
+    rec["interpreter"]["said"] = json!([]);
+    rec["interpreter"]["reads"] = json!([returned(1, PASSKEY_SEARCH, "- #85 Passkeys", Some(0))]);
+    assert!(apply(&search, &rec, "x", "r1-t2", now()).0["commitments"][0].get("readAt").is_none());
+}
+
+/// An outside put that changes a need's target leaves a receipt that answers the old one: it is no receipt, it is
+/// cleared, and the keep is refused.
+#[test]
+fn k34_an_outside_target_change_clears_the_receipt() {
+    let mut c1 = holding_one(KIKO, F2_PROMISE, &Needs::Read { request: ReadRequest::Repo("GameCult/Bifrost#85".into()) }, "open");
+    c1["commitments"][0]["readAt"] = json!(now().to_rfc3339());
+    c1["commitments"][0]["readId"] = json!("r1-t2-r1");
+    c1["commitments"][0]["readOf"] = json!("repo:gamecult/bifrost#85");
+    assert!(receipt(&c1["commitments"][0]).is_some());
+    c1["commitments"][0]["needs"] = json!(Needs::Read { request: ReadRequest::Repo("GameCult/Bifrost#86".into()) });
+    assert!(receipt(&c1["commitments"][0]).is_none());
+    let (state, applied) = apply(&c1, &keeping_c1(&c1, json!([])), F2_PROSE, "r1-t3", now());
+    assert_eq!(reasons(&applied), vec![json!("needs_unread")]);
+    assert!(RECEIPT.iter().all(|field| state["commitments"][0].get(*field).is_none()), "{state}");
+}
+
+/// `readAt` that is no RFC 3339 time is no receipt.
+#[test]
+fn k34_a_bad_read_at_is_no_receipt() {
+    let mut c1 = holding_one(KIKO, F2_PROMISE, &Needs::Read { request: ReadRequest::Repo("GameCult/Bifrost#85".into()) }, "open");
+    c1["commitments"][0]["readOf"] = json!("repo:gamecult/bifrost#85");
+    for at in [json!("yesterday"), json!(""), json!(5)] {
+        c1["commitments"][0]["readAt"] = at.clone();
+        assert_eq!(reasons(&apply(&c1, &keeping_c1(&c1, json!([])), F2_PROSE, "r1-t3", now()).1), vec![json!("needs_unread")], "{at}");
+    }
+}
+
+/// A field no kind of `Needs` names makes it malformed, as P1 holds it: `request` on a `words` need, a stray field on a
+/// lacking need, on a read need, or on its request.
+#[test]
+fn k34_a_stray_field_on_a_need_is_malformed() {
+    for needs in [
+        json!({ "kind": "words", "request": { "kind": "repo", "target": "GameCult/Bifrost#85" } }),
+        json!({ "kind": "lacking", "why": "no" }),
+        json!({ "kind": "read", "request": { "kind": "repo", "target": "GameCult/Bifrost#85" }, "doable": true }),
+        json!({ "kind": "read", "request": { "kind": "repo", "target": "GameCult/Bifrost#85", "quote": "x" } }),
+    ] {
+        assert!(serde_json::from_value::<Needs>(needs.clone()).is_err(), "{needs}");
+        let mut c1 = holding("open");
+        c1["commitments"][0]["needs"] = needs.clone();
+        let kept = closing(How::Kept, Evidence::Draft(1), Some("She can't, not from here"), false);
+        assert_eq!(reasons(&apply(&c1, &record(json!([kept]), listing(&c1), true), PROSE, "r1-t2", now()).1), vec![json!("needs_malformed")], "{needs}");
+    }
+}
+
+/// A search finds; the promise then names what it found (`promise_need`): only an open promise that needs a search of
+/// that repo, only an item a search this wake listed. The receipt is cleared, and a read of the item named then keeps
+/// it, in the same turn too.
+#[test]
+fn k34_a_search_names_what_the_promise_needs() {
+    let needs = Needs::Read { request: ReadRequest::Repo(PASSKEY_SEARCH.into()) };
+    let mut c1 = holding_one(KIKO, F2_PROMISE, &needs, "open");
+    c1["commitments"][0]["readAt"] = json!(now().to_rfc3339());
+    c1["commitments"][0]["readId"] = json!("r1-t13-r1");
+    let search = returned(1, PASSKEY_SEARCH, "- #85 Passkeys: enrolment under a fresh sign-in (pull request merged, opened by heimdall, 2026-11-18)", Some(10));
+    let naming = |target: &str| json!(Proposal::PromiseNeed { promise: "c1".into(), request: ReadRequest::Repo(target.into()), evidence: Evidence::Read(1) });
+    let quiet = |state: Value, holding: &Value, reads: Value| {
+        let mut rec = record(state, listing(holding), false);
+        rec["interpreter"]["said"] = json!([]);
+        rec["interpreter"]["reads"] = reads;
+        rec
+    };
+    let (state, applied) = apply(&c1, &quiet(json!([naming("GameCult/Bifrost#85")]), &c1, json!([search.clone()])), "x", "r1-t14", now());
+    let entry = &state["commitments"][0];
+    assert_eq!((entry["needs"].clone(), applied.retargeted.len()), (json!({ "kind": "read", "request": { "kind": "repo", "target": "GameCult/Bifrost#85" } }), 1), "{state}");
+    assert!(RECEIPT.iter().all(|field| entry.get(*field).is_none()), "{state}");
+    // What the search did not list, another repo, and a read that is no search: refused.
+    for (target, reads) in [("GameCult/Bifrost#86", json!([search.clone()])), ("GameCult/Lodur#85", json!([search.clone()])), ("GameCult/Bifrost#85", json!([returned(1, "GameCult/Bifrost#84", "- #85 Passkeys", Some(0))]))] {
+        assert_eq!(reasons(&apply(&c1, &quiet(json!([naming(target)]), &c1, reads), "x", "r1-t14", now()).1), vec![json!("not_surfaced")], "{target}");
+    }
+    // A promise whose need is no search is not renamed.
+    let exact = holding_one(KIKO, F2_PROMISE, &Needs::Read { request: ReadRequest::Repo("GameCult/Bifrost#84".into()) }, "open");
+    assert_eq!(reasons(&apply(&exact, &quiet(json!([naming("GameCult/Bifrost#85")]), &exact, json!([search.clone()])), "x", "r1-t14", now()).1), vec![json!("not_surfaced")]);
+    // No such read.
+    assert_eq!(reasons(&apply(&c1, &quiet(json!([naming("GameCult/Bifrost#85")]), &c1, json!([])), "x", "r1-t14", now()).1), vec![json!("no_such_read")]);
+    // One wake: the search, then #85 read, then the keep. Naming it is her own turn's change, not an outside put.
+    let mut rec = keeping_c1(&c1, json!([search, returned(2, "GameCult/Bifrost#85", "#85 Passkeys", Some(0))]));
+    let keep = rec["interpreter"]["state"][0].clone();
+    rec["interpreter"]["state"] = json!([naming("GameCult/Bifrost#85"), keep]);
+    let (state, applied) = apply(&c1, &rec, F2_PROSE, "r1-t16", now());
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("kept"), Vec::<Value>::new()), "{state}");
 }

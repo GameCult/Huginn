@@ -425,7 +425,8 @@ impl Part {
             Self::StillOpen { reason: StateRefusal::CloseContradicted, .. } => format!(" {poss} own thought held it as still owed, so it was not closed."),
             Self::StillOpen { reason: StateRefusal::CloseUnquoted, .. } => format!(" no words of {poss} own thought that turn, outside what {subj} wrote to send, took the close up, so it was not closed."),
             Self::StillOpen { reason: StateRefusal::NeedsUnread, read, .. } => match read {
-                Some(read) => format!(" keeping it needs {obj} to read {}, and no read of it had come back to {obj} before {subj} wrote that line, so it was not kept.", read.what(her)),
+                Some(read) if read.search() => format!(" keeping it needs {obj} to read what {} finds, and a search reads none of what it finds, so it was not kept.", read.what(her)),
+                Some(read) =>format!(" keeping it needs {obj} to read {}, and no read of it had come back to {obj} before {subj} wrote that line, so it was not kept.", read.what(her)),
                 None => format!(" keeping it needs a read, and none had come back to {obj} before {subj} wrote that line, so it was not kept."),
             },
             Self::StillOpen { reason: StateRefusal::NeedsMalformed, .. } => format!(" what keeping it needs was never recorded plainly, so it cannot be kept; {subj} can withdraw it."),

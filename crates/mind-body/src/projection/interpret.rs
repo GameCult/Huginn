@@ -71,7 +71,7 @@ pub(crate) const SPEECH_OPENING: &str = "You decide what one person says aloud i
 
 /// The speech contract, sent as the schema turn's output schema (`--json-schema`): the drafts she sends now by number,
 /// and the gaps. The model writes no words of hers.
-pub(crate) const SPEECH_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["say","gaps","amend","suggest","state","read","unsent"],"properties":{"unsent":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","how","quote"],"properties":{"draft":{"type":"integer"},"how":{"type":"string","enum":["held","superseded"]},"quote":{"type":"string"}}}},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target","quote"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"},"quote":{"type":"string"}}},"state":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","promise","how","evidence","thought","still_stands"],"properties":{"kind":{"type":"string","enum":["promise_close"]},"promise":{"type":"string"},"how":{"type":"string","enum":["kept","withdrawn","released"]},"evidence":{"type":"object","additionalProperties":false,"required":["draft","line","read"],"properties":{"draft":{"type":["integer","null"]},"line":{"type":["string","null"]},"read":{"type":["integer","null"]}}},"thought":{"type":["string","null"]},"still_stands":{"type":"boolean"}}}},"suggest":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","about","private"],"properties":{"kind":{"type":"string","enum":["feedback","idea"]},"draft":{"type":"integer","minimum":1},"about":{"type":["string","null"]},"private":{"type":"boolean"}}}},"amend":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["target","draft","promises"],"properties":{"target":{"type":"string"},"draft":{"type":"integer","minimum":1},"promises":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["words","to","reaffirms","needs"],"properties":{"words":{"type":"string"},"to":{"type":["string","null"]},"reaffirms":{"type":["string","null"]},"needs":{"type":"object","additionalProperties":false,"required":["kind","read"],"properties":{"kind":{"type":"string","enum":["words","read","lacking"]},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"}}}}}}}}}}},"say":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","mentions","in_reply_to","promises"],"properties":{"draft":{"type":"integer","minimum":1},"mentions":{"type":"array","items":{"type":"string"}},"in_reply_to":{"type":["string","null"]},"promises":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["words","to","reaffirms","needs"],"properties":{"words":{"type":"string"},"to":{"type":["string","null"]},"reaffirms":{"type":["string","null"]},"needs":{"type":"object","additionalProperties":false,"required":["kind","read"],"properties":{"kind":{"type":"string","enum":["words","read","lacking"]},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"}}}}}}}}}}},"gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","quote","detail"],"properties":{"kind":{"type":"string","enum":["addressee","elsewhere","missing_affordance","unwritten"]},"draft":{"type":["integer","null"]},"quote":{"type":["string","null"]},"detail":{"type":"string"}}}}}}"#;
+pub(crate) const SPEECH_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["say","gaps","amend","suggest","state","need","read","unsent"],"properties":{"need":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["promise","target"],"properties":{"promise":{"type":"string"},"target":{"type":"string"}}}},"unsent":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","how","quote"],"properties":{"draft":{"type":"integer"},"how":{"type":"string","enum":["held","superseded"]},"quote":{"type":"string"}}}},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target","quote"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"},"quote":{"type":"string"}}},"state":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","promise","how","evidence","thought","still_stands"],"properties":{"kind":{"type":"string","enum":["promise_close"]},"promise":{"type":"string"},"how":{"type":"string","enum":["kept","withdrawn","released"]},"evidence":{"type":"object","additionalProperties":false,"required":["draft","line","read"],"properties":{"draft":{"type":["integer","null"]},"line":{"type":["string","null"]},"read":{"type":["integer","null"]}}},"thought":{"type":["string","null"]},"still_stands":{"type":"boolean"}}}},"suggest":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","about","private"],"properties":{"kind":{"type":"string","enum":["feedback","idea"]},"draft":{"type":"integer","minimum":1},"about":{"type":["string","null"]},"private":{"type":"boolean"}}}},"amend":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["target","draft","promises"],"properties":{"target":{"type":"string"},"draft":{"type":"integer","minimum":1},"promises":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["words","to","reaffirms","needs"],"properties":{"words":{"type":"string"},"to":{"type":["string","null"]},"reaffirms":{"type":["string","null"]},"needs":{"type":"object","additionalProperties":false,"required":["kind","read"],"properties":{"kind":{"type":"string","enum":["words","read","lacking"]},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"}}}}}}}}}}},"say":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","mentions","in_reply_to","promises"],"properties":{"draft":{"type":"integer","minimum":1},"mentions":{"type":"array","items":{"type":"string"}},"in_reply_to":{"type":["string","null"]},"promises":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["words","to","reaffirms","needs"],"properties":{"words":{"type":"string"},"to":{"type":["string","null"]},"reaffirms":{"type":["string","null"]},"needs":{"type":"object","additionalProperties":false,"required":["kind","read"],"properties":{"kind":{"type":"string","enum":["words","read","lacking"]},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"}}}}}}}}}}},"gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","quote","detail"],"properties":{"kind":{"type":"string","enum":["addressee","elsewhere","missing_affordance","unwritten"]},"draft":{"type":["integer","null"]},"quote":{"type":["string","null"]},"detail":{"type":"string"}}}}}}"#;
 
 /// The speech frame before the guidance: what to decide, from what, and the attribution rule. Code, not tuning (map
 /// 16.7), in her own pronouns (16.19.7). The tuning's `interpreter.guidance` (what counts as her choosing to send it
@@ -91,7 +91,7 @@ fn speech_frame_tail(her: Forms) -> String {
     format!(
         "{cap_subj} speak{s} only in this room. What {subj} know{s} privately is listed below as private: {subj} say{s} none of it here, and nothing that gives it away. A private matter may be said plainly only to the person it concerns, in a direct message with exactly that person; nothing listed is that here. Whether a draft fits who is listening is yours to judge.
 
-Answer with the speech contract's object. `say` lists the drafts {subj} send{s} now, each by its number, with the Matrix ids of anyone listed whom {subj} address{es} directly (`mentions`), the id of the line listed below that {subj} answer{s} or pass{es} on (`in_reply_to`, or null: the room shows that line, with who said it, above {poss} own words), and what the draft promises or offers (`promises`, a list, empty when it promises nothing): for each act it promises or offers, its words, copied exactly, the Matrix id of the person listed to whom {subj} promise{s} it (`to`, null when {subj} promise{s} it to the room), when it promises again one of {poss} open promises listed below to the same person, that promise's id (`reaffirms`, else null): a promise said again is the same promise, never a new one; and what keeping it needs (`needs`): `words` when what {subj} already {has} keeps it; finding anything out is a `read`, naming what to read in `read`, or `lacking` when no read reaches it. `gaps` records what {subj} meant and did not send. `unsent` accounts for each of {poss} drafts this answer neither sends (in `say`, `amend` or `suggest`) nor records as a gap: held, when {poss} prose shows {obj} choosing not to send it, quoting those words of {poss} thought (`quote`); superseded, when a later draft or later prose of {poss} replaces it, quoting those later words. Every draft is accounted for: one left out fails the answer. A draft to someone who spoke to {obj} this turn is held only when {poss} prose says {subj} hold{s} it. `amend` adds to one of {poss} own lines listed below, at most one a turn, only when {poss} thought shows {obj} choosing to correct or add to that line: name the line by its id, the draft that is {poss} addition, and what it promises, as a line's `promises`. The line stays as it was and the draft is added after it; {subj} never take{s} a word back. `suggest` leaves Self one note, at most one a turn, only when {poss} thought shows {obj} choosing to: name the draft that is the note, its kind (feedback when {subj} pass{es} on what someone listed said, with that person's Matrix id in `about`; idea when it is {poss} own, `about` null), and set `private` when it carries anything listed as private or gives it away; such a note is not left. `state` closes {poss} open promises listed below, each by its id: kept, citing the draft by which {subj} {does} it (`evidence.draft`); withdrawn, citing the draft in which {subj} take{s} it back to the person {subj} promised, or tell{s} them {subj} cannot do it; released, citing the id of the line listed below that {subj} may reply to in which the person {subj} promised lets {obj} off it (`evidence.line`). A release says {subj} no longer owe{s} it; patience is not a release, so \"no hurry\" or \"whenever you've read it is fine\" leaves the promise open. Every close also quotes in `thought` the words of {poss} prose here that take it up, copied exactly from {poss} thought outside every draft between <typed> and </typed>, and `still_stands` is true when anything in {poss} prose here holds the promise as still owed or not yet done (\"the promise stays open until I've read it\"): then it is not closed. A draft cited closes the promise only when it goes out this turn where the person {subj} promised can read it, in the room where {subj} made the promise or in a direct message with them, and a thought alone closes nothing. A promise {subj} {has} no way to do is never kept by {obj}: telling the person {subj} promised that {subj} cannot do it withdraws it, and that person can release it.
+Answer with the speech contract's object. `say` lists the drafts {subj} send{s} now, each by its number, with the Matrix ids of anyone listed whom {subj} address{es} directly (`mentions`), the id of the line listed below that {subj} answer{s} or pass{es} on (`in_reply_to`, or null: the room shows that line, with who said it, above {poss} own words), and what the draft promises or offers (`promises`, a list, empty when it promises nothing): for each act it promises or offers, its words, copied exactly, the Matrix id of the person listed to whom {subj} promise{s} it (`to`, null when {subj} promise{s} it to the room), when it promises again one of {poss} open promises listed below to the same person, that promise's id (`reaffirms`, else null): a promise said again is the same promise, never a new one; and what keeping it needs (`needs`): `words` when what {subj} already {has} keeps it; finding anything out is a `read`, naming what to read in `read`, or `lacking` when no read reaches it. `gaps` records what {subj} meant and did not send. `unsent` accounts for each of {poss} drafts this answer neither sends (in `say`, `amend` or `suggest`) nor records as a gap: held, when {poss} prose shows {obj} choosing not to send it, quoting those words of {poss} thought (`quote`); superseded, when a later draft or later prose of {poss} replaces it, quoting those later words. Every draft is accounted for: one left out fails the answer. A draft to someone who spoke to {obj} this turn is held only when {poss} prose says {subj} hold{s} it. `amend` adds to one of {poss} own lines listed below, at most one a turn, only when {poss} thought shows {obj} choosing to correct or add to that line: name the line by its id, the draft that is {poss} addition, and what it promises, as a line's `promises`. The line stays as it was and the draft is added after it; {subj} never take{s} a word back. `suggest` leaves Self one note, at most one a turn, only when {poss} thought shows {obj} choosing to: name the draft that is the note, its kind (feedback when {subj} pass{es} on what someone listed said, with that person's Matrix id in `about`; idea when it is {poss} own, `about` null), and set `private` when it carries anything listed as private or gives it away; such a note is not left. `state` closes {poss} open promises listed below, each by its id: kept, citing the draft by which {subj} {does} it (`evidence.draft`); withdrawn, citing the draft in which {subj} take{s} it back to the person {subj} promised, or tell{s} them {subj} cannot do it; released, citing the id of the line listed below that {subj} may reply to in which the person {subj} promised lets {obj} off it (`evidence.line`). A release says {subj} no longer owe{s} it; patience is not a release, so \"no hurry\" or \"whenever you've read it is fine\" leaves the promise open. Every close also quotes in `thought` the words of {poss} prose here that take it up, copied exactly from {poss} thought outside every draft between <typed> and </typed>, and `still_stands` is true when anything in {poss} prose here holds the promise as still owed or not yet done (\"the promise stays open until I've read it\"): then it is not closed. A draft cited closes the promise only when it goes out this turn where the person {subj} promised can read it, in the room where {subj} made the promise or in a direct message with them, and a thought alone closes nothing. A promise {subj} {has} no way to do is never kept by {obj}: telling the person {subj} promised that {subj} cannot do it withdraws it, and that person can release it. A search finds things and reads none of them: `need` names, for an open promise listed as needing a search, the one pull request or issue that a search {subj} read in this moment listed and that keeping it needs {obj} to read, by the promise's id and as `GameCult/Name#number` in `target`; else it is empty.
 
 A draft is said whole or not at all, and only once. At most two drafts a turn. Record a gap instead of guessing: addressee when {subj} mean{s} to send a draft but whom to is unclear, elsewhere when {subj} mean{s} a draft for another room or another time; for these two, name the draft by number. missing_affordance when {subj} mean{s} to do something, now or later, that {poss} body cannot do (what {subj} can do here is listed below), whether {subj} said so in a draft or only thought it; name the draft when there is one. unwritten when {subj} mean{s} to say something now and wrote no draft of it. Holding back is no gap: when {poss} thought shows {obj} choosing to wait, to let something stand, to leave it for later or to say nothing, record nothing for it. Every other intent of {poss} that is not carried out has a kind: an intent to act is missing_affordance, an intent to say now with no draft is unwritten. When a gap names no draft, quote the words of {poss} thought that show it, at least four words, copied exactly.",
         es = if s.is_empty() { "" } else { "es" },
@@ -338,6 +338,17 @@ struct Answer {
     /// The drafts not sent and not gapped, each held by her own choice or superseded, citing her prose (Soul's R10).
     #[serde(default)]
     unsent: Vec<Unsent>,
+    /// What an open promise that needs a search now needs read: one thing the search found (map 16.27).
+    #[serde(default)]
+    need: Vec<ProposedNeed>,
+}
+
+/// A promise's need named anew, as the answer carries it: the promise's id and the pull request or issue to read.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposedNeed {
+    promise: String,
+    target: String,
 }
 
 /// A draft the answer neither sends nor gaps, and why, citing her prose.
@@ -382,8 +393,8 @@ fn unaccounted(answer: &Answer, gaps: &[Value], prose: &str, found: &Drafts) -> 
 
 /// Where in her wake a decision falls (map 16.22.3): what was decided earlier this wake (none for her first segment),
 /// where her new segment begins in her prose, what she has read so far this wake, and her earlier segments with their
-/// bridges, as the Interpreter is shown them. The Interpreter judges only the new segment; drafts are numbered across the
-/// wake, and a draft of an earlier segment cannot be sent by a later call.
+/// bridges, as the Interpreter is shown them. Drafts are numbered across the wake, and each decision decides every draft
+/// of it afresh: the latest decision about a draft is its fate, and the one she is told (map 16.27).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Wake<'a> {
     pub earlier: Option<&'a Value>,
@@ -552,13 +563,13 @@ pub(crate) fn speech_prompt_in(packet: &Packet, narration: &str, prose: &str, tu
     }
     let refused = if refused.is_empty() { String::new() } else { format!(" Refused earlier, so never named again as it was: {}.", refused.join("; ")) };
     let reading = if packet.affordances.contains(&Affordance::Read) { format!("{}{in_view}{refused}\n\n", read_frame(her)) } else { String::new() };
-    // Her earlier segments this wake, already decided on: context, never hers to send again.
-    // Her earlier segments this wake and what she read between them. Her drafts are numbered across the whole moment, and
-    // a draft from earlier is sent only if nothing she wrote after it says it is superseded or wrong (Soul's R6).
+    // Her earlier segments this wake and what she read between them. Her drafts are numbered across the whole moment and
+    // this decision decides each afresh: a draft from earlier is sent only if nothing she wrote after it says it is
+    // superseded or wrong (Soul's R6).
     let before = if before.is_empty() {
         String::new()
     } else {
-        format!("Earlier in {} moment, before what follows:\n{before}\n\n{} drafts are numbered across the whole moment. A draft from earlier in it is sent only if nothing {} wrote after it says it is superseded or wrong.\n\n", her.poss, capitalized(her.poss), her.subj)
+        format!("Earlier in {} moment, before what follows:\n{before}\n\n{} drafts are numbered across the whole moment, and each is decided here afresh, earlier ones too. A draft from earlier in it is sent only if nothing {} wrote after it says it is superseded or wrong.\n\n", her.poss, capitalized(her.poss), her.subj)
     };
     let tail = format!("{reading}{}", speech_frame_tail(her));
     // The pronouns of anyone her prose names, in view or not (Soul's R6, E r6).
@@ -606,9 +617,11 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
 }
 
 /// One speech decision after the newest segment of her wake (`wake`), over the whole wake (Soul's R6): the Interpreter
-/// sees all of her prose and every draft, numbered across the wake, and decides afresh what goes out, so a draft written
-/// before a read that her later prose says is superseded or wrong is not sent. Earlier calls' acts are not carried; their
-/// reads, refused reads and usage are. What she read joins what an echo is measured against, and `read` is the one read
+/// sees all of her prose and every draft, numbered across the wake, and decides afresh what becomes of each, so a draft
+/// written before a read that her later prose says is superseded or wrong is not sent, and a draft held earlier may be
+/// sent now. Earlier calls' acts and unsent drafts are not carried: every answer accounts for every draft of the wake
+/// (`unaccounted`), so the latest decision about a draft is its fate, and she is told it once (map 16.27). Their reads,
+/// refused reads and usage are carried. What she read joins what an echo is measured against, and `read` is the one read
 /// the newest segment reaches for, resolved, or none.
 pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, narration: &str, prose: &str, tuning: &Tuning, wake: Wake) -> Value {
     let found = drafts(prose);
@@ -678,16 +691,15 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
     if let Some(retried) = retried {
         decision["retried"] = retried;
     }
-    // Each unsent draft with its words, so her outcome can tell her a held one did not go out (map 16.26); her earlier
-    // segments' first.
-    let mut unsent = earlier("unsent");
-    unsent.extend(parsed.unsent.iter().map(|one| {
+    // Each unsent draft with its words, so her outcome can tell her a held one did not go out (map 16.26). This answer
+    // decided every draft of the wake, so an earlier segment's unsent drafts are not carried (map 16.27).
+    let unsent: Vec<Value> = parsed.unsent.iter().map(|one| {
         let mut held = json!(one);
         if let Some(draft) = found.numbered(one.draft) {
             held["words"] = json!(draft.text);
         }
         held
-    }));
+    }).collect();
     if !unsent.is_empty() {
         decision["unsent"] = json!(unsent);
     }
@@ -840,6 +852,14 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
             None => state_unused.push(raw),
         }
     }
+    // A promise's need named anew (map 16.27): code cites the newest search this wake that returned and lists what the
+    // answer names, and the commit holds it to that.
+    for raw in parsed.need {
+        match need_of(&raw, wake) {
+            Some(need) => proposals.push(json!(need)),
+            None => state_unused.push(json!({ "promise": raw.promise, "target": raw.target })),
+        }
+    }
     decision["state"] = json!(proposals);
     if !state_unused.is_empty() {
         decision["state_unused"] = json!(state_unused);
@@ -925,12 +945,7 @@ fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake
                 // sentence (Soul's R9: "I'll start with #86. The saga code will say…" names #86), and not a paragraph
                 // apart, where "Meta's notes link asked for nothing" names a link she is not reaching for (Soul's R12
                 // deviation 4, map 16.26).
-                .filter(|(at, to)| {
-                    let from = wake.from.min(prose.len());
-                    let open = prose[from..*at].rfind("\n\n").map_or(from, |gap| from + gap + 2);
-                    let close = prose[*to..].find("\n\n").map_or(prose.len(), |gap| *to + gap);
-                    anchors(&prose[open..close])
-                })
+                .filter(|(at, to)| anchors(paragraph(prose, wake.from.min(prose.len()), *at, *to)))
                 .map(|(at, to)| prose[at..to].to_owned())
         })
     };
@@ -939,6 +954,32 @@ fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake
         .or_else(|| (SPAN_MIN_WORDS..=quote.len()).rev().find_map(|size| quote.windows(size).find_map(|span| locate(&span.join(" ")))))
         .ok_or(("quote_not_located", None))?;
     Ok(json!({ "kind": asked.kind, "target": asked.target.trim(), "request": request, "what": request.what(packet.forms), "quote": located }))
+}
+
+/// The paragraph of `prose` that holds `at..to`, no earlier than `from`: a paragraph ends at any line break, a single
+/// `\n`, a CRLF, or a line of whitespace alike (map 16.27). The one splitter of her prose into paragraphs.
+fn paragraph(prose: &str, from: usize, at: usize, to: usize) -> &str {
+    let open = prose[from..at].rfind(['\n', '\r']).map_or(from, |gap| from + gap + 1);
+    let close = prose[to..].find(['\n', '\r']).map_or(prose.len(), |gap| to + gap);
+    &prose[open..close]
+}
+
+/// A promise's need named anew, as the commit takes it (map 16.27): a pull request or issue of a GameCult repo, citing
+/// the newest search of this wake that returned and lists it, or failing that the newest that returned, which the commit
+/// then refuses. None when the target is no pull request or issue, or no search returned this wake.
+fn need_of(raw: &ProposedNeed, wake: Wake) -> Option<Proposal> {
+    let promise = raw.promise.trim();
+    let request = read::repo_request(&raw.target).filter(|request| matches!(request, ReadRequest::Repo(target) if target.contains('#')))?;
+    let searches: Vec<(usize, ReadRequest, String)> = wake
+        .earlier
+        .and_then(|earlier| earlier["reads"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|read| read["ok"] == true)
+        .filter_map(|read| Some((usize::try_from(read["n"].as_u64()?).ok()?, serde_json::from_value::<ReadRequest>(read["request"].clone()).ok().filter(ReadRequest::search)?, read["text"].as_str().unwrap_or_default().to_owned())))
+        .collect();
+    let cited = searches.iter().rev().find(|(_, search, found)| read::surfaced(search, found, &request)).or_else(|| searches.last())?;
+    (!promise.is_empty()).then(|| Proposal::PromiseNeed { promise: promise.to_owned(), request, evidence: Evidence::Read(cited.0) })
 }
 
 /// The words that name what a read reads (Soul's R6): a repo's name, a pull request's number, a file's name; a campaign;

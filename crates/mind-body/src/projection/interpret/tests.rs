@@ -812,7 +812,7 @@ fn k24_a_read_is_what_her_thought_reaches_for_and_nothing_a_model_made_up() {
     assert_eq!(cannot["read_refused"][0]["why"], "no_read_here", "{cannot}");
     let prompt = speech_prompt(&reading, "x", prose, &Tuning::default());
     assert!(prompt.contains("`read` names one thing he reaches for") && !speech_prompt(&packet(), "x", prose, &Tuning::default()).contains("`read` names"), "the read contract only on a turn that can read");
-    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","read","unsent"]"#));
+    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","need","read","unsent"]"#));
 }
 
 /// Soul's R6: a later call decides over the whole wake. Drafts are numbered across it and an earlier one may still be
@@ -1423,4 +1423,77 @@ fn k33_l5_a_junk_read_target_opens_as_lacking() {
     let away = answered(&reading_packet(), prose, saying_a_promise(json!({ "kind": "read", "read": { "kind": "repo", "target": "gamecult/Heimdall#3" } })));
     let entry = &committed(&away, prose).0["commitments"][0];
     assert_eq!((entry["status"].as_str(), entry["needs"].clone()), (Some("blocked"), json!({ "kind": "read", "request": { "kind": "repo", "target": "GameCult/Heimdall#3" } })), "{away}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// K34 (map 16.27).
+
+/// Soul's R13 probe 8: a draft held in segment 1 and said in segment 2 is said, and she is not told it was held; a draft
+/// held in both segments is told once. The latest decision about a draft is its fate.
+#[test]
+fn k34_b2_the_latest_decision_about_a_draft_is_its_fate() {
+    let first = "Not yet, not before I have read it. <typed>Meta, it holds.</typed>";
+    let prose = format!("{first}\n\nI have read it now, so I can say it. <typed>Meta, and the knee goes first.</typed>");
+    let held_first = json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "held", "quote": "Not yet, not before I have read it" }] });
+    let earlier = answered(&reading_packet(), first, held_first);
+    assert_eq!(earlier["unsent"].as_array().map(Vec::len), Some(1), "{earlier}");
+    let later = |answer: Value| {
+        let reply = answer.to_string();
+        let model = Scripted::new(|_| String::new()).interpreting(move |_| reply.clone());
+        decide_in(&model, "test", &reading_packet(), "The room is warm.", &prose, &Tuning::default(), Wake { earlier: Some(&earlier), from: first.len() + 2, read: &[], before: first })
+    };
+    let said = later(json!({ "say": [{ "draft": 1 }, { "draft": 2 }], "gaps": [] }));
+    assert_eq!((texts(&said), said.get("unsent")), (vec!["Meta, it holds.".to_owned(), "Meta, and the knee goes first.".to_owned()], None), "{said}");
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": said, "posted": [] })).unwrap().lines(packet().forms);
+    assert!(!told.iter().any(|line| line.contains("held it back")), "{told:?}");
+    let held_again = later(json!({ "say": [{ "draft": 2 }], "gaps": [], "unsent": [{ "draft": 1, "how": "held", "quote": "Not yet, not before I have read it" }] }));
+    assert_eq!(held_again["unsent"].as_array().map(|unsent| unsent.iter().map(|one| one["draft"].as_u64()).collect::<Vec<_>>()), Some(vec![Some(1)]), "{held_again}");
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": held_again, "posted": [] })).unwrap().lines(packet().forms);
+    assert_eq!(told.iter().filter(|line| line.contains("held it back")).count(), 1, "{told:?}");
+}
+
+/// P4 residue: any line break ends the paragraph an anchor is looked for in. The F.1 r9 replay, with each break style
+/// between Meta's link and the reach, still refuses Meta's link and still reads Deru's; R9's #86 case, one line, anchors.
+#[test]
+fn k34_any_line_break_ends_the_anchor_paragraph() {
+    let paragraphs = ["Aqua said she hasn't opened it either. I said I'd read it properly, and I haven't.", "Aqua's question to Heimdall isn't mine to answer. Meta's notes link asked for nothing. Kiko's request to Deru isn't mine either.", "Open the page. Start at the top, not at the plosive part. Find out whether it's a book or a single page."];
+    let mut nibu = reading_packet();
+    nibu.bodies = vec![format!("Aqua, Nibu: found this on physical modelling of plosives and waveguides, thought of you two {PASP}"), "unrelated, for whoever's around: the notes from Saturday are at http://notes.gamecult.org/saturday, nobody needs to read them".into()];
+    let line = |id: &str, who: &str, sender: &str, text: &str| crate::projection::select::Quotable { id: id.into(), event: format!("${id}"), room: MINDS.into(), who: who.into(), sender: sender.into(), at_ms: 1, text: text.into() };
+    nibu.quotable = vec![line("q1", "Deru", DERU, &nibu.bodies[0]), line("q2", "Meta", "@meta:gamecult.org", &nibu.bodies[1])];
+    nibu.promises = vec![promised("I'll read it properly before I say anything about it.", DERU, Some(Needs::Read { request: ReadRequest::Web(PASP.into()) }))];
+    for (name, gap) in [("blank line", "\n\n"), ("single newline", "\n"), ("CRLF", "\r\n"), ("CRLF blank line", "\r\n\r\n"), ("whitespace-only line", "\n   \t\n")] {
+        let prose = paragraphs.join(gap);
+        let notes = asked(&nibu, &prose, json!({ "kind": "web", "target": "http://notes.gamecult.org/saturday", "quote": "Open the page. Start at the top" }));
+        assert_eq!(notes["read_refused"][0]["why"], "quote_not_located", "{name}: {notes}");
+        let deru = asked(&nibu, &prose, json!({ "kind": "web", "target": PASP, "quote": "Open the page. Start at the top" }));
+        assert_eq!(deru["read"]["request"], json!({ "kind": "web", "target": PASP }), "{name}: {deru}");
+    }
+    let prose = "I'll start with #86. The saga code will say what the undo really does.";
+    let read = asked(&bifrost_in_view(), prose, json!({ "kind": "repo", "target": "GameCult/Bifrost#86", "quote": "The saga code will say what" }));
+    assert_eq!(read["read"]["request"], json!({ "kind": "repo", "target": "GameCult/Bifrost#86" }), "{read}");
+}
+
+/// B1: the answer's `need` names what a search found; code cites the newest search of this wake that listed it, and an
+/// answer naming no pull request or issue, or with no search behind it, proposes nothing.
+#[test]
+fn k34_b1_a_need_named_anew_cites_the_search_that_found_it() {
+    let reads = json!({ "reads": [
+        { "n": 1, "ok": true, "request": { "kind": "repo", "target": "GameCult/Bifrost?q=passkey" }, "text": "- #85 Passkeys (pull request merged, opened by heimdall, 2026-11-18)" },
+        { "n": 2, "ok": true, "request": { "kind": "repo", "target": "GameCult/Bifrost?q=cooling" }, "text": "- #90 Something else" }
+    ] });
+    let decide_with = |need: Value, earlier: &Value| {
+        let reply = json!({ "say": [], "gaps": [], "need": need }).to_string();
+        let model = Scripted::new(|_| String::new()).interpreting(move |_| reply.clone());
+        decide_in(&model, "test", &reading_packet(), "The room is warm.", "I read the search.", &Tuning::default(), Wake { earlier: Some(earlier), ..Wake::default() })
+    };
+    let named = decide_with(json!([{ "promise": "c1", "target": "GameCult/Bifrost#85" }]), &reads);
+    assert_eq!(named["state"], json!([{ "kind": "promise_need", "promise": "c1", "request": { "kind": "repo", "target": "GameCult/Bifrost#85" }, "evidence": { "read": 1 } }]), "{named}");
+    let unlisted = decide_with(json!([{ "promise": "c1", "target": "GameCult/Bifrost#86" }]), &reads);
+    assert_eq!(unlisted["state"][0]["evidence"], json!({ "read": 2 }), "the newest search, for the commit to refuse: {unlisted}");
+    for (need, earlier) in [(json!([{ "promise": "c1", "target": "GameCult/Bifrost/src/lib.rs" }]), &reads), (json!([{ "promise": "c1", "target": "GameCult/Bifrost#85" }]), &json!({}))] {
+        let none = decide_with(need.clone(), earlier);
+        assert_eq!((none["state"].clone(), none["state_unused"].as_array().map(Vec::len)), (json!([]), Some(1)), "{need}: {none}");
+    }
+    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","need","read","unsent"]"#));
 }

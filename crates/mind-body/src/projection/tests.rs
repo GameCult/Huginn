@@ -2828,3 +2828,29 @@ fn r8_nothing_code_writes_for_the_persona_says_plain() {
     let persona = narrate::persona_prompt(&select(&inputs, &tuning), "The room is warm.", &tuning);
     assert!(!persona.to_lowercase().contains("plain"), "{persona}");
 }
+
+/// K34 (map 16.27): her view names exactly what an open promise needs read, and says she read it only when her receipt
+/// answers that need: not for a search, not for a receipt of something else, not for a time that is no time.
+#[test]
+fn k34_her_view_shows_the_exact_need_and_whether_it_was_read() {
+    let view = |needs: Value, receipt: Option<(&str, &str)>| {
+        let mut with = promising(1);
+        with["commitments"][0]["status"] = json!("open");
+        with["commitments"][0]["needs"] = needs;
+        if let Some((at, of)) = receipt {
+            with["commitments"][0]["readAt"] = json!(at);
+            with["commitments"][0]["readId"] = json!("r1-t2-r1");
+            with["commitments"][0]["readOf"] = json!(of);
+        }
+        packet_of(TurnKind::Chat, &with, &chat_room(), &History::default(), 1).in_view
+    };
+    let pr = json!({ "kind": "read", "request": { "kind": "repo", "target": "GameCult/Bifrost#85" } });
+    let earlier = (now() - chrono::Duration::hours(3)).to_rfc3339();
+    assert!(view(pr.clone(), Some((&earlier, "repo:gamecult/bifrost#85"))).contains("It needs her to read GameCult/Bifrost#85 on the forge: she read it this morning."));
+    for receipt in [None, Some((earlier.as_str(), "repo:gamecult/bifrost")), Some(("yesterday", "repo:gamecult/bifrost#85"))] {
+        assert!(view(pr.clone(), receipt).contains("It needs her to read GameCult/Bifrost#85 on the forge, and she has not read it yet."), "{receipt:?}");
+    }
+    let search = json!({ "kind": "read", "request": { "kind": "repo", "target": "GameCult/Bifrost?q=passkey cooling" } });
+    let shown = view(search, Some((&earlier, "repo:gamecult/bifrost?q=cooling passkey")));
+    assert!(shown.contains("It needs her to read what a search of GameCult/Bifrost for \"passkey cooling\" finds, and she has not read that yet."), "{shown}");
+}

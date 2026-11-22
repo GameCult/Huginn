@@ -1091,7 +1091,7 @@
     },
     "commitment": {
       "type": "object",
-      "description": "One promise of hers. to: the Matrix id she promised, null for the room. event: her line's event id. status: open (she can keep it with what she has), blocked (she has no way to do it yet), kept, withdrawn or released. closedBy: the act that closed it, by its event; words only for an act of hers. needs: what keeping it needs (map 16.25.2): her words, a read of one thing, or something this body lacks. blockedBy: the read that found nothing and blocked it. reaffirmed: the newest three times she said it again. readAt and readId: when a read of what it needs last returned, and which read (map 16.26).",
+      "description": "One promise of hers. to: the Matrix id she promised, null for the room. event: her line's event id. status: open (she can keep it with what she has), blocked (she has no way to do it yet), kept, withdrawn or released. closedBy: the act that closed it, by its event; words only for an act of hers. needs: what keeping it needs (map 16.25.2): her words, a read of one thing, or something this body lacks. blockedBy: the read that found nothing and blocked it. reaffirmed: the newest three times she said it again. readAt, readId and readOf: when a read of what it needs last returned, which read, and what it read in normal form; a receipt whose readOf does not answer needs is none (map 16.26, 16.27).",
       "additionalProperties": false,
       "properties": {
         "id": {
@@ -1231,6 +1231,9 @@
           "format": "date-time"
         },
         "readId": {
+          "type": "string"
+        },
+        "readOf": {
           "type": "string"
         },
         "extensions": {

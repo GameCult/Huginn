@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use super::interpret::drafts;
 use super::narrate::words;
-use super::read::ReadRequest;
+use super::read::{ReadRequest, answers, surfaced};
 
 /// How long a closed promise stays in her state before the commit removes it.
 pub(crate) const CLOSED_KEPT_DAYS: i64 = 7;
@@ -34,8 +34,8 @@ const REAFFIRMED_KEPT: usize = 3;
 const PROSE_MIN_WORDS: usize = 4;
 
 /// What a proposal rests on (map 16.22.7): a passage of her thought, one of her drafts this wake, a line she heard, by
-/// its id in the Interpreter's list, or a read performed this wake (16.22.3). No row accepts a read (16.25.2 rule 3): a
-/// read alone keeps nothing, so `Read` is refused as not accepted.
+/// its id in the Interpreter's list, or a read performed this wake, by its number (16.22.3). A read alone keeps nothing
+/// (16.25.2 rule 3): only `promise_need` accepts one, the search that found what the promise names (map 16.27).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Evidence {
@@ -60,9 +60,9 @@ pub(crate) enum How {
 
 /// What keeping a promise needs (map 16.25.2): her words alone, from what she already has; a read of `request`; or
 /// something this body has no way to do. Code owns what each kind requires of a kept close (`apply_one`), and derives
-/// whether the promise opens or is blocked from it.
+/// whether the promise opens or is blocked from it. A field no kind names makes it no `Needs`, as P1 holds it (map 16.27).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Needs {
     Words,
     Read { request: ReadRequest },
@@ -99,6 +99,9 @@ pub(crate) enum Proposal {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         still_stands: bool,
     },
+    /// An open promise that needs a search names the one thing the search found that keeping it needs read (map 16.27):
+    /// `request` is a pull request or issue the search, this wake's read `evidence`, listed. The receipt is cleared.
+    PromiseNeed { promise: String, request: ReadRequest, evidence: Evidence },
 }
 
 /// Why the commit applied nothing of a proposal: what the outcome and the report say.
@@ -144,6 +147,10 @@ pub(crate) enum Refusal {
     /// A kept close of a promise whose recorded `needs` is not the typed shape (`Needs`): what keeping it requires is
     /// unknown, so it is not kept (fail closed, map 16.26).
     NeedsMalformed,
+    /// A `promise_need` whose promise needs no search, or whose read is no search of that repo listing what it names.
+    NotSurfaced,
+    /// The read number is none this wake made that returned.
+    NoSuchRead,
     /// A reaffirmation naming a promise to someone else.
     ReaffirmsAnother,
     /// A reaffirmation naming a promise that is no longer open or blocked.
@@ -163,10 +170,12 @@ pub(crate) enum Refusal {
 /// | `promise_close` kept | `Draft` | the line went out; `needs` typed; for a `Read` need, a read of its target behind the line: this wake before the draft was typed, this conversation, or the entry's receipt | not a blocked entry; a line in the promise's room or a direct message with the person |
 /// | `promise_close` withdrawn | `Draft` | the line went out | a blocked entry too: a line telling the person she cannot do it; in the promise's room or a direct message with the person |
 /// | `promise_close` released | `Heard` | — | from the person promised, after the promise |
+/// | `promise_need` | `Read` | the read is a search this wake that returned, of the repo the promise's search need names, and lists `request` | an open entry whose need is a search |
 fn accepts(proposal: &Proposal, evidence: &Evidence) -> bool {
     matches!(
         (proposal, evidence),
         (Proposal::PromiseOpen { .. }, Evidence::Draft(_))
+            | (Proposal::PromiseNeed { .. }, Evidence::Read(_))
             | (Proposal::PromiseClose { how: How::Kept, .. }, Evidence::Draft(_))
             | (Proposal::PromiseClose { how: How::Withdrawn, .. }, Evidence::Draft(_))
             | (Proposal::PromiseClose { how: How::Released, .. }, Evidence::Heard(_))
@@ -183,6 +192,8 @@ enum Resolved {
     Sent { act: &'static str, event: String, room: String, text: String, mentions: Vec<String> },
     /// A line she heard: its event, sender, room and time.
     Heard { event: String, sender: String, room: String, at_ms: u64, who: String },
+    /// A read this wake that returned: what it read and the text it returned.
+    Read { request: ReadRequest, text: String },
 }
 
 fn text(value: &Value) -> String {
@@ -221,8 +232,13 @@ fn resolve(evidence: &Evidence, record: &Value, prose: &str) -> Result<Resolved,
             .find(|line| line["id"].as_str() == Some(id.trim()))
             .map(|line| Resolved::Heard { event: text(&line["event"]), sender: text(&line["sender"]), room: text(&line["room"]), at_ms: line["at_ms"].as_u64().unwrap_or_default(), who: text(&line["who"]) })
             .ok_or(Refusal::NoSuchLine),
-        // No row accepts a read (`accepts`), so none is resolved.
-        Evidence::Read(_) => Err(Refusal::EvidenceNotAccepted),
+        Evidence::Read(n) => decision["reads"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|read| read["n"].as_u64() == Some(*n as u64) && read["ok"] == true)
+            .and_then(|read| Some(Resolved::Read { request: serde_json::from_value(read["request"].clone()).ok()?, text: text(&read["text"]) }))
+            .ok_or(Refusal::NoSuchRead),
     }
 }
 
@@ -265,8 +281,11 @@ pub(crate) struct Applied {
     pub reaffirmed: Vec<Value>,
     /// The entries a failed read blocked (`promise_block`, map 16.24.3), as they now stand.
     pub blocked: Vec<Value>,
-    /// The open entries whose needed read returned this turn, with its receipt (`readAt`, `readId`), as they now stand.
+    /// The open entries whose needed read returned this turn, with its receipt (`readAt`, `readId`, `readOf`), as they
+    /// now stand.
     pub read: Vec<Value>,
+    /// The entries whose need now names what a search found (`promise_need`, map 16.27), as they now stand.
+    pub retargeted: Vec<Value>,
 }
 
 /// The one applier: her state with one turn's proposals applied, as deltas to `state` as it stands at commit, and what
@@ -275,6 +294,9 @@ pub(crate) struct Applied {
 /// put that closed it without one) is stamped `now` at the first commit that sees it, and removed `CLOSED_KEPT_DAYS` after
 /// that (B7), so none is kept forever.
 pub(crate) fn apply(state: &Value, record: &Value, prose: &str, key: &str, now: DateTime<Utc>) -> (Value, Applied) {
+    // Her state as the commit found it: what she was shown is held against this, so a change this turn's own proposals
+    // made is not an outside put.
+    let started = state.clone();
     let mut state = state.clone();
     let mut applied = Applied::default();
     let kept_until = now - Duration::days(CLOSED_KEPT_DAYS);
@@ -286,6 +308,11 @@ pub(crate) fn apply(state: &Value, record: &Value, prose: &str, key: &str, now: 
         let before = entries.len();
         entries.retain(|entry| !closed(entry["status"].as_str().unwrap_or_default()) || entry["closedAt"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).is_none_or(|at| at.with_timezone(&Utc) > kept_until));
         applied.pruned = before - entries.len();
+        // A receipt that no longer answers the entry's need is none (map 16.27): an outside put changed the target, or
+        // its time is no time. It is cleared.
+        for entry in entries.iter_mut().filter(|entry| RECEIPT.iter().any(|field| entry.get(*field).is_some()) && receipt(entry).is_none()) {
+            clear_receipt(entry);
+        }
     }
     if record.get("failed").is_some() || record["interpreter"].get("failed").is_some() {
         return (state, applied);
@@ -296,7 +323,7 @@ pub(crate) fn apply(state: &Value, record: &Value, prose: &str, key: &str, now: 
             applied.refused.push(json!({ "proposal": raw, "reason": Refusal::NotAProposal }));
             continue;
         };
-        if let Err(reason) = apply_one(&mut state, &proposal, record, prose, key, now, &mut applied) {
+        if let Err(reason) = apply_one(&mut state, &started, &proposal, record, prose, key, now, &mut applied) {
             applied.refused.push(json!({ "proposal": raw, "reason": reason }));
         }
     }
@@ -305,18 +332,39 @@ pub(crate) fn apply(state: &Value, record: &Value, prose: &str, key: &str, now: 
     (state, applied)
 }
 
-/// The receipt of a read on the promise that needs it (map 16.26): when a read of an open promise's target returns, in
-/// any room and at any time, the entry records when (`readAt`) and which read (`readId`, `<turn>-r<n>`). A kept close
-/// later accepts it, so a read made in another room or after the conversation's window still stands behind the keep.
+/// The fields of a receipt on an entry.
+const RECEIPT: [&str; 3] = ["readAt", "readId", "readOf"];
+
+fn clear_receipt(entry: &mut Value) {
+    if let Some(fields) = entry.as_object_mut() {
+        for field in RECEIPT {
+            fields.remove(field);
+        }
+    }
+}
+
+/// When the entry's receipt says what it needs was read (map 16.26, 16.27): `readAt` a time in RFC 3339, and `readOf`,
+/// the normal form of what was read, a read that answers the entry's need (`read::answers`). Anything else is no receipt.
+pub(crate) fn receipt(entry: &Value) -> Option<DateTime<Utc>> {
+    let at = DateTime::parse_from_rfc3339(entry["readAt"].as_str()?).ok()?.with_timezone(&Utc);
+    answers(&needed_read(entry)?, entry["readOf"].as_str()?).then_some(at)
+}
+
+/// The receipt of a read on the promise that needs it (map 16.26, 16.27): when a read that answers an open promise's
+/// need returns, in any room and at any time, and her thought went on from it (`after_byte`: a continuation that failed
+/// leaves none), the entry records when (`readAt`), which read (`readId`, `<turn>-r<n>`) and what it read (`readOf`). A
+/// kept close later accepts it, so a read made in another room or after the conversation's window still stands behind
+/// the keep. A search answers no need, so it writes no receipt.
 fn receive_reads(state: &mut Value, record: &Value, key: &str, now: DateTime<Utc>, applied: &mut Applied) {
-    let returned: Vec<&Value> = record["interpreter"]["reads"].as_array().into_iter().flatten().filter(|read| read["ok"] == true).collect();
+    let returned: Vec<&Value> = record["interpreter"]["reads"].as_array().into_iter().flatten().filter(|read| read["ok"] == true && read["after_byte"].is_u64()).collect();
     for entry in state.get_mut("commitments").and_then(Value::as_array_mut).into_iter().flatten().filter(|entry| entry["status"] == "open") {
         let Some(needed) = needed_read(entry) else { continue };
-        let Some(read) = returned.iter().find(|read| read_key(read).as_deref() == Some(needed.as_str())) else {
+        let Some((read, of)) = returned.iter().find_map(|read| read_key(read).filter(|of| answers(&needed, of)).map(|of| (read, of))) else {
             continue;
         };
         entry["readAt"] = json!(now.to_rfc3339());
         entry["readId"] = json!(format!("{key}-r{}", read["n"]));
+        entry["readOf"] = json!(of);
         applied.read.push(entry.clone());
     }
 }
@@ -352,25 +400,33 @@ fn read_key(read: &Value) -> Option<String> {
     serde_json::from_value::<ReadRequest>(read["request"].clone()).ok().map(|request| request.normal())
 }
 
-/// Whether a read of `key` stands behind a keep citing `draft` (map 16.25.2, 16.26): the entry's own receipt of a read
-/// that returned on an earlier turn (`readAt`), one of the conversation's reads that found it (`conversation_reads`, from
-/// her `already_read`, K26), or one of this wake's that came back before she typed the draft: her thought after a read
-/// begins at its `after_byte`, and a draft typed before that was written without it.
+/// Whether a read that answers the need `key` (`read::answers`: the thing itself, never a search) stands behind a keep
+/// citing `draft` (map 16.25.2, 16.26, 16.27): the entry's own receipt (`receipt`), one of the conversation's reads that
+/// found it (`conversation_reads`, from her `already_read`, K26), or one of this wake's that came back before she typed
+/// the draft: her thought after a read begins at its `after_byte`, and a draft typed before that was written without it.
 fn read_behind(entry: &Value, key: &str, record: &Value, prose: &str, draft: &Evidence) -> bool {
     let decision = &record["interpreter"];
-    if entry["readAt"].is_string() || decision["conversation_reads"].as_array().into_iter().flatten().any(|read| read["found"] == true && read["key"].as_str() == Some(key)) {
+    if receipt(entry).is_some() || decision["conversation_reads"].as_array().into_iter().flatten().any(|read| read["found"] == true && read["key"].as_str().is_some_and(|read| answers(key, read))) {
         return true;
     }
     let Evidence::Draft(n) = draft else { return false };
     let Some(typed_at) = drafts(prose).drafts.iter().find(|found| found.n == *n).map(|found| found.start) else {
         return false;
     };
-    decision["reads"].as_array().into_iter().flatten().any(|read| read["ok"] == true && read_key(read).as_deref() == Some(key) && read["after_byte"].as_u64().and_then(|at| usize::try_from(at).ok()).is_some_and(|at| at <= typed_at))
+    decision["reads"].as_array().into_iter().flatten().any(|read| read["ok"] == true && read_key(read).is_some_and(|read| answers(key, &read)) && read["after_byte"].as_u64().and_then(|at| usize::try_from(at).ok()).is_some_and(|at| at <= typed_at))
 }
 
-fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str, key: &str, now: DateTime<Utc>, applied: &mut Applied) -> Result<(), Refusal> {
+/// Whether the entry she was shown (`listed["held"]`) is the entry as the commit found it (`started`): an outside put
+/// that changed it in any field wins this turn (4.4 rule 3, B6), and a change this turn's own proposals made does not
+/// count against her. A listing without the copy fails closed.
+fn held(listed: &Value, started: &Value) -> bool {
+    started["commitments"].as_array().into_iter().flatten().find(|entry| entry["id"] == listed["entry"]).is_some_and(|found| listed["held"] == *found)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_one(state: &mut Value, started: &Value, proposal: &Proposal, record: &Value, prose: &str, key: &str, now: DateTime<Utc>, applied: &mut Applied) -> Result<(), Refusal> {
     let evidence = match proposal {
-        Proposal::PromiseOpen { evidence, .. } | Proposal::PromiseClose { evidence, .. } => evidence,
+        Proposal::PromiseOpen { evidence, .. } | Proposal::PromiseClose { evidence, .. } | Proposal::PromiseNeed { evidence, .. } => evidence,
     };
     if !accepts(proposal, evidence) {
         return Err(Refusal::EvidenceNotAccepted);
@@ -390,7 +446,7 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
                 if !matches!(entry["status"].as_str(), Some("open" | "blocked")) {
                     return Err(Refusal::ReaffirmsClosed);
                 }
-                if listed["held"] != *entry {
+                if !held(listed, started) {
                     return Err(Refusal::OutsidePutChanged);
                 }
                 if entry["to"] != json!(to) {
@@ -436,9 +492,8 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
             if closed(&status) && applied.closed.iter().any(|done| done["entry"]["id"] == entry["id"]) {
                 return Err(Refusal::AlreadyClosed);
             }
-            // The whole entry against the turn's starting copy: an outside put wins on any field it changed (B6). A listing
-            // without the copy fails closed.
-            if listed["held"] != *entry {
+            // The whole entry against the turn's starting copy: an outside put wins on any field it changed (B6).
+            if !held(listed, started) {
                 return Err(Refusal::OutsidePutChanged);
             }
             // Every close rests on her own thought this turn (Soul's R9, map 16.25.2): a passage of her prose, and one that
@@ -498,7 +553,29 @@ fn apply_one(state: &mut Value, proposal: &Proposal, record: &Value, prose: &str
             applied.closed.push(json!({ "entry": entry.clone(), "how": how, "to_name": listed["to_name"], "by": who }));
             Ok(())
         }
-        (Proposal::PromiseOpen { .. }, _) => Err(Refusal::EvidenceNotAccepted),
+        // A search finds; the promise names what it found (map 16.27): only an open entry whose need is a search, and only
+        // a pull request or issue that a search of that repo this wake listed. The receipt is cleared with the old target.
+        (Proposal::PromiseNeed { promise, request, .. }, Resolved::Read { request: searched, text: found }) => {
+            let listed = record["interpreter"]["promises"].as_array().into_iter().flatten().find(|shown| shown["id"].as_str() == Some(promise.trim())).ok_or(Refusal::NoSuchPromise)?;
+            let entries = state["commitments"].as_array_mut().expect("commitments is an array");
+            let entry = entries.iter_mut().find(|entry| entry["id"] == listed["entry"]).ok_or(Refusal::OutsidePutRemovedTarget)?;
+            if !held(listed, started) {
+                return Err(Refusal::OutsidePutChanged);
+            }
+            let need = match serde_json::from_value::<Needs>(entry["needs"].clone()) {
+                Ok(Needs::Read { request: need }) if entry["status"] == "open" && need.search() => need,
+                _ => return Err(Refusal::NotSurfaced),
+            };
+            // The read is a search of the need's repo, and it listed what the promise now names.
+            if !surfaced(&searched, &found, request) || !surfaced(&need, &found, request) {
+                return Err(Refusal::NotSurfaced);
+            }
+            entry["needs"] = json!(Needs::Read { request: request.clone() });
+            clear_receipt(entry);
+            applied.retargeted.push(entry.clone());
+            Ok(())
+        }
+        (Proposal::PromiseOpen { .. } | Proposal::PromiseNeed { .. }, _) => Err(Refusal::EvidenceNotAccepted),
     }
 }
 

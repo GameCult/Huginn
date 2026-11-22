@@ -1885,10 +1885,12 @@ fn open_promises(inputs: &Inputs, her: Forms) -> (Vec<Promised>, String) {
                 ("blocked", _) => format!(" {} {} no way to do it yet.", her.cap_subj, her.has),
                 _ => String::new(),
             };
-            // What an open promise needs read, and whether she has read it: her receipt on the entry (map 16.26).
+            // What an open promise needs read, exactly, and whether she has read that: her receipt on the entry (map 16.26,
+            // 16.27). A search finds things and reads none, so a promise that needs one needs what it finds read.
             let reading = match (&promise.needs, promise.status.as_str()) {
-                (Some(Needs::Read { request }), "open") => match promise.held["readAt"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()) {
-                    Some(at) => format!(" It needs {} to read {}: {} read it {}.", her.obj, request.what(her), her.subj, coarse(at.with_timezone(&Utc), inputs.now)),
+                (Some(Needs::Read { request }), "open") if request.search() => format!(" It needs {} to read what {} finds, and {} {} not read that yet.", her.obj, request.what(her), her.subj, her.has),
+                (Some(Needs::Read { request }), "open") => match crate::projection::commit::receipt(&promise.held) {
+                    Some(at) => format!(" It needs {} to read {}: {} read it {}.", her.obj, request.what(her), her.subj, coarse(at, inputs.now)),
                     None => format!(" It needs {} to read {}, and {} {} not read it yet.", her.obj, request.what(her), her.subj, her.has),
                 },
                 _ => String::new(),
