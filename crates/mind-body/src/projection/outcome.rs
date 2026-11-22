@@ -341,7 +341,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
         // `Used` and `Duplicate` are the Interpreter naming one draft, or one draft's words, twice: they are not told, as
         // `NoDraft` is not (they fall to the last arm, and are reported).
         match (serde_json::from_value::<Refusal>(refusal["reason"].clone()), words_of(&refusal["text"])) {
-            (Ok(reason @ (Refusal::Echo | Refusal::OverLines | Refusal::NoRoom | Refusal::NotQuotable | Refusal::SecondAmend)), Some(text)) => outcome.parts.push(Part::Refused { reason, room: room.clone(), text }),
+            (Ok(reason @ (Refusal::Echo | Refusal::OverLines | Refusal::NoRoom | Refusal::NotQuotable | Refusal::SecondAmend | Refusal::Undecided)), Some(text)) => outcome.parts.push(Part::Refused { reason, room: room.clone(), text }),
             (Ok(Refusal::NotAmendable), Some(added)) => outcome.parts.push(Part::NotAmended { refusal: None, room: room.clone(), added }),
             (Ok(reason @ (Refusal::Private | Refusal::SecondNote)), Some(_)) => outcome.parts.push(Part::NoteRefused(reason)),
             // A `Held` refusal is always told (K45), and rows with the same text once.
@@ -658,6 +658,8 @@ impl Part {
             Self::Refused { reason: Refusal::NotQuotable, text, .. } => format!(" the line {subj} meant to reply to is not one {subj} can reply to here.{}", wrote(text)),
             // Code's own reason, as the report says it (map 16.29.8): her words did not reach where she meant them.
             Self::Refused { reason: Refusal::SecondAmend, text, .. } => format!(" {}.{}", Refusal::SecondAmend.why(), wrote(text)),
+            // A draft whose fate the Interpreter never settled (K48): code's words, then hers.
+            Self::Refused { reason: Refusal::Undecided, text, .. } => format!(" {}, so it was not sent.{}", Refusal::Undecided.why(), wrote(text)),
             Self::Refused { text, .. } => format!(" {subj} had already sent {} that turn.{}", lines_word(), wrote(text)),
             Self::Gap { kind: GapKind::Addressee, quote, .. } => after(format!("{cap_subj} meant to send this and it was unclear to whom"), quote),
             Self::Gap { kind: GapKind::Elsewhere, quote, .. } => after(format!("{cap_subj} meant this for another room or another time, and nothing carries it there; it arrives only if {subj} send{s} it there"), quote),

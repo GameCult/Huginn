@@ -194,6 +194,9 @@ pub(crate) enum Refusal {
     Private,
     /// A line or an addition that carries what someone asked her to hold, into a place the hold covers (map 16.28.5).
     Held,
+    /// A draft the answer, asked again once, still accounted for nowhere (map 16.30.5, K48): its fate was never settled, so
+    /// it is not sent, and she is told; every other draft is decided as the answer says.
+    Undecided,
 }
 
 impl Refusal {
@@ -211,6 +214,7 @@ impl Refusal {
             Self::SecondNote => "one note to Self a turn",
             Self::Private => "it carries something she may not pass on",
             Self::Held => "someone asked her to hold what it carries, here",
+            Self::Undecided => "what was to become of it was never settled",
         }
     }
 }
@@ -690,10 +694,13 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
     let mut calls: Vec<Value> = wake.earlier.and_then(|earlier| earlier["calls"].as_array()).cloned().unwrap_or_default();
     // An answer off the contract, or one that leaves a draft of hers unaccounted (Soul's R10), is asked again once, with
     // one paragraph in code's words naming that answer's fault (Low 5). The gaps are resolved before the accounting (Low
-    // 3): a draft is accounted for by a gap only where the resolved gap names it.
+    // 3): a draft is accounted for by a gap only where the resolved gap names it. After the one retry every fault is per
+    // item and fails closed for that item (K44, K48): a hold fault holds the drafts naming it, and a draft still accounted
+    // for nowhere is refused `Undecided`. A turn fails only on a model error, or on an answer that is not the contract
+    // twice.
     let mut retried: Option<Value> = None;
     let mut asking = prompt.clone();
-    let (parsed, gaps, unopened) = loop {
+    let (parsed, gaps, unopened, undecided) = loop {
         let answer = match model.ask(request_id, &tuning.interpreter.model, &asking, Some(SPEECH_SCHEMA)) {
             Ok(answer) => answer,
             Err(failed) => {
@@ -706,11 +713,12 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
                 let gaps: Vec<Value> = parsed.gaps.iter().map(|raw| gap(prose, &found, raw)).collect();
                 let missing = unaccounted(&parsed, &gaps, prose, &found);
                 let unopened = hold_faults(&parsed, packet);
-                // A hold fault the retry did not mend fails closed for what it guards, never for the turn: each draft
-                // naming that hold is held (`held_by`), every other draft is decided, and the fault is reported.
-                if missing.is_empty() && (unopened.is_empty() || retried.is_some()) {
+                // A fault the retry did not mend fails closed for what it guards, never for the turn: each draft naming a
+                // faulty hold is held (`held_by`), each draft still unaccounted is undecided, every other draft is
+                // decided, and the faults are reported.
+                if retried.is_some() || (missing.is_empty() && unopened.is_empty()) {
                     calls.push(json!({ "usage": answer.usage, "retry": false }));
-                    break (parsed, gaps, unopened);
+                    break (parsed, gaps, unopened, missing);
                 }
                 let mut fault = json!({ "raw": answer.text });
                 let mut missed: Vec<String> = Vec::new();
@@ -940,6 +948,13 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
     decision["room"] = json!(room);
     decision["room_kind"] = json!(packet.room_kind);
     decision["said"] = json!(said);
+    // Each draft the retried answer still left unaccounted (K48): no act took it, so it is refused here, by itself.
+    for draft in undecided.iter().filter_map(|n| found.drafts.iter().find(|draft| draft.n == *n)) {
+        refusals.push(json!({ "act": null, "draft": draft.n, "text": draft.text, "reason": Refusal::Undecided, "why": Refusal::Undecided.why() }));
+    }
+    if !undecided.is_empty() {
+        decision["undecided"] = json!(undecided);
+    }
     decision["refused"] = json!(refusals);
     if !unused.is_empty() {
         decision["promises_unused"] = json!(unused);

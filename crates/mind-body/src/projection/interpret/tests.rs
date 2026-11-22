@@ -1128,7 +1128,8 @@ fn r10_one_link_heard_in_a_quoted_line_is_one_link() {
 }
 
 /// Soul's R10 (F.2 r5): Heimdall drafted to Meta after "Meta first, short." and to Kiko; an answer sending only Kiko's
-/// leaves Meta's unaccounted, is asked again once, and fails if again it accounts for nothing. A draft held by her
+/// leaves Meta's unaccounted and is asked again once; if again it accounts for nothing, Meta's draft alone is undecided
+/// and Kiko's goes out (K48). A draft held by her
 /// choice cites her thought; one superseded cites what replaced it.
 #[test]
 fn r10_every_draft_is_sent_held_superseded_or_gapped() {
@@ -1145,7 +1146,8 @@ fn r10_every_draft_is_sent_held_superseded_or_gapped() {
     assert_eq!(texts(&decision), ["Thanks, Meta. Understood, Deru is off my list.", "Kiko, I'll read the merge pages change and come back."], "{decision}");
     assert_eq!((decision["retried"]["failed"].as_str(), decision["retried"]["drafts"].clone()), (Some("the answer leaves drafts unaccounted"), json!([1])), "{decision}");
     let never = answered(&packet(), prose, only_kiko.clone());
-    assert_eq!((never["failed"].as_str(), never["retried"]["drafts"].clone()), (Some("the answer leaves drafts unaccounted"), json!([1])), "{never}");
+    assert_eq!((never.get("failed"), never["undecided"].clone(), never["retried"]["drafts"].clone()), (None, json!([1]), json!([1])), "{never}");
+    assert_eq!(texts(&never), ["Kiko, I'll read the merge pages change and come back."], "{never}");
     let held = answered(&packet(), "I'll keep this one back for now. <typed>Meta, sorry.</typed>", json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": "keep this one back for now" }] }));
     assert!(held.get("failed").is_none() && held["unsent"][0]["how"] == "declined", "{held}");
     let uncited = answered(&packet(), "I'll keep this one back for now. <typed>Meta, sorry.</typed>", json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": "words she never wrote" }] }));
@@ -1339,7 +1341,7 @@ fn k31_unwritten_names_no_draft() {
     let answer = json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [] }], "gaps": [{ "kind": "unwritten", "draft": 2, "quote": null, "detail": "" }] }).to_string();
     let model = answering(vec![answer]);
     let decision = decide(&model, "test", &packet(), "The room is warm.", prose, &Tuning::default());
-    assert_eq!((decision["failed"].as_str(), decision["retried"]["drafts"].clone()), (Some("the answer leaves drafts unaccounted"), json!([2])), "{decision}");
+    assert_eq!((decision.get("failed"), decision["undecided"].clone(), decision["retried"]["drafts"].clone()), (None, json!([2]), json!([2])), "{decision}");
     let prompts = speech_prompts(&model);
     assert_eq!(prompts.len(), 2);
     assert!(prompts[1].contains("left drafts 2 accounted for nowhere"), "{}", prompts[1]);
@@ -1351,7 +1353,7 @@ fn k31_conditional_is_no_kind() {
     let resolved = gap(prose, &drafts(prose), &json!({ "kind": "conditional", "draft": 1, "quote": null, "detail": "" }));
     assert_eq!((resolved["kind"].as_str(), resolved["from"].as_str(), resolved.get("draft")), (Some("unresolved"), Some("unlocated"), None), "{resolved}");
     let decision = answered(&packet(), prose, json!({ "say": [], "gaps": [{ "kind": "conditional", "draft": 1, "quote": null, "detail": "" }] }));
-    assert_eq!((decision["failed"].as_str(), decision["retried"]["drafts"].clone()), (Some("the answer leaves drafts unaccounted"), json!([1])), "{decision}");
+    assert_eq!((decision.get("failed"), decision["undecided"].clone(), decision["retried"]["drafts"].clone()), (None, json!([1]), json!([1])), "{decision}");
     assert!(!SPEECH_SCHEMA.contains("conditional") && !speech_prompt(&packet(), "x", "y", &Tuning::default()).contains("conditional"));
 }
 
@@ -1691,9 +1693,9 @@ fn k38_e2_r1_eureka_said_and_gapped() {
     assert_eq!(texts(&decision), ["Sure, Kiko. I'll send the door-fix diff as a file. If attachments don't go through here, tell me where else it can reach you."], "{decision}");
     let told = told_of(&decision);
     assert!(told.iter().any(|line| line.contains("It promises something he has no way to do, now or later")), "her next outcome carries the promise row: {told:?}");
-    // Negative: the gap alone, asked again and answered the same, fails the turn; nothing is said and no gap withholds it.
+    // Negative: the gap alone, asked again and answered the same, leaves the draft undecided (K48): not sent, and told.
     let never = answered(&packet(), E2_EUREKA_R1, serde_json::from_str(&gap_alone("cannot attach")).unwrap());
-    assert_eq!((never["failed"].as_str(), never["retried"]["drafts"].clone()), (Some("the answer leaves drafts unaccounted"), json!([1])), "{never}");
+    assert_eq!((never.get("failed"), never["undecided"].clone(), never["retried"]["drafts"].clone()), (None, json!([1]), json!([1])), "{never}");
 }
 
 #[test]
@@ -1710,7 +1712,7 @@ fn k38_addressee_and_elsewhere_still_account() {
 fn k38_a_thought_only_reach_accounts_for_no_draft() {
     let thought = json!({ "kind": "missing_affordance", "draft": null, "quote": "A file is something I can make and check by listening", "detail": "" });
     let alone = answered(&packet(), E1_AQUA_R1, json!({ "say": [], "gaps": [thought.clone()] }));
-    assert_eq!((alone["failed"].as_str(), alone["retried"]["drafts"].clone()), (Some("the answer leaves drafts unaccounted"), json!([1])), "{alone}");
+    assert_eq!((alone.get("failed"), alone["undecided"].clone(), alone["retried"]["drafts"].clone()), (None, json!([1]), json!([1])), "{alone}");
     let decision = answered(&packet(), E1_AQUA_R1, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [] }], "gaps": [thought] }));
     assert_eq!((decision["gaps"][0]["from"].as_str(), texts(&decision).len()), (Some("thought"), 1), "{decision}");
     let told = told_of(&decision);
@@ -2126,4 +2128,51 @@ fn k47_one_locator() {
         assert!(!source.contains("SourceSpan"), "{name} uses Ghostlight's locator");
     }
     assert!(!include_str!("../commit.rs").contains("HoldUnquoted"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// K48 (map 16.30.5): after the retry, every draft has a fate; no accounting fault fails a turn.
+
+const P3_PROSE: &str = "Meta asked, so I answer her now. <typed>Meta, the two lines are ready and held.</typed> I'm not sure about this one, so I'll leave it. <typed>Heimdall, should I say more?</typed>";
+
+/// Soul's P3, inverted: one draft's decline quote cannot be located, twice. The line to Meta is said; draft 2 alone is
+/// refused `undecided`, reported, and told to him next turn by its words.
+#[test]
+fn k48_p3_one_unlocated_decline_leaves_the_line_to_meta_said() {
+    let bad = json!({ "say": [say_holding(1, json!([]))], "gaps": [], "unsent": [{ "draft": 2, "how": "declined", "quote": "I am not sure about this one" }] }).to_string();
+    let model = answering(vec![bad]);
+    let decision = decide(&model, "test", &x1_packet(), "The room is warm.", P3_PROSE, &Tuning::default());
+    assert!(decision.get("failed").is_none(), "{decision}");
+    assert_eq!(texts(&decision), ["Meta, the two lines are ready and held."], "{decision}");
+    assert_eq!((decision["undecided"].clone(), decision["retried"]["drafts"].clone()), (json!([2]), json!([2])), "asked again once, then decided per draft: {decision}");
+    let undecided: Vec<&Value> = decision["refused"].as_array().unwrap().iter().filter(|refused| refused["reason"] == "undecided").collect();
+    assert_eq!((undecided.len(), undecided[0]["draft"].clone(), undecided[0]["text"].as_str()), (1, json!(2), Some("Heimdall, should I say more?")), "{decision}");
+    assert_eq!(speech_prompts(&model).len(), 2, "one retry, no more");
+    let told = told_of(&decision);
+    assert!(told.contains(&"- Nothing of this reached #minds:gamecult.org: what was to become of it was never settled, so it was not sent. He wrote: \"Heimdall, should I say more?\".".to_owned()), "{told:?}");
+    assert!(told.contains(&"- #minds:gamecult.org has, from him: \"Meta, the two lines are ready and held.\".".to_owned()), "{told:?}");
+}
+
+/// K48: a draft the answer leaves out altogether, twice, is undecided; the drafts it does decide are decided.
+#[test]
+fn k48_a_draft_the_answer_forgets_is_undecided() {
+    let forgets = json!({ "say": [say_holding(2, json!([]))], "gaps": [] }).to_string();
+    let model = answering(vec![forgets]);
+    let decision = decide(&model, "test", &x1_packet(), "The room is warm.", P3_PROSE, &Tuning::default());
+    assert!(decision.get("failed").is_none(), "{decision}");
+    assert_eq!(texts(&decision), ["Heimdall, should I say more?"], "{decision}");
+    assert_eq!(decision["undecided"], json!([1]), "{decision}");
+    assert!(told_of(&decision).iter().any(|line| line.contains("never settled") && line.contains("Meta, the two lines are ready and held.")), "{:?}", told_of(&decision));
+    // An answer that accounts for every draft is not marked undecided, and is not asked again.
+    let whole = decide(&answering(vec![json!({ "say": [say_holding(1, json!([])), say_holding(2, json!([]))], "gaps": [] }).to_string()]), "test", &x1_packet(), "The room is warm.", P3_PROSE, &Tuning::default());
+    assert!(whole.get("undecided").is_none() && whole.get("retried").is_none(), "{whole}");
+}
+
+/// Negative: an answer that is not the speech contract, twice, still fails the turn.
+#[test]
+fn k48_a_non_contract_answer_twice_still_fails_the_turn() {
+    let model = answering(vec!["not the contract".to_owned()]);
+    let decision = decide(&model, "test", &x1_packet(), "The room is warm.", P3_PROSE, &Tuning::default());
+    assert_eq!(decision["failed"].as_str(), Some("the answer is not the speech contract"), "{decision}");
+    assert!(decision.get("said").is_none() && decision.get("undecided").is_none(), "{decision}");
 }

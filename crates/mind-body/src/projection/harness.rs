@@ -586,7 +586,8 @@ pub(crate) fn interpreter_markdown(out: &mut String, decision: &Value) {
     }
     for line in decision["refused"].as_array().into_iter().flatten() {
         let what = line["text"].as_str().map_or_else(|| format!("draft {}", line["draft"]), str::to_owned);
-        let _ = writeln!(out, "- refused {} ({}): {what}", line["act"].as_str().unwrap_or("say"), line["why"].as_str().unwrap_or_default());
+        // An undecided draft (K48) was taken by no act: it is reported as a draft.
+        let _ = writeln!(out, "- refused {} ({}): {what}", line["act"].as_str().unwrap_or("draft"), line["why"].as_str().unwrap_or_default());
     }
     for gap in decision["gaps"].as_array().into_iter().flatten() {
         let _ = writeln!(out, "- gap: {gap}");
