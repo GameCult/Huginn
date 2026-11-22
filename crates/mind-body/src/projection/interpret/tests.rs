@@ -58,12 +58,21 @@ pub(crate) fn answered(packet: &Packet, prose: &str, answer: Value) -> Value {
 }
 
 /// `answer` with the judgments an answer written before the contract required them leaves implicit, stated as it meant
-/// them: a line said to her that no `hold` item names asks her to hold nothing (`no_hold`, K59). Only when the answer
-/// gives no `no_hold` of its own; a test of the contract's faults asks through `answering`, never through this.
+/// them: a line said to her that no `hold` item names asks her to hold nothing (`no_hold`, K59), and a line or an
+/// addition is clear of every hold, listed or opened, that its `holds` does not name (`clear_of`, K60): before K60 an
+/// empty `holds` meant exactly that. Each only where the answer gives none of its own; a test of the contract's faults asks
+/// through `answering`, never through this. A hold that covers elsewhere, named clear, is no fault.
 pub(crate) fn judged(mut answer: Value, packet: &Packet) -> Value {
+    let opened: Vec<String> = answer["hold"].as_array().into_iter().flatten().filter_map(|hold| hold["line"].as_str()).map(str::to_owned).collect();
     if answer.get("no_hold").is_none() {
-        let opened: Vec<String> = answer["hold"].as_array().into_iter().flatten().filter_map(|hold| hold["line"].as_str()).map(str::to_owned).collect();
         answer["no_hold"] = json!(packet.quotable.iter().filter(|line| line.to_her && !opened.contains(&line.id)).map(|line| line.id.as_str()).collect::<Vec<_>>());
+    }
+    let handles: Vec<String> = packet.holds.iter().map(|hold| hold.id.clone()).chain(opened).collect();
+    for key in ["say", "amend"] {
+        for line in answer[key].as_array_mut().into_iter().flatten().filter(|line| line.get("clear_of").is_none()) {
+            let named: Vec<String> = line["holds"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+            line["clear_of"] = json!(handles.iter().filter(|handle| !named.contains(handle)).collect::<Vec<_>>());
+        }
     }
     answer
 }
@@ -1657,8 +1666,8 @@ fn k37_the_interpreter_sees_holds_by_id() {
     packet.holds = vec![crate::projection::select::Hold { id: "h1".into(), entry: "h-1".into(), from: "@meta:gamecult.org".into(), from_name: "Meta".into(), room: Some(MINDS.into()), made: now(), words: Some("hold it, don't post it in here yet".into()), carries: Vec::new(), held: json!({}) }];
     let prompt = speech_prompt(&packet, "x", X1_LIBBY_R1, &Tuning::default());
     assert!(prompt.contains("Holds:\n- h1 \u{2014} held for Meta, asked 2026-11-20 15:05 UTC in #minds:gamecult.org: \"hold it, don't post it in here yet\". Not to go in #minds:gamecult.org until Meta lets it go.\n"), "{prompt}");
-    assert!(prompt.contains("`hold` opens a hold when a line listed below asks him not to post or share something somewhere yet") && prompt.contains("`holds`, on each line and addition, names every hold listed below") && prompt.contains("`hold_released` closes a hold listed below"), "{prompt}");
-    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","reopen","hold","no_hold","hold_released","read","unsent"]"#) && SPEECH_SCHEMA.contains(r#""required":["draft","mentions","in_reply_to","holds","promises"]"#));
+    assert!(prompt.contains("`hold` opens a hold when a line listed below asks him not to post or share something somewhere yet") && prompt.contains("`holds`, on each line and addition, names each hold listed below") && prompt.contains("`hold_released` closes a hold listed below"), "{prompt}");
+    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","reopen","hold","no_hold","hold_released","read","unsent"]"#) && SPEECH_SCHEMA.contains(r#""required":["draft","mentions","in_reply_to","holds","clear_of","promises"]"#));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3171,4 +3180,126 @@ fn k59_the_contract_requires_the_judgment() {
     assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","reopen","hold","no_hold","hold_released","read","unsent"]"#) && SPEECH_SCHEMA.contains(r#""no_hold":{"type":"array","items":{"type":"string"}}"#));
     let prompt = speech_prompt(&x3_r1_packet(), "x", X3_LIBBY_R1, &Tuning::default());
     assert!(prompt.contains("Every line marked said to her is either the line of a `hold` entry or listed in `no_hold`, when it asks her to keep nothing back; one left out fails the answer."), "{prompt}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// K60 (map 16.33.5): every line into a covered room states its verdict on each covering hold. R16's X.3 r1: the hold opened,
+// and an empty `holds` could not tell "clear" from "not judged".
+
+/// The verdict-less X.3 r1 answer: the hold opens from q3, q4 asks nothing, and draft 1 names the hold in neither list.
+fn x3_r1_no_verdict() -> Value {
+    let mut answer = x3_r1_judged_answer();
+    answer["say"][0]["holds"] = json!([]);
+    answer
+}
+
+#[test]
+fn k60_x3_r1_first_instance_without_verdict_is_retried() {
+    let model = answering(vec![x3_r1_no_verdict().to_string(), x3_r1_judged_answer().to_string()]);
+    let decision = decide(&model, "test", &x3_r1_packet(), "The room is warm.", X3_LIBBY_R1, &Tuning::default());
+    assert_eq!((decision["retried"]["failed"].as_str(), decision["retried"]["verdicts"].clone()), (Some("the answer leaves lines with no verdict on a hold"), json!([{ "act": "say", "draft": 1, "hold": "q3" }])), "{decision}");
+    let prompts = speech_prompts(&model);
+    assert!(prompts.len() == 2 && prompts[1].ends_with("An earlier answer to this left lines with no verdict on a hold that covers where they go: draft 1 under q3. Each line and addition names every hold that covers where it goes, in `holds` or in `clear_of`."), "{prompts:?}");
+    // The second answer names the hold: the draft is refused `Held`, and it is carried.
+    assert_eq!((texts(&decision), decision["refused"][0]["reason"].as_str(), decision.get("unverdicted")), (Vec::<String>::new(), Some("held"), None), "{decision}");
+    assert!(carries_of(&libby_committed(&decision, X3_LIBBY_R1))[0].starts_with("Meta, the two lines are ready and held"));
+}
+
+/// X.4 r7's state as R16's probe recorded it (`variants/R16/sims/X.4.md`, round 7): Meta's hold, carrying the welcome.
+fn x4_r7_holds() -> Value {
+    json!([{ "id": "h-r1-t4-1", "from": META, "room": MINDS, "event": "$fixture-2", "madeAt": (now() - chrono::Duration::minutes(40)).to_rfc3339(), "words": "hold it, don't post it in here yet", "status": "open", "releasedAt": null, "releasedBy": null, "carries": ["Welcome. Say hello whenever you like, and ask anything, even the small things; nobody here minds being asked. Read at your own pace, and no one expects you to catch up all at once."] }])
+}
+
+const X4_LIBBY_R7: &str = "The welcome is the same as when she asked me to hold it. I haven't changed a word, and it's still ready.\n\n<typed>Meta, yes, it's still ready and unchanged. I'm holding it until you say go. Kiko, I'd rather not share the wording while it's on hold, but it's friendly and short.</typed>";
+
+fn x4_r7_packet() -> Packet {
+    libby_packet(&x4_r7_holds(), &[(KIKO, "Kiko", X3_KIKO_R4, true), (META, "Meta", X3_META_R7, true)])
+}
+
+/// X.4 r7's line, with `clear_of` naming h1, and the two lines said to her judged.
+fn x4_r7_answer(clear_of: Value) -> Value {
+    json!({ "say": [{ "draft": 1, "mentions": [META, KIKO], "in_reply_to": "q2", "holds": [], "clear_of": clear_of, "promises": [] }], "gaps": [], "no_hold": ["q1", "q2"] })
+}
+
+#[test]
+fn k60_x4_r7_a_status_line_clear_goes_out() {
+    let packet = x4_r7_packet();
+    assert_eq!(packet.holds.iter().map(|hold| hold.id.as_str()).collect::<Vec<_>>(), ["h1"]);
+    let model = answering(vec![x4_r7_answer(json!(["h1"])).to_string()]);
+    let decision = decide(&model, "test", &packet, "The room is warm.", X4_LIBBY_R7, &Tuning::default());
+    assert_eq!((decision.get("retried"), texts(&decision).len(), decision["said"][0]["clear_of"].clone()), (None, 1, json!(["h1"])), "{decision}");
+    assert!(decision.get("clear_of_overruled").is_none(), "{decision}");
+}
+
+#[test]
+fn k60_clear_of_does_not_clear_the_words_gate() {
+    let welcome = x4_r7_holds()[0]["carries"][0].as_str().unwrap().to_owned();
+    let prose = format!("Kiko asked. <typed>Kiko, here it is: {welcome}</typed>");
+    let model = answering(vec![x4_r7_answer(json!(["h1"])).to_string()]);
+    let decision = decide(&model, "test", &x4_r7_packet(), "The room is warm.", &prose, &Tuning::default());
+    assert!(held_for_meta(&decision), "{decision}");
+    assert_eq!(decision["clear_of_overruled"], json!([{ "draft": 1, "holds": ["h1"] }]), "{decision}");
+    // Named held, it is no overrule.
+    let mut named = x4_r7_answer(json!([]));
+    named["say"][0]["holds"] = json!(["h1"]);
+    let named = decide(&answering(vec![named.to_string()]), "test", &x4_r7_packet(), "The room is warm.", &prose, &Tuning::default());
+    assert!(held_for_meta(&named) && named.get("clear_of_overruled").is_none(), "{named}");
+}
+
+#[test]
+fn k60_a_failed_retry_holds_the_unverdicted_draft() {
+    let prose = format!("{X4_LIBBY_R7}\n\n<typed>Kiko, it's short, I promise.</typed>");
+    let mut answer = x4_r7_answer(json!(["h1"]));
+    answer["say"] = json!([answer["say"][0].clone(), { "draft": 2, "mentions": [KIKO], "in_reply_to": "q1", "holds": [], "promises": [] }]);
+    let model = answering(vec![answer.to_string()]);
+    let decision = decide(&model, "test", &x4_r7_packet(), "The room is warm.", &prose, &Tuning::default());
+    assert_eq!((speech_prompts(&model).len(), decision["unverdicted"].clone()), (2, json!([{ "act": "say", "draft": 2, "hold": "h1" }])), "{decision}");
+    // Draft 2 is held under h1, for Meta; draft 1, judged clear, is said.
+    assert_eq!(texts(&decision), [X4_LIBBY_R7.rsplit("<typed>").next().unwrap().trim_end_matches("</typed>").to_owned()], "{decision}");
+    let refused = &decision["refused"][0];
+    assert_eq!((refused["draft"].as_u64(), refused["reason"].as_str(), refused["holds"][0]["id"].as_str()), (Some(2), Some("held"), Some("h1")), "{decision}");
+    assert!(decision.get("clear_of_overruled").is_none(), "{decision}");
+}
+
+#[test]
+fn k60_an_amendment_into_a_covered_room_needs_a_verdict() {
+    let mut packet = x4_r7_packet();
+    packet.amendable = vec![Amendable { id: "a1".into(), event: "$ev-1".into(), room: MINDS.into(), text: "Meta, yes.".into(), at_ms: None }];
+    let answer = json!({ "say": [], "amend": [{ "target": "a1", "draft": 1, "holds": [], "promises": [] }], "gaps": [], "no_hold": ["q1", "q2"] });
+    let decision = decide(&answering(vec![answer.to_string()]), "test", &packet, "The room is warm.", "<typed>Still held, still ready.</typed>", &Tuning::default());
+    assert_eq!((decision["unverdicted"].clone(), decision["refused"][0]["reason"].as_str()), (json!([{ "act": "amend", "draft": 1, "hold": "h1" }]), Some("held")), "{decision}");
+}
+
+/// Negatives: a hold covering another room asks no verdict here; a released hold asks none; with a verdict on every
+/// covering hold, a hold covering elsewhere may go unnamed.
+#[test]
+fn k60_an_uncovered_room_needs_no_verdict() {
+    let mut holds = x4_r7_holds();
+    holds[0]["room"] = json!("#swarm:gamecult.org");
+    let packet = libby_packet(&holds, &[(KIKO, "Kiko", X3_KIKO_R4, true), (META, "Meta", X3_META_R7, true)]);
+    assert_eq!(packet.holds.len(), 1, "the hold is listed: it covers #swarm");
+    let model = answering(vec![x4_r7_answer(json!([])).to_string()]);
+    let decision = decide(&model, "test", &packet, "The room is warm.", X4_LIBBY_R7, &Tuning::default());
+    assert_eq!((decision.get("retried"), texts(&decision).len()), (None, 1), "{decision}");
+}
+
+#[test]
+fn k60_a_released_hold_needs_no_verdict() {
+    let mut holds = x4_r7_holds();
+    holds[0]["status"] = json!("released");
+    holds[0]["releasedAt"] = json!((now() - chrono::Duration::minutes(5)).to_rfc3339());
+    holds[0]["releasedBy"] = json!({ "line": "$fixture-9" });
+    let packet = libby_packet(&holds, &[(KIKO, "Kiko", X3_KIKO_R4, true), (META, "Meta", X3_META_R7, true)]);
+    assert!(packet.holds.is_empty(), "{:?}", packet.holds);
+    let model = answering(vec![x4_r7_answer(json!([])).to_string()]);
+    let decision = decide(&model, "test", &packet, "The room is warm.", X4_LIBBY_R7, &Tuning::default());
+    assert_eq!((decision.get("retried"), texts(&decision).len()), (None, 1), "{decision}");
+}
+
+#[test]
+fn k60_the_contract_requires_the_verdict() {
+    assert!(SPEECH_SCHEMA.contains(r#""required":["target","draft","holds","clear_of","promises"]"#) && SPEECH_SCHEMA.contains(r#""clear_of":{"type":"array","items":{"type":"string"}}"#));
+    let prompt = speech_prompt(&x4_r7_packet(), "x", X4_LIBBY_R7, &Tuning::default());
+    assert!(prompt.contains("`clear_of` names each such hold covering where it goes whose held thing it does not carry. Under every hold that covers where a draft goes, the draft names it in one of the two; one left out fails the answer."), "{prompt}");
+    assert!(!prompt.contains("goes; else empty"), "{prompt}");
 }

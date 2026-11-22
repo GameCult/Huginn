@@ -47,8 +47,15 @@ impl Scripted {
 pub(crate) fn drafted_lines(prompt: &str) -> String {
     let numbered = prompt.rsplit("drafts, by number:\n").next().unwrap_or_default();
     let say: Vec<Value> = (1..).take_while(|n| numbered.lines().any(|line| line.starts_with(&format!("{n}. ")))).map(|n| json!({ "draft": n, "mentions": [], "in_reply_to": null })).collect();
-    // Every line the prompt marks said to her asks her to hold nothing (K59).
+    // Every line the prompt marks said to her asks her to hold nothing (K59), and every line is clear of every hold listed
+    // (K60).
     let no_hold: Vec<&str> = prompt.lines().filter_map(|line| line.strip_prefix("- ")?.split_once(" (said to ")).map(|(id, _)| id).filter(|id| !id.contains(' ')).collect();
+    let holds = prompt.split("\nHolds:\n").nth(1).unwrap_or_default();
+    let clear_of: Vec<&str> = holds.lines().take_while(|line| !line.is_empty()).filter_map(|line| line.strip_prefix("- ")?.split_once(" \u{2014} ")).map(|(id, _)| id).collect();
+    let say: Vec<Value> = say.into_iter().map(|mut line| {
+        line["clear_of"] = json!(clear_of);
+        line
+    }).collect();
     json!({ "say": say, "gaps": [], "no_hold": no_hold }).to_string()
 }
 
