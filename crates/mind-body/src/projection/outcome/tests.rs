@@ -495,7 +495,6 @@ fn variant(part: &Part) -> &'static str {
         Part::Closed { .. } => "closed",
         Part::StillOpen { .. } => "still_open",
         Part::NowUndone { .. } => "now_undone",
-        Part::NotAnswered { .. } => "not_answered",
         Part::Declined { .. } => "declined",
         Part::HeldFor { .. } => "held_for",
         Part::HoldBroken { .. } => "hold_broken",
@@ -505,7 +504,7 @@ fn variant(part: &Part) -> &'static str {
     }
 }
 
-const VARIANTS: usize = 21;
+const VARIANTS: usize = 20;
 
 const STRANGER: &str = "@stranger:example.org";
 
@@ -582,7 +581,6 @@ fn fixtures(s: &str, who: &Person) -> Vec<(Part, bool)> {
     }
     out.push((Part::NowUndone { to: Some(who.clone()), words: w() }, true));
     out.push((Part::NowUndone { to: None, words: w() }, true));
-    out.push((Part::NotAnswered { who: who.clone(), thought: w() }, true));
     out.push((Part::Declined { room: room(), text: w(), thought: w(), reach: false }, true));
     out.push((Part::Declined { room: room(), text: w(), thought: w(), reach: true }, true));
     out.push((Part::HeldFor { room: room(), askers: vec![who.clone()], text: w(), reach: false }, false));
@@ -650,7 +648,7 @@ fn k46_every_part_has_an_event_without_its_words() {
 fn k53_every_part_names_by_who() {
     const NAME: &str = "kestrel heron plover gannet skua";
     let parts = fixtures("ospreyledger", &person(NAME, None));
-    let names_someone = |part: &Part| matches!(part, Part::Closed { .. } | Part::StillOpen { .. } | Part::HeldFor { .. } | Part::HoldBroken { .. } | Part::NowUndone { to: Some(_), .. } | Part::NotAnswered { .. });
+    let names_someone = |part: &Part| matches!(part, Part::Closed { .. } | Part::StillOpen { .. } | Part::HeldFor { .. } | Part::HoldBroken { .. } | Part::NowUndone { to: Some(_), .. });
     assert!(parts.iter().filter(|(part, _)| names_someone(part)).count() > 20, "the rows with a person slot are listed");
     for pronouns in ["she/her", "he/him", "any"] {
         let her = crate::projection::select::forms(&json!({ "presentation": { "pronouns": pronouns } }));
