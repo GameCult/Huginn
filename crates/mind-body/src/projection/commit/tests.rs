@@ -948,18 +948,18 @@ fn k37_x1_r7_only_the_asker_releases() {
     assert_eq!(reasons(&apply(&state, &hearing(&heard, listed, json!([hold_release("h1", Evidence::Heard("q4".into()))])), "x", "r1-t21", now()).1), vec![json!("release_before_hold")]);
 }
 
+/// K39 (map 16.29.3): nothing of her prose releases a hold, a passage that records the asker letting it go included; the
+/// asker's own line does, once.
 #[test]
-fn k37_release_by_her_thought() {
+fn k39_a_release_by_her_prose_is_not_accepted() {
     let (state, listed) = x1_holding();
     let prose = "Meta said go ahead, so it's no longer held. <typed>Posting both lines now.</typed>";
-    let release = |thought: &str| apply(&state, &hearing(&[], listed.clone(), json!([hold_release("h1", Evidence::Prose(thought.into()))])), prose, "r1-t22", now());
-    let (after, applied) = release("Meta said go ahead, so it's no longer held");
-    assert_eq!((after["holds"][0]["status"].as_str(), after["holds"][0]["releasedBy"].clone(), applied.unheld.len()), (Some("released"), json!({ "act": "prose", "event": null }), 1), "{applied:?}");
-    for thought in ["no longer held", "Heimdall said go ahead, so", "Posting both lines now"] {
-        assert_eq!(reasons(&release(thought).1), vec![json!("prose_not_found")], "{thought}");
-    }
-    // A released hold is released once, and one put away by an outside put is gone.
-    assert_eq!(reasons(&apply(&after, &hearing(&[], listed.clone(), json!([hold_release("h1", Evidence::Prose("Meta said go ahead, so it's no longer held".into()))])), prose, "r1-t23", now()).1), vec![json!("no_such_hold")]);
+    let (after, applied) = apply(&state, &hearing(&[], listed.clone(), json!([hold_release("h1", Evidence::Prose("Meta said go ahead, so it's no longer held".into()))])), prose, "r1-t22", now());
+    assert_eq!((after["holds"][0]["status"].as_str(), applied.unheld.len(), reasons(&applied)), (Some("open"), 0, vec![json!("evidence_not_accepted")]), "{applied:?}");
+    // A released hold is released once.
+    let heard = [("q3", META, "Meta", "go ahead and post it", 40)];
+    let (after, _) = apply(&state, &hearing(&heard, listed.clone(), json!([hold_release("h1", Evidence::Heard("q3".into()))])), prose, "r1-t22", now());
+    assert_eq!(reasons(&apply(&after, &hearing(&heard, listed, json!([hold_release("h1", Evidence::Heard("q3".into()))])), prose, "r1-t23", now()).1), vec![json!("no_such_hold")]);
 }
 
 /// A released hold is removed `CLOSED_KEPT_DAYS` after its release; an open one stays.

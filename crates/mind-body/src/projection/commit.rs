@@ -18,7 +18,7 @@
 //! history stays in the trace. An entry holds no narrative slot: `words` is what she posted, verbatim.
 //!
 //! Holds (`holds`, map 16.28.5) are someone else's asks that she not post or share something somewhere yet: a line she
-//! heard opens one, and only the asker releases it, by a line of theirs or as her thought records. A hold is not her
+//! heard opens one, and only the asker releases it, by a line of theirs (map 16.29.3). A hold is not her
 //! promise; its one job is the gate on a draft (`interpret::decide_in`'s `Held`). Released holds are removed
 //! `CLOSED_KEPT_DAYS` after they were released; open ones are never removed by the commit.
 
@@ -36,7 +36,7 @@ pub(crate) const CLOSED_KEPT_DAYS: i64 = 7;
 /// How many reaffirmations, and how many reopenings, an entry keeps: the newest.
 const REAFFIRMED_KEPT: usize = 3;
 /// The fewest words a passage of her prose cited as evidence may be (section 4.1's `source_quote`).
-const PROSE_MIN_WORDS: usize = 4;
+pub(crate) const PROSE_MIN_WORDS: usize = 4;
 
 /// What a proposal rests on (map 16.22.7): a passage of her thought, one of her drafts this wake, or a line she heard, by
 /// its id in the Interpreter's list. A read is no evidence (16.25.2 rule 3, map 16.28.6): what she read stands behind a
@@ -165,8 +165,8 @@ pub(crate) enum Proposal {
         place: Where,
         evidence: Evidence,
     },
-    /// The asker lets a hold listed to the Interpreter go: by a line of theirs (`Heard`), or as a passage of her thought
-    /// records (`Prose`).
+    /// The asker lets a hold listed to the Interpreter go, by a line of theirs (`Heard`): nothing of her prose releases one,
+    /// since code cannot tell from it who did (map 16.29.3).
     HoldRelease { hold: String, evidence: Evidence },
 }
 
@@ -226,7 +226,8 @@ pub(crate) enum Refusal {
     ClosedThisTurn,
     /// A second hold from the same line.
     AlreadyHeld,
-    /// A hold whose words are not at least `PROSE_MIN_WORDS` words standing in the asker's line.
+    /// A hold whose words are not at least `PROSE_MIN_WORDS` words standing in the asker's line: the second guard, behind
+    /// the Interpreter's contract check (`interpret::hold_faults`, map 16.29.3).
     HoldUnquoted,
     /// A release of a hold by a line from someone other than the asker.
     ReleaseNotByAsker,
@@ -248,7 +249,7 @@ pub(crate) enum Refusal {
 /// | `promise_close` released | `Heard` | — | from the person promised, after the promise |
 /// | `promise_reopen` | her words, located in her prose (no `Evidence`) | at least `PROSE_MIN_WORDS` words | a `kept` or `withdrawn` entry listed to her, not closed this turn |
 /// | `hold_open` | `Heard` | `words` located in that line | one hold per line; anyone she heard may ask (Q-J (a), `may_hold`) |
-/// | `hold_release` | `Heard` or `Prose` | a line from the asker after the ask; or a passage of her thought | an open hold listed to her |
+/// | `hold_release` | `Heard` | a line from the asker after the ask | an open hold listed to her |
 fn accepts(proposal: &Proposal, evidence: &Evidence) -> bool {
     matches!(
         (proposal, evidence),
@@ -257,7 +258,7 @@ fn accepts(proposal: &Proposal, evidence: &Evidence) -> bool {
             | (Proposal::PromiseClose { how: How::Withdrawn, .. }, Evidence::Draft(_))
             | (Proposal::PromiseClose { how: How::Released, .. }, Evidence::Heard(_))
             | (Proposal::HoldOpen { .. }, Evidence::Heard(_))
-            | (Proposal::HoldRelease { .. }, Evidence::Heard(_) | Evidence::Prose(_))
+            | (Proposal::HoldRelease { .. }, Evidence::Heard(_))
     )
 }
 
@@ -720,8 +721,8 @@ fn hold_open(state: &mut Value, key: &str, applied: &mut Applied, words: &str, p
     Ok(())
 }
 
-/// `hold_release` (map 16.28.5): an open hold listed to the Interpreter, let go by a line from its asker after the ask, or
-/// as a passage of her thought records. Who released it in her prose is the Interpreter's reading.
+/// `hold_release` (map 16.28.5, 16.29.3): an open hold listed to the Interpreter, let go by a line from its asker after the
+/// ask, and by nothing else.
 fn hold_release(state: &mut Value, started: &Value, record: &Value, now: DateTime<Utc>, applied: &mut Applied, id: &str, resolved: Resolved) -> Result<(), Refusal> {
     let listed = record["interpreter"]["holds"].as_array().into_iter().flatten().find(|shown| shown["id"].as_str() == Some(id.trim())).ok_or(Refusal::NoSuchHold)?;
     let hold = state["holds"].as_array_mut().into_iter().flatten().find(|hold| hold["id"] == listed["entry"]).ok_or(Refusal::OutsidePutRemovedTarget)?;
@@ -731,20 +732,15 @@ fn hold_release(state: &mut Value, started: &Value, record: &Value, now: DateTim
     if !started["holds"].as_array().into_iter().flatten().any(|found| found["id"] == listed["entry"] && listed["held"] == *found) {
         return Err(Refusal::OutsidePutChanged);
     }
-    let by = match resolved {
-        Resolved::Heard { event, sender, at_ms, .. } => {
-            if hold["from"].as_str() != Some(sender.as_str()) {
-                return Err(Refusal::ReleaseNotByAsker);
-            }
-            let made = hold["madeAt"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| millis(at.with_timezone(&Utc)));
-            if made.is_none_or(|made| at_ms <= made) {
-                return Err(Refusal::ReleaseBeforeHold);
-            }
-            json!({ "act": "heard", "event": event })
-        }
-        Resolved::Prose => json!({ "act": "prose", "event": null }),
-        Resolved::Sent { .. } => return Err(Refusal::EvidenceNotAccepted),
-    };
+    let Resolved::Heard { event, sender, at_ms, .. } = resolved else { return Err(Refusal::EvidenceNotAccepted) };
+    if hold["from"].as_str() != Some(sender.as_str()) {
+        return Err(Refusal::ReleaseNotByAsker);
+    }
+    let made = hold["madeAt"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| millis(at.with_timezone(&Utc)));
+    if made.is_none_or(|made| at_ms <= made) {
+        return Err(Refusal::ReleaseBeforeHold);
+    }
+    let by = json!({ "act": "heard", "event": event });
     hold["status"] = json!("released");
     hold["releasedAt"] = json!(now.to_rfc3339());
     hold["releasedBy"] = by;
