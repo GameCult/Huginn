@@ -707,8 +707,8 @@ fn echo(line: &str, bodies: &[String]) -> bool {
 /// One speech decision: the Interpreter's schema turn, then code's hold on each line. The report carries the lines said,
 /// the lines refused with why, the mentions dropped, the gaps, an unfinished draft, and the call's usage. A failed call
 /// or an answer that is not the contract is a failure, never a silence.
-pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narration: &str, prose: &str, tuning: &Tuning) -> Value {
-    decide_in(model, request_id, packet, narration, prose, tuning, Wake::default())
+pub(crate) fn decide(model: &dyn Model, segment_id: &str, packet: &Packet, narration: &str, prose: &str, tuning: &Tuning) -> Value {
+    decide_in(model, segment_id, packet, narration, prose, tuning, Wake::default())
 }
 
 /// One speech decision after the newest segment of her wake (`wake`), over the whole wake (Soul's R6): the Interpreter
@@ -717,8 +717,9 @@ pub(crate) fn decide(model: &dyn Model, request_id: &str, packet: &Packet, narra
 /// sent now. Earlier calls' acts and unsent drafts are not carried: every answer accounts for every draft of the wake
 /// (`unaccounted`), so the latest decision about a draft is its fate, and she is told it once (map 16.27). Their reads,
 /// refused reads and usage are carried. What she read joins what an echo is measured against, and `read` is the one read
-/// the newest segment reaches for, resolved, or none.
-pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, narration: &str, prose: &str, tuning: &Tuning, wake: Wake) -> Value {
+/// the newest segment reaches for, resolved, or none. Each attempt asks under its own id, `{segment_id}:{attempt}`: the
+/// retry is another prompt, and the connector refuses an id it saw with other bytes (`ReplayConflict`, Soul's R16).
+pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, narration: &str, prose: &str, tuning: &Tuning, wake: Wake) -> Value {
     let found = drafts(prose);
     let segment = prose.get(wake.from..).unwrap_or_default();
     let prompt = speech_prompt_in(packet, narration, segment, tuning, wake.before, &found, &wake.earlier.and_then(|earlier| earlier["read_refused"].as_array()).cloned().unwrap_or_default());
@@ -737,8 +738,11 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
     // An answer that parsed, with its resolved gaps, its hold faults and its drafts accounted for nowhere.
     type Parsed = (Answer, Vec<Value>, Vec<String>, Vec<usize>);
     let mut parsed_first: Option<Parsed> = None;
+    let mut attempt = 0usize;
     let (parsed, gaps, unopened, undecided) = loop {
-        let answer = match model.ask(request_id, &tuning.interpreter.model, &asking, Some(SPEECH_SCHEMA)) {
+        let request_id = format!("{segment_id}:{attempt}");
+        attempt += 1;
+        let answer = match model.ask(&request_id, &tuning.interpreter.model, &asking, Some(SPEECH_SCHEMA)) {
             Ok(answer) => answer,
             Err(failed) => {
                 calls.push(json!({ "usage": failed.usage, "retry": false }));

@@ -367,10 +367,17 @@ fn unshown_omitted(report: &mut Value, packet: &Packet) {
     }
 }
 
-/// A request id no earlier call carried: the kit's replay store answers a repeated id with its first answer, and a
-/// turn's clock may be a fixture's, the same on every run, so the id takes the wall clock.
-fn request_id(instance: &str, stage: &str, tag: &str, seed: u64) -> String {
-    format!("{AGENT}:{instance}:project:{stage}:{tag}:{seed}:{}", Utc::now().timestamp_nanos_opt().unwrap_or_default())
+/// The root of one render's call ids, minted once per render. The kit's replay store binds an id to the one invocation
+/// it first carried: the same bytes again get its first answer, any other bytes `ReplayConflict`. So no two calls may
+/// share an id; and a turn's clock may be a fixture's, the same on every run, so the root takes the wall clock.
+fn wake_id(instance: &str, tag: &str, seed: u64) -> String {
+    format!("{AGENT}:{instance}:project:{tag}:{seed}:{}", Utc::now().timestamp_nanos_opt().unwrap_or_default())
+}
+
+/// One call's id under its render's root: its stage and the segment of her wake it serves (0 before any read, n after
+/// the nth). The Interpreter appends its attempt (`interpret::decide_in`), so every call of a render has its own id.
+fn call_id(wake: &str, stage: &str, segment: usize) -> String {
+    format!("{wake}:{stage}:{segment}")
 }
 
 /// What a wake reads through (map 16.22.3): the port that performs her reads, and when her domain's window opened.
@@ -389,7 +396,8 @@ struct Reading<'a> {
 /// carries every segment's acts in order and every read (`reads`), which her next outcome lists without their content.
 fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuning::Tuning, tag: &str, through: Through, reading: Option<Reading>) -> Value {
     let ids: Vec<String> = packet.selected.iter().map(|pick| pick.id.clone()).collect();
-    let answer = match model.ask(&request_id(instance, "projector", tag, packet.seed), &tuning.projector.model, &projector_prompt(packet, tuning), None) {
+    let wake_id = wake_id(instance, tag, packet.seed);
+    let answer = match model.ask(&call_id(&wake_id, "projector", 0), &tuning.projector.model, &projector_prompt(packet, tuning), None) {
         Ok(answer) => answer,
         Err(failed) => return json!({ "seed": packet.seed, "lens": packet.lens, "selected": ids, "failed": failed.reason, "usage": failed.usage }),
     };
@@ -413,7 +421,7 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
         return render;
     }
     let mut turns = vec![Turn::User(persona_prompt(packet, &narration, tuning))];
-    let first = match model.converse(&request_id(instance, "persona", tag, packet.seed), &tuning.persona.model, &turns) {
+    let first = match model.converse(&call_id(&wake_id, "persona", 0), &tuning.persona.model, &turns) {
         Ok(spoke) => spoke,
         Err(failed) => {
             render["persona"] = json!({ "failed": failed.reason, "usage": failed.usage });
@@ -433,7 +441,7 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
     turns.push(Turn::Assistant { text: prose.clone(), states: first.states });
     let her = packet.forms;
     let (mut from, mut before, mut read_texts, mut read_bytes) = (0usize, String::new(), Vec::<String>::new(), 0usize);
-    let mut decision = interpret::decide(model, &request_id(instance, "interpreter", tag, packet.seed), packet, &narration, &prose, tuning);
+    let mut decision = interpret::decide(model, &call_id(&wake_id, "interpreter", 0), packet, &narration, &prose, tuning);
     let mut reads: Vec<Value> = Vec::new();
     let mut ended = None;
     while let (Some(reading), Some(read)) = (reading, decision.get("read").filter(|read| !read.is_null()).cloned()) {
@@ -472,7 +480,7 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
         reads.push(done);
         let bridge = read::bridge(her, &what, result.as_deref().map_err(|why| *why));
         turns.push(Turn::User(bridge.clone()));
-        let continued = match model.converse(&request_id(instance, "persona", &format!("{tag}{}", reads.len()), packet.seed), &tuning.persona.model, &turns) {
+        let continued = match model.converse(&call_id(&wake_id, "persona", reads.len()), &tuning.persona.model, &turns) {
             Ok(spoke) => spoke,
             Err(failed) => {
                 decision["reads"] = json!(reads);
@@ -494,7 +502,7 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
         }
         decision["reads"] = json!(reads);
         let wake = interpret::Wake { earlier: Some(&decision), from, read: &read_texts, before: &before };
-        let next = interpret::decide_in(model, &request_id(instance, "interpreter", &format!("{tag}{}", reads.len()), packet.seed), packet, &narration, &prose, tuning, wake);
+        let next = interpret::decide_in(model, &call_id(&wake_id, "interpreter", reads.len()), packet, &narration, &prose, tuning, wake);
         // A failed call on a later segment fails that segment only: what was decided before it stands, and posts and
         // applies (Soul p5); the failure, with what it cost, is recorded beside it.
         if next.get("failed").is_some() {
@@ -615,6 +623,7 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
         let other_inputs = Inputs { state: other, ..inputs };
         let others = successive(&other_inputs, tuning, renders.max(1));
         let other_narrations: Vec<Value> = others.iter().map(|packet| narrate_one(model, &request.instance, packet, tuning, "b", Through::Projector, None)).collect();
+        let judging = wake_id(&request.instance, "judge", request.seed);
         let mut verdicts = Vec::new();
         let mut right = 0usize;
         for (at, (narration, truth)) in narrations.iter().map(|one| (one, 'A')).chain(other_narrations.iter().map(|one| (one, 'B'))).enumerate() {
@@ -624,7 +633,7 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
             let (first, second) = if swapped { (b, a) } else { (a, b) };
             // A narration that failed has nothing to judge; it is counted under the renders' failures.
             let Some(text) = narration["narration"].as_str() else { continue };
-            let answer = match model.ask(&request_id(&request.instance, "judge", &at.to_string(), request.seed), &tuning.projector.model, &judge_prompt(first, second, text), None) {
+            let answer = match model.ask(&call_id(&judging, "judge", at), &tuning.projector.model, &judge_prompt(first, second, text), None) {
                 Ok(answer) => answer,
                 Err(failed) => {
                     verdicts.push(json!({ "from": truth.to_string(), "failed": failed.reason, "usage": failed.usage }));

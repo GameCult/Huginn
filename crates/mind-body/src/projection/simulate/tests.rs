@@ -4,7 +4,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::*;
-use crate::projection::harness::tests::{Scripted, control};
+use crate::projection::harness::tests::{Replaying, Scripted, control};
 use serde_json::json;
 use crate::projection::narrate::PROJECTOR_OPENING;
 use crate::projection::{Answer, Failed, Model, Spent};
@@ -775,6 +775,68 @@ says = "good afternoon, everyone"
     assert_eq!((tobiah["reads"][0]["ok"].clone(), tobiah["reads"][0]["bytes"].as_u64()), (json!(true), Some("SIM-READ: the knee bends first.".len() as u64)), "{tobiah}");
     assert!(decision("Libby").get("reads").is_none(), "no fixture, no reads");
     assert!(model.calls.borrow().iter().any(|(_, prompt)| prompt.contains("Then he reads GameCult/Lodur#12 on the forge:")));
+}
+
+/// Soul's R16: every call of a wake carries its own id, so the connector's replay store refuses none. Her wake reads
+/// once; the Interpreter's first answer on each segment is off the contract and asked again; the Persona goes on after
+/// the read. Under one id per segment the retry and the continuation are each another prompt, refused `ReplayConflict`.
+#[test]
+fn k58_every_call_of_a_wake_has_its_own_id_so_no_retry_or_continuation_is_a_replay_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    cast(dir.path());
+    let path = dir.path().join("plan.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r##"rounds = 1
+seed = 11
+wake = "ruled"
+beat_s = 0
+start = "2026-11-20T15:00:00Z"
+rooms = ["#minds:gamecult.org"]
+operators = ["@meta:gamecult.org"]
+[[cast]]
+id = "{TOBIAH}"
+name = "Tobiah"
+state = "tobiah.json"
+[[cast.read]]
+kind = "repo"
+target = "GameCult/Lodur#12"
+text = "SIM-READ: the knee bends first."
+[[cast]]
+id = "{LIBBY}"
+name = "Libby"
+state = "libby.json"
+[[message]]
+from = "@meta:gamecult.org"
+name = "Meta"
+room = "#minds:gamecult.org"
+says = "good afternoon, everyone"
+"##
+        ),
+    )
+    .unwrap();
+    let scripted = Scripted::new(|prompt| if prompt.contains("SIM-READ") { "So the knee goes first.".into() } else { "I want to see what changed in GameCult/Lodur#12 today.".into() }).interpreting(|prompt| {
+        if !prompt.contains("was not the speech contract") {
+            return "not the contract".into();
+        }
+        let reads = prompt.contains("`read` names") && !prompt.contains("Earlier in his moment");
+        let read = if reads { json!({ "kind": "repo", "target": "GameCult/Lodur#12", "quote": "I want to see what changed" }) } else { Value::Null };
+        json!({ "say": [], "gaps": [], "read": read }).to_string()
+    });
+    let model = Replaying::over(&scripted);
+    let (_, run) = run_plan(&path, &model);
+    assert!(!run.to_string().contains("ReplayConflict"), "{run}");
+    let turns = run["turns"].as_array().unwrap();
+    let tobiah = turns.iter().find(|turn| turn["persona"] == "Tobiah").map(|turn| turn["report"]["renders"][0]["interpreter"].clone()).unwrap();
+    assert!(tobiah.get("failed").is_none() && tobiah.get("later_failed").is_none() && tobiah.get("continuation_failed").is_none(), "{tobiah}");
+    assert_eq!(tobiah["reads"][0]["ok"], json!(true), "{tobiah}");
+    assert_eq!(tobiah["retried"]["failed"], json!("the answer is not the speech contract"), "the retry's answer stands: {tobiah}");
+    let retries = tobiah["calls"].as_array().unwrap().iter().filter(|call| call["retry"] == true).count();
+    assert_eq!(retries, 2, "one retry on each segment: {tobiah}");
+    let ids = model.ids.borrow();
+    let distinct: std::collections::BTreeSet<&String> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "no id carried twice: {ids:?}");
 }
 
 /// Soul's R5: the report shows the packet's flags, `promises_over` among them.
