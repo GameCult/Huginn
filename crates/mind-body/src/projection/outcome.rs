@@ -26,7 +26,7 @@
 
 use serde_json::Value;
 
-use self::form::{EventPhrase, Form, ReadName, Words};
+use self::form::{Form, ReadName, Words};
 use super::commit::{How, Needs, Refusal as StateRefusal};
 use super::interpret::{GapKind, MAX_LINES, Refusal};
 use super::read::{ReadFailure, ReadRefusal, ReadRequest};
