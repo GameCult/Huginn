@@ -125,29 +125,13 @@ impl ReadRequest {
     }
 }
 
-/// Whether a read whose normal form is `read` reads what a need whose normal form is `need` asks for (map 16.27): the
-/// same thing exactly (`ReadRequest::normal`), or, for a bare repo, its README. A search finds things and reads none of
-/// them, so a search answers no need, and a need for a search is answered by nothing until it names one thing the search
-/// found. A repo's listing answers no need for a file, pull request or commit in it.
+/// Whether a read whose normal form is `read` reads what a need whose normal form is `need` asks for (map 16.27,
+/// 16.28.6): the same thing exactly (`ReadRequest::normal`). A search finds things and reads none of them, so a search
+/// answers no need, and a need for a search is answered by nothing until a reaffirmation names one thing in its repo. A
+/// repo's listing answers no need for a file, pull request or commit in it.
 pub(crate) fn answers(need: &str, read: &str) -> bool {
     let searched = |key: &str| key.starts_with("repo:") && key.contains("?q=");
-    if searched(need) || searched(read) {
-        return false;
-    }
-    let bare = need.strip_prefix("repo:gamecult/").is_some_and(|name| !name.contains(['/', '#', '@', '?']));
-    let readme = || read.strip_prefix(need).and_then(|rest| rest.strip_prefix('/')).map(str::to_lowercase).is_some_and(|file| file == "readme" || file.strip_prefix("readme.").is_some_and(|ext| !ext.is_empty() && !ext.contains('/')));
-    need == read || (bare && readme())
-}
-
-/// Whether `found`, the text a search of a repo returned, lists the pull request or issue `target` names in that repo:
-/// a line `- #<n> …` with its number, as the forge's search and the fixture's both list them (map 16.27).
-pub(crate) fn surfaced(search: &ReadRequest, found: &str, target: &ReadRequest) -> bool {
-    let (ReadRequest::Repo(searched), ReadRequest::Repo(named)) = (search, target) else { return false };
-    let Some((repo, _)) = searched.split_once("?q=") else { return false };
-    let Some((of, number)) = named.split_once('#') else { return false };
-    let same = repo_name(repo).is_some_and(|repo| repo_name(of).as_deref() == Some(repo.as_str()));
-    let number = number.trim_start_matches('0');
-    same && !number.is_empty() && found.lines().any(|line| line.trim_start().strip_prefix("- #").is_some_and(|rest| rest.split_once(' ').map_or(rest, |(n, _)| n).trim_start_matches('0') == number))
+    !searched(need) && !searched(read) && need == read
 }
 
 /// Why a read returned nothing, from code's table (map 16.22.3).

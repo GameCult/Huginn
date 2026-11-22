@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use super::interpret::drafts;
 use super::narrate::words;
-use super::read::{ReadRequest, answers, surfaced};
+use super::read::{ReadRequest, answers, repo_name};
 
 /// How long a closed promise stays in her state before the commit removes it.
 pub(crate) const CLOSED_KEPT_DAYS: i64 = 7;
@@ -33,16 +33,15 @@ const REAFFIRMED_KEPT: usize = 3;
 /// The fewest words a passage of her prose cited as evidence may be (section 4.1's `source_quote`).
 const PROSE_MIN_WORDS: usize = 4;
 
-/// What a proposal rests on (map 16.22.7): a passage of her thought, one of her drafts this wake, a line she heard, by
-/// its id in the Interpreter's list, or a read performed this wake, by its number (16.22.3). A read alone keeps nothing
-/// (16.25.2 rule 3): only `promise_need` accepts one, the search that found what the promise names (map 16.27).
+/// What a proposal rests on (map 16.22.7): a passage of her thought, one of her drafts this wake, or a line she heard, by
+/// its id in the Interpreter's list. A read is no evidence (16.25.2 rule 3, map 16.28.6): what she read stands behind a
+/// keep only through the keep's own check (`read_behind`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Evidence {
     Prose(String),
     Draft(usize),
     Heard(String),
-    Read(usize),
 }
 
 /// How a promise closes.
@@ -105,7 +104,7 @@ impl TryFrom<NeedsShape> for Needs {
 /// One state change the Interpreter proposes. `promise` names an open promise by its id in the Interpreter's list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-// Each variant is named by its kind on the wire (`promise_open`, `promise_close`, `promise_need`).
+// Each variant is named by its kind on the wire (`promise_open`, `promise_close`).
 #[allow(clippy::enum_variant_names)]
 pub(crate) enum Proposal {
     /// `reaffirms` names an open promise of hers, by its id in the Interpreter's list, that these words promise again to
@@ -134,9 +133,6 @@ pub(crate) enum Proposal {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         still_stands: bool,
     },
-    /// An open promise that needs a search names the one thing the search found that keeping it needs read (map 16.27):
-    /// `request` is a pull request or issue the search, this wake's read `evidence`, listed. The receipt is cleared.
-    PromiseNeed { promise: String, request: ReadRequest, evidence: Evidence },
 }
 
 /// Why the commit applied nothing of a proposal: what the outcome and the report say.
@@ -182,10 +178,6 @@ pub(crate) enum Refusal {
     /// A kept close of a promise whose recorded `needs` is not the typed shape (`Needs`): what keeping it requires is
     /// unknown, so it is not kept (fail closed, map 16.26).
     NeedsMalformed,
-    /// A `promise_need` whose promise needs no search, or whose read is no search of that repo listing what it names.
-    NotSurfaced,
-    /// The read number is none this wake made that returned.
-    NoSuchRead,
     /// A reaffirmation naming a promise to someone else.
     ReaffirmsAnother,
     /// A reaffirmation naming a promise that is no longer open or blocked.
@@ -201,16 +193,14 @@ pub(crate) enum Refusal {
 ///
 /// | proposal | evidence | needs | bound |
 /// |---|---|---|---|
-/// | `promise_open` | `Draft` | the line went out | one promise per person per draft; `reaffirms` an open one of the same person's opens none |
+/// | `promise_open` | `Draft` | the line went out | one promise per person per draft; `reaffirms` an open one of the same person's opens none, and narrows a search need to a read of one thing in its repo (`narrows`) |
 /// | `promise_close` kept | `Draft` | the line went out; `needs` typed; for a `Read` need, a read of its target behind the line: this wake before the draft was typed, this conversation, or the entry's receipt | not a blocked entry; a line in the promise's room or a direct message with the person |
 /// | `promise_close` withdrawn | `Draft` | the line went out | a blocked entry too: a line telling the person she cannot do it; in the promise's room or a direct message with the person |
 /// | `promise_close` released | `Heard` | — | from the person promised, after the promise |
-/// | `promise_need` | `Read` | the read is a search this wake that returned, of the repo the promise's search need names, and lists `request` | an open entry whose need is a search |
 fn accepts(proposal: &Proposal, evidence: &Evidence) -> bool {
     matches!(
         (proposal, evidence),
         (Proposal::PromiseOpen { .. }, Evidence::Draft(_))
-            | (Proposal::PromiseNeed { .. }, Evidence::Read(_))
             | (Proposal::PromiseClose { how: How::Kept, .. }, Evidence::Draft(_))
             | (Proposal::PromiseClose { how: How::Withdrawn, .. }, Evidence::Draft(_))
             | (Proposal::PromiseClose { how: How::Released, .. }, Evidence::Heard(_))
@@ -227,8 +217,6 @@ enum Resolved {
     Sent { act: &'static str, event: String, room: String, text: String, mentions: Vec<String> },
     /// A line she heard: its event, sender, room and time.
     Heard { event: String, sender: String, room: String, at_ms: u64, who: String },
-    /// A read this wake that returned: what it read and the text it returned.
-    Read { request: ReadRequest, text: String },
 }
 
 fn text(value: &Value) -> String {
@@ -267,13 +255,6 @@ fn resolve(evidence: &Evidence, record: &Value, prose: &str) -> Result<Resolved,
             .find(|line| line["id"].as_str() == Some(id.trim()))
             .map(|line| Resolved::Heard { event: text(&line["event"]), sender: text(&line["sender"]), room: text(&line["room"]), at_ms: line["at_ms"].as_u64().unwrap_or_default(), who: text(&line["who"]) })
             .ok_or(Refusal::NoSuchLine),
-        Evidence::Read(n) => decision["reads"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|read| read["n"].as_u64() == Some(*n as u64) && read["ok"] == true)
-            .and_then(|read| Some(Resolved::Read { request: serde_json::from_value(read["request"].clone()).ok()?, text: text(&read["text"]) }))
-            .ok_or(Refusal::NoSuchRead),
     }
 }
 
@@ -319,8 +300,6 @@ pub(crate) struct Applied {
     /// The open entries whose needed read returned this turn, with its receipt (`readAt`, `readId`, `readOf`), as they
     /// now stand.
     pub read: Vec<Value>,
-    /// The entries whose need now names what a search found (`promise_need`, map 16.27), as they now stand.
-    pub retargeted: Vec<Value>,
 }
 
 /// The one applier: her state with one turn's proposals applied, as deltas to `state` as it stands at commit, and what
@@ -430,6 +409,17 @@ fn needed_read(entry: &Value) -> Option<String> {
     }
 }
 
+/// The read a reaffirmation's `needs` narrows the entry's need to, when it does (map 16.28.6): the entry needs a search,
+/// and `needs` is a read of one thing that is no search, in the same repo. Invariant: a search need changes only through
+/// a line of hers to the person that named the narrower thing.
+fn narrows(entry: &Value, needs: &Needs) -> Option<ReadRequest> {
+    let Ok(Needs::Read { request: need }) = serde_json::from_value::<Needs>(entry["needs"].clone()) else { return None };
+    let Needs::Read { request: named } = needs else { return None };
+    let (ReadRequest::Repo(searched), ReadRequest::Repo(target)) = (&need, named) else { return None };
+    let same = repo_name(searched).is_some_and(|repo| repo_name(target).as_deref() == Some(repo.as_str()));
+    (need.search() && !named.search() && same).then(|| named.clone())
+}
+
 /// The normal form of what a read's receipt read.
 fn read_key(read: &Value) -> Option<String> {
     serde_json::from_value::<ReadRequest>(read["request"].clone()).ok().map(|request| request.normal())
@@ -461,7 +451,7 @@ fn held(listed: &Value, started: &Value) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn apply_one(state: &mut Value, started: &Value, proposal: &Proposal, record: &Value, prose: &str, key: &str, now: DateTime<Utc>, applied: &mut Applied) -> Result<(), Refusal> {
     let evidence = match proposal {
-        Proposal::PromiseOpen { evidence, .. } | Proposal::PromiseClose { evidence, .. } | Proposal::PromiseNeed { evidence, .. } => evidence,
+        Proposal::PromiseOpen { evidence, .. } | Proposal::PromiseClose { evidence, .. } => evidence,
     };
     if !accepts(proposal, evidence) {
         return Err(Refusal::EvidenceNotAccepted);
@@ -492,6 +482,13 @@ fn apply_one(state: &mut Value, started: &Value, proposal: &Proposal, record: &V
                 again.push(json!({ "at": now.to_rfc3339(), "event": event, "words": words_of(&posted, promised) }));
                 let keep = again.len().saturating_sub(REAFFIRMED_KEPT);
                 entry["reaffirmed"] = json!(again[keep..]);
+                // A line of hers that went out to the person and names one thing in the repo a search need searches
+                // narrows the need to it, and its receipt goes with the old target (map 16.28.6). Any other `needs` on a
+                // reaffirmation is ignored: a `words` one never drops a read need.
+                if let Some(narrower) = needs.as_ref().and_then(|needs| narrows(entry, needs)) {
+                    entry["needs"] = json!(Needs::Read { request: narrower });
+                    clear_receipt(entry);
+                }
                 applied.reaffirmed.push(entry.clone());
                 return Ok(());
             }
@@ -588,29 +585,7 @@ fn apply_one(state: &mut Value, started: &Value, proposal: &Proposal, record: &V
             applied.closed.push(json!({ "entry": entry.clone(), "how": how, "to_name": listed["to_name"], "by": who }));
             Ok(())
         }
-        // A search finds; the promise names what it found (map 16.27): only an open entry whose need is a search, and only
-        // a pull request or issue that a search of that repo this wake listed. The receipt is cleared with the old target.
-        (Proposal::PromiseNeed { promise, request, .. }, Resolved::Read { request: searched, text: found }) => {
-            let listed = record["interpreter"]["promises"].as_array().into_iter().flatten().find(|shown| shown["id"].as_str() == Some(promise.trim())).ok_or(Refusal::NoSuchPromise)?;
-            let entries = state["commitments"].as_array_mut().expect("commitments is an array");
-            let entry = entries.iter_mut().find(|entry| entry["id"] == listed["entry"]).ok_or(Refusal::OutsidePutRemovedTarget)?;
-            if !held(listed, started) {
-                return Err(Refusal::OutsidePutChanged);
-            }
-            let need = match serde_json::from_value::<Needs>(entry["needs"].clone()) {
-                Ok(Needs::Read { request: need }) if entry["status"] == "open" && need.search() => need,
-                _ => return Err(Refusal::NotSurfaced),
-            };
-            // The read is a search of the need's repo, and it listed what the promise now names.
-            if !surfaced(&searched, &found, request) || !surfaced(&need, &found, request) {
-                return Err(Refusal::NotSurfaced);
-            }
-            entry["needs"] = json!(Needs::Read { request: request.clone() });
-            clear_receipt(entry);
-            applied.retargeted.push(entry.clone());
-            Ok(())
-        }
-        (Proposal::PromiseOpen { .. } | Proposal::PromiseNeed { .. }, _) => Err(Refusal::EvidenceNotAccepted),
+        (Proposal::PromiseOpen { .. }, _) => Err(Refusal::EvidenceNotAccepted),
     }
 }
 

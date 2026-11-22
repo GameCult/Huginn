@@ -745,10 +745,10 @@ fn promises_markdown(out: &mut String, turn: &Value) {
     // Every field of what the commit applied (map 16.25.7, Low 7): a close is never seen only in a later view.
     let committed = &turn["committed"];
     let list = |key: &str| committed[key].as_array().cloned().unwrap_or_default();
-    let (opened, closed, reaffirmed, blocked, read, retargeted, refused) = (list("opened"), list("closed"), list("reaffirmed"), list("blocked"), list("read"), list("retargeted"), list("refused"));
+    let (opened, closed, reaffirmed, blocked, read, refused) = (list("opened"), list("closed"), list("reaffirmed"), list("blocked"), list("read"), list("refused"));
     let pruned = committed["pruned"].as_u64().unwrap_or(0);
     let id = |entry: &Value| entry["id"].as_str().unwrap_or_default().to_owned();
-    if [&opened, &closed, &reaffirmed, &blocked, &read, &retargeted, &refused].iter().any(|items| !items.is_empty()) || pruned > 0 {
+    if [&opened, &closed, &reaffirmed, &blocked, &read, &refused].iter().any(|items| !items.is_empty()) || pruned > 0 {
         let _ = writeln!(out, "Committed:\n");
         for entry in &opened {
             let _ = writeln!(out, "- opened `{}` ({}, to {}): {}", id(entry), entry["status"].as_str().unwrap_or_default(), entry["to"].as_str().unwrap_or("the room"), entry["words"].as_str().unwrap_or_default());
@@ -770,9 +770,6 @@ fn promises_markdown(out: &mut String, turn: &Value) {
         }
         for entry in &read {
             let _ = writeln!(out, "- read for `{}`: {}", id(entry), entry["readId"].as_str().unwrap_or_default());
-        }
-        for entry in &retargeted {
-            let _ = writeln!(out, "- needs for `{}`: {}", id(entry), entry["needs"]["request"]["target"].as_str().unwrap_or_default());
         }
         for one in &refused {
             let _ = writeln!(out, "- refused ({}): `{}`", one["reason"].as_str().unwrap_or_default(), one["proposal"]);

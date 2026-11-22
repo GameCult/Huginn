@@ -812,7 +812,7 @@ fn k24_a_read_is_what_her_thought_reaches_for_and_nothing_a_model_made_up() {
     assert_eq!(cannot["read_refused"][0]["why"], "no_read_here", "{cannot}");
     let prompt = speech_prompt(&reading, "x", prose, &Tuning::default());
     assert!(prompt.contains("`read` names one thing he reaches for") && !speech_prompt(&packet(), "x", prose, &Tuning::default()).contains("`read` names"), "the read contract only on a turn that can read");
-    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","need","read","unsent"]"#));
+    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","read","unsent"]"#));
 }
 
 /// Soul's R6: a later call decides over the whole wake. Drafts are numbered across it and an earlier one may still be
@@ -1474,26 +1474,17 @@ fn k34_any_line_break_ends_the_anchor_paragraph() {
     assert_eq!(read["read"]["request"], json!({ "kind": "repo", "target": "GameCult/Bifrost#86" }), "{read}");
 }
 
-/// B1: the answer's `need` names what a search found; code cites the newest search of this wake that listed it, and an
-/// answer naming no pull request or issue, or with no search behind it, proposes nothing.
+/// K35 (map 16.28.6): a read is no evidence. A close citing `evidence.read`, alone or beside a draft, is not the contract
+/// and proposes nothing; the schema names no `read` evidence and no top-level `need`.
 #[test]
-fn k34_b1_a_need_named_anew_cites_the_search_that_found_it() {
-    let reads = json!({ "reads": [
-        { "n": 1, "ok": true, "request": { "kind": "repo", "target": "GameCult/Bifrost?q=passkey" }, "text": "- #85 Passkeys (pull request merged, opened by heimdall, 2026-11-18)" },
-        { "n": 2, "ok": true, "request": { "kind": "repo", "target": "GameCult/Bifrost?q=cooling" }, "text": "- #90 Something else" }
-    ] });
-    let decide_with = |need: Value, earlier: &Value| {
-        let reply = json!({ "say": [], "gaps": [], "need": need }).to_string();
+fn k35_no_read_evidence() {
+    let prose = "That answers part of it, from the PR description rather than the code itself.";
+    for evidence in [json!({ "draft": null, "line": null, "read": 1 }), json!({ "draft": 1, "line": null, "read": 1 })] {
+        let reply = json!({ "say": [], "gaps": [], "state": [{ "kind": "promise_close", "promise": "c1", "how": "kept", "evidence": evidence, "thought": prose, "still_stands": false }] }).to_string();
         let model = Scripted::new(|_| String::new()).interpreting(move |_| reply.clone());
-        decide_in(&model, "test", &reading_packet(), "The room is warm.", "I read the search.", &Tuning::default(), Wake { earlier: Some(earlier), ..Wake::default() })
-    };
-    let named = decide_with(json!([{ "promise": "c1", "target": "GameCult/Bifrost#85" }]), &reads);
-    assert_eq!(named["state"], json!([{ "kind": "promise_need", "promise": "c1", "request": { "kind": "repo", "target": "GameCult/Bifrost#85" }, "evidence": { "read": 1 } }]), "{named}");
-    let unlisted = decide_with(json!([{ "promise": "c1", "target": "GameCult/Bifrost#86" }]), &reads);
-    assert_eq!(unlisted["state"][0]["evidence"], json!({ "read": 2 }), "the newest search, for the commit to refuse: {unlisted}");
-    for (need, earlier) in [(json!([{ "promise": "c1", "target": "GameCult/Bifrost/src/lib.rs" }]), &reads), (json!([{ "promise": "c1", "target": "GameCult/Bifrost#85" }]), &json!({}))] {
-        let none = decide_with(need.clone(), earlier);
-        assert_eq!((none["state"].clone(), none["state_unused"].as_array().map(Vec::len)), (json!([]), Some(1)), "{need}: {none}");
+        let decision = decide(&model, "test", &reading_packet(), "The room is warm.", prose, &Tuning::default());
+        assert_eq!((decision["state"].clone(), decision["state_unused"].as_array().map(Vec::len)), (json!([]), Some(1)), "{evidence}: {decision}");
     }
-    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","need","read","unsent"]"#));
+    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","read","unsent"]"#) && SPEECH_SCHEMA.contains(r#""evidence":{"type":"object","additionalProperties":false,"required":["draft","line"],"#));
+    assert!(!SPEECH_SCHEMA.contains(r#""need":"#));
 }
