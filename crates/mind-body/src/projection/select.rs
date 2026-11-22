@@ -320,6 +320,9 @@ pub(crate) struct Packet {
     /// The one room she may speak in this turn, and its kind.
     pub room: Option<String>,
     pub room_kind: RoomKind,
+    /// Who reads what she posts in a direct message, by name (`name_of`): the others its lines show in it, since Matrix
+    /// tells her body no membership (`members`). Her speech form names them (K62). Empty in any other room.
+    pub readers: Vec<String>,
     /// The bodies of the lines others wrote that she was shown this turn, without speakers or rooms: a chat turn's messages
     /// and the earlier lines from others its `heard` shows her (map 16.20.3), a beat's tail lines. Never a line of her own:
     /// her posted words are not what she was sent (B2). What an echo is measured against.
@@ -1713,6 +1716,20 @@ fn direct(inputs: &Inputs, room: &str) -> bool {
     room.starts_with('!') || inputs.room.direct.iter().any(|direct| direct == room)
 }
 
+/// Who reads a direct message she posts in, by name, oldest speaker first: the others its lines show in it (`members`), each
+/// as a line of theirs names them (`name_of`).
+fn readers(inputs: &Inputs, room: &str) -> Vec<String> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut names = Vec::new();
+    for line in inputs.room.tail.iter().chain(&inputs.room.messages).filter(|line| line.room == room && line.sender != inputs.people.own_sender) {
+        if !seen.contains(&line.sender.as_str()) {
+            seen.push(&line.sender);
+            names.push(name_of(line, inputs));
+        }
+    }
+    names
+}
+
 /// Everyone a room's lines show in it but her, keyed as her bonds key people. Matrix tells her body no membership, so a
 /// member who never spoke in the lines she has is not counted.
 fn members(inputs: &Inputs, room: &str) -> BTreeSet<String> {
@@ -2432,5 +2449,6 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let mut sections = context.sizes();
     (sections.promises, sections.domain) = (promises_view.len(), domain_view.len());
     let now_ms = u64::try_from(inputs.now.timestamp_millis()).unwrap_or_default();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning).iter().map(|line| (name_of(line, inputs), line.sender.clone())).collect(), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, quotable, promises, holds, domain, domain_shown, in_view, promises_over, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, refused_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
+    let readers = here.filter(|room| room_kind(inputs, room) == RoomKind::Direct).map(|room| readers(inputs, room)).unwrap_or_default();
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning).iter().map(|line| (name_of(line, inputs), line.sender.clone())).collect(), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), readers, bodies, private, clipped, amendable, quotable, promises, holds, domain, domain_shown, in_view, promises_over, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, refused_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
 }

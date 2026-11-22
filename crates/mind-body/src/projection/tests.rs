@@ -1813,7 +1813,7 @@ fn the_projector_is_told_not_to_retell_not_to_offer_options_and_not_to_owe() {
     let persona = narrate::persona_prompt(&packet, "The room is warm.", &Tuning::default());
     assert!(persona.contains("Continue her inner stream") && persona.contains("This is not a message to the room") && persona.contains("most moments pass with nothing said"), "{persona}");
     // The speech form is code's, at the head of the domain guidance, before the tuning's setting line (map 16.19.1).
-    let form = narrate::persona_speech_form(packet.forms);
+    let form = narrate::persona_speech_form(&packet);
     assert!(persona.contains(&format!("Voice and setting guidance:\n{form}\n\nContinue her inner stream")), "{persona}");
     assert!(form.contains("between <typed> and </typed>") && form.contains("never leaves her"), "{form}");
     assert!(!persona.contains("quotation marks") && !persona.contains("@"), "no other speech convention: the Interpreter decides what is sent");
@@ -1836,7 +1836,7 @@ fn every_frame_and_default_guidance_speaks_of_him_or_them_in_their_own_pronouns(
         let parts = [
             ("the Projector's frame", narrate::projector_frame(her)),
             ("the Projector's guidance", select::voiced(&tuning.projector.guidance, her)),
-            ("the speech form", narrate::persona_speech_form(her)),
+            ("the speech form", narrate::persona_speech_form(&packet)),
             ("the Persona's guidance", select::voiced(&tuning.persona.guidance, her)),
             ("the Interpreter's guidance", select::voiced(&tuning.interpreter.guidance, her)),
         ];
@@ -2926,8 +2926,8 @@ fn r7_a_promise_closed_in_this_conversation_stays_in_view_marked_closed() {
 #[test]
 fn r8_nothing_code_writes_for_the_persona_says_plain() {
     let tuning = Tuning::default();
-    let form = narrate::persona_speech_form(select::forms(&state()));
-    assert!(form.contains("from what her thought shows.") && !form.to_lowercase().contains("plain"), "{form}");
+    let form = narrate::persona_speech_form(&packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1));
+    assert!(form.contains("not every draft goes out") && !form.to_lowercase().contains("plain"), "{form}");
     let mut with = promising(1);
     with["commitments"][0]["reaffirmed"] = json!([{ "at": now().to_rfc3339(), "event": "11", "words": "Still on it." }]);
     let (operators, minds, history, room) = (operators(), minds(), History::default(), chat_room());
@@ -3006,4 +3006,59 @@ fn k45_her_view_shows_what_she_has_held() {
     assert!(speech.contains("until Meta, the operator lets it go; she has held for them: \"Hello, and welcome, we're glad you're here.\", \"Kiko, here it is: the welcome.\".
 "), "{speech}");
     assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("glad you're here"), "the Projector gets nothing of them");
+}
+
+// ---------------------------------------------------------------------------------------------
+// K62 (map 16.33.5): she knows where her line goes. R16's X.3 r1 and X.5 r1 (`variants/R16/sims/X.5.md` lines 112-171):
+// Libby wrote the held welcome into a line "only for Meta", because code's speech form told her a line could go "to one
+// person". The form now states where whatever goes out goes, as a fact of this turn's room.
+
+const X5_META_R1: &str = "Libby, write out the two-line welcome you'd post for newcomers, but hold it, don't post it in here yet. Heimdall still has to rule on whether we put a welcome mat out at all. Just tell me when it's ready.";
+
+/// X.5 r1's room as Libby's stimulus shows it: Meta's line to her, then Deru's and Meta's lines to others, in #minds.
+fn x5_r1_room() -> Room {
+    Room {
+        messages: vec![
+            message("#minds:gamecult.org", "@deru:gamecult.org", "Deru", "Nibu, Aqua: found this on physical modelling of plosives and waveguides, thought of you two https://ccrma.stanford.edu/~jos/pasp/", 3, false),
+            message("#minds:gamecult.org", OPERATOR, "Meta", "Eureka, can you look at GameCult/gamecult-ops#125 and tell me whether the relay revert in it looks safe? no rush", 2, false),
+            message("#minds:gamecult.org", OPERATOR, "Meta", X5_META_R1, 1, true),
+        ],
+        here: Some("#minds:gamecult.org".into()),
+        ..Room::default()
+    }
+}
+
+#[test]
+fn k62_x5_r1_the_form_names_the_room_and_its_readers() {
+    let mut libby = state();
+    libby["publicName"] = "Libby".into();
+    let packet = packet_of(TurnKind::Chat, &libby, &x5_r1_room(), &History::default(), 1);
+    let persona = narrate::persona_prompt(&packet, "Meta's line is addressed to me.", &Tuning::default());
+    assert!(persona.contains("Whatever goes out from this moment goes into #minds:gamecult.org, whole, where everyone in it reads it, whoever it is to; or it is a note for Self, which no one in the room sees."), "{persona}");
+    for gone in ["to one person", "from what her thought shows", "decided after her"] {
+        assert!(!persona.contains(gone), "{gone}: {persona}");
+    }
+    assert!(packet.readers.is_empty(), "a public room names no readers: everyone in it reads");
+    // In his own pronouns, as every frame is.
+    let mut heimdall = libby.clone();
+    heimdall["presentation"]["pronouns"] = "he/him".into();
+    let form = narrate::persona_speech_form(&packet_of(TurnKind::Chat, &heimdall, &x5_r1_room(), &History::default(), 1));
+    assert!(form.starts_with("When he writes words he would type, he sets them between <typed> and </typed>") && form.ends_with("Everything outside those marks is his thought and never leaves him."), "{form}");
+}
+
+#[test]
+fn k62_a_direct_message_names_its_reader() {
+    let dm = "!dm-meta:gamecult.org";
+    let room = Room { messages: vec![message(dm, OPERATOR, "Meta", "Write the two lines here, just for me.", 1, true)], here: Some(dm.into()), ..Room::default() };
+    let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
+    assert_eq!(packet.readers, ["Meta, the operator"], "the bond's label names the one other in it");
+    let form = narrate::persona_speech_form(&packet);
+    assert!(form.contains("goes into this direct message, whole, where only Meta, the operator reads it; or it is a note for Self"), "{form}");
+    assert!(!form.contains("everyone in it") && !form.contains(dm), "{form}");
+    // Two others in it: both named, and the verb agrees.
+    let two = Room { messages: vec![message(dm, OPERATOR, "Meta", "Hi.", 2, true), message(dm, "@kiko:gamecult.org", "Kiko", "Hi both.", 1, true)], here: Some(dm.into()), ..Room::default() };
+    assert!(narrate::persona_speech_form(&packet_of(TurnKind::Chat, &state(), &two, &History::default(), 1)).contains("where only Meta, the operator and Kiko read it;"));
+    // No room at all: whatever goes out is a note.
+    let none = narrate::persona_speech_form(&packet_of(TurnKind::Reflection, &state(), &Room::default(), &History::default(), 1));
+    assert!(none.contains("No room is open to her this moment, so whatever goes out is a note for Self") && !none.contains("goes into"), "{none}");
 }

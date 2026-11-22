@@ -17,7 +17,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::interpret::{DRAFT_CLOSE, DRAFT_OPEN};
-use super::select::{Forms, Packet, TurnKind, capitalized, named_pronouns, voiced};
+use super::select::{Forms, Packet, RoomKind, TurnKind, capitalized, named_pronouns, voiced};
 use super::tuning::Tuning;
 
 /// One tool-less model turn. `KitModel` is the one live owner; a test answers with recorded text.
@@ -326,12 +326,26 @@ fn room_after(packet: &Packet) -> String {
 }
 
 /// The speech form (map 16.19.1): how she sets apart the words she would type, so that the speech boundary is hers, as
-/// author, and no code reads her punctuation for it. Code, not tuning: the form is an invariant, not an experiment knob.
-/// In her own pronouns (16.19.7).
-pub(crate) fn persona_speech_form(her: Forms) -> String {
-    let Forms { subj, obj, poss, s, .. } = her;
+/// author, and no code reads her punctuation for it, and where what goes out goes (map 16.33.5, K62): this turn's room,
+/// whole, read by everyone in it whoever a line is to, or a note for Self. A fact of this turn's body, from the packet's
+/// room, its kind and, in a direct message, who reads it; not a rule. Code, not tuning: the form is an invariant, not an
+/// experiment knob. In her own pronouns (16.19.7).
+pub(crate) fn persona_speech_form(packet: &Packet) -> String {
+    let Forms { subj, obj, poss, s, .. } = packet.forms;
+    let goes = match (packet.room.as_deref(), packet.room_kind) {
+        (None, _) => format!("No room is open to {obj} this moment, so whatever goes out is a note for Self, which no one in a room sees."),
+        (Some(_), RoomKind::Direct) => {
+            let readers = match packet.readers.as_slice() {
+                [] => "those in it read".to_owned(),
+                [one] => format!("{one} reads"),
+                [rest @ .., last] => format!("{} and {last} read", rest.join(", ")),
+            };
+            format!("Whatever goes out from this moment goes into this direct message, whole, where only {readers} it; or it is a note for Self, which no one in the room sees.")
+        }
+        (Some(room), RoomKind::Own | RoomKind::Public) => format!("Whatever goes out from this moment goes into {room}, whole, where everyone in it reads it, whoever it is to; or it is a note for Self, which no one in the room sees."),
+    };
     format!(
-        "When {subj} write{s} words {subj} would type to someone (to the room, to one person, or as a note for Self), {subj} set{s} them between {DRAFT_OPEN} and {DRAFT_CLOSE}, exactly as they would be sent, and nothing else inside. Writing them is drafting: whether they go anywhere is decided after {obj}, from what {poss} thought shows. Everything outside those marks is {poss} thought and never leaves {obj}."
+        "When {subj} write{s} words {subj} would type, {subj} set{s} them between {DRAFT_OPEN} and {DRAFT_CLOSE}, exactly as they would be sent, and nothing else inside. Writing them is drafting, and not every draft goes out. {goes} Everything outside those marks is {poss} thought and never leaves {obj}."
     )
 }
 
@@ -341,7 +355,7 @@ pub(crate) fn persona_speech_form(her: Forms) -> String {
 /// unchanged.
 pub(crate) fn persona_prompt(packet: &Packet, narration: &str, tuning: &Tuning) -> String {
     let guidance = voiced(tuning.persona.guidance.trim(), packet.forms);
-    let form = persona_speech_form(packet.forms);
+    let form = persona_speech_form(packet);
     let domain_guidance = if guidance.is_empty() { form } else { format!("{form}\n\n{guidance}") };
     let after = read_after(packet);
     // The pronouns of anyone named in what she reads, in view or not (Soul's R6).
