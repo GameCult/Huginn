@@ -1081,9 +1081,6 @@ fn k65_a_decided_wake_marks_its_room_seen() {
     for later in libby.iter().filter(|turn| turn["round"].as_u64() > Some(round)) {
         assert!(!later["report"]["packet"]["stimulus"].as_str().unwrap_or_default().contains(X5_HEIMDALL), "seen once: {later}");
     }
-    // K69a: her welcome mentions no one, so the wake ends with Heimdall owed, and the run counts it.
-    assert!(heard["report"]["renders"][0]["interpreter"]["unanswered"].as_array().unwrap().contains(&json!("@heimdall:gamecult.org")), "{heard}");
-    assert!(run["metrics"]["addressed_unanswered"].as_u64() >= Some(1), "{}", run["metrics"]);
 }
 
 /// K65: a wake whose later step broke after a line went out (`broke_after`) still advances what she has seen: a decision
@@ -1141,7 +1138,7 @@ says = "Tobiah, what changed in GameCult/Lodur#12?"
         }
         let no_hold: Vec<&str> = prompt.lines().filter_map(|line| line.strip_prefix("- ")?.split_once(" (said to ")).map(|(id, _)| id).collect();
         let read = json!({ "kind": "repo", "target": "GameCult/Lodur#12", "quote": "I want to see what changed" });
-        json!({ "say": [{ "draft": 1, "mentions": ["@meta:gamecult.org"], "in_reply_to": null, "holds": [], "clear_of": [], "promises": [] }], "gaps": [], "no_hold": no_hold, "no_answer": [], "read": read }).to_string()
+        json!({ "say": [{ "draft": 1, "mentions": ["@meta:gamecult.org"], "in_reply_to": null, "holds": [], "clear_of": [], "promises": [] }], "gaps": [], "no_hold": no_hold, "read": read }).to_string()
     });
     struct BreaksLater<'a>(&'a Scripted);
     impl Model for BreaksLater<'_> {

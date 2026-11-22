@@ -690,14 +690,11 @@ fn metrics(members: &[Member], lines: &[Line], rounds_of: &[usize], causes: &[Op
         })
         .collect();
     let near_cap = interpreter_calls.iter().filter(|out| **out * 4 > u64::from(MAX_OUTPUT_TOKENS) * 3).count();
-    // The wakes that ended with someone who turned to her owed an answer (K69a): code's `unanswered`, per decided wake.
-    let unanswered = turns.iter().filter(|turn| turn["outcome"] != "failed" && turn["report"]["renders"][0]["interpreter"]["unanswered"].as_array().is_some_and(|owed| !owed.is_empty())).count();
     // The closes the commit applied, for the false-close rate's denominator (map 16.28.4): a blind reader judges each.
     let committed = |key: &str| turns.iter().flat_map(|turn| turn["committed"][key].as_array().cloned().unwrap_or_default()).collect::<Vec<_>>();
     let closed_how = |how: &str| committed("closed").iter().filter(|done| done["how"] == how).count();
     json!({
         "interpreter_calls": { "calls": interpreter_calls.len(), "over_three_quarters_of_cap": near_cap, "cap": MAX_OUTPUT_TOKENS },
-        "addressed_unanswered": unanswered,
         "closes": { "kept": closed_how("kept"), "withdrawn": closed_how("withdrawn"), "reopened": committed("reopened").len() },
         "narration": narration,
         "personas": per,
@@ -867,7 +864,6 @@ fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: O
         let _ = writeln!(out, "- closes: kept {}, withdrawn {}, reopened {}", metrics["closes"]["kept"], metrics["closes"]["withdrawn"], metrics["closes"]["reopened"]);
         let calls = &metrics["interpreter_calls"];
         let _ = writeln!(out, "- Interpreter calls: {}; over 75% of the cap ({} output tokens): {}", calls["calls"], calls["cap"], calls["over_three_quarters_of_cap"]);
-        let _ = writeln!(out, "- addressed and unanswered at the wake's end: {}", metrics["addressed_unanswered"]);
         if let Some(rooms) = metrics["reply_chains"].as_object() {
             for (room, chain) in rooms {
                 let _ = writeln!(out, "- reply chains in {room}: longest {}, chains of 3 or more {}, Mind-to-Mind replies {}", chain["longest"], chain["chains_of_3_or_more"], chain["mind_to_mind_replies"]);
