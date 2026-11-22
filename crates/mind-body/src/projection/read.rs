@@ -76,7 +76,7 @@ pub enum ReadRequest {
 }
 
 impl ReadRequest {
-    /// One normal form per thing read (Soul's R7, R8): the org and repo case-blind; a search's words lowercased, its
+    /// One normal form per thing read (Soul's R7, R8): the org and repo case-blind, the org kept (K71); a search's words lowercased, its
     /// stopwords dropped, each lightly stemmed of a plural and the rest sorted, so "Merge pages" and "the page merge" are
     /// one search; a number without its leading zeros (`#089` is `#89`); a recall's and a campaign's lowercased. Two
     /// requests with the same form are the same read.
@@ -90,14 +90,16 @@ impl ReadRequest {
         };
         match self {
             Self::Repo(target) => {
-                let rest = target.split_once('/').map_or(target.as_str(), |(_, rest)| rest);
+                // The org is kept, lowercased (K71, map 16.34.8): another org's repo of the same name is another repo.
+                // A target with no org is GameCult's, as every key the answer path builds is.
+                let (org, rest) = target.split_once('/').unwrap_or(("GameCult", target.as_str()));
                 let end = rest.find(['/', '#', '@', '?']).unwrap_or(rest.len());
                 let (name, suffix) = rest.split_at(end);
                 let suffix = match suffix.strip_prefix("?q=") {
                     Some(words) => format!("?q={}", searched(words)),
                     None => suffix.strip_prefix('#').map_or_else(|| suffix.to_owned(), |number| format!("#{}", Some(number.trim_start_matches('0')).filter(|digits| !digits.is_empty()).unwrap_or("0"))),
                 };
-                format!("repo:gamecult/{}{suffix}", name.to_lowercase())
+                format!("repo:{}/{}{suffix}", org.to_lowercase(), name.to_lowercase())
             }
             Self::Campaign(slug) => format!("campaign:{}", slug.to_lowercase()),
             Self::Mind(words) => format!("mind:{}", collapse(words)),

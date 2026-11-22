@@ -571,13 +571,18 @@ fn narrows(entry: &Value, needs: &Needs) -> Option<ReadRequest> {
     let Needs::Read { request: named } = needs else { return None };
     let (ReadRequest::Repo(searched), ReadRequest::Repo(target)) = (&need, named) else { return None };
     let repo = repo_name(searched).filter(|repo| repo_name(target).as_deref() == Some(repo.as_str()))?;
-    let one_thing = named.normal() != format!("repo:gamecult/{repo}");
+    let one_thing = named.normal() != ReadRequest::Repo(format!("GameCult/{repo}")).normal();
     (need.search() && !named.search() && one_thing).then(|| named.clone())
 }
 
 /// The read of this conversation that found what `request` reads, by its normal form, as `readBefore` records it (K64):
-/// when it was made, and what it read. None when no read of it found anything, or the record gives no time.
+/// when it was made, and what it read. None when no read of it found anything, or the record gives no time, and for a
+/// search (K71, map 16.34.8): a search reads none of what it finds, so a search need stays a search need, narrowed only by
+/// a reaffirmation naming one item (K40), whichever came first.
 fn read_before(request: &ReadRequest, record: &Value) -> Option<Value> {
+    if request.search() {
+        return None;
+    }
     let key = request.normal();
     let read = record["interpreter"]["conversation_reads"].as_array()?.iter().find(|read| read["found"] == true && read["key"].as_str() == Some(key.as_str()))?;
     let at = read["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok())?;
