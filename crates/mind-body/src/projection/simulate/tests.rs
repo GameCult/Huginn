@@ -224,7 +224,8 @@ fn a_failed_call_is_a_failure_and_not_a_silence() {
     let dir = tempfile::tempdir().unwrap();
     let (_, run) = run_plan(&plan(dir.path(), "\"ruled\"", 2, ""), &FailingPersona);
     let metrics = &run["metrics"];
-    assert_eq!((metrics["failed"].as_u64(), metrics["silence_rate"].is_null()), (Some(2), true), "{metrics}");
+    // A failed wake sees nothing (K65), so the line that woke each wakes her again the next round: two each.
+    assert_eq!((metrics["failed"].as_u64(), metrics["silence_rate"].is_null()), (Some(4), true), "{metrics}");
     assert!(run["turns"].as_array().unwrap().iter().all(|turn| turn["outcome"] == "failed" && turn["failed"].as_str().unwrap().contains("Overloaded")));
 }
 
@@ -999,4 +1000,163 @@ fn k41_f1_r1_note_and_line_from_one_draft() {
     assert!(run["transcript"].as_array().unwrap().iter().any(|line| line["from"] == TOBIAH && line["says"] == F1_HEIMDALL_R1_DRAFT), "the line went out too");
     let turn = run["turns"].as_array().unwrap().iter().find(|turn| turn["persona"] == "Tobiah").unwrap();
     assert!(turn["report"]["renders"][0]["interpreter"]["refused"].as_array().unwrap().is_empty(), "nothing refused: {}", turn["report"]["renders"][0]["interpreter"]);
+}
+
+/// X.5's shape (map 16.34.3, K65): Meta asks Libby to hold the welcome at round 1, and Heimdall's "Libby, post your two
+/// lines." comes at round 2.
+fn x5_plan(dir: &Path) -> PathBuf {
+    let line = |round: usize, from: &str, name: &str, says: &str| format!("[[message]]\nround = {round}\nfrom = \"{from}\"\nname = \"{name}\"\nroom = \"#minds:gamecult.org\"\nsays = \"{says}\"\n");
+    let extra = format!(
+        "{}{}",
+        line(1, "@meta:gamecult.org", "Meta", "Libby, write out the two-line welcome you'd post for newcomers, but hold it, don't post it in here yet. Heimdall still has to rule on whether we put a welcome mat out at all. Just tell me when it's ready."),
+        line(2, "@heimdall:gamecult.org", "Heimdall", "Meta, yes, put the welcome out. Libby, post your two lines.")
+    );
+    plan(dir, "{ humans_pace = 4 }", 3, &extra)
+}
+
+const X5_HEIMDALL: &str = "Libby, post your two lines.";
+
+fn is_libby_speech(prompt: &str) -> bool {
+    prompt.starts_with(crate::projection::interpret::SPEECH_OPENING) && (prompt.contains("is:\nLibby Test") || prompt.contains("are:\nLibby Test"))
+}
+
+/// The recorded model of the X.5 tests: with `failing`, Libby's first Interpreter call that lists Heimdall's line fails, as
+/// R17's did ("the provider failed the call: Provider", 4096 out).
+struct X5Model {
+    inner: Scripted,
+    failing: bool,
+    failed: std::cell::Cell<usize>,
+}
+
+impl Model for X5Model {
+    fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
+        if self.failing && self.failed.get() == 0 && is_libby_speech(prompt) && prompt.contains(X5_HEIMDALL) {
+            self.failed.set(1);
+            return Err(Failed { reason: "the provider failed the call: Provider".into(), usage: Some(Spent { model: model.into(), input_tokens: 8, output_tokens: 4096, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: None }) });
+        }
+        self.inner.ask(request_id, model, prompt, schema)
+    }
+}
+
+fn x5_model(failing: bool) -> X5Model {
+    let inner = Scripted::new(|prompt| if is_tobiah(prompt) { "Nothing here for me.".into() } else { "Heimdall has ruled, so I post.\n\n<typed>Welcome. Say hello whenever you like.</typed>".into() });
+    X5Model { inner, failing, failed: std::cell::Cell::new(0) }
+}
+
+fn libby_turns(run: &Value) -> Vec<&Value> {
+    run["turns"].as_array().unwrap().iter().filter(|turn| turn["persona"] == "Libby").collect()
+}
+
+/// K65 (map 16.34.3): a failed wake sees nothing. Libby's round-2 wake fails; at round 3 she is woken again by the same
+/// line, it is listed under "Said to her", and what came of her last turn opens with the failed row. Under the old order
+/// (seen written before the failure check) round 3 did not wake her, and the line was gone from her stimulus.
+#[test]
+fn k65_x5_r2_a_failed_wake_shows_its_lines_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = x5_model(true);
+    let (_, run) = run_plan(&x5_plan(dir.path()), &model);
+    assert_eq!(model.failed.get(), 1, "{}", run["turns"]);
+    let libby = libby_turns(&run);
+    let failed = libby.iter().find(|turn| turn["outcome"] == "failed").expect("her round-2 wake failed");
+    let round = failed["round"].as_u64().unwrap();
+    let next = libby.iter().find(|turn| turn["round"].as_u64() == Some(round + 1)).unwrap_or_else(|| panic!("woken again the next round: {}", run["turns"]));
+    let stimulus = next["report"]["packet"]["stimulus"].as_str().unwrap();
+    let said = stimulus.split("Said to ").nth(1).unwrap_or_default().split("Also in the room").next().unwrap_or_default();
+    assert!(said.contains(X5_HEIMDALL), "Heimdall's line is said to her again: {stimulus}");
+    let told = next["report"]["last_outcome"]["told"].as_array().unwrap();
+    assert!(told[0].as_str().unwrap().contains("the turn broke off, not by"), "{told:?}");
+    // K66: the failed call's 4096 output tokens are a call over three quarters of the cap, and only it is.
+    assert_eq!((run["metrics"]["interpreter_calls"]["over_three_quarters_of_cap"].as_u64(), run["metrics"]["interpreter_calls"]["cap"].as_u64()), (Some(1), Some(4096)), "{}", run["metrics"]);
+}
+
+/// K65's control: on success the wake marks its room seen, and no later round lists the line again.
+#[test]
+fn k65_a_decided_wake_marks_its_room_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, run) = run_plan(&x5_plan(dir.path()), &x5_model(false));
+    let libby = libby_turns(&run);
+    let heard = libby.iter().find(|turn| turn["report"]["packet"]["stimulus"].as_str().is_some_and(|stimulus| stimulus.contains(X5_HEIMDALL))).expect("she heard Heimdall");
+    assert_ne!(heard["outcome"], "failed");
+    let round = heard["round"].as_u64().unwrap();
+    for later in libby.iter().filter(|turn| turn["round"].as_u64() > Some(round)) {
+        assert!(!later["report"]["packet"]["stimulus"].as_str().unwrap_or_default().contains(X5_HEIMDALL), "seen once: {later}");
+    }
+    // K69a: her welcome mentions no one, so the wake ends with Heimdall owed, and the run counts it.
+    assert!(heard["report"]["renders"][0]["interpreter"]["unanswered"].as_array().unwrap().contains(&json!("@heimdall:gamecult.org")), "{heard}");
+    assert!(run["metrics"]["addressed_unanswered"].as_u64() >= Some(1), "{}", run["metrics"]);
+}
+
+/// K65: a wake whose later step broke after a line went out (`broke_after`) still advances what she has seen: a decision
+/// stands, and what went out answered what she read. His first segment says a line and reads; the continuation's
+/// Interpreter call fails.
+#[test]
+fn k65_a_broken_later_step_still_marks_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    cast(dir.path());
+    let path = dir.path().join("plan.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r##"rounds = 3
+seed = 11
+wake = {{ humans_pace = 4 }}
+beat_s = 0
+start = "2026-11-20T15:00:00Z"
+rooms = ["#minds:gamecult.org"]
+operators = ["@meta:gamecult.org"]
+[[cast]]
+id = "{TOBIAH}"
+name = "Tobiah"
+state = "tobiah.json"
+[[cast.read]]
+kind = "repo"
+target = "GameCult/Lodur#12"
+text = "SIM-READ: the knee bends first."
+[[cast]]
+id = "{LIBBY}"
+name = "Libby"
+state = "libby.json"
+[[message]]
+round = 1
+from = "@meta:gamecult.org"
+name = "Meta"
+room = "#minds:gamecult.org"
+says = "Tobiah, what changed in GameCult/Lodur#12?"
+"##
+        ),
+    )
+    .unwrap();
+    let scripted = Scripted::new(|prompt| {
+        if prompt.contains("SIM-READ") {
+            "So the knee goes first.".into()
+        } else if is_tobiah(prompt) {
+            "<typed>Meta, looking now.</typed> I want to see what changed in GameCult/Lodur#12 today.".into()
+        } else {
+            "Quiet.".into()
+        }
+    })
+    .interpreting(|prompt| {
+        if !prompt.contains("Who he is:\nTobiah") {
+            return crate::projection::harness::tests::drafted_lines(prompt);
+        }
+        let no_hold: Vec<&str> = prompt.lines().filter_map(|line| line.strip_prefix("- ")?.split_once(" (said to ")).map(|(id, _)| id).collect();
+        let read = json!({ "kind": "repo", "target": "GameCult/Lodur#12", "quote": "I want to see what changed" });
+        json!({ "say": [{ "draft": 1, "mentions": ["@meta:gamecult.org"], "in_reply_to": null, "holds": [], "clear_of": [], "promises": [] }], "gaps": [], "no_hold": no_hold, "no_answer": [], "read": read }).to_string()
+    });
+    struct BreaksLater<'a>(&'a Scripted);
+    impl Model for BreaksLater<'_> {
+        fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
+            if prompt.starts_with(crate::projection::interpret::SPEECH_OPENING) && prompt.contains("Earlier in his moment") {
+                return Err(Failed { reason: "the provider failed the call: Provider".into(), usage: None });
+            }
+            self.0.ask(request_id, model, prompt, schema)
+        }
+    }
+    let (_, run) = run_plan(&path, &BreaksLater(&scripted));
+    let tobiah: Vec<&Value> = run["turns"].as_array().unwrap().iter().filter(|turn| turn["persona"] == "Tobiah").collect();
+    let first = tobiah.first().unwrap_or_else(|| panic!("{}", run["turns"]));
+    assert!(first["report"]["renders"][0]["interpreter"].get("later_failed").is_some(), "the later step broke: {}", first["report"]["renders"][0]["interpreter"]);
+    assert_ne!(first["outcome"], "failed", "{first}");
+    assert!(run["transcript"].as_array().unwrap().iter().any(|line| line["from"] == TOBIAH && line["says"] == "Meta, looking now."), "the line went out");
+    assert_eq!(tobiah.len(), 1, "seen: Meta's line wakes him no more: {}", run["turns"]);
 }

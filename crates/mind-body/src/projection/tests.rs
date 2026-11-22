@@ -1189,6 +1189,25 @@ fn k24_a_continuation_replays_her_segment_and_its_state_and_ends_on_the_bridge()
     assert!(model.converse("id-3", KIT_MODEL, &turns).unwrap_err().reason.contains("end on user text"));
 }
 
+/// K66 (map 16.34.4): every stage's request carries the raised cap, a runaway guard of 4096 output tokens, which the
+/// live connector admits (each caller's admission caps at 32768).
+#[test]
+fn k66_the_request_carries_the_raised_cap() {
+    let backend = Scripted::ending(StopReason::EndTurn, &["ok"]);
+    let (model, _root) = kit(Arc::clone(&backend), KIT_MODEL);
+    model.ask("id-k66", KIT_MODEL, "The speech prompt.", Some(interpret::SPEECH_SCHEMA)).unwrap();
+    assert_eq!(backend.seen.lock().unwrap()[0].1.max_output_tokens, 4096);
+}
+
+/// K66: a turn cut at the cap is a named failure with its usage, never an answer.
+#[test]
+fn k66_a_cut_answer_is_a_named_failure() {
+    let (model, _root) = kit(Scripted::ending(StopReason::MaxOutputTokens, &["{\"say\": ["]), KIT_MODEL);
+    let failed = model.ask("id-k66b", KIT_MODEL, "p", Some(interpret::SPEECH_SCHEMA)).unwrap_err();
+    assert_eq!(failed.reason, "the model's turn ended early: MaxOutputTokens");
+    assert!(failed.usage.is_some(), "{failed:?}");
+}
+
 #[test]
 fn a_kit_refusal_or_a_cut_short_turn_is_a_fault() {
     let backend = Scripted::ending(StopReason::EndTurn, &["Never said."]);

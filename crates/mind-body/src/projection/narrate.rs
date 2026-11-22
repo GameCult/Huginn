@@ -108,8 +108,12 @@ pub struct Spent {
 
 /// What the connector's request asks of the model beside the user text. It names no frame: each stage's prompt carries its own.
 pub(crate) const INSTRUCTIONS: &str = "Write only the text the request asks for.";
-/// Room for the model's adaptive thinking; the narration itself is bounded by its word budget.
-pub(crate) const MAX_OUTPUT_TOKENS: u32 = 1024;
+/// A runaway guard for every stage's call, thinking included (K66, map 16.34.4), never a budget: the Projector and the
+/// Persona are bounded by their word budgets, and the Interpreter's answer, which has none, grows with the drafts, the
+/// lines listed and the judgments its contract requires (R17: p99 860, max 991 under a cap of 1024, which cut X.5 r2's
+/// call four times over). Output is paid as produced, so a normal call costs the same; a runaway costs up to this, and
+/// the claude connector's own output-limit recovery may ask up to three times more before it fails.
+pub(crate) const MAX_OUTPUT_TOKENS: u32 = 4096;
 const CONNECTOR_FRAME_BYTES: usize = 256 * 1024;
 const INVOCATION_LIFE_MS: u64 = 60_000;
 

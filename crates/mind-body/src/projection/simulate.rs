@@ -35,6 +35,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::commit;
+use super::narrate::MAX_OUTPUT_TOKENS;
 use super::read::{self, ReadFailure, ReadRequest};
 use super::harness::{Harness, Line, Message, OVERLAP_FLAG, cosine, pending_for, state_file, turn_markdown, usage_markdown, usage_total};
 use super::select::Draw;
@@ -451,15 +452,21 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
             let reads = member.entry.reads.as_ref().map(|recorded| CastReads { recorded, domain: member.entry.domain.as_ref() });
             let organs = Organs { persona: None, chat: Some(&view), addressing: Some(&names), model: harness.model, domain: member.entry.domain.as_ref().map(|facts| facts as &dyn DomainSource), reads: reads.as_ref().map(|reads| reads as &dyn ReadSource) };
             let report = project(&organs, &request, now).unwrap_or_else(|fault| json!({ "error": format!("{fault:#}") }));
-            // Only the room she read is seen.
-            seen[at].insert(here.clone(), lines.len());
-            last_turn[at] = Some(now);
+            // What the room held when she read it, before her own lines go in.
+            let read_to = lines.len();
             let render = &report["renders"][0];
             if let Some(selected) = render["selected"].as_array() {
                 recent[at].push(selected.iter().filter_map(Value::as_str).map(str::to_owned).collect());
             }
             // A failed call is a failure, never a silence.
             let failed = report.get("error").or_else(|| render.get("failed")).or_else(|| render["persona"].get("failed")).or_else(|| render["interpreter"].get("failed")).map(|fault| fault.as_str().unwrap_or_default().to_owned());
+            // A line is seen by her only through a wake whose record carries a decision (K65, map 16.34.3): a failed wake
+            // sees nothing, so its lines wake her again and show again, as the live mouth hands out a delivery until it is
+            // acked. Only the room she read is seen. A later step that broke (`broke_after`) still sees: a decision stands.
+            if failed.is_none() {
+                seen[at].insert(here.clone(), read_to);
+                last_turn[at] = Some(now);
+            }
             // What she says is the Interpreter's decision alone; who it wakes is its structured mentions and the line it replies to.
             let said: Vec<Value> = if failed.is_some() { vec![] } else { render["interpreter"]["said"].as_array().cloned().unwrap_or_default() };
             let cause = cause_word(why.as_ref().map(|why| why.cause));
@@ -674,10 +681,23 @@ fn metrics(members: &[Member], lines: &[Line], rounds_of: &[usize], causes: &[Op
         "offers_options": turns.iter().filter(|turn| turn["report"]["renders"][0]["offers_options"] == true).count(),
         "narrations": overlaps.len(),
     });
+    // Every Interpreter call of every wake, by its output (K66, map 16.34.4): how many came within a quarter of the cap.
+    let interpreter_calls: Vec<u64> = turns
+        .iter()
+        .flat_map(|turn| {
+            let decision = &turn["report"]["renders"][0]["interpreter"];
+            decision["calls"].as_array().into_iter().flatten().chain(decision["later_failed"]["calls"].as_array().into_iter().flatten()).map(|call| call["usage"]["output_tokens"].as_u64().unwrap_or(0)).collect::<Vec<_>>()
+        })
+        .collect();
+    let near_cap = interpreter_calls.iter().filter(|out| **out * 4 > u64::from(MAX_OUTPUT_TOKENS) * 3).count();
+    // The wakes that ended with someone who turned to her owed an answer (K69a): code's `unanswered`, per decided wake.
+    let unanswered = turns.iter().filter(|turn| turn["outcome"] != "failed" && turn["report"]["renders"][0]["interpreter"]["unanswered"].as_array().is_some_and(|owed| !owed.is_empty())).count();
     // The closes the commit applied, for the false-close rate's denominator (map 16.28.4): a blind reader judges each.
     let committed = |key: &str| turns.iter().flat_map(|turn| turn["committed"][key].as_array().cloned().unwrap_or_default()).collect::<Vec<_>>();
     let closed_how = |how: &str| committed("closed").iter().filter(|done| done["how"] == how).count();
     json!({
+        "interpreter_calls": { "calls": interpreter_calls.len(), "over_three_quarters_of_cap": near_cap, "cap": MAX_OUTPUT_TOKENS },
+        "addressed_unanswered": unanswered,
         "closes": { "kept": closed_how("kept"), "withdrawn": closed_how("withdrawn"), "reopened": committed("reopened").len() },
         "narration": narration,
         "personas": per,
@@ -845,6 +865,9 @@ fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: O
         );
         let _ = writeln!(out, "- Mind messages: {}; silence rate per woken turn: {}", metrics["mind_messages"], number(&metrics["silence_rate"]));
         let _ = writeln!(out, "- closes: kept {}, withdrawn {}, reopened {}", metrics["closes"]["kept"], metrics["closes"]["withdrawn"], metrics["closes"]["reopened"]);
+        let calls = &metrics["interpreter_calls"];
+        let _ = writeln!(out, "- Interpreter calls: {}; over 75% of the cap ({} output tokens): {}", calls["calls"], calls["cap"], calls["over_three_quarters_of_cap"]);
+        let _ = writeln!(out, "- addressed and unanswered at the wake's end: {}", metrics["addressed_unanswered"]);
         if let Some(rooms) = metrics["reply_chains"].as_object() {
             for (room, chain) in rooms {
                 let _ = writeln!(out, "- reply chains in {room}: longest {}, chains of 3 or more {}, Mind-to-Mind replies {}", chain["longest"], chain["chains_of_3_or_more"], chain["mind_to_mind_replies"]);
