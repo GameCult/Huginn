@@ -596,6 +596,19 @@ pub(crate) fn interpreter_markdown(out: &mut String, decision: &Value) {
     for unsent in decision["unsent"].as_array().into_iter().flatten() {
         let _ = writeln!(out, "- unsent draft {} ({}): \"{}\"", unsent["draft"], unsent["how"].as_str().unwrap_or_default(), unsent["quote"].as_str().unwrap_or_default());
     }
+    // Each hold judgment and who was left with nothing from her (K68, K69a): the lines judged to ask no hold, the lines
+    // she chose not to answer or that asked nothing of her, and who is still owed at the wake's end.
+    let ids = |key: &str| decision[key].as_array().map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).filter(|list| !list.is_empty());
+    if let Some(list) = ids("no_hold") {
+        let _ = writeln!(out, "- no hold asked by: {list}");
+    }
+    for entry in decision["no_answer"].as_array().into_iter().flatten() {
+        let why = entry["quote"].as_str().map_or_else(|| "asks nothing of her".to_owned(), |quote| format!("declined: \"{quote}\""));
+        let _ = writeln!(out, "- not answered, {} ({why})", entry["line"].as_str().unwrap_or_default());
+    }
+    if let Some(list) = ids("unanswered") {
+        let _ = writeln!(out, "- addressed and unanswered at the wake's end: {list}");
+    }
     if let Some(failed) = decision["retried"]["failed"].as_str() {
         let drafts = decision["retried"]["drafts"].as_array().map(|drafts| drafts.iter().map(Value::to_string).collect::<Vec<_>>().join(", ")).map_or_else(String::new, |list| format!(", drafts {list}"));
         let _ = writeln!(out, "- retried: {failed}{drafts}");

@@ -276,6 +276,9 @@ enum Part {
     /// A promise the commit opened from an act her line said she was doing now, which nothing in her turn did (K61, map
     /// 16.33.5): `to` is whom she promised, none for the room, and `words` her words for it.
     NowUndone { to: Option<Person>, words: Words },
+    /// Someone who turned to her, whose line she chose not to answer this time, and the thought that shows it (K69a, map
+    /// 16.34.7): a misread decline is a record she can see. A line that asks nothing of her is not told.
+    NotAnswered { who: Person, thought: Words },
     /// A close the commit refused: the promise stands as her record shows it (`status`, open or blocked), and why;
     /// `read` is the read keeping it needs, when it needs one.
     StillOpen { reason: StateRefusal, to: Option<Person>, words: Words, status: Status, read: Option<ReadName> },
@@ -572,6 +575,15 @@ pub(crate) fn outcome_of(record: &Value, names: &Names) -> Option<Outcome> {
         });
         outcome.parts.push(Part::NowUndone { to, words: promised });
     }
+    // Each line said to her that she chose not to answer this time, with the thought that shows it (K69a): whom it was from
+    // is named as the line's own listing names them, else as the Projector would. One whose line asks nothing of her has
+    // no quote, and is not told.
+    for declined in decision["no_answer"].as_array().into_iter().flatten() {
+        let Some(thought) = words_of(&declined["quote"]) else { continue };
+        let id = declined["sender"].as_str().unwrap_or_default();
+        let listed = decision["lines"].as_array().into_iter().flatten().find(|line| line["id"] == declined["line"]).and_then(|line| words(&line["who"]));
+        outcome.parts.push(Part::NotAnswered { who: Person::new(listed.unwrap_or_else(|| who_of(id, names).to_string()), who_of(id, names)), thought });
+    }
     if words(&record["broke_after"]).is_some() {
         outcome.parts.push(Part::BrokeAfter { room });
     }
@@ -673,7 +685,7 @@ impl Part {
     fn rank(&self) -> u8 {
         match self {
             Self::Failed => 0,
-            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::Declined { .. } | Self::HeldFor { .. } | Self::HoldBroken { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) | Self::NowUndone { .. } | Self::StillOpen { .. } | Self::ReadFailed { .. } | Self::ReadRefused { .. } => 1,
+            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::Declined { .. } | Self::HeldFor { .. } | Self::HoldBroken { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) | Self::NowUndone { .. } | Self::NotAnswered { .. } | Self::StillOpen { .. } | Self::ReadFailed { .. } | Self::ReadRefused { .. } => 1,
             Self::Promise { .. } | Self::Amended { promise: true, .. } => 2,
             Self::Said { .. } | Self::Amended { .. } | Self::NoteLeft(_) | Self::Closed { .. } | Self::Read { .. } => 3,
             Self::BrokeAfter { .. } => 4,
@@ -725,6 +737,7 @@ impl Part {
                 None => format!("{} promise to {} is closed:", capitalized(poss), to(promisee)),
             },
             Self::NowUndone { .. } => format!("{cap_subj} said {subj} {} doing it now, and nothing in {poss} turn did it;", if be == "is" { "was" } else { "were" }),
+            Self::NotAnswered { who, .. } => format!("{} turned to {obj}, and {subj} chose not to answer this time.", capitalized(&form.person(who))),
             Self::StillOpen { to: promisee, words, status, .. } => match form.words(words) {
                 Some(quote) => format!("{} record still shows {poss} promise to {}, {quote}, {status}:", capitalized(poss), to(promisee)),
                 None => format!("{} record still shows {poss} promise to {} as {status}:", capitalized(poss), to(promisee)),
@@ -797,6 +810,7 @@ impl Part {
             Self::Closed { how: How::Kept, .. } => format!(" {subj} kept it."),
             Self::Closed { how: How::Withdrawn, room, .. } => format!(" {subj} withdrew it in {room}."),
             Self::Closed { how: How::Released, .. } => " It is closed.".to_owned(),
+            Self::NotAnswered { thought, .. } => shown(&Quote::Thought(thought.clone())),
             Self::NowUndone { to: promisee, words } => {
                 let to = promisee.as_ref().map_or_else(|| "the room".to_owned(), |to| form.person(to));
                 match form.words(words) {
