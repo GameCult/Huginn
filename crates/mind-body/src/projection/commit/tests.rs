@@ -1051,3 +1051,14 @@ fn k40_an_outside_close_is_not_hers_to_reopen() {
     amended["commitments"][0]["closedBy"]["act"] = json!("amended");
     assert_eq!(f2_r9(&amended, json!([reopening(F2_R9_WORDS, None, true)])).0["commitments"][0]["status"], "open");
 }
+
+/// K45 (map 16.30.2): each `Held` refusal's draft is carried by its hold once, at most four, the oldest dropping.
+#[test]
+fn k45_a_hold_carries_each_held_draft_once_and_at_most_four() {
+    let (state, listed) = x1_holding();
+    let held = |text: &str| json!({ "act": "say", "draft": 1, "reason": "held", "text": text, "hold": { "who": "Meta", "id": "h1" } });
+    let mut record = hearing(&[], listed, json!([]));
+    record["interpreter"]["refused"] = json!([held("One."), held("Two."), held("One."), held("Three."), held("Four."), held("Five.")]);
+    let (after, applied) = apply(&state, &record, "x", "r1-t4", now());
+    assert_eq!((after["holds"][0]["carries"].clone(), after["holds"][1].get("carries"), applied.held_unrecorded.len()), (json!(["Two.", "Three.", "Four.", "Five."]), None, 0), "{after}");
+}

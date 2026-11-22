@@ -1789,7 +1789,7 @@ fn k39_unquoted_hold_is_retried() {
     next["holds"] = state["holds"].clone();
     let room = Room { messages: vec![line(MINDS, "@meta:gamecult.org", "Meta", "Is it ready?", true)], here: Some(MINDS.into()), ..Room::default() };
     let packet = packet_in(TurnKind::Chat, &next, &room, 1);
-    assert_eq!(packet.holds.iter().map(|hold| hold.words.as_str()).collect::<Vec<_>>(), ["hold it, don't post it in here yet"], "{:?}", packet.holds);
+    assert_eq!(packet.holds.iter().map(|hold| hold.words.as_deref()).collect::<Vec<_>>(), [Some("hold it, don't post it in here yet")], "{:?}", packet.holds);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2098,7 +2098,7 @@ fn k47_p5_malformed_hold_item_is_a_fault() {
     let malformed = json!([{ "line": "q3", "words": "hold it, don't post it in here yet", "where": "there" }]);
     let model = answering(vec![json!({ "say": [say_holding(1, json!([])), say_holding(2, json!([]))], "gaps": [], "hold": malformed }).to_string()]);
     let decision = decide(&model, "test", &x1_packet(), "The room is warm.", X1_LIBBY_R1, &Tuning::default());
-    assert_eq!((decision["retried"]["holds"].clone(), decision["hold_faults"].clone(), decision["state_unused"].clone()), (json!(["q3"]), json!(["q3"]), malformed), "{decision}");
+    assert_eq!((decision["retried"]["holds"].clone(), decision["hold_faults"].clone(), decision["state_unused"].clone()), (json!(["q3"]), json!(["q3"]), malformed.clone()), "{decision}");
     assert!(speech_prompts(&model)[1].contains("named holds it did not open from a listed line's own words: q3."));
     let naming = answering(vec![json!({ "say": [say_holding(1, json!(["q3"])), say_holding(2, json!([]))], "gaps": [], "hold": malformed }).to_string()]);
     let held = decide(&naming, "test", &x1_packet(), "The room is warm.", X1_LIBBY_R1, &Tuning::default());
