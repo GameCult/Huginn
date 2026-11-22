@@ -972,3 +972,33 @@ fn k37_a_released_hold_is_pruned_an_open_one_is_not() {
     let (after, applied) = apply(&state, &hearing(&[], json!([]), json!([])), "x", "r1-t30", now());
     assert_eq!((after["holds"].as_array().map(Vec::len), after["holds"][0]["id"].as_str(), applied.pruned), (Some(1), Some("h-1"), 1));
 }
+
+/// Self's ruling on K36 finding 1: after a reopen, a keep counts only reads that returned after it. F.2 reopened with
+/// its need still #85: a re-keep on this conversation's #85 read, or on a receipt from before the reopen, is refused
+/// `needs_unread`; a read returned after the reopen keeps it.
+#[test]
+fn k36_a_reopen_spends_the_read_that_kept_it() {
+    let (state, _) = f2_r9(&f2_after_r8("kept"), json!([reopening(F2_R9_WORDS, None, true)]));
+    let later = now() + Duration::minutes(10);
+    let conversation = json!([{ "key": "repo:gamecult/bifrost#85", "found": true }]);
+    let mut rekeep = keeping_c1(&state, json!([]));
+    rekeep["interpreter"]["conversation_reads"] = conversation.clone();
+    let (after, applied) = apply(&state, &rekeep, F2_PROSE, "r1-t19", later);
+    assert_eq!((after["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("open"), vec![json!("needs_unread")]), "{applied:?}");
+    // A receipt from before the reopen is no receipt.
+    let mut stale = state.clone();
+    stale["commitments"][0]["readAt"] = json!((now() - Duration::minutes(6)).to_rfc3339());
+    stale["commitments"][0]["readId"] = json!("r1-t16-r1");
+    stale["commitments"][0]["readOf"] = json!("repo:gamecult/bifrost#85");
+    assert!(receipt(&stale["commitments"][0]).is_none());
+    assert_eq!(reasons(&apply(&stale, &keeping_c1(&stale, json!([])), F2_PROSE, "r1-t19", later).1), vec![json!("needs_unread")]);
+    // A read returned after the reopen: this wake's, or a receipt written after it.
+    let mut fresh = keeping_c1(&state, json!([returned(1, "GameCult/Bifrost#85", "#85 Passkeys, the diff", Some(0))]));
+    fresh["interpreter"]["conversation_reads"] = conversation;
+    assert_eq!(apply(&state, &fresh, F2_PROSE, "r1-t19", later).0["commitments"][0]["status"], "kept");
+    let mut received = state.clone();
+    received["commitments"][0]["readAt"] = json!((now() + Duration::minutes(5)).to_rfc3339());
+    received["commitments"][0]["readId"] = json!("r1-t19-r1");
+    received["commitments"][0]["readOf"] = json!("repo:gamecult/bifrost#85");
+    assert_eq!(apply(&received, &keeping_c1(&received, json!([])), F2_PROSE, "r1-t20", later).0["commitments"][0]["status"], "kept");
+}

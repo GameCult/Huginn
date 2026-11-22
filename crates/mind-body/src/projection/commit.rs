@@ -427,10 +427,20 @@ fn clear_receipt(entry: &mut Value) {
 }
 
 /// When the entry's receipt says what it needs was read (map 16.26, 16.27): `readAt` a time in RFC 3339, and `readOf`,
-/// the normal form of what was read, a read that answers the entry's need (`read::answers`). Anything else is no receipt.
+/// the normal form of what was read, a read that answers the entry's need (`read::answers`), returned after her latest
+/// reopen of it (`reopened_at`). Anything else is no receipt.
 pub(crate) fn receipt(entry: &Value) -> Option<DateTime<Utc>> {
     let at = DateTime::parse_from_rfc3339(entry["readAt"].as_str()?).ok()?.with_timezone(&Utc);
-    answers(&needed_read(entry)?, entry["readOf"].as_str()?).then_some(at)
+    let fresh = reopened_at(entry).is_none_or(|reopened| at > reopened);
+    (fresh && answers(&needed_read(entry)?, entry["readOf"].as_str()?)).then_some(at)
+}
+
+/// When her own words last reopened the entry (map 16.28.3, Self's ruling on K36 finding 1): a reopen says the read
+/// behind the close was not enough, so a read that returned before it is spent for this entry. Only a read that returned
+/// after it stands behind a keep: a receipt written after it, or a read of this wake. A conversation read carries no time,
+/// so after a reopen none counts.
+fn reopened_at(entry: &Value) -> Option<DateTime<Utc>> {
+    entry["reopened"].as_array()?.iter().filter_map(|said| DateTime::parse_from_rfc3339(said["at"].as_str()?).ok()).map(|at| at.with_timezone(&Utc)).max()
 }
 
 /// The receipt of a read on the promise that needs it (map 16.26, 16.27): when a read that answers an open promise's
@@ -496,11 +506,12 @@ fn read_key(read: &Value) -> Option<String> {
 
 /// Whether a read that answers the need `key` (`read::answers`: the thing itself, never a search) stands behind a keep
 /// citing `draft` (map 16.25.2, 16.26, 16.27): the entry's own receipt (`receipt`), one of the conversation's reads that
-/// found it (`conversation_reads`, from her `already_read`, K26), or one of this wake's that came back before she typed
+/// found it (`conversation_reads`, from her `already_read`, K26) unless she reopened the entry (`reopened_at`), or one of this wake's that came back before she typed
 /// the draft: her thought after a read begins at its `after_byte`, and a draft typed before that was written without it.
 fn read_behind(entry: &Value, key: &str, record: &Value, prose: &str, draft: &Evidence) -> bool {
     let decision = &record["interpreter"];
-    if receipt(entry).is_some() || decision["conversation_reads"].as_array().into_iter().flatten().any(|read| read["found"] == true && read["key"].as_str().is_some_and(|read| answers(key, read))) {
+    let conversation = reopened_at(entry).is_none().then(|| decision["conversation_reads"].as_array()).flatten();
+    if receipt(entry).is_some() || conversation.into_iter().flatten().any(|read| read["found"] == true && read["key"].as_str().is_some_and(|read| answers(key, read))) {
         return true;
     }
     let Evidence::Draft(n) = draft else { return false };
