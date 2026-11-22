@@ -2754,7 +2754,7 @@ fn k25_her_domain_is_in_her_view_whole_in_a_stated_window_that_shrinks_and_never
 
 /// Whether any run of three words of `text` is in `other`: words as the echo check reads them, lowercase.
 fn shares_a_run(text: &str, other: &str) -> bool {
-    let tokens = |text: &str| -> Vec<String> { text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).map(str::to_lowercase).collect() };
+    let tokens = |text: &str| -> Vec<String> { super::span::tokens(text).collect() };
     let theirs: BTreeSet<Vec<String>> = tokens(other).windows(3).map(<[String]>::to_vec).collect();
     tokens(text).windows(3).any(|run| theirs.contains(run))
 }

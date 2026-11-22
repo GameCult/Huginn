@@ -20,8 +20,9 @@ pub(crate) struct Span {
 }
 
 /// The one char typographic punctuation is compared as: curly and modifier apostrophes as `'`, curly double quotes as
-/// `"`, en and em dashes as `-`, a no-break space as a space.
-fn fold(c: char) -> char {
+/// `"`, en and em dashes as `-`, a no-break space as a space. The one fold table of `projection/` (map 16.31.4, K52):
+/// every comparison of her words with anyone's reads typographic punctuation as the locator does.
+pub(crate) fn fold(c: char) -> char {
     match c {
         '\u{2018}' | '\u{2019}' | '\u{02BC}' => '\'',
         '\u{201C}' | '\u{201D}' => '"',
@@ -29,6 +30,14 @@ fn fold(c: char) -> char {
         '\u{00A0}' => ' ',
         other => other,
     }
+}
+
+/// The words of `text` as every comparison of her words with anyone's reads them (map 16.31.4, K52): folded,
+/// lowercased, split at every char that is neither alphanumeric nor `'`, the empty pieces dropped, so a curly
+/// apostrophe joins a word as a straight one does. The one word split for likeness: `narrate::words` counts length.
+pub(crate) fn tokens(text: &str) -> impl Iterator<Item = String> {
+    let folded: String = text.chars().map(fold).collect::<String>().to_lowercase();
+    folded.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).map(str::to_owned).collect::<Vec<_>>().into_iter()
 }
 
 /// `text` folded, with the byte offset in `text` of each char of the folded text, and `text.len()` last.

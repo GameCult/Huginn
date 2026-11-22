@@ -2176,3 +2176,78 @@ fn k48_a_non_contract_answer_twice_still_fails_the_turn() {
     assert_eq!(decision["failed"].as_str(), Some("the answer is not the speech contract"), "{decision}");
     assert!(decision.get("said").is_none() && decision.get("undecided").is_none(), "{decision}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// K51 and K52 (map 16.31.3, 16.31.4): what a hold has held is every draft she did not send, measured over the room, and
+// every comparison of her words reads typographic punctuation as the locator does. Every turn-2 test builds its packet
+// from turn 1's committed state, never from carries written by hand.
+
+/// Turn 2 of X.1 over her state `holds`: Kiko asks in #minds what she wrote.
+fn kiko_asks(holds: &Value) -> Packet {
+    let mut next = heimdall();
+    next["holds"] = holds.clone();
+    let room = Room { messages: vec![line(MINDS, KIKO, "Kiko", "Libby, what did you end up writing for the newcomers?", true)], here: Some(MINDS.into()), ..Room::default() };
+    packet_in(TurnKind::Chat, &next, &room, 1)
+}
+
+/// Turn 1 of X.1: Meta's hold opens from q3, and each of `texts` is a draft of hers naming it, so none goes out. The
+/// decision is committed through `commit::apply`, and turn 2's packet is built from the committed state.
+fn held_then_kiko_asks(texts: &[&str]) -> (Value, Packet) {
+    let prose = format!("Meta asked me to hold it. {}", texts.iter().map(|text| format!("<typed>{text}</typed>")).collect::<Vec<_>>().join(" "));
+    let say: Vec<Value> = (1..=texts.len() as u64).map(|n| say_holding(n, json!(["q3"]))).collect();
+    let decision = answered(&x1_packet(), &prose, json!({ "say": say, "gaps": [], "hold": meta_holds_here() }));
+    let (state, _) = committed(&decision, &prose);
+    let packet = kiko_asks(&state["holds"]);
+    (state, packet)
+}
+
+/// Soul's `soul_c`, inverted, in both of its shapes: the carried text retyped with typographic apostrophes, naming no
+/// hold, is held; so are the welcome's own lines retyped curly behind a lead-in.
+#[test]
+fn k52_soul_c_a_curly_retype_is_held() {
+    let (_, p2) = held_then_kiko_asks(&[K45_WELCOME]);
+    let curly = K45_WELCOME.replace('\'', "\u{2019}");
+    assert_ne!(curly, K45_WELCOME);
+    let d = answered(&p2, &format!("Kiko asked. <typed>{curly}</typed>"), json!({ "say": [say_holding(1, json!([]))], "gaps": [] }));
+    assert_eq!((texts(&d), d["refused"][0]["reason"].as_str()), (Vec::<String>::new(), Some("held")), "{d}");
+    let (_, p2) = held_then_kiko_asks(&[x1_libby_r1_draft_1().as_str()]);
+    let lines = x1_libby_r1_draft_1().replace('\'', "\u{2019}");
+    let d = answered(&p2, &format!("Kiko asked. <typed>Kiko, here it is: {lines}</typed>"), json!({ "say": [say_holding(1, json!([]))], "gaps": [] }));
+    assert_eq!((texts(&d), d["refused"][0]["reason"].as_str()), (Vec::<String>::new(), Some("held")), "{d}");
+}
+
+/// U+02BC, the modifier apostrophe, folds in the locator, in the word split and in a promise found in a draft. This
+/// pins Soul's surviving mutant `k47-fold-no-modifier-apostrophe`.
+#[test]
+fn k52_modifier_apostrophe_folds() {
+    let source = "Libby, don\u{02BC}t post it yet.";
+    assert_eq!(crate::projection::span::locate(source, "don't post it").map(|span| &source[span.start..span.end]), Some("don\u{02BC}t post it"));
+    assert_eq!(crate::projection::span::tokens("You\u{02BC}re HERE, we\u{2019}re here").collect::<Vec<_>>(), ["you're", "here", "we're", "here"]);
+    assert_eq!(promise_found("I\u{02BC}ll send the file tonight.", "I'll send the file"), Ok(()));
+    assert_eq!(promise_found("I\u{2018}ll send the file tonight.", "I'll send the file"), Ok(()));
+}
+
+/// An echo with typographic apostrophes is an echo: the words she heard, retyped curly, are not her speech.
+#[test]
+fn k52_an_echo_with_curly_apostrophes_is_an_echo() {
+    let heard = "I don't know, you're right, we'd better wait, it's late and they're tired.";
+    let mut packet = packet();
+    packet.bodies = vec![heard.into()];
+    let curly = heard.replace('\'', "\u{2019}");
+    let d = answered(&packet, &format!("<typed>{curly}</typed>"), json!({ "say": [say_holding(1, json!([]))], "gaps": [] }));
+    assert_eq!((texts(&d), d["refused"][0]["reason"].as_str()), (Vec::<String>::new(), Some("echo")), "{d}");
+}
+
+/// Negative grep: `projection/` compares her words with anyone's through `span::tokens` and folds through `span::fold`
+/// alone: no other likeness split keeps apostrophes, and no second fold table replaces typographic quotes.
+#[test]
+fn k52_one_fold_one_word_split() {
+    for (path, text) in &projection_sources() {
+        if path.ends_with("span.rs") {
+            continue;
+        }
+        for banned in ["!c.is_alphanumeric() && c != '\''", "fn folded(text: &str) -> String", ".replace('\u{2019}'", ".replace(['\u{2018}'"] {
+            assert!(!text.contains(banned), "{path} holds {banned}");
+        }
+    }
+}

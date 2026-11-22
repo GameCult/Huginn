@@ -351,10 +351,11 @@ pub(crate) fn persona_prompt(packet: &Packet, narration: &str, tuning: &Tuning) 
 }
 
 /// The share of the narration's word trigrams that also appear in what she heard: a lexical overlap, cheap and blind to
-/// paraphrase. A metric, never a filter: 0 is no shared word run.
+/// paraphrase, over `span::tokens`, so typographic punctuation reads as the locator reads it (K52). A metric in the
+/// narration reports, and `interpret::echo`'s measure: 0 is no shared word run.
 pub(crate) fn heard_overlap(narration: &str, heard: &str) -> f64 {
     let trigrams = |text: &str| -> Vec<(String, String, String)> {
-        let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).map(str::to_lowercase).collect();
+        let words: Vec<String> = super::span::tokens(text).collect();
         words.windows(3).map(|three| (three[0].clone(), three[1].clone(), three[2].clone())).collect()
     };
     let told = trigrams(narration);
@@ -369,7 +370,7 @@ pub(crate) fn heard_overlap(narration: &str, heard: &str) -> f64 {
 /// renders the moment and the Persona decides; a menu of choices is the Projector deciding. A lexical flag on a narrow
 /// form, reported as a metric, never a filter.
 pub(crate) fn offers_options(narration: &str) -> bool {
-    let lower = format!(" {} ", narration.to_lowercase().replace('\u{2019}', "'"));
+    let lower = format!(" {} ", narration.chars().map(super::span::fold).collect::<String>().to_lowercase());
     ["i may ", "i could ", "i might ", "she may ", "she could ", "she might ", "nothing asks me", "nothing asks her", "or i could", "or she could"]
         .iter()
         .any(|form| lower.contains(&format!(" {form}")) || lower.contains(&format!(". {form}")) || lower.contains(&format!(", {form}")))

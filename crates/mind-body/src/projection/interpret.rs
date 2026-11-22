@@ -667,7 +667,7 @@ pub(crate) fn speech_prompt_in(packet: &Packet, narration: &str, prose: &str, tu
 /// it. Short answers such as "ok" or "Hi" are never echoes, a short line she heard is never one, and a line that answers
 /// a claim by naming it is not one.
 fn echo(line: &str, bodies: &[String]) -> bool {
-    let long = |text: &str| text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).count() >= ECHO_MIN_WORDS;
+    let long = |text: &str| span::tokens(text).count() >= ECHO_MIN_WORDS;
     long(line) && (heard_overlap(line, &bodies.join("\n")) >= ECHO_OVERLAP || bodies.iter().any(|body| long(body) && heard_overlap(body, line) >= ECHO_OVERLAP))
 }
 
@@ -1335,19 +1335,13 @@ fn reopen_of(raw: &Value, packet: &Packet, prose: &str) -> Option<Proposal> {
     Some(Proposal::PromiseReopen { promise: promise.to_owned(), words: proposed.words.trim().to_owned(), needs, reached })
 }
 
-/// Her words compared as a promise is found in a draft: case-blind, and a curly apostrophe or single quote read as a
-/// straight one.
-fn folded(text: &str) -> String {
-    text.to_lowercase().replace(['\u{2018}', '\u{2019}'], "'")
-}
-
-/// Whether `promise` names an act in `draft`: at least `PROMISE_MIN_WORDS` words, found in the draft's text as `folded`
-/// reads both. Why not, when not.
+/// Whether `promise` names an act in `draft`: at least `PROMISE_MIN_WORDS` words (`span::tokens`), found in the draft's
+/// text with both folded by `span::fold` and lowercased (K52). Why not, when not.
 fn promise_found(draft: &str, promise: &str) -> Result<(), &'static str> {
-    let promise = folded(promise);
-    if promise.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).count() < PROMISE_MIN_WORDS {
+    let folded = |text: &str| text.chars().map(span::fold).collect::<String>().to_lowercase();
+    if span::tokens(promise).count() < PROMISE_MIN_WORDS {
         Err("fewer than four words")
-    } else if !folded(draft).contains(&promise) {
+    } else if !folded(draft).contains(&folded(promise)) {
         Err("not in the draft")
     } else {
         Ok(())
