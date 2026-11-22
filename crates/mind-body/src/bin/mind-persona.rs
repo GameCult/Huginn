@@ -95,8 +95,7 @@ fn credential(name: &str) -> Result<String> {
     std::fs::read_to_string(required(name)?).with_context(|| format!("the file named by {name} could not be read"))
 }
 
-/// A turn record from a file (`--last-outcome`): JSON, the shape `project` reads what came of her last turn from. A record
-/// whose decision carries no `heard` has every quote in her outcome withheld.
+/// A turn record from a file (`--last-outcome`): JSON, the shape `project` reads what came of her last turn from.
 fn record_file(path: &Path) -> Result<serde_json::Value> {
     let text = std::fs::read_to_string(path).with_context(|| format!("{} could not be read", path.display()))?;
     serde_json::from_str(&text).with_context(|| format!("{} is not JSON", path.display()))

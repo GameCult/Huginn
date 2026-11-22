@@ -329,7 +329,7 @@ pub(crate) struct Packet {
     pub room_kind: RoomKind,
     /// The bodies of the lines others wrote that she was shown this turn, without speakers or rooms: a chat turn's messages
     /// and the earlier lines from others its `heard` shows her (map 16.20.3), a beat's tail lines. Never a line of her own:
-    /// her posted words are not what she was sent (B2). What an echo and the quote guard are measured against.
+    /// her posted words are not what she was sent (B2). What an echo is measured against.
     pub bodies: Vec<String>,
     /// The words of each private item this packet shows her as known privately: none of them may be said in this room.
     pub private: Vec<String>,
@@ -350,12 +350,13 @@ pub(crate) struct Packet {
     pub domain: Vec<DomainLine>,
     /// The window the domain section shows and what it left out: the report's, never a model's.
     pub domain_shown: DomainShown,
-    /// What is in front of her this moment besides the room (map 16.23.1): her open promises, then her domain, rendered by
-    /// code, whole and without ids, for the Persona after the narration. Never the Projector's.
+    /// What is in front of her this moment besides the room (map 16.23.1, 16.29.10): what came of her last turn, her words
+    /// verbatim; her open promises; then her domain, rendered by code, whole and without ids, for the Persona after the
+    /// narration. Never the Projector's.
     pub in_view: String,
     /// Her promises and her holds took more than `promises_bytes`: every one is still shown, and the report says so.
     pub promises_over: bool,
-    /// When the turn is, unix ms: when the lines she posts this turn were written, for the outcome guard (map 16.23.4).
+    /// When the turn is, unix ms: when the lines she posts this turn were written.
     pub now_ms: u64,
     /// Her own Matrix id: her pronouns are not listed among the people named (`named_pronouns`).
     pub own_sender: String,
@@ -364,8 +365,8 @@ pub(crate) struct Packet {
     pub already_read: Vec<exchange::Tried>,
     /// The reads refused in this conversation, as `kind target (why)` (Soul's R8): for the Interpreter, never named again.
     pub refused_reads: Vec<String>,
-    /// What came of her last turn that the outcome's guard left out, whole: counted in the packet's last outcome line and
-    /// reported here (map 16.20.5, I16.11), never shown to a model.
+    /// What came of her last turn that the outcome's guard left out of her view, whole: counted in its last line and
+    /// reported here (map 16.20.5, I16.11, 16.29.10), never shown to a model.
     pub unshown: Vec<String>,
 }
 
@@ -1767,7 +1768,8 @@ fn body_lines(state: &Value, can: &[Affordance], her: Forms, body_bytes: usize) 
 /// among them: they are in her view, after the narration, whole (`Packet::in_view`, map 16.23.1).
 #[derive(Clone, Copy)]
 enum Section {
-    /// What came of her last turn (`outcome`, map 16.16): first, so she meets it before anything else.
+    /// What came of her last turn (`outcome`, map 16.16): first, so she meets it before anything else; its events only, no
+    /// quote (map 16.29.10), while her view opens with the same rows told.
     Outcome,
     /// The hour, her mood, the room as it stands.
     Here,
@@ -2095,6 +2097,46 @@ impl Context {
     }
 }
 
+/// What came of her last turn, as one form renders it (`line(at, quote_max)`), under its guard: `room` bytes for the lines,
+/// each costing its newline. Quotes are clipped first: a line past the guard keeps its sentence and has its quote clipped,
+/// leaving each later line room for its sentence and the least quote. Whatever still does not fit is counted in a last
+/// line and listed in `unshown`, whole, never dropped silently (I16.11). A form with no quotes (the Projector's events)
+/// has nothing to clip, and is only counted.
+struct GuardedOutcome {
+    lines: Vec<String>,
+    unshown: Vec<String>,
+    clipped: bool,
+    bound: bool,
+}
+
+fn guarded_outcome(len: usize, line: &dyn Fn(usize, usize) -> String, room: usize, her: Forms) -> GuardedOutcome {
+    let count = |more: usize| format!("- {more} more {} from {} last turn {} not shown here.", if more == 1 { "thing" } else { "things" }, her.poss, if more == 1 { "is" } else { "are" });
+    let least: Vec<usize> = (0..len).map(|at| line(at, OUTCOME_QUOTE_MIN).len() + 1).collect();
+    let counted = |shown: usize| if shown < len { count(len - shown).len() + 1 } else { 0 };
+    // The most parts, in order, whose least lines fit beside the count of the rest.
+    let shown = (0..=len).rev().find(|&shown| least[..shown].iter().sum::<usize>() + counted(shown) <= room).unwrap_or(0);
+    let mut out = GuardedOutcome { lines: Vec::new(), unshown: Vec::new(), clipped: false, bound: shown < len };
+    let mut used = 0;
+    for at in 0..shown {
+        let reserve: usize = least[at + 1..shown].iter().sum::<usize>() + counted(shown);
+        let past = |text: &str| (used + text.len() + 1 + reserve).saturating_sub(room);
+        let mut text = line(at, usize::MAX);
+        let mut quote_max = text.len();
+        while past(&text) > 0 && quote_max > OUTCOME_QUOTE_MIN {
+            quote_max = quote_max.saturating_sub(past(&text)).max(OUTCOME_QUOTE_MIN);
+            text = line(at, quote_max);
+            (out.clipped, out.bound) = (true, true);
+        }
+        used += text.len() + 1;
+        out.lines.push(text);
+    }
+    if shown < len {
+        out.lines.push(count(len - shown));
+        out.unshown = (shown..len).map(|at| line(at, usize::MAX)).collect();
+    }
+    out
+}
+
 pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let mut draw = Draw(inputs.seed);
     let (name, voice, identity_clipped) = identity_of(inputs.state, tuning);
@@ -2125,15 +2167,13 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     // the notes.
     let her = forms(inputs.state);
     let mut context = Context::new(guards(tuning, her), her);
-    // Her own posted lines are never what she was sent: the quote guard and the echo check compare against others' words only.
+    // Her own posted lines are never what she was sent: the echo check compares against others' words only.
     let others = |line: &RoomLine| line.sender != inputs.people.own_sender;
-    // Each with when it was said, so the outcome guard can tell a run she wrote first from one she repeated (map 16.23.4).
-    let timed: Vec<(u64, String)> = match inputs.kind {
-        TurnKind::Chat => inputs.room.messages.iter().chain(earlier_shown.iter().copied()).filter(|line| others(line)).flat_map(|line| shown_words(line, inputs.people.own_sender).map(|words| (line.at_ms, words))).collect(),
-        TurnKind::Beat => beat_tail(inputs, tuning).iter().filter(|line| others(line)).flat_map(|line| shown_words(line, inputs.people.own_sender).map(|words| (line.at_ms, words))).collect(),
+    let bodies: Vec<String> = match inputs.kind {
+        TurnKind::Chat => inputs.room.messages.iter().chain(earlier_shown.iter().copied()).filter(|line| others(line)).flat_map(|line| shown_words(line, inputs.people.own_sender)).collect(),
+        TurnKind::Beat => beat_tail(inputs, tuning).iter().filter(|line| others(line)).flat_map(|line| shown_words(line, inputs.people.own_sender)).collect(),
         TurnKind::FollowUp | TurnKind::Reflection => Vec::new(),
     };
-    let bodies: Vec<String> = timed.iter().map(|(_, words)| words.clone()).collect();
     // What she may reply to (map 16.20.8 (D), K20): the lines of others in the turn's room whose words this packet shows
     // her, oldest first, as K19's earlier lines then the new ones; a beat's tail lines. Each by a short id; the mouth's event
     // is the actuator's handle, never shown to a model.
@@ -2148,38 +2188,27 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         .enumerate()
         .map(|(at, line)| Quotable { id: format!("q{}", at + 1), event: line.event.clone(), room: line.room.clone(), who: name_of(line, inputs), sender: line.sender.clone(), at_ms: line.at_ms, text: line.text.clone() })
         .collect();
-    // What came of her last turn, first and under its own guard, so nothing else can crowd it out (map 16.20.5, I16.11).
-    // Quotes are clipped first: a line past the guard keeps its sentence and has its quote clipped, leaving each later
-    // line room for its sentence and the least quote. Whatever still does not fit is counted in a last line and reported
-    // (`unshown`), never dropped silently. No quote in it is mostly the words said to her this turn (I16.7).
+    // What came of her last turn, first and under its own guard in each place, so nothing else can crowd it out (map
+    // 16.20.5, I16.11), in the one table's two forms (map 16.29.10): the Projector's packet opens with the events, no quote
+    // in any of them (I16.7); her view opens with the same rows told, her words verbatim.
     let mut unshown: Vec<String> = Vec::new();
+    let mut outcome_view = String::new();
     if let Some(outcome) = &inputs.history.last {
-        let count = |more: usize| format!("- {more} more {} from {} last turn {} not shown here.", if more == 1 { "thing" } else { "things" }, her.poss, if more == 1 { "is" } else { "are" });
-        let least: Vec<usize> = (0..outcome.len()).map(|at| outcome.line(at, her, OUTCOME_QUOTE_MIN, &timed).len() + 1).collect();
-        let room = context.room(Section::Outcome).saturating_sub(Section::Outcome.heading(her).len() + 1);
-        // The most parts, in order, whose least lines fit beside the count of the rest.
-        let shown = (0..=outcome.len()).rev().find(|&shown| least[..shown].iter().sum::<usize>() + if shown < outcome.len() { count(outcome.len() - shown).len() + 1 } else { 0 } <= room).unwrap_or(0);
-        let counted = if shown < outcome.len() { count(outcome.len() - shown).len() + 1 } else { 0 };
-        for at in 0..shown {
-            let reserve: usize = least[at + 1..shown].iter().sum::<usize>() + counted;
-            let past = |context: &Context, line: &str| (context.cost(Section::Outcome, line) + reserve).saturating_sub(context.room(Section::Outcome));
-            let mut line = outcome.line(at, her, usize::MAX, &timed);
-            let mut quote_max = line.len();
-            while past(&context, &line) > 0 && quote_max > OUTCOME_QUOTE_MIN {
-                quote_max = quote_max.saturating_sub(past(&context, &line)).max(OUTCOME_QUOTE_MIN);
-                line = outcome.line(at, her, quote_max, &timed);
-                context.bound[Section::Outcome as usize] = true;
-                if !clipped.iter().any(|id| id == "(outcome)") {
-                    clipped.push("(outcome)".to_owned());
-                }
-            }
-            context.push(Section::Outcome, line);
+        let heading = Section::Outcome.heading(her);
+        let room = tuning.select.outcome_bytes.saturating_sub(heading.len());
+        let events = guarded_outcome(outcome.len(), &|at, _| outcome.event(at, her), room, her);
+        for line in events.lines {
+            context.force(Section::Outcome, line);
         }
-        if shown < outcome.len() {
-            context.bound[Section::Outcome as usize] = true;
-            context.push(Section::Outcome, count(outcome.len() - shown));
-            unshown = (shown..outcome.len()).map(|at| outcome.line(at, her, usize::MAX, &timed)).collect();
+        let told = guarded_outcome(outcome.len(), &|at, quote_max| outcome.told(at, her, quote_max), room, her);
+        if !told.lines.is_empty() {
+            outcome_view = format!("{heading}\n{}", told.lines.join("\n"));
         }
+        if told.clipped {
+            clipped.push("(outcome)".to_owned());
+        }
+        context.bound[Section::Outcome as usize] = events.bound || told.bound;
+        unshown = told.unshown;
     }
     let (promises, promises_view) = open_promises(inputs, her);
     // Her holds follow her promises, in the same guard (map 16.28.5).
@@ -2312,13 +2341,14 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         .map(|(at, (event, room, text))| Amendable { id: format!("a{}", at + 1), event: event.clone(), room: room.clone(), text: text.clone() })
         .collect();
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
-    // Her view (map 16.23.1): promises, then her domain; the room follows them in what she reads (`narrate::read_after`).
+    // Her view (map 16.23.1, 16.29.10): what came of her last turn, then her promises, then her domain; the room follows
+    // them in what she reads (`narrate::read_after`).
     let promises_over = promises_view.len() > tuning.select.promises_bytes;
     // Her side of the conversation, between her promises and her domain (map 16.24.1).
     let exchange_view = inputs.exchange.map(|exchange| exchange::render(exchange, her, tuning.select.exchange_bytes, inputs.now)).unwrap_or_default();
     let already_read = inputs.exchange.map(|exchange| exchange.tried.clone()).unwrap_or_default();
     let refused_reads = inputs.exchange.map(|exchange| exchange.refused.clone()).unwrap_or_default();
-    let in_view = [promises_view.as_str(), exchange_view.as_str(), domain_view.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let in_view = [outcome_view.as_str(), promises_view.as_str(), exchange_view.as_str(), domain_view.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
     let mut sections = context.sizes();
     (sections.promises, sections.domain) = (promises_view.len(), domain_view.len());
     let now_ms = u64::try_from(inputs.now.timestamp_millis()).unwrap_or_default();

@@ -3,8 +3,7 @@
 //! never sees, so her next packet opens with them, first and under its own guard (`select`).
 //!
 //! `outcome_of` derives it from one turn's record, and nothing else writes it: no persona-state field, no file. The
-//! record is one of two shapes, never both (map 16.20.7): the Interpreter's decision unchanged under `interpreter` (its
-//! `heard`: the bodies of the lines she was shown that turn, which no quote she is told repeats a run of), with
+//! record is one of two shapes, never both (map 16.20.7): the Interpreter's decision unchanged under `interpreter`, with
 //! the actuator's receipts beside it (`posted`, each line that went out as `{event, room, text}`; `edited`) and
 //! `broke_after` when a later step broke; or `failed` alone, when the turn sent nothing and broke off. The simulator
 //! builds it from a turn's report and the lines its room appended; live, it is the C3c commit's trace record, which must
@@ -16,6 +15,10 @@
 //! never what she is told: a gap's `detail` is not read. Her words are shown only as what they are: a draft (she wrote
 //! it) or a located passage of her thought. What she cannot be told truly is omitted and reported: an unlocated gap, a
 //! kind the contract does not name, a line the record holds no receipt for, a malformed record.
+//!
+//! Each row renders in two forms from the one table (map 16.29.10): `told`, her words verbatim, which opens her view (the
+//! Persona's, never bound by I16.7); and `event`, the same sentence with every quote clause removed, which opens the
+//! Projector's packet. The Projector sees what came of her intent, never her words or anyone's.
 
 use serde_json::Value;
 
@@ -105,15 +108,6 @@ pub(crate) struct Outcome {
     /// What the record held that she is not told, and why: reported, never shown to her.
     pub omitted: Vec<String>,
     pub posted: Vec<Posted>,
-    /// The bodies of the lines she was shown on the turn the record is from (the decision's `heard`): no quote she is
-    /// told repeats a run of them (`line`). None when the record does not carry them (a record older than the field, a
-    /// hand-made one): then what she was sent is unknown, and every quote is withheld.
-    heard: Option<Vec<String>>,
-    /// Her own words on the turn the record is from, by its receipts (the lines that went out, the additions made), and
-    /// when she wrote them (the decision's `at_ms`): a run of them someone said after that is hers, quoted back, and is not
-    /// withheld; a run someone said before it stays withheld, however she echoed it (map 16.23.4, Soul's R5).
-    own: Vec<String>,
-    own_at: Option<u64>,
 }
 
 fn words(value: &Value) -> Option<String> {
@@ -147,10 +141,6 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
         return Some(outcome);
     }
     let room = words(&decision["room"]);
-    outcome.heard = decision["heard"].as_array().map(|heard| heard.iter().filter_map(|body| body.as_str().map(str::to_owned)).collect());
-    outcome.own_at = decision["at_ms"].as_u64();
-    let made = |amended: &Value| record["edited"].as_array().into_iter().flatten().any(|receipt| receipt["event"] == amended["event"] && receipt["refusal"].is_null());
-    outcome.own = record["posted"].as_array().into_iter().flatten().filter_map(|receipt| words(&receipt["text"])).chain(decision["amended"].as_array().into_iter().flatten().filter(|amended| made(amended)).filter_map(|amended| words(&amended["added"]))).collect();
     // A draft refused as an echo is shown by no row: the echo's line quotes none of it, and a gap naming it quotes nothing.
     let echoes: Vec<&Value> = decision["refused"].as_array().into_iter().flatten().filter(|refusal| refusal["reason"] == "echo").map(|refusal| &refusal["draft"]).collect();
     // Each addition's draft, and the part that tells it when the actuator made it.
@@ -346,14 +336,24 @@ impl Part {
 
     /// What reached the room, from the part's receipt alone (16.20.5, I16.10): "{Room} has …" only where a receipt says a
     /// line went out or was added to, a note only where the record holds it, and otherwise what reached no one. No other
-    /// clause of a line says what reached the room.
-    fn reached(&self, her: Forms, quoted: &dyn Fn(&str) -> String) -> String {
+    /// clause of a line says what reached the room. `quoted` is the form's: her words verbatim (`told`), or None and the
+    /// row's sentence without them (`event`). Each row writes both, so no sentence has a second author (map 16.29.10).
+    fn reached(&self, her: Forms, quoted: &dyn Fn(&str) -> Option<String>) -> String {
         let Forms { subj, cap_subj, obj, poss, .. } = her;
         let place = |room: &Option<String>| room.clone().unwrap_or_else(|| "the room".to_owned());
         match self {
-            Self::Said { room, text } | Self::Promise { room, text } => format!("{} has, from {obj}: {}.", capitalized(room), quoted(text)),
-            Self::Amended { room, added, .. } => format!("{} has {poss} line, now ending with: {}.", capitalized(room), quoted(added)),
-            Self::NoteLeft(text) => format!("{cap_subj} left Self a note: {}.", quoted(text)),
+            Self::Said { room, text } | Self::Promise { room, text } => match quoted(text) {
+                Some(quote) => format!("{} has, from {obj}: {quote}.", capitalized(room)),
+                None => format!("{} has a line from {obj}.", capitalized(room)),
+            },
+            Self::Amended { room, added, .. } => match quoted(added) {
+                Some(quote) => format!("{} has {poss} line, now ending with: {quote}.", capitalized(room)),
+                None => format!("{} has {poss} line, now added to.", capitalized(room)),
+            },
+            Self::NoteLeft(text) => match quoted(text) {
+                Some(quote) => format!("{cap_subj} left Self a note: {quote}."),
+                None => format!("{cap_subj} left Self a note."),
+            },
             Self::Refused { reason: Refusal::Echo, room, .. } | Self::Gap { kind: GapKind::Unwritten | GapKind::Unresolved, room, .. } => format!("Nothing reached {}.", place(room)),
             Self::Refused { reason: Refusal::NoRoom, .. } => "Nothing reached anyone.".to_owned(),
             Self::Refused { room, .. } | Self::Unfinished { room, .. } | Self::Declined { room, .. } | Self::HeldFor { room, .. } => format!("Nothing of this reached {}:", place(room)),
@@ -365,9 +365,18 @@ impl Part {
             Self::NoteRefused(_) => "No note was left:".to_owned(),
             Self::Failed => format!("Nothing reached the room, and nothing {subj} meant last time happened:"),
             Self::BrokeAfter { room } => format!("Nothing more reached {}:", place(room)),
-            Self::Closed { how: How::Released, by, words, .. } => format!("{by} let {obj} off {poss} promise: {}.", quoted(words)),
-            Self::Closed { to, words, .. } => format!("{} promise to {to}, {}, is closed:", capitalized(poss), quoted(words)),
-            Self::StillOpen { to, words, status, .. } => format!("{} record still shows {poss} promise to {to}, {}, {status}:", capitalized(poss), quoted(words)),
+            Self::Closed { how: How::Released, by, to, words, .. } => match quoted(words) {
+                Some(quote) => format!("{by} let {obj} off {poss} promise: {quote}."),
+                None => format!("{by} let {obj} off {poss} promise to {to}."),
+            },
+            Self::Closed { to, words, .. } => match quoted(words) {
+                Some(quote) => format!("{} promise to {to}, {quote}, is closed:", capitalized(poss)),
+                None => format!("{} promise to {to} is closed:", capitalized(poss)),
+            },
+            Self::StillOpen { to, words, status, .. } => match quoted(words) {
+                Some(quote) => format!("{} record still shows {poss} promise to {to}, {quote}, {status}:", capitalized(poss)),
+                None => format!("{} record still shows {poss} promise to {to} as {status}:", capitalized(poss)),
+            },
             Self::Read { what } => format!("{cap_subj} read {what}."),
             Self::ReadFailed { what, .. } => format!("{cap_subj} reached for {what} and could not read it:"),
             Self::ReadRefused { what: Some(what), why: ReadRefusal::InView } => format!("{cap_subj} already read {what} earlier in this conversation."),
@@ -378,18 +387,23 @@ impl Part {
     }
 
     /// Why, and what will not happen by itself (16.20.5), from the part's typed reason: never a word about what reached
-    /// the room, which is `reached`'s alone.
-    fn rest(&self, her: Forms, quoted: &dyn Fn(&str) -> String) -> String {
+    /// the room, which is `reached`'s alone. A quote clause is the told form's only; the event form drops it whole.
+    fn rest(&self, her: Forms, quoted: &dyn Fn(&str) -> Option<String>) -> String {
         let Forms { subj, cap_subj, obj, poss, has, s, .. } = her;
+        // Her words as a clause of their own, with its leading space; nothing in the event form.
         let shown = |quote: &Quote| match quote {
-            Quote::Wrote(text) => format!("{cap_subj} wrote: {}.", quoted(text)),
-            Quote::Thought(text) => format!("In {poss} thought: {}.", quoted(text)),
-            Quote::Sent => format!("What {subj} wrote was mostly the words {subj} had just been sent."),
+            Quote::Wrote(text) => quoted(text).map(|quote| format!(" {cap_subj} wrote: {quote}.")).unwrap_or_default(),
+            Quote::Thought(text) => quoted(text).map(|quote| format!(" In {poss} thought: {quote}.")).unwrap_or_default(),
+            Quote::Sent => format!(" What {subj} wrote was mostly the words {subj} had just been sent."),
         };
+        let wrote = |text: &str| shown(&Quote::Wrote(text.to_owned()));
         // A draft gap's words follow its sentence after a colon; a passage of her thought is shown as her thought.
         let after = |sentence: String, quote: &Quote| match quote {
-            Quote::Wrote(text) => format!(" {sentence}: {}.", quoted(text)),
-            Quote::Thought(_) | Quote::Sent => format!(" {sentence}. {}", shown(quote)),
+            Quote::Wrote(text) => match quoted(text) {
+                Some(quote) => format!(" {sentence}: {quote}."),
+                None => format!(" {sentence}."),
+            },
+            Quote::Thought(_) | Quote::Sent => format!(" {sentence}.{}", shown(quote)),
         };
         match self {
             Self::Said { .. } => String::new(),
@@ -398,27 +412,30 @@ impl Part {
             Self::Promise { .. } => format!(" It promises something {subj} {has} no way to do, now or later, and it will not happen by itself. The line stands as {subj} wrote it; {subj} can add to it."),
             Self::NoteLeft(_) => format!(" It waits in Self's inbox until Self reads it; nothing tells {obj} when, and nothing in it happens by itself."),
             Self::Refused { reason: Refusal::Echo, .. } => format!(" What {subj} wrote was mostly the words {subj} had just been sent, so none of it was sent."),
-            Self::Refused { reason: Refusal::NoRoom, text, .. } => format!(" That turn had no room for {obj} to speak in, so it was not sent: {}.", quoted(text)),
-            Self::Refused { reason: Refusal::NotQuotable, text, .. } => format!(" the line {subj} meant to reply to is not one {subj} can reply to here. {}", shown(&Quote::Wrote(text.clone()))),
+            Self::Refused { reason: Refusal::NoRoom, text, .. } => match quoted(text) {
+                Some(quote) => format!(" That turn had no room for {obj} to speak in, so it was not sent: {quote}."),
+                None => format!(" That turn had no room for {obj} to speak in, so it was not sent."),
+            },
+            Self::Refused { reason: Refusal::NotQuotable, text, .. } => format!(" the line {subj} meant to reply to is not one {subj} can reply to here.{}", wrote(text)),
             // Code's own reason, as the report says it (map 16.29.8): every refused act with words is told.
-            Self::Refused { reason: reason @ (Refusal::Used | Refusal::Duplicate | Refusal::SecondAmend), text, .. } => format!(" {}. {}", reason.why(), shown(&Quote::Wrote(text.clone()))),
-            Self::Refused { text, .. } => format!(" {subj} had already sent {} that turn. {}", lines_word(), shown(&Quote::Wrote(text.clone()))),
+            Self::Refused { reason: reason @ (Refusal::Used | Refusal::Duplicate | Refusal::SecondAmend), text, .. } => format!(" {}.{}", reason.why(), wrote(text)),
+            Self::Refused { text, .. } => format!(" {subj} had already sent {} that turn.{}", lines_word(), wrote(text)),
             Self::Gap { kind: GapKind::Addressee, quote, .. } => after(format!("{cap_subj} meant to send this and it was unclear to whom"), quote),
             Self::Gap { kind: GapKind::Elsewhere, quote, .. } => after(format!("{cap_subj} meant this for another room or another time, and nothing carries it there; it arrives only if {subj} send{s} it there"), quote),
-            Self::Gap { kind: GapKind::MissingAffordance, quote, .. } => format!(" {cap_subj} reached for something {subj} {has} no way to do from here, now or later, and it will not happen by itself. {} That {subj} wanted it is kept in {poss} record; no one has taken it up.", shown(quote)),
-            Self::Gap { quote, .. } => format!(" {cap_subj} meant to say something and wrote no words to send. {}", shown(quote)),
-            Self::Unfinished { text, by_limit: false, .. } => format!(" the turn ended before {subj} finished writing it. {}", shown(&Quote::Wrote(text.clone()))),
-            Self::Unfinished { text, by_limit: true, .. } => format!(" the length limit cut it before {subj} finished writing it. {}", shown(&Quote::Wrote(text.clone()))),
-            Self::Declined { text, thought, .. } => format!(" {subj} chose not to send it. {} {}", shown(&Quote::Thought(thought.clone())), shown(&Quote::Wrote(text.clone()))),
+            Self::Gap { kind: GapKind::MissingAffordance, quote, .. } => format!(" {cap_subj} reached for something {subj} {has} no way to do from here, now or later, and it will not happen by itself.{} That {subj} wanted it is kept in {poss} record; no one has taken it up.", shown(quote)),
+            Self::Gap { quote, .. } => format!(" {cap_subj} meant to say something and wrote no words to send.{}", shown(quote)),
+            Self::Unfinished { text, by_limit: false, .. } => format!(" the turn ended before {subj} finished writing it.{}", wrote(text)),
+            Self::Unfinished { text, by_limit: true, .. } => format!(" the length limit cut it before {subj} finished writing it.{}", wrote(text)),
+            Self::Declined { text, thought, .. } => format!(" {subj} chose not to send it.{}{}", shown(&Quote::Thought(thought.clone())), wrote(text)),
             Self::HeldFor { who, .. } => format!(" {} asked {obj} to hold it, and it was not sent.", who.as_deref().unwrap_or("someone")),
-            Self::NotAmended { refusal: None, added, .. } => format!(" the line {subj} meant to add to is not one {subj} can add to here. {}", shown(&Quote::Wrote(added.clone()))),
+            Self::NotAmended { refusal: None, added, .. } => format!(" the line {subj} meant to add to is not one {subj} can add to here.{}", wrote(added)),
             Self::NotAmended { refusal: Some(refusal), added, .. } => {
                 let why = match refusal {
                     EditRefusal::NotFound => "the line is gone.".to_owned(),
                     EditRefusal::NotHers => format!("the line is not {poss}."),
                     EditRefusal::TooLong => "the line would be too long.".to_owned(),
                 };
-                format!(" {why} {}", shown(&Quote::Wrote(added.clone())))
+                format!(" {why}{}", wrote(added))
             }
             Self::NoteRefused(Refusal::SecondNote) => " one a turn.".to_owned(),
             Self::NoteRefused(_) => format!(" it carried something {subj} may not pass on."),
@@ -434,7 +451,7 @@ impl Part {
             Self::StillOpen { reason: StateRefusal::CloseUnquoted, .. } => format!(" no words of {poss} own thought that turn, outside what {subj} wrote to send, took the close up, so it was not closed."),
             Self::StillOpen { reason: StateRefusal::NeedsUnread, read, .. } => match read {
                 Some(read) if read.search() => format!(" keeping it needs {obj} to read what {} finds, and a search reads none of what it finds, so it was not kept.", read.what(her)),
-                Some(read) =>format!(" keeping it needs {obj} to read {}, and no read of it had come back to {obj} before {subj} wrote that line, so it was not kept.", read.what(her)),
+                Some(read) => format!(" keeping it needs {obj} to read {}, and no read of it had come back to {obj} before {subj} wrote that line, so it was not kept.", read.what(her)),
                 None => format!(" keeping it needs a read, and none had come back to {obj} before {subj} wrote that line, so it was not kept."),
             },
             Self::StillOpen { reason: StateRefusal::NeedsMalformed, .. } => format!(" what keeping it needs was never recorded plainly, so it cannot be kept; {subj} can withdraw it."),
@@ -448,62 +465,20 @@ impl Part {
         }
     }
 
-    /// The line she is told: what reached the room, then why and what will not happen by itself, her words held to
-    /// `quote_max` bytes. A quote that repeats a run of words she was sent, on the turn the record is from (`heard`) or
-    /// this turn (`sent`), is shown as "(her words, not shown here)" (`repeats`, `WITHHELD`), so no one else's words
-    /// reach the Projector through her outcome (16.20.4, I16.7). The rest of the line is told as it is: a withheld
-    /// promise is still told as a promise she has no way to keep, which she can add to.
-    ///
-    /// A record that does not say what she was sent on its turn (`heard` None) fails closed: every quote is withheld.
-    fn line(&self, her: Forms, quote_max: usize, heard: Option<&[String]>, sent: &[(u64, String)], own: &[String], own_at: Option<u64>) -> String {
-        let earlier: Vec<&str> = heard.into_iter().flatten().map(String::as_str).collect();
-        let later: Vec<(u64, &str)> = sent.iter().map(|(at, words)| (*at, words.as_str())).collect();
-        let own: Vec<&str> = own.iter().map(String::as_str).collect();
-        let quoted = |text: &str| if heard.is_none() || repeats(text, &earlier, &later, &own, own_at) { withheld(her) } else { spoken(&clip(text, quote_max)) };
+    /// The Persona's form (map 16.29.10): what reached the room, then why and what will not happen by itself, every quote
+    /// of hers verbatim, held to `quote_max` bytes. She reads it in her view, which I16.7 does not bind: she already reads
+    /// every word said to her.
+    fn told(&self, her: Forms, quote_max: usize) -> String {
+        let quoted = |text: &str| Some(spoken(&clip(text, quote_max)));
         format!("- {}{}", self.reached(her, &quoted), self.rest(her, &quoted))
     }
-}
 
-/// What she is shown in place of a quote of hers the guard withholds: that the words are hers, which every quote in an
-/// outcome is (a draft, a passage of her thought, a line or an addition of hers, a note), and that they are not shown.
-/// It says nothing of where the words came from or why they are not shown: the guard cannot tell her words that repeat
-/// someone else's from someone repeating hers back to her (Soul at 964ee50: Meta quoted her "the render tonight" back,
-/// and the old "(words that repeat what she had been sent)" told her that her own promise had been an echo, which she
-/// then confessed to).
-pub(crate) fn withheld(her: Forms) -> String {
-    format!("({} words, not shown here)", her.poss)
-}
-
-/// The shortest run of words the quote guard withholds a quote for sharing.
-const REPEAT_RUN: usize = 3;
-
-/// Whether `text` repeats a run of the words in any of `sent`: a run of `REPEAT_RUN` words they share. Words as
-/// `heard_overlap` reads them, lowercase. A text shorter than the run shares none: "Hi." is not withheld for "hi
-/// everyone", as no short reply is anyone's words rather than common vocabulary.
-///
-/// Any shared run, not a share of them (Soul's K16 probe leaked a sentinel through a quote whose trigrams were 0.38 the
-/// words she was sent): a quote is her words shown back to her through the Projector, which sees no one else's
-/// (I16.7), and a share lets a run of someone else's words through inside a quote long enough to dilute it. A trigram
-/// is the shortest run that is someone's words rather than common vocabulary; bigrams would withhold nearly every quote
-/// ("of the", "I think"). What it gives up: a quote of hers that shares three words in a row with what she was sent,
-/// or with what was said to her this turn (her own words quoted back included), is withheld; and someone's words of
-/// one or two words reach the Projector inside a short quote of hers.
-pub(crate) fn repeats(text: &str, earlier: &[&str], later: &[(u64, &str)], own: &[&str], own_at: Option<u64>) -> bool {
-    let tokens = |text: &str| -> Vec<String> { text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).map(str::to_lowercase).collect() };
-    let runs = |texts: &[&str]| -> std::collections::BTreeSet<Vec<String>> { texts.iter().flat_map(|text| tokens(text).windows(REPEAT_RUN).map(<[String]>::to_vec).collect::<Vec<_>>()).collect() };
-    let mine = runs(&[text]);
-    // What the record's turn heard was said before she wrote: a run of it is someone else's, whatever she did with it.
-    let before = runs(earlier);
-    if mine.iter().any(|run| before.contains(run)) {
-        return true;
+    /// The Projector's form (map 16.29.10): the same row with its quote clauses removed, as code's sentence. It carries no
+    /// quoted text, so no one's words reach the Projector through her outcome (I16.7, by construction).
+    fn event(&self, her: Forms) -> String {
+        let quoted = |_: &str| None;
+        format!("- {}{}", self.reached(her, &quoted), self.rest(her, &quoted))
     }
-    // Said since: a run of hers is exempt only when she wrote it first (map 16.23.4, Soul's R5 `after_echo_withheld`).
-    let own = runs(own);
-    later.iter().any(|(at, body)| {
-        let theirs = runs(&[body]);
-        let hers_first = own_at.is_some_and(|own_at| own_at < *at);
-        mine.iter().any(|run| theirs.contains(run) && !(hers_first && own.contains(run)))
-    })
 }
 
 impl Outcome {
@@ -512,15 +487,19 @@ impl Outcome {
         self.parts.len()
     }
 
-    /// The `at`th line she is told, its quotes held to `quote_max` bytes, none repeating a run of the words she was sent
-    /// on the record's turn or this one (`sent`, this turn's bodies).
-    pub(crate) fn line(&self, at: usize, her: Forms, quote_max: usize, sent: &[(u64, String)]) -> String {
-        self.parts[at].line(her, quote_max, self.heard.as_deref(), sent, &self.own, self.own_at)
+    /// The `at`th line in the Persona's form, its quotes held to `quote_max` bytes.
+    pub(crate) fn told(&self, at: usize, her: Forms, quote_max: usize) -> String {
+        self.parts[at].told(her, quote_max)
+    }
+
+    /// The `at`th line in the Projector's form: no quote.
+    pub(crate) fn event(&self, at: usize, her: Forms) -> String {
+        self.parts[at].event(her)
     }
 
     /// Every line she is told, whole: the report's.
     pub(crate) fn lines(&self, her: Forms) -> Vec<String> {
-        (0..self.len()).map(|at| self.line(at, her, usize::MAX, &[])).collect()
+        (0..self.len()).map(|at| self.told(at, her, usize::MAX)).collect()
     }
 }
 

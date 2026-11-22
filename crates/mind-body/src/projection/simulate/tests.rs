@@ -447,12 +447,18 @@ fn soul_k9_each_turn_opens_with_what_came_of_her_last_and_only_her_last() {
     assert!(!projected[0].contains("What came of his last turn:"), "a first turn has no last: {}", projected[0]);
     for (at, prompt) in projected.iter().enumerate().skip(1) {
         let (last, other) = (at, if at == 1 { 2 } else { 1 });
-        assert!(prompt.contains("What came of his last turn:\n- Nothing happened. He reached for something") && prompt.contains(&format!("\n- #minds:gamecult.org has, from him: \"line {last}\".\n")), "turn {}: {prompt}", at + 1);
-        assert!(prompt.contains(&format!("In his thought: \"I want to see shape number {last} right now.\"")), "turn {}: {prompt}", at + 1);
-        assert!(!prompt.contains(&format!("shape number {other}")), "turn {} carries only his last turn's: {prompt}", at + 1);
+        // The Projector gets the events, none of his words (map 16.29.10).
+        assert!(prompt.contains("What came of his last turn:\n- Nothing happened. He reached for something") && prompt.contains("\n- #minds:gamecult.org has a line from him.\n"), "turn {}: {prompt}", at + 1);
+        assert!(!prompt.contains(&format!("line {last}")) && !prompt.contains(&format!("shape number {last}")) && !prompt.contains(&format!("shape number {other}")), "turn {}: {prompt}", at + 1);
+    }
+    // His view gets them told, his words verbatim, and only his last turn's.
+    let tobiah: Vec<&Value> = run["turns"].as_array().unwrap().iter().filter(|turn| turn["persona"] == "Tobiah").collect();
+    for (at, turn) in tobiah.iter().enumerate().take(3).skip(1) {
+        let view = turn["report"]["packet"]["in_view"].as_str().unwrap();
+        assert!(view.starts_with("What came of his last turn:\n") && view.contains(&format!("\n- #minds:gamecult.org has, from him: \"line {at}\".")) && view.contains(&format!("In his thought: \"I want to see shape number {at} right now.\"")), "turn {}: {view}", at + 1);
+        assert!(!view.contains(&format!("shape number {}", if at == 1 { 2 } else { 1 })), "turn {}: {view}", at + 1);
     }
     // The run's report shows what he was told.
-    let tobiah: Vec<&Value> = run["turns"].as_array().unwrap().iter().filter(|turn| turn["persona"] == "Tobiah").collect();
     assert_eq!(tobiah[1]["report"]["last_outcome"]["told"].as_array().unwrap().len(), 2, "{}", tobiah[1]["report"]["last_outcome"]);
 }
 

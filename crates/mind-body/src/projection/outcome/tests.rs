@@ -238,23 +238,51 @@ fn every_row() -> Vec<Value> {
 fn i16_10_every_lines_first_clause_is_what_its_receipt_says_reached_the_room() {
     let her = packet().forms;
     let mut rows = 0;
+    let told = |text: &str| Some(spoken(text));
+    let event = |_: &str| -> Option<String> { None };
     for record in every_row() {
         let outcome = outcome_of(&record).unwrap();
         for part in &outcome.parts {
-            let quoted = |text: &str| spoken(text);
-            let (reached, rest) = (part.reached(her, &quoted), part.rest(her, &quoted));
-            assert_eq!(part.line(her, usize::MAX, Some(&[]), &[], &[], None), format!("- {reached}{rest}"), "{part:?}");
-            // "{Room} has" only on a receipt that a line went out or was added to.
-            let receipt = matches!(part, Part::Said { .. } | Part::Promise { .. } | Part::Amended { .. });
-            assert_eq!(reached.starts_with("#minds:gamecult.org has"), receipt, "{part:?}: {reached}");
-            assert!(receipt || matches!(part, Part::NoteLeft(_)) || reached.starts_with("Nothing") || reached.starts_with("No "), "{part:?}: {reached}");
-            for claim in ["Nothing reached", "reached the room", "reached anyone", " has, from", "now ending with", "went out"] {
-                assert!(!rest.contains(claim), "{part:?}: only the first clause says what reached the room: {rest}");
+            for (form, quoted) in [("told", &told as &dyn Fn(&str) -> Option<String>), ("event", &event)] {
+                let (reached, rest) = (part.reached(her, quoted), part.rest(her, quoted));
+                let line = if form == "told" { part.told(her, usize::MAX) } else { part.event(her) };
+                assert_eq!(line, format!("- {reached}{rest}"), "{form}: {part:?}");
+                // "{Room} has" only on a receipt that a line went out or was added to.
+                let receipt = matches!(part, Part::Said { .. } | Part::Promise { .. } | Part::Amended { .. });
+                assert_eq!(reached.starts_with("#minds:gamecult.org has"), receipt, "{form}: {part:?}: {reached}");
+                assert!(receipt || matches!(part, Part::NoteLeft(_)) || reached.starts_with("Nothing") || reached.starts_with("No "), "{form}: {part:?}: {reached}");
+                for claim in ["Nothing reached", "reached the room", "reached anyone", " has, from", " has a line", "now ending with", "now added to", "went out"] {
+                    assert!(!rest.contains(claim), "{form}: {part:?}: only the first clause says what reached the room: {rest}");
+                }
             }
             rows += 1;
         }
     }
     assert!(rows >= 16, "{rows}");
+}
+
+/// K43 (map 16.29.10): one table, two forms. The told form carries her words; the event form is the same row with every
+/// quote clause removed, so it holds no quotation and none of her words, and a row with no quote is the same in both.
+#[test]
+fn k43_every_row_tells_her_words_and_its_event_carries_none() {
+    for pronouns in ["she/her", "he/him", "any"] {
+        let her = crate::projection::select::forms(&json!({ "presentation": { "pronouns": pronouns } }));
+        let mut quoted = 0;
+        for record in every_row() {
+            let outcome = outcome_of(&record).unwrap();
+            for at in 0..outcome.len() {
+                let (told, event) = (outcome.told(at, her, usize::MAX), outcome.event(at, her));
+                assert!(!event.contains('"') && !event.contains("  ") && !event.contains(" .") && !event.contains("..") && event.ends_with(['.', ':']), "{pronouns}: {event}");
+                if told.contains('"') {
+                    quoted += 1;
+                    assert_ne!(told, event, "{pronouns}");
+                } else {
+                    assert_eq!(told, event, "{pronouns}: a row with no quote has one form");
+                }
+            }
+        }
+        assert!(quoted >= 10, "{pronouns}: {quoted}");
+    }
 }
 
 #[test]
@@ -271,70 +299,22 @@ fn no_row_says_as_her_own_recorded_as_queued_or_landed() {
     }
 }
 
+/// K43 (map 16.29.10): the decision no longer carries what its turn heard, and nothing she is told depends on it. Her
+/// words are told verbatim whatever she was sent: a record that still carries a `heard` holding her own words is told
+/// the same as one without it.
 #[test]
-fn a_quote_that_is_mostly_words_she_was_sent_this_turn_is_not_shown_to_the_projector() {
-    let said = "QUARTZ-HERON-SENTINEL is back at the door.";
-    let outcome = outcome_of(&record(&format!("<typed>{said}</typed>"), json!({ "say": [{ "draft": 1 }], "gaps": [] }), &[said])).unwrap();
-    let her = packet().forms;
-    // Said before he wrote it: someone else's words, withheld. Said after: his own line quoted back, shown (map 16.23.4).
-    assert_eq!(outcome.line(0, her, usize::MAX, &[(0, "Heimdall, QUARTZ-HERON-SENTINEL is back at the door.".to_owned())]), "- #minds:gamecult.org has, from him: (his words, not shown here).");
-    assert_eq!(outcome.line(0, her, usize::MAX, &[(u64::MAX, "Heimdall, QUARTZ-HERON-SENTINEL is back at the door.".to_owned())]), format!("- #minds:gamecult.org has, from him: {}.", spoken(said)), "quoted back after he wrote it");
-    assert_eq!(outcome.line(0, her, usize::MAX, &[(u64::MAX, "Something else entirely, said today.".to_owned())]), format!("- #minds:gamecult.org has, from him: {}.", spoken(said)), "his own words are shown");
-}
-
-/// Soul's oposted case at 964ee50: Meta quoted his own posted promise back to him ("the render! tonight-tonight?"), the
-/// guard withheld the quote, and the placeholder told him his own line had repeated what he had been sent, which he
-/// then confessed as an echo. The placeholder says the words are his and are not shown, nothing of where they came
-/// from; a withheld promise is still told as a promise he can add to; short quotes are never withheld.
-#[test]
-fn a_withheld_quote_claims_nothing_about_where_its_words_came_from() {
-    let her = packet().forms;
-    let posted = |text: &str, heard: &str, promise: bool| {
-        let gaps = if promise { json!([{ "kind": "missing_affordance", "from": "draft", "draft": 1, "words": text }]) } else { json!([]) };
-        let record = json!({ "interpreter": { "room": MINDS, "said": [{ "room": MINDS, "text": text }], "refused": [], "gaps": gaps, "heard": [heard] }, "posted": [{ "event": "40", "room": MINDS, "text": text }] });
-        outcome_of(&record).unwrap()
-    };
-    let mine = "Missed you too. I'll send the render tonight.";
-    let quoted_back = [(u64::MAX, "ooh, the render! tonight-tonight? I'll stay up for it".to_owned())];
-    let said = posted(mine, "missed you this week. you doing ok?", false);
-    assert_eq!(said.line(0, her, usize::MAX, &[]), format!("- #minds:gamecult.org has, from him: {}.", spoken(mine)), "nothing he was sent shares a run of three");
-    assert_eq!(said.line(0, her, usize::MAX, &quoted_back), "- #minds:gamecult.org has, from him: (his words, not shown here).");
-    let promised = posted(mine, "missed you this week. you doing ok?", true).line(0, her, usize::MAX, &quoted_back);
-    assert_eq!(promised, "- #minds:gamecult.org has, from him: (his words, not shown here). It promises something he has no way to do, now or later, and it will not happen by itself. The line stands as he wrote it; he can add to it.", "a withheld promise is still one he can take back");
-    for line in [said.line(0, her, usize::MAX, &quoted_back), promised] {
-        for claim in ["repeat", "sent", "echo", "someone"] {
-            assert!(!line.contains(claim), "{claim}: {line}");
-        }
-    }
-    let line = |text: &str, heard: &str| posted(text, heard, false).line(0, her, usize::MAX, &[]);
-    assert_eq!(line("I'll send the render tonight.", "can you send the render tonight?"), "- #minds:gamecult.org has, from him: (his words, not shown here).", "a shared run of four");
-    assert_eq!(line("I think it would, yes.", "I think it would help a lot."), "- #minds:gamecult.org has, from him: (his words, not shown here).", "a shared run of four");
-    assert_eq!(line("Hi.", "hi everyone"), "- #minds:gamecult.org has, from him: \"Hi.\".", "under three words: never withheld");
-    assert_eq!(line("Hi everyone.", "hi everyone"), "- #minds:gamecult.org has, from him: \"Hi everyone.\".", "a shared run of two");
-    assert_eq!(line("Hi everyone, again.", "hi everyone again"), "- #minds:gamecult.org has, from him: (his words, not shown here).", "a shared run of three");
-    let they = Forms { subj: "they", cap_subj: "They", obj: "them", poss: "their", ..her };
-    assert_eq!(said.line(0, they, usize::MAX, &quoted_back), "- #minds:gamecult.org has, from them: (their words, not shown here).");
-}
-
-/// Soul at 964ee50: a record without `heard` (older than the field, or a `--last-outcome` fixture) let every quote
-/// through unchecked against what its turn was sent. What she was sent is then unknown, so every quote is withheld.
-#[test]
-fn a_record_that_does_not_say_what_its_turn_heard_withholds_every_quote() {
+fn k43_her_words_are_told_verbatim_whatever_the_record_heard() {
     let prose = "<typed>Back at the kettle.</typed> <typed>Fine, you win.</typed> I want to see the shape of that sound.";
     let gaps = json!([{ "kind": "elsewhere", "draft": 2, "quote": null, "detail": "" }, { "kind": "missing_affordance", "draft": null, "quote": "I want to see the shape of that sound.", "detail": "" }]);
     let mut record = record(prose, json!({ "say": [{ "draft": 1 }], "gaps": gaps }), &["Back at the kettle."]);
-    let (shown, _) = told(&record);
-    assert!(shown.iter().any(|line| line.contains("\"Back at the kettle.\"")) && shown.iter().any(|line| line.contains("\"Fine, you win.\"")) && shown.iter().any(|line| line.contains("\"I want to see the shape of that sound.\"")), "with `heard`, his words are shown: {shown:?}");
-    record["interpreter"].as_object_mut().unwrap().remove("heard");
-    let (withheld, omitted) = told(&record);
-    assert_eq!(withheld.len(), shown.len(), "every row is still told: {withheld:?}");
-    assert_eq!(withheld.iter().map(|line| line.matches("(his words, not shown here)").count()).sum::<usize>(), 3, "{withheld:?}");
-    for words in ["kettle", "Fine, you win", "shape of that sound"] {
-        assert!(withheld.iter().all(|line| !line.contains(words)), "{words}: {withheld:?}");
+    assert!(record["interpreter"].get("heard").is_none(), "the decision carries no `heard`: {}", record["interpreter"]);
+    let (shown, omitted) = told(&record);
+    for words in ["\"Back at the kettle.\"", "\"Fine, you win.\"", "\"I want to see the shape of that sound.\""] {
+        assert!(shown.iter().any(|line| line.contains(words)), "{words}: {shown:?}");
     }
     assert!(omitted.is_empty(), "{omitted:?}");
-    record["interpreter"]["heard"] = json!([]);
-    assert_eq!(told(&record).0, shown, "an empty `heard` says the turn heard nothing");
+    record["interpreter"]["heard"] = json!(["Back at the kettle, Heimdall? Fine, you win. I want to see the shape of that sound."]);
+    assert_eq!(told(&record).0, shown, "an old record's `heard` is not read");
 }
 
 // ---------------------------------------------------------------------------------------------

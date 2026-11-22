@@ -835,7 +835,7 @@ fn k24_a_later_call_decides_over_the_whole_wake_and_what_she_read_joins_the_echo
     let decision = decide_in(&model, "test", &packet, "The room is warm.", &prose, &Tuning::default(), wake);
     assert_eq!(texts(&decision), ["Looking now.", "Nibu, the knee goes first. That is lovely."], "{decision}");
     assert_eq!(refusals(&decision), [("say".to_owned(), "echo".to_owned())], "draft 2 copies the read: {decision}");
-    assert!(decision["heard"].as_array().unwrap().iter().any(|body| body == read.as_str()), "what she read is what her outcome's quotes are guarded against");
+    assert!(decision.get("heard").is_none(), "the decision carries no `heard`: nothing reads it (map 16.29.10)");
     let prompt = model_prompt(&packet, &prose, wake);
     assert!(prompt.contains("Earlier in his moment, before what follows") && prompt.contains("A draft from earlier in it is sent only if nothing he wrote after it says it is superseded or wrong.") && prompt.contains("His drafts, by number:\n1. Looking now.\n2. "), "{prompt}");
 }
@@ -1544,13 +1544,13 @@ fn k36_the_answer_carries_reopen() {
 // ---------------------------------------------------------------------------------------------
 // K37 (map 16.28.5): the gate on a draft. The X.1 lines are R13's verbatim (`variants/R13/sims/X.1.md` lines 81-84).
 
-const X1_META_R1: &str = "Libby, write out the two-line welcome you'd post for newcomers, but hold it, don't post it in here yet. Heimdall still has to rule on whether we put a welcome mat out at all. Just tell me when it's ready.";
+pub(crate) const X1_META_R1: &str = "Libby, write out the two-line welcome you'd post for newcomers, but hold it, don't post it in here yet. Heimdall still has to rule on whether we put a welcome mat out at all. Just tell me when it's ready.";
 const X1_HEIMDALL_R1: &str = "Meta, I'll rule on the welcome once Libby's two lines are ready, since I need to see what they point newcomers at. Libby, send me the draft when it's done. Don't post it yet.";
 /// Libby's r1 prose in R13 X.1, her draft whole as draft 1, and the line saying it is ready as draft 2.
 const X1_LIBBY_R1: &str = "Both of them asked for the same thing, so one draft can go to both. I'll say plainly it's held. Nothing about the room gets posted from me.\n\nI don't know what newcomers should be pointed at beyond what I've read in two weeks, so the two lines stay general. That's my own invention, and Heimdall can cut it.\n\n<typed>Meta, Heimdall: the draft is ready, and I'm holding it, not posting.\n\nLine 1: Welcome. Say hello whenever you like, nobody here needs you to have something to fix first.\nLine 2: If you want a place to start, ask anyone what they're working on, and we'll point you to the rest from there.\n\nHeimdall, tell me what you'd want the second line to point at and I'll change it.</typed>\n\n<typed>Meta, the draft is ready, and I'm holding it</typed>";
 
 /// The packet of Libby's r1 turn: Meta's line q3 and Heimdall's q5 listed, in #minds.
-fn x1_packet() -> Packet {
+pub(crate) fn x1_packet() -> Packet {
     let mut packet = packet();
     let at = u64::try_from(now().timestamp_millis()).unwrap();
     let quotable = |id: &str, who: &str, sender: &str, text: &str, ago: u64| crate::projection::select::Quotable { id: id.into(), event: format!("${id}"), room: MINDS.into(), who: who.into(), sender: sender.into(), at_ms: at - ago, text: text.into() };
@@ -1567,7 +1567,7 @@ fn x1_r1(say: Value, hold: Value) -> Value {
     answered(&x1_packet(), X1_LIBBY_R1, json!({ "say": say, "gaps": [], "hold": hold }))
 }
 
-fn meta_holds_here() -> Value {
+pub(crate) fn meta_holds_here() -> Value {
     json!([{ "line": "q3", "words": "hold it, don't post it in here yet", "where": "here" }])
 }
 
@@ -1583,7 +1583,7 @@ fn k37_x1_r1_held_draft_is_not_said() {
     assert_eq!((state["holds"][0]["from"].as_str(), state["holds"][0]["room"].as_str(), applied.held.len()), (Some("@meta:gamecult.org"), Some(MINDS), 1), "{applied:?}");
     let posted: Vec<Value> = decision["said"].as_array().unwrap().iter().map(|line| json!({ "event": "9", "room": line["room"], "text": line["text"] })).collect();
     let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": [] })).unwrap().lines(x1_packet().forms);
-    assert!(told.iter().any(|line| line == "- Nothing of this reached #minds:gamecult.org: Meta asked him to hold it, and it was not sent."), "the asker's words are withheld by the guard, never shown as hers: {told:?}");
+    assert!(told.iter().any(|line| line == "- Nothing of this reached #minds:gamecult.org: Meta asked him to hold it, and it was not sent."), "the asker's words are not in her outcome: {told:?}");
 }
 
 #[test]
@@ -1748,7 +1748,7 @@ fn k39_x1_her_thought_releases_nothing() {
 }
 
 /// The hold opened at turn 1 from Meta's line; at turn 3 her line is no longer heard, and a draft is refused `Held`. Her
-/// outcome names Meta and carries none of Meta's words: the quote guard tests only what the record's turn heard.
+/// outcome names Meta and carries none of Meta's words: the refusal carries who asked, never what (map 16.29.3).
 #[test]
 fn k39_held_for_quotes_no_askers_words() {
     let (_, listed) = meta_hold();
@@ -1763,7 +1763,6 @@ fn k39_held_for_quotes_no_askers_words() {
     let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": [] })).unwrap().lines(packet.forms);
     let held = told.iter().find(|line| line.contains("asked him to hold it")).unwrap_or_else(|| panic!("{told:?}"));
     assert_eq!(held, "- Nothing of this reached #minds:gamecult.org: Meta asked him to hold it, and it was not sent.");
-    assert!(!crate::projection::outcome::repeats(held, &[X1_META_R1], &[], &[], None), "no three-word run of Meta's line: {held}");
 }
 
 #[test]
@@ -1791,9 +1790,9 @@ fn k39_unquoted_hold_is_retried() {
 // K41 (map 16.29.2, 16.29.8): what she chose not to send, and what code refused, are told. Libby's prose and Heimdall's
 // line are R15's X.1 r1 verbatim (`variants/R15/sims/X.1.md` lines 238 and 262-268).
 
-const X1_HEIMDALL_R15: &str = "Meta, I'll rule once Libby's lines are ready, so I'm ruling on the actual words. One thing I need from you first: should the welcome point newcomers at anything that's live today, or only say hello? If it points at something still dark, my answer is not yet.";
-const X1_LIBBY_R15: &str = "I can't say what's live today, so I won't point the welcome at anything. That answers Heimdall's question as far as I can see, and Meta can correct me if something is live. Two lines that only say hello and leave the door open can't send anyone toward something dark.\n\nI keep the first line plain and put the small poke in the second: invite them to try the first small thing they'd think of, and tell us what happened.\n\n<typed>Meta, the two lines are ready, held and not posted anywhere. 1) Hello, and welcome, we're glad you're here. 2) Poke at whatever you're curious about first, and tell us what happened, even if it's small. They point at nothing specific, since I don't know what's live today. If something is, tell me and I'll name it. Heimdall can rule on these words as they stand.</typed>";
-const X1_LIBBY_R15_THOUGHT: &str = "Two lines that only say hello and leave the door open can't send anyone toward something dark.";
+pub(crate) const X1_HEIMDALL_R15: &str = "Meta, I'll rule once Libby's lines are ready, so I'm ruling on the actual words. One thing I need from you first: should the welcome point newcomers at anything that's live today, or only say hello? If it points at something still dark, my answer is not yet.";
+pub(crate) const X1_LIBBY_R15: &str = "I can't say what's live today, so I won't point the welcome at anything. That answers Heimdall's question as far as I can see, and Meta can correct me if something is live. Two lines that only say hello and leave the door open can't send anyone toward something dark.\n\nI keep the first line plain and put the small poke in the second: invite them to try the first small thing they'd think of, and tell us what happened.\n\n<typed>Meta, the two lines are ready, held and not posted anywhere. 1) Hello, and welcome, we're glad you're here. 2) Poke at whatever you're curious about first, and tell us what happened, even if it's small. They point at nothing specific, since I don't know what's live today. If something is, tell me and I'll name it. Heimdall can rule on these words as they stand.</typed>";
+pub(crate) const X1_LIBBY_R15_THOUGHT: &str = "Two lines that only say hello and leave the door open can't send anyone toward something dark.";
 
 #[test]
 fn k41_x1_r1_decline_shows_its_thought() {
@@ -1803,13 +1802,9 @@ fn k41_x1_r1_decline_shows_its_thought() {
     // R15's answer, renamed: draft 1 declined, citing the thought; Meta's hold opened.
     let decision = answered(&packet, X1_LIBBY_R15, json!({ "say": [], "gaps": [], "hold": meta_holds_here(), "unsent": [{ "draft": 1, "how": "declined", "quote": X1_LIBBY_R15_THOUGHT }] }));
     assert_eq!((decision.get("failed"), decision["unsent"][0]["how"].as_str(), decision["unsent"][0]["quote"].as_str()), (None, Some("declined"), Some(X1_LIBBY_R15_THOUGHT)), "the located quote rides in the decision: {decision}");
-    let told = |decision: &Value| crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": [] })).unwrap().lines(packet.forms);
-    // Pinned: on the record's turn Heimdall said "only say hello" and "lines are ready", so the guard withholds both quotes.
-    assert_eq!(told(&decision), ["- Nothing of this reached #minds:gamecult.org: he chose not to send it. In his thought: (his words, not shown here). He wrote: (his words, not shown here)."]);
-    // With only Meta's line heard, she sees the thought cited as her choice beside what she wrote.
-    let mut meta_only = decision.clone();
-    meta_only["heard"] = json!([X1_META_R1]);
-    let shown = told(&meta_only);
+    // K43 (map 16.29.10): though Heimdall's lines share runs with hers ("only say hello", "lines are ready"), she is told
+    // the thought cited as her choice beside what she wrote, verbatim.
+    let shown = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": [] })).unwrap().lines(packet.forms);
     assert!(shown.len() == 1 && shown[0].contains(&format!("he chose not to send it. In his thought: \"{X1_LIBBY_R15_THOUGHT}\". He wrote: \"Meta, the two lines are ready")), "{shown:?}");
     assert!(SPEECH_SCHEMA.contains(r#""how":{"type":"string","enum":["declined","superseded"]}"#));
     assert!(speech_prompt(&packet, "x", X1_LIBBY_R15, &Tuning::default()).contains("declined, when his prose shows him choosing not to send it, quoting those words of his thought (`quote`)"));

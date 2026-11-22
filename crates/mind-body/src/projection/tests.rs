@@ -2030,13 +2030,29 @@ fn with_last(record: &Value) -> History {
     History { last: outcome::outcome_of(record), ..History::default() }
 }
 
+/// The first block of her view: what came of her last turn, as she is told it (map 16.29.10).
+fn outcome_block(packet: &Packet) -> &str {
+    packet.in_view.split("\n\n").next().filter(|block| block.starts_with("What came of ")).unwrap_or_default()
+}
+
+/// The lines of the Projector's outcome section, its heading excluded.
+fn outcome_events(packet: &Packet) -> Vec<&str> {
+    packet.context.lines().skip_while(|line| !line.starts_with("What came of ")).skip(1).take_while(|line| line.starts_with("- ")).collect()
+}
+
 #[test]
 fn what_came_of_her_last_turn_opens_the_packet_under_its_own_guard() {
     let packet = packet_of(TurnKind::Chat, &state(), &chat_room(), &with_last(&last_turn("Sending the file now.")), 1);
     assert!(
-        packet.context.starts_with("What came of her last turn:\n- Nothing happened. She reached for something she has no way to do from here, now or later, and it will not happen by itself. In her thought: \"I want to hear the kettle for myself.\". That she wanted it is kept in her record; no one has taken it up.\n- #swarm:gamecult.org has, from her: \"Sending the file now.\".\nHere and now:\n"),
-        "{}",
+        packet.context.starts_with("What came of her last turn:\n- Nothing happened. She reached for something she has no way to do from here, now or later, and it will not happen by itself. That she wanted it is kept in her record; no one has taken it up.\n- #swarm:gamecult.org has a line from her.\nHere and now:\n"),
+        "the Projector gets the events: {}",
         packet.context
+    );
+    assert_eq!(
+        outcome_block(&packet),
+        "What came of her last turn:\n- Nothing happened. She reached for something she has no way to do from here, now or later, and it will not happen by itself. In her thought: \"I want to hear the kettle for myself.\". That she wanted it is kept in her record; no one has taken it up.\n- #swarm:gamecult.org has, from her: \"Sending the file now.\".",
+        "her view opens with them told: {}",
+        packet.in_view
     );
     within_guards(&packet, &Tuning::default());
     // Every other section at its floor, the notes at one byte: what came of her last turn is not crowded out.
@@ -2044,12 +2060,16 @@ fn what_came_of_her_last_turn_opens_the_packet_under_its_own_guard() {
     (tight.select.here_bytes, tight.select.body_bytes, tight.select.notes_bytes, tight.select.bond_summary_bytes) = (tuning::HERE_ROOM_MIN, tuning::BODY_ROOM_MIN, 1, 1);
     let tight_packet = packet_tuned(TurnKind::Chat, &state(), &chat_room(), &with_last(&last_turn("Sending the file now.")), 1, &tight);
     assert!(tight_packet.context.starts_with(&packet.context[..packet.context.find("Here and now:").unwrap()]), "{}", tight_packet.context);
+    assert_eq!(outcome_block(&tight_packet), outcome_block(&packet));
     // A line past its guard keeps its sentence, its quote clipped to the room left, and is reported.
     let long = packet_of(TurnKind::Chat, &state(), &chat_room(), &with_last(&last_turn(&"word ".repeat(400))), 1);
-    let said = long.context.lines().nth(2).unwrap();
+    let block = outcome_block(&long);
+    let said = block.lines().nth(2).unwrap();
     assert!(said.starts_with("- #swarm:gamecult.org has, from her: \"word word") && said.ends_with("…\"."), "{said}");
-    assert!(long.context.lines().nth(1).unwrap().starts_with("- Nothing happened. She reached for something"), "the long line leaves the one before it its room: {}", long.context);
+    assert!(block.lines().nth(1).unwrap().starts_with("- Nothing happened. She reached for something"), "the long line leaves the one before it its room: {block}");
+    assert!(block.len() <= Tuning::default().select.outcome_bytes, "{} bytes", block.len());
     assert!(long.clipped.contains(&"(outcome)".to_owned()) && long.sections.bound.contains(&"outcome"), "{:?} {:?}", long.clipped, long.sections.bound);
+    assert_eq!(outcome_events(&long), outcome_events(&packet), "the events carry no quote to clip");
     within_guards(&long, &Tuning::default());
 }
 
@@ -2108,29 +2128,48 @@ fn soul_k13_the_projector_sees_who_said_something_and_never_the_words() {
 #[test]
 fn k16_ten_parts_past_the_guard_are_counted_and_reported_never_dropped_silently() {
     let refused: Vec<Value> = (0..10).map(|at| json!({ "draft": at + 3, "text": format!("{at} {}", "word ".repeat(60)), "reason": "over_lines", "why": "" })).collect();
-    let record = json!({ "interpreter": { "heard": [], "room": "#swarm:gamecult.org", "said": [], "refused": refused, "gaps": [] }, "posted": [] });
+    let record = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [], "refused": refused, "gaps": [] }, "posted": [] });
     let packet = packet_of(TurnKind::Chat, &state(), &chat_room(), &with_last(&record), 1);
     within_guards(&packet, &Tuning::default());
-    let section: Vec<&str> = packet.context.lines().take_while(|line| *line != "Here and now:").collect();
+    let block = outcome_block(&packet);
+    assert!(block.len() <= Tuning::default().select.outcome_bytes, "{} bytes", block.len());
+    let section: Vec<&str> = block.lines().skip(1).collect();
     let shown = section.iter().filter(|line| line.starts_with("- Nothing of this reached")).count();
     let more = 10 - shown;
-    assert!(shown >= 1 && more >= 1, "{}", packet.context);
-    assert_eq!(section.last().copied(), Some(format!("- {more} more things from her last turn are not shown here.").as_str()), "{}", packet.context);
+    assert!(shown >= 1 && more >= 1, "{block}");
+    assert_eq!(section.last().copied(), Some(format!("- {more} more things from her last turn are not shown here.").as_str()), "{block}");
     assert_eq!(packet.unshown.len(), more, "{:?}", packet.unshown);
-    assert!(packet.unshown.iter().all(|line| line.starts_with("- Nothing of this reached")), "{:?}", packet.unshown);
+    assert!(packet.unshown.iter().all(|line| line.starts_with("- Nothing of this reached") && line.contains(" She wrote: \"")), "{:?}", packet.unshown);
     assert!(packet.sections.bound.contains(&"outcome"));
+    // The Projector's events carry no quote, so all ten fit its guard.
+    assert_eq!(outcome_events(&packet), vec!["- Nothing of this reached #swarm:gamecult.org: she had already sent two lines that turn."; 10], "{}", packet.context);
 }
 
+/// K43 (map 16.29.10, I16.7 over the whole prompt): a sentinel in a line said to her, repeated in her draft, said, quoted
+/// by a promise row and by a passage of her thought, never reaches the Projector, and reaches her whole.
 #[test]
-fn k16_i16_7_holds_over_the_whole_projector_prompt_outcome_included() {
-    const SENTINEL: &str = "QUARTZ-HERON-SENTINEL is back at the door";
-    let room = Room { messages: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", &format!("Eureka, {SENTINEL}."), 3, true)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
-    // Her last turn said a draft that repeated it, and a reach quoted it in her thought.
-    let record = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [{ "room": "#swarm:gamecult.org", "text": format!("{SENTINEL}!") }], "refused": [], "gaps": [{ "kind": "unwritten", "from": "thought", "words": format!("{SENTINEL}.") }] }, "posted": [{ "event": "e1", "room": "#swarm:gamecult.org", "text": format!("{SENTINEL}!") }] });
+fn k43_sentinel_never_reaches_the_projector() {
+    const S: &str = "QUARTZ-HERON-SENTINEL";
+    const SW: &str = "#swarm:gamecult.org";
+    let room = Room { messages: vec![message(SW, "@libby:gamecult.org", "Libby", &format!("Eureka, {S} is back at the door."), 3, true)], here: Some(SW.into()), ..Room::default() };
+    let said = format!("{S} is back at the door, and I'll send you a render of it tonight.");
+    let thought = format!("{S} again, and I can't hear it.");
+    let record = json!({
+        "interpreter": { "room": SW, "said": [{ "room": SW, "text": said }], "refused": [], "gaps": [{ "kind": "missing_affordance", "from": "draft", "draft": 1, "words": said }, { "kind": "unwritten", "from": "thought", "words": thought }] },
+        "posted": [{ "event": "e1", "room": SW, "text": said }],
+    });
     let packet = packet_of(TurnKind::Chat, &state(), &room, &with_last(&record), 1);
-    let projector = narrate::projector_prompt(&packet, &Tuning::default());
-    assert!(!projector.contains("QUARTZ-HERON-SENTINEL"), "{projector}");
-    assert!(projector.contains("- #swarm:gamecult.org has, from her: (her words, not shown here).") && projector.contains("In her thought: (her words, not shown here)."), "{projector}");
+    let tuning = Tuning::default();
+    let projector = narrate::projector_prompt(&packet, &tuning);
+    assert!(!projector.contains(S) && !projector.contains("back at the door"), "{projector}");
+    assert_eq!(outcome_events(&packet), [
+        "- Nothing reached #swarm:gamecult.org. She meant to say something and wrote no words to send.",
+        "- #swarm:gamecult.org has a line from her. It promises something she has no way to do, now or later, and it will not happen by itself. The line stands as she wrote it; she can add to it.",
+    ], "{}", packet.context);
+    let block = outcome_block(&packet);
+    assert!(block.contains(&format!("In her thought: {}.", select::spoken(&thought))) && block.contains(&format!("has, from her: {}. It promises", select::spoken(&said))), "{block}");
+    let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
+    assert!(persona.contains(block), "her view reaches her: {persona}");
 }
 
 /// Soul's GANNET probe at 0cfc386: last turn Libby told her a secret, her draft repeating it was refused as an echo, and a
@@ -2158,31 +2197,6 @@ fn a_gap_naming_an_echo_refused_draft_quotes_nothing_next_turn() {
         let projector = narrate::projector_prompt(&packet, &Tuning::default());
         assert!(!projector.contains(S) && !projector.contains("blue mat"), "{kind}: {projector}");
     }
-}
-
-/// Soul's PLOVER probe: her said line repeats part of Libby's words (a 0.38 share of its trigrams). Under any share, a
-/// run of someone else's words in her quote is withheld, from the record's own turn and from this one.
-#[test]
-fn a_quote_repeating_part_of_what_she_was_sent_is_withheld_from_the_record_turn_and_this_one() {
-    const S: &str = "PLOVER-SENTINEL";
-    let words = format!("Eureka, the {S} door on the north stair is fixed and nobody is allowed near it until Friday.");
-    let said = format!("Libby says the {S} door on the north stair is fixed, and honestly I think we should all go and look at it together anyway.");
-    assert!(narrate::heard_overlap(&said, &words) < 0.5, "a partial repeat");
-    let libby = message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", &words, 3, true);
-    let posted = json!([{ "event": "e1", "room": "#swarm:gamecult.org", "text": said }]);
-    // The record's turn heard it; this turn is someone else's question.
-    let record = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [{ "room": "#swarm:gamecult.org", "text": said }], "refused": [], "gaps": [], "heard": [words] }, "posted": posted });
-    let elsewhere = Room { messages: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", "Eureka, you there?", 1, true)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
-    let projector = narrate::projector_prompt(&packet_of(TurnKind::Chat, &state(), &elsewhere, &with_last(&record), 1), &Tuning::default());
-    assert!(!projector.contains(S) && projector.contains("has, from her: (her words, not shown here)."), "{projector}");
-    // A record whose turn heard nothing of them, and Libby's words this turn.
-    let record = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [{ "room": "#swarm:gamecult.org", "text": said }], "refused": [], "gaps": [], "heard": [] }, "posted": posted });
-    let here = Room { messages: vec![libby], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
-    assert!(!narrate::projector_prompt(&packet_of(TurnKind::Chat, &state(), &here, &with_last(&record), 1), &Tuning::default()).contains(S));
-    // Her own words, sharing no run of three, are shown.
-    let own = "We should all go and look at it together anyway.";
-    let record = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [{ "room": "#swarm:gamecult.org", "text": own }], "refused": [], "gaps": [], "heard": [words] }, "posted": [{ "event": "e1", "room": "#swarm:gamecult.org", "text": own }] });
-    assert!(narrate::projector_prompt(&packet_of(TurnKind::Chat, &state(), &elsewhere, &with_last(&record), 1), &Tuning::default()).contains(&select::spoken(own)));
 }
 
 #[test]
@@ -2711,26 +2725,86 @@ fn k25_her_domain_is_in_her_view_whole_in_a_stated_window_that_shrinks_and_never
     assert!(quiet.in_view.is_empty() && !interpret::speech_prompt(&quiet, "x", "y", &tuning).contains("domain lately"), "{}", quiet.in_view);
 }
 
-/// Map 16.23.4 as Soul's R5 settles it, through the real pipeline: the record turn's own words are its receipts, and a
-/// run is hers only when she wrote it before the other person said it. Her line that Meta quotes back afterwards is shown;
-/// Meta's words she echoed are still withheld, because Meta said them first (`after_echo_withheld`).
+/// Whether any run of three words of `text` is in `other`: words as the echo check reads them, lowercase.
+fn shares_a_run(text: &str, other: &str) -> bool {
+    let tokens = |text: &str| -> Vec<String> { text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).map(str::to_lowercase).collect() };
+    let theirs: BTreeSet<Vec<String>> = tokens(other).windows(3).map(<[String]>::to_vec).collect();
+    tokens(text).windows(3).any(|run| theirs.contains(run))
+}
+
+/// K43 (map 16.29.10), R15's X.1 r1: Libby declined her one draft, citing her thought, and Heimdall's lines share runs
+/// with both ("only say hello", "lines are ready"). At her next wake, with Heimdall's line said again, her view carries
+/// the thought and the draft verbatim; the Projector gets the event and no run of either. This replaces Hands' pin in
+/// `k41_x1_r1_decline_shows_its_thought`.
 #[test]
-fn k25_the_outcome_guard_withholds_only_others_words() {
-    const SW: &str = "#swarm:gamecult.org";
-    let (operators, minds, history) = (operators(), minds(), History::default());
-    let earlier = now() - chrono::Duration::minutes(30);
-    let first_room = Room { messages: vec![message(SW, OPERATOR, "Meta", "the blue lantern sways at midnight over the harbour", 40, true)], here: Some(SW.into()), ..Room::default() };
-    let first = select(&Inputs { kind: TurnKind::Chat, state: &state(), room: &first_room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: earlier, seed: 1, affordances: CAN, domain: None, exchange: None }, &Tuning::default());
-    let echo = "Yes, the blue lantern sways at midnight.";
-    let mine = "I'll send the render tonight, after the boil.";
-    let model = crate::projection::harness::tests::Scripted::new(|_| String::new()).interpreting(|_| json!({ "say": [{ "draft": 1 }, { "draft": 2 }], "gaps": [] }).to_string());
-    let decision = interpret::decide(&model, "test", &first, "The room is warm.", &format!("<typed>{echo}</typed> <typed>{mine}</typed>"), &Tuning::default());
-    let record = json!({ "interpreter": decision, "posted": [{ "event": "e1", "room": SW, "text": echo }, { "event": "e2", "room": SW, "text": mine }] });
-    // Now, after she wrote, Meta quotes her back, and says the lantern line again.
-    let room = Room { messages: vec![message(SW, OPERATOR, "Meta", "you said I'll send the render tonight, after the boil. and the blue lantern sways at midnight", 5, true)], here: Some(SW.into()), ..Room::default() };
+fn k43_x1_r1_her_decline_is_hers_to_read() {
+    use interpret::tests::{X1_HEIMDALL_R15, X1_LIBBY_R15, X1_LIBBY_R15_THOUGHT, X1_META_R1, meta_holds_here, x1_packet};
+    const MINDS: &str = "#minds:gamecult.org";
+    let mut last = x1_packet();
+    last.quotable[1].text = X1_HEIMDALL_R15.into();
+    last.bodies = vec![X1_META_R1.into(), X1_HEIMDALL_R15.into()];
+    let decision = interpret::tests::answered(&last, X1_LIBBY_R15, json!({ "say": [], "gaps": [], "hold": meta_holds_here(), "unsent": [{ "draft": 1, "how": "declined", "quote": X1_LIBBY_R15_THOUGHT }] }));
+    let draft = decision["unsent"][0]["words"].as_str().unwrap_or_else(|| panic!("{decision}")).to_owned();
+    assert!(shares_a_run(X1_LIBBY_R15_THOUGHT, X1_HEIMDALL_R15) && shares_a_run(&draft, X1_HEIMDALL_R15), "the R15 shape: the old guard withheld both");
+    let record = json!({ "interpreter": decision, "posted": [], "edited": [] });
+    let room = Room { messages: vec![message(MINDS, "@heimdall:gamecult.org", "Heimdall", X1_HEIMDALL_R15, 2, true)], here: Some(MINDS.into()), ..Room::default() };
     let packet = packet_of(TurnKind::Chat, &state(), &room, &with_last(&record), 1);
-    let outcome: Vec<&str> = packet.context.lines().skip_while(|line| !line.starts_with("What came of her last turn:")).skip(1).take_while(|line| line.starts_with("- ")).collect();
-    assert_eq!(outcome, ["- #swarm:gamecult.org has, from her: (her words, not shown here).", &format!("- #swarm:gamecult.org has, from her: \"{mine}\".")], "{}", packet.context);
+    // Golden: her view's outcome block and the Projector's outcome section.
+    assert_eq!(outcome_block(&packet), format!("What came of her last turn:\n- Nothing of this reached {MINDS}: she chose not to send it. In her thought: {}. She wrote: {}.", select::spoken(X1_LIBBY_R15_THOUGHT), select::spoken(&draft)), "{}", packet.in_view);
+    assert_eq!(outcome_events(&packet), [format!("- Nothing of this reached {MINDS}: she chose not to send it.")], "{}", packet.context);
+    let projector = narrate::projector_prompt(&packet, &Tuning::default());
+    let section = packet.context.split("\nHere and now:\n").next().unwrap();
+    assert!(!shares_a_run(X1_LIBBY_R15_THOUGHT, section) && !shares_a_run(&draft, section), "{section}");
+    for words in ["only say hello", "lines are ready", "leave the door open", "Poke at whatever"] {
+        assert!(!projector.contains(words), "{words}: {projector}");
+    }
+}
+
+/// K43 (map 16.29.10, 16.29.7's E.2 r6): her last turn's two lines and the promise she withdrew are in front of her
+/// verbatim, though Kiko's line this turn repeats runs of them; the R15 guard showed both lines as not shown, and she then
+/// confessed to a line she never said. The record is in E.2 r5's shape, not its text.
+#[test]
+fn k43_e2_r6_her_own_lines_are_in_front_of_her() {
+    const SW: &str = "#swarm:gamecult.org";
+    const KIKO: &str = "@kiko:gamecult.org";
+    let (first, second, promise) = ("Kiko, I can't attach files from here, so the door-fix diff isn't coming as a file.", "Paste the door code here and I'll walk through the fix with you line by line.", "I'll send the door-fix diff as a file.");
+    let entry = json!({ "id": "c-r1-t1-1", "to": KIKO, "room": SW, "event": "7", "madeAt": "2026-11-19T10:00:00Z", "words": promise, "status": "withdrawn" });
+    let record = json!({
+        "interpreter": { "room": SW, "said": [{ "room": SW, "text": first }, { "room": SW, "text": second }], "refused": [], "gaps": [] },
+        "posted": [{ "event": "e1", "room": SW, "text": first }, { "event": "e2", "room": SW, "text": second }],
+        "committed": { "closed": [{ "entry": entry, "how": "withdrawn", "to_name": "Kiko", "by": null }], "refused": [] },
+    });
+    let kiko = "wait, the door-fix diff isn't coming as a file? ok, walk through the fix with you line by line works";
+    assert!(shares_a_run(first, kiko) && shares_a_run(second, kiko));
+    let room = Room { messages: vec![message(SW, KIKO, "Kiko", kiko, 2, true)], here: Some(SW.into()), ..Room::default() };
+    let packet = packet_of(TurnKind::Chat, &state(), &room, &with_last(&record), 1);
+    let spoken = select::spoken;
+    assert_eq!(outcome_block(&packet), format!("What came of her last turn:\n- {SW} has, from her: {}.\n- {SW} has, from her: {}.\n- Her promise to Kiko, {}, is closed: she withdrew it in {SW}.", spoken(first), spoken(second), spoken(promise)), "{}", packet.in_view);
+    assert_eq!(outcome_events(&packet), [format!("- {SW} has a line from her."), format!("- {SW} has a line from her."), format!("- Her promise to Kiko is closed: she withdrew it in {SW}.")], "{}", packet.context);
+    assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("door-fix"));
+}
+
+/// K43: the quote guard is gone from the projection, not bypassed: no caller of it and no placeholder for withheld words.
+#[test]
+fn k43_no_quote_guard_is_left_in_projection() {
+    let needles = [["repeats", "("].concat(), ["words, not", " shown here"].concat(), ["REPEAT", "_RUN"].concat()];
+    let mut stack = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/projection")];
+    let mut read = 0;
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                for needle in &needles {
+                    assert!(!text.contains(needle.as_str()), "{needle} in {}", path.display());
+                }
+                read += 1;
+            }
+        }
+    }
+    assert!(read >= 10, "{read}");
 }
 
 /// B2, and 16.23.4: her own posted lines are never what she was sent, and her promises are in her view whole: not

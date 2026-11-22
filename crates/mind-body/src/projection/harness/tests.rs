@@ -363,9 +363,12 @@ fn soul_k9_each_outcome_fixture_opens_the_packet_with_his_words_verbatim() {
         let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: None, domain: None, reads: None };
         let request = Request { last_outcome: Some(record), ..fixture_request(&harness(dir.path(), None, None), &fixture, Some(control()), 1, None, Through::Projector) };
         let report = project(&organs, &request, fixture.now).unwrap();
+        // His view opens with what came of it, his words verbatim (map 16.29.10); the Projector's packet, with the events.
+        let view = report["packet"]["in_view"].as_str().unwrap();
+        let first = view.split("\n\n").next().unwrap();
+        assert!(first.starts_with("What came of his last turn:\n") && first.contains(told), "{file}: {view}");
         let context = report["packet"]["context"].as_str().unwrap();
-        let first = context.split("\nHere and now:\n").next().unwrap();
-        assert!(first.starts_with("What came of his last turn:\n") && first.contains(told), "{file}: {context}");
+        assert!(context.starts_with("What came of his last turn:\n- ") && !context.split("\nHere and now:\n").next().unwrap().contains('"'), "{file}: {context}");
         assert_eq!(report["last_outcome"]["omitted"], json!([]), "{file}");
     }
 }
