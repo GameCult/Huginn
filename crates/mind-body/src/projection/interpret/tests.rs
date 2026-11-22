@@ -1151,7 +1151,7 @@ fn r10_every_draft_is_sent_held_superseded_or_gapped() {
     let held = answered(&packet(), "I'll keep this one back for now. <typed>Meta, sorry.</typed>", json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": "keep this one back for now" }] }));
     assert!(held.get("failed").is_none() && held["unsent"][0]["how"] == "declined", "{held}");
     let uncited = answered(&packet(), "I'll keep this one back for now. <typed>Meta, sorry.</typed>", json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": "words she never wrote" }] }));
-    assert!(uncited.get("failed").is_some(), "{uncited}");
+    assert!(uncited.get("failed").is_none() && uncited["undecided"] == json!([1]) && texts(&uncited).is_empty(), "a decline whose quote stands nowhere leaves the draft undecided, not sent (K48): {uncited}");
     let superseded = answered(&packet(), "<typed>Meta, it's Tuesday.</typed> No, that's the wrong day. <typed>Meta, it's Wednesday.</typed>", json!({ "say": [{ "draft": 2, "mentions": [], "in_reply_to": null, "promises": [] }], "gaps": [], "unsent": [{ "draft": 1, "how": "superseded", "quote": "No, that's the wrong day" }] }));
     assert!(superseded.get("failed").is_none(), "{superseded}");
 }
