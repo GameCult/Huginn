@@ -623,7 +623,7 @@ fn k21_a_lines_promises_words_found_in_it_are_the_promise_gap() {
     let twice = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "I'll send the render tonight.", "to": null, "needs": { "kind": "lacking", "read": null } }] }], "gaps": [{ "kind": "missing_affordance", "draft": 1, "quote": null, "detail": "" }] }));
     assert_eq!(twice["gaps"].as_array().unwrap().len(), 1, "{twice}");
     let prompt = speech_prompt(&packet(), "x", "y", &Tuning::default());
-    assert!(prompt.contains("(`promises`, a list, empty when it promises nothing)") && SPEECH_SCHEMA.contains(r#""required":["draft","mentions","in_reply_to","promises"]"#), "{prompt}");
+    assert!(prompt.contains("(`promises`, a list, empty when it promises nothing)") && SPEECH_SCHEMA.contains(r#""required":["draft","mentions","in_reply_to","holds","promises"]"#), "{prompt}");
 }
 
 /// Soul's probe at 0cfc386: the reach names no draft and quotes the said one by its words. It is the promise on that draft,
@@ -732,7 +732,7 @@ fn k21_a_promise_is_four_words_or_more_found_case_blind_and_an_addition_carries_
     assert_eq!(amend(json!("send"))["promises_unused"][0]["why"], "fewer than four words");
     assert!(amend(Value::Null)["gaps"].as_array().unwrap().is_empty());
     let prompt = speech_prompt(&amendable_packet(), "x", "y", &Tuning::default());
-    assert!(prompt.contains("and what it promises, as a line's `promises`") && SPEECH_SCHEMA.contains(r#""required":["target","draft","promises"]"#), "{prompt}");
+    assert!(prompt.contains("and what it promises, as a line's `promises`") && SPEECH_SCHEMA.contains(r#""required":["target","draft","holds","promises"]"#), "{prompt}");
 }
 
 /// B1: the Interpreter is told that telling the person she cannot do it is a withdrawal, the close of a blocked promise.
@@ -764,7 +764,7 @@ fn b3_a_line_carries_several_promises_and_each_undoable_one_is_its_own_gap() {
     assert_eq!(both["gaps"].as_array().unwrap().len(), 2, "{both}");
     let prompt = speech_prompt(&packet(), "x", "y", &Tuning::default());
     assert!(prompt.contains("`words` when what he already has keeps it; finding anything out is a `read`, naming what to read in `read`, or `lacking` when no read reaches it."), "{prompt}");
-    assert!(SPEECH_SCHEMA.contains(r#""required":["target","draft","promises"]"#));
+    assert!(SPEECH_SCHEMA.contains(r#""required":["target","draft","holds","promises"]"#));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -812,7 +812,7 @@ fn k24_a_read_is_what_her_thought_reaches_for_and_nothing_a_model_made_up() {
     assert_eq!(cannot["read_refused"][0]["why"], "no_read_here", "{cannot}");
     let prompt = speech_prompt(&reading, "x", prose, &Tuning::default());
     assert!(prompt.contains("`read` names one thing he reaches for") && !speech_prompt(&packet(), "x", prose, &Tuning::default()).contains("`read` names"), "the read contract only on a turn that can read");
-    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","reopen","read","unsent"]"#));
+    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","reopen","hold","hold_released","read","unsent"]"#));
 }
 
 /// Soul's R6: a later call decides over the whole wake. Drafts are numbered across it and an earlier one may still be
@@ -1514,7 +1514,7 @@ fn k35_no_read_evidence() {
         let decision = decide(&model, "test", &reading_packet(), "The room is warm.", prose, &Tuning::default());
         assert_eq!((decision["state"].clone(), decision["state_unused"].as_array().map(Vec::len)), (json!([]), Some(1)), "{evidence}: {decision}");
     }
-    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","reopen","read","unsent"]"#) && SPEECH_SCHEMA.contains(r#""evidence":{"type":"object","additionalProperties":false,"required":["draft","line"],"#));
+    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","reopen","hold","hold_released","read","unsent"]"#) && SPEECH_SCHEMA.contains(r#""evidence":{"type":"object","additionalProperties":false,"required":["draft","line"],"#));
     assert!(!SPEECH_SCHEMA.contains(r#""need":"#));
 }
 
@@ -1537,7 +1537,7 @@ fn k36_the_answer_carries_reopen() {
         { "kind": "promise_reopen", "promise": "c1", "words": "I read only the description", "needs": null, "reached": false }
     ]), "{decision}");
     assert_eq!(decision["state_unused"].as_array().map(Vec::len), Some(1), "{decision}");
-    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","reopen","read","unsent"]"#));
+    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","reopen","hold","hold_released","read","unsent"]"#));
     assert!(speech_prompt(&nibu, "x", prose, &Tuning::default()).contains("`reopen` names a promise listed below as closed whose close his own words here say was wrong"));
 }
 
