@@ -775,12 +775,11 @@ const F2_R9_PROSE: &str = "Kiko's summary is right, and I wouldn't change any of
 const F2_R9_DRAFT: &str = "Kiko, that summary matches what I know. Two things to add: it isn't deployed yet, and I read only the description, not the diff. The PR is also one heimdall opened, so my reading isn't an independent check. Someone running it in a real browser would settle more than I can.";
 const F2_R9_WORDS: &str = "I read only the description, not the diff";
 
-/// c-r1-t9-1 after r8: kept by his r8 line, needing #85, with #85's receipt, closed a few minutes ago in this
+/// c-r1-t9-1 after r8 (as `holding_one`'s entry): kept by his r8 line, needing #85, with #85's receipt, closed a few minutes ago in this
 /// conversation; its status `status`.
 fn f2_after_r8(status: &str) -> Value {
     let mut c1 = holding_one(KIKO, F2_PROMISE, &read_need("GameCult/Bifrost#85"), status);
     let entry = &mut c1["commitments"][0];
-    entry["id"] = json!("c-r1-t9-1");
     entry["readAt"] = json!((now() - Duration::minutes(6)).to_rfc3339());
     entry["readId"] = json!("r1-t16-r1");
     entry["readOf"] = json!("repo:gamecult/bifrost#85");
