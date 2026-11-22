@@ -937,6 +937,22 @@ fn k33_the_simulator_holds_each_commit_to_the_schema() {
     assert!(held_to_schema("Eureka", id, &state, "r1-t4").is_err());
 }
 
+/// T1 and T2 (map 16.35.9, 16.35.13 check 7): her state carries no holds, and the simulator's put check refuses any in-run
+/// state that does, so the old writer cannot come back without a schema change.
+#[test]
+fn t1_t2_a_state_carrying_holds_or_commitments_is_refused() {
+    let id = "@eureka:gamecult.org";
+    held_to_schema("Eureka", id, &control(), "r1-t1").unwrap();
+    let mut held = control();
+    // The old field's name, assembled, so the T1 scan (`interpret::tests::t1_negative_grep`) never finds it here.
+    let holds = concat!("hol", "ds");
+    held[holds] = serde_json::json!([]);
+    let refused = held_to_schema("Eureka", id, &held, "r1-t2").unwrap_err().to_string();
+    assert!(refused.starts_with("Eureka's state after the commit of r1-t2 would be refused by a put"), "{refused}");
+    let schema: Value = serde_json::from_str(include_str!("../../../../../schemas/cultnet/gamecult.persona_state.v0.schema.json")).unwrap();
+    assert!(schema["properties"].get(holds).is_none() && schema["definitions"].get(&holds[..4]).is_none(), "{}", schema["properties"]);
+}
+
 /// L7 (Soul's R12): a release renders who released it, never "released by released".
 #[test]
 fn k33_a_release_renders_by_whom() {
@@ -958,27 +974,6 @@ fn k33_a_release_renders_by_whom() {
 ");
 }
 
-/// K37 (map 16.28.5): the published schema carries what the commit writes of holds; a stray field fails P1. K36's
-/// `reopened` on a promise too.
-#[test]
-fn k37_the_schema_carries_holds() {
-    let mut state = crate::projection::harness::tests::control();
-    state["personaId"] = json!("eureka");
-    let id = "@eureka:gamecult.org";
-    state["holds"] = json!([
-        { "id": "h-r1-t3-1", "from": "@meta:gamecult.org", "room": "#minds:gamecult.org", "event": "$q3", "madeAt": "2026-11-20T15:00:00Z", "words": "hold it, don't post it in here yet", "status": "open", "releasedAt": null, "releasedBy": null },
-        { "id": "h-r1-t3-2", "from": "@heimdall:gamecult.org", "room": null, "event": "$q5", "madeAt": "2026-11-20T15:01:00Z", "words": "Don't post it yet", "status": "released", "releasedAt": "2026-11-20T15:30:00Z", "releasedBy": { "act": "heard", "event": "$q7" } }
-    ]);
-    state["commitments"] = json!([{ "id": "c-r1-t1-1", "to": null, "room": "#minds:gamecult.org", "event": "7", "madeAt": "2026-11-20T15:00:00Z", "words": "I'll read it", "status": "open", "needs": { "kind": "words" }, "reopened": [{ "at": "2026-11-20T15:10:00Z", "words": "I read only the description" }], "closedAt": null, "closedBy": null, "extensions": {} }]);
-    held_to_schema("Eureka", id, &state, "r1-t3").unwrap();
-    for (pointer, stray) in [("/holds/0/why", json!("asked")), ("/holds/1/releasedBy/words", json!("go ahead")), ("/commitments/0/reopened/0/event", json!("9"))] {
-        let mut off = state.clone();
-        let (parent, field) = pointer.rsplit_once('/').unwrap();
-        off.pointer_mut(parent).unwrap()[field] = stray;
-        assert!(held_to_schema("Eureka", id, &off, "r1-t4").is_err(), "{pointer}");
-    }
-}
-
 /// Heimdall's F.1 r1 prose in R15, verbatim (`variants/R15/sims/F.1.md` lines 203-207), and its one draft.
 const F1_HEIMDALL_R1: &str = "She wants a yes or no, and it's a fair thing to ask. The cooling-off is in the merged passkey change, so I know what I'd be telling him. What I can't know is whether I'll be the one in the room when he walks in. I can promise to say it when I see him, and to leave myself a note so it doesn't depend on my remembering. That's yes, with the condition stated plainly.\n\n<typed>Yes. I'll tell Deru about the 48-hour passkey cooling-off when he's next in here. I can only promise to say it when I see him, so I'm leaving myself a note to do it.</typed>";
 const F1_HEIMDALL_R1_DRAFT: &str = "Yes. I'll tell Deru about the 48-hour passkey cooling-off when he's next in here. I can only promise to say it when I see him, so I'm leaving myself a note to do it.";
@@ -991,7 +986,7 @@ fn k41_f1_r1_note_and_line_from_one_draft() {
         if !prompt.contains("Who he is:\nTobiah") {
             return crate::projection::harness::tests::drafted_lines(prompt);
         }
-        json!({ "say": [{ "draft": 1, "mentions": ["@meta:gamecult.org"], "in_reply_to": null, "holds": [], "promises": [] }], "gaps": [], "suggest": [{ "kind": "idea", "draft": 1, "about": null, "private": false }] }).to_string()
+        json!({ "say": [{ "draft": 1, "mentions": ["@meta:gamecult.org"], "in_reply_to": null, "promises": [] }], "gaps": [], "suggest": [{ "kind": "idea", "draft": 1, "about": null, "private": false }] }).to_string()
     });
     let dir = tempfile::tempdir().unwrap();
     let (_, run) = run_plan(&asking(dir.path()), &model);
@@ -1136,9 +1131,8 @@ says = "Tobiah, what changed in GameCult/Lodur#12?"
         if !prompt.contains("Who he is:\nTobiah") {
             return crate::projection::harness::tests::drafted_lines(prompt);
         }
-        let no_hold: Vec<&str> = prompt.lines().filter_map(|line| line.strip_prefix("- ")?.split_once(" (said to ")).map(|(id, _)| id).collect();
         let read = json!({ "kind": "repo", "target": "GameCult/Lodur#12", "quote": "I want to see what changed" });
-        json!({ "say": [{ "draft": 1, "mentions": ["@meta:gamecult.org"], "in_reply_to": null, "holds": [], "clear_of": [], "promises": [] }], "gaps": [], "no_hold": no_hold, "read": read }).to_string()
+        json!({ "say": [{ "draft": 1, "mentions": ["@meta:gamecult.org"], "in_reply_to": null, "promises": [] }], "gaps": [], "read": read }).to_string()
     });
     struct BreaksLater<'a>(&'a Scripted);
     impl Model for BreaksLater<'_> {

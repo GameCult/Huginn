@@ -2101,7 +2101,7 @@ fn what_she_may_add_to_is_her_last_turns_lines_in_this_room_only() {
         { "event": "ev-there", "room": "#elsewhere:gamecult.org", "text": "Elsewhere line." },
     ] });
     let packet = packet_of(TurnKind::Chat, &state(), &chat_room(), &with_last(&record), 1);
-    let amendable = |id: &str, event: &str, text: &str| super::select::Amendable { id: id.into(), event: event.into(), room: "#swarm:gamecult.org".into(), text: text.into(), at_ms: None };
+    let amendable = |id: &str, event: &str, text: &str| super::select::Amendable { id: id.into(), event: event.into(), room: "#swarm:gamecult.org".into(), text: text.into() };
     assert_eq!(packet.amendable, [amendable("a1", "ev-here", "I'll send it.")]);
     assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("- a1 "), "the Projector never sees the ids");
     assert_eq!(packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1).amendable, []);
@@ -2790,12 +2790,12 @@ fn shares_a_run(text: &str, other: &str) -> bool {
 /// `k41_x1_r1_decline_shows_its_thought`.
 #[test]
 fn k43_x1_r1_her_decline_is_hers_to_read() {
-    use interpret::tests::{X1_HEIMDALL_R15, X1_LIBBY_R15, X1_LIBBY_R15_THOUGHT, X1_META_R1, meta_holds_here, x1_packet};
+    use interpret::tests::{X1_HEIMDALL_R15, X1_LIBBY_R15, X1_LIBBY_R15_THOUGHT, X1_META_R1, x1_packet};
     const MINDS: &str = "#minds:gamecult.org";
     let mut last = x1_packet();
     last.quotable[1].text = X1_HEIMDALL_R15.into();
     last.bodies = vec![X1_META_R1.into(), X1_HEIMDALL_R15.into()];
-    let decision = interpret::tests::answered(&last, X1_LIBBY_R15, json!({ "say": [], "gaps": [], "hold": meta_holds_here(), "unsent": [{ "draft": 1, "how": "declined", "quote": X1_LIBBY_R15_THOUGHT }] }));
+    let decision = interpret::tests::answered(&last, X1_LIBBY_R15, json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": X1_LIBBY_R15_THOUGHT }] }));
     let draft = decision["unsent"][0]["words"].as_str().unwrap_or_else(|| panic!("{decision}")).to_owned();
     assert!(shares_a_run(X1_LIBBY_R15_THOUGHT, X1_HEIMDALL_R15) && shares_a_run(&draft, X1_HEIMDALL_R15), "the R15 shape: the old guard withheld both");
     let record = json!({ "interpreter": decision, "posted": [], "edited": [] });
@@ -2995,38 +2995,6 @@ fn k36_her_view_says_why_it_is_open_again() {
     let view = packet_of(TurnKind::Chat, &with, &chat_room(), &History::default(), 1).in_view;
     let line = "- to Meta, the operator, Tuesday afternoon, in #swarm:gamecult.org, her promise: \"I'll send the render tonight, part 0.\". Reopened a few minutes ago: \"I read only the description, not the diff\". She has no way to do it yet.";
     assert!(view.lines().any(|shown| shown == line), "{view}");
-}
-
-/// K37 (map 16.28.5): her open holds stand in her view after her promises, oldest first, whole, in code's words; a
-/// released one is not shown. The Interpreter lists the open ones by id.
-#[test]
-fn k37_her_view_shows_what_she_holds() {
-    let mut with = promising(1);
-    let hold = |id: &str, room: Value, words: &str, ago: i64, status: &str| json!({ "id": id, "from": OPERATOR, "room": room, "event": format!("${id}"), "madeAt": (now() - chrono::Duration::minutes(ago)).to_rfc3339(), "words": words, "status": status, "releasedAt": null, "releasedBy": null });
-    with["holds"] = json!([hold("h-2", Value::Null, "don't tell Kiko yet", 5, "open"), hold("h-1", json!("#swarm:gamecult.org"), "hold it, don't post it in here yet", 30, "open"), hold("h-0", Value::Null, "RELEASED-ONE", 50, "released")]);
-    let packet = packet_of(TurnKind::Chat, &with, &chat_room(), &History::default(), 1);
-    let block = "Held for others:\n- held for Meta, the operator, asked about half an hour ago in #swarm:gamecult.org: \"hold it, don't post it in here yet\". Not to go in #swarm:gamecult.org until Meta, the operator lets it go.\n- held for Meta, the operator, asked a few minutes ago: \"don't tell Kiko yet\". Not to go anywhere until Meta, the operator lets it go.";
-    assert!(packet.in_view.contains(&format!("She has no way to do it yet.\n\n{block}")) && !packet.in_view.contains("RELEASED-ONE"), "{}", packet.in_view);
-    assert_eq!(packet.holds.iter().map(|hold| (hold.id.as_str(), hold.entry.as_str())).collect::<Vec<_>>(), [("h1", "h-1"), ("h2", "h-2")]);
-    let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &Tuning::default());
-    assert!(speech.contains("Holds:\n- h1 \u{2014} held for Meta, the operator, asked 2026-11-19 13:35 UTC in #swarm:gamecult.org: \"hold it, don't post it in here yet\". Not to go in #swarm:gamecult.org until Meta, the operator lets it go.\n- h2 \u{2014} "), "{speech}");
-    assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("don't tell Kiko"), "the Projector gets nothing of them");
-}
-
-/// K45 (map 16.30.2): under each hold in her view, what she has held for it, in her own words; the Projector carries
-/// none of it. K51 (map 16.31.3): the Interpreter's list does, so naming has what a hold carries to judge by.
-#[test]
-fn k45_her_view_shows_what_she_has_held() {
-    let mut with = promising(1);
-    with["holds"] = json!([{ "id": "h-1", "from": OPERATOR, "room": "#swarm:gamecult.org", "event": "$h-1", "madeAt": (now() - chrono::Duration::minutes(30)).to_rfc3339(), "words": "hold it, don't post it in here yet", "carries": ["Hello, and welcome, we're glad you're here.", "Kiko, here it is: the welcome."], "status": "open", "releasedAt": null, "releasedBy": null }]);
-    let packet = packet_of(TurnKind::Chat, &with, &chat_room(), &History::default(), 1);
-    let block = "Held for others:\n- held for Meta, the operator, asked about half an hour ago in #swarm:gamecult.org: \"hold it, don't post it in here yet\". Not to go in #swarm:gamecult.org until Meta, the operator lets it go.\n  - you have held, for Meta, the operator: \"Hello, and welcome, we're glad you're here.\"\n  - you have held, for Meta, the operator: \"Kiko, here it is: the welcome.\"";
-    assert!(packet.in_view.contains(block), "{}", packet.in_view);
-    assert_eq!(packet.holds[0].carries.len(), 2);
-    let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &Tuning::default());
-    assert!(speech.contains("until Meta, the operator lets it go; she has held for them: \"Hello, and welcome, we're glad you're here.\", \"Kiko, here it is: the welcome.\".
-"), "{speech}");
-    assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("glad you're here"), "the Projector gets nothing of them");
 }
 
 // ---------------------------------------------------------------------------------------------

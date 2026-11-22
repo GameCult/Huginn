@@ -9,18 +9,13 @@
 //! amended), with the actuator's receipts beside it (`posted`, `edited`). Her prose is the turn's, for `Prose` evidence.
 //! The simulator applies it to each Mind's in-run state copy; live, C3c's commit applies the same record before its put.
 //!
-//! Built rows: `promise_open` and `promise_close` (K22), `promise_reopen` (K36), `hold_open` and `hold_release` (K37).
+//! Built rows: `promise_open` and `promise_close` (K22), `promise_reopen` (K36).
 //! C3b adds rows to `accepts` and arms to `apply_one`; there is no second path. Inner-state kinds will accept her own prose only: how an event lands is her appraisal, so `Heard` is
 //! accepted only for a fact about what someone else did (a release).
 //!
 //! Open promises (`commitments`, map 16.22.1) open only from a line that went out, close only on an act of hers that
 //! succeeded or on a release by the person she promised, and are removed `CLOSED_KEPT_DAYS` after they close; their
 //! history stays in the trace. An entry holds no narrative slot: `words` is what she posted, verbatim.
-//!
-//! Holds (`holds`, map 16.28.5) are someone else's asks that she not post or share something somewhere yet: a line she
-//! heard opens one, and only the asker releases it, by a line of theirs (map 16.29.3). A hold is not her
-//! promise; its one job is the gate on a draft (`interpret::decide_in`'s `Held`). Released holds are removed
-//! `CLOSED_KEPT_DAYS` after they were released; open ones are never removed by the commit.
 
 use chrono::{DateTime, Duration, Utc};
 use super::span;
@@ -35,11 +30,6 @@ use super::read::{ReadRequest, answers, repo_name};
 pub(crate) const CLOSED_KEPT_DAYS: i64 = 7;
 /// How many reaffirmations, and how many reopenings, an entry keeps: the newest.
 const REAFFIRMED_KEPT: usize = 3;
-/// The most bytes of her own drafts one hold carries, all of them together (map 16.31.3, K51). Each draft that fits is
-/// carried whole (K56); the oldest stay, since the text written right after the ask is the likeliest held thing. A
-/// draft past the room left is carried clipped to that room and reported in `carries_full` (K57): its head is still
-/// held text. Once no room is left, nothing new is carried, and each is reported.
-const CARRIES_BYTES: usize = 9600;
 /// The fewest words a passage of her prose cited as evidence may be (section 4.1's `source_quote`).
 pub(crate) const PROSE_MIN_WORDS: usize = 4;
 
@@ -65,14 +55,6 @@ pub(crate) enum How {
     Withdrawn,
     /// The person she promised let her off it (`persona-promise-release-by-interpreter`).
     Released,
-}
-
-/// Where a hold covers (map 16.28.5): the room the asker's line is in, or anywhere. Code derives the room.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Where {
-    Here,
-    Anywhere,
 }
 
 /// What keeping a promise needs (map 16.25.2): her words alone, from what she already has; a read of `request`; or
@@ -122,8 +104,7 @@ impl TryFrom<NeedsShape> for Needs {
 /// One state change the Interpreter proposes. `promise` names an open promise by its id in the Interpreter's list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-// Each variant is named by its kind on the wire (`promise_open`, `promise_close`, `promise_reopen`, `hold_open`,
-// `hold_release`).
+// Each variant is named by its kind on the wire (`promise_open`, `promise_close`, `promise_reopen`).
 #[allow(clippy::enum_variant_names)]
 pub(crate) enum Proposal {
     /// `reaffirms` names an open promise of hers, by its id in the Interpreter's list, that these words promise again to
@@ -165,17 +146,6 @@ pub(crate) enum Proposal {
         #[serde(default)]
         reached: bool,
     },
-    /// Someone she heard asks her not to post or share something somewhere yet (map 16.28.5): `evidence` is their line,
-    /// `words` the words of it that name what is held and where, `place` whether it covers that line's room or anywhere.
-    HoldOpen {
-        words: String,
-        #[serde(rename = "where")]
-        place: Where,
-        evidence: Evidence,
-    },
-    /// The asker lets a hold listed to the Interpreter go, by a line of theirs (`Heard`): nothing of her prose releases one,
-    /// since code cannot tell from it who did (map 16.29.3).
-    HoldRelease { hold: String, evidence: Evidence },
 }
 
 /// Why the commit applied nothing of a proposal: what the outcome and the report say.
@@ -233,14 +203,6 @@ pub(crate) enum Refusal {
     NotHerClose,
     /// A reopen of an entry closed earlier in the same turn.
     ClosedThisTurn,
-    /// A second hold from the same line.
-    AlreadyHeld,
-    /// A release of a hold by a line from someone other than the asker.
-    ReleaseNotByAsker,
-    /// A release of a hold by a line said before the ask.
-    ReleaseBeforeHold,
-    /// The hold id is none the Interpreter listed, or names a hold already released.
-    NoSuchHold,
 }
 
 /// Which evidence each kind accepts: the table of map 16.22.7, one row per kind (and per close).
@@ -254,8 +216,6 @@ pub(crate) enum Refusal {
 /// | `promise_close` withdrawn | `Draft` | the line went out | a blocked entry too: a line telling the person she cannot do it; in the promise's room or a direct message with the person |
 /// | `promise_close` released | `Heard` | — | from the person promised, after the promise |
 /// | `promise_reopen` | her words, located in her prose (no `Evidence`) | at least `PROSE_MIN_WORDS` words | a closed entry listed to her that her own line closed (`closedBy.act` `said` or `amended`), not closed this turn |
-/// | `hold_open` | `Heard` | `words` located in that line | one hold per line; anyone she heard may ask (Q-J (a), `may_hold`) |
-/// | `hold_release` | `Heard` | a line from the asker after the ask | an open hold listed to her |
 fn accepts(proposal: &Proposal, evidence: &Evidence) -> bool {
     matches!(
         (proposal, evidence),
@@ -263,8 +223,6 @@ fn accepts(proposal: &Proposal, evidence: &Evidence) -> bool {
             | (Proposal::PromiseClose { how: How::Kept, .. }, Evidence::Draft(_))
             | (Proposal::PromiseClose { how: How::Withdrawn, .. }, Evidence::Draft(_))
             | (Proposal::PromiseClose { how: How::Released, .. }, Evidence::Heard(_))
-            | (Proposal::HoldOpen { .. }, Evidence::Heard(_))
-            | (Proposal::HoldRelease { .. }, Evidence::Heard(_))
     )
 }
 
@@ -363,14 +321,6 @@ pub(crate) struct Applied {
     pub read: Vec<Value>,
     /// The entries her own words reopened (`promise_reopen`, map 16.28.3), as they now stand.
     pub reopened: Vec<Value>,
-    /// The holds opened (`hold_open`, map 16.28.5), and the holds released (`hold_release`), as they now stand.
-    pub held: Vec<Value>,
-    pub unheld: Vec<Value>,
-    /// The decision's `carry` entries whose hold no open hold of hers answers (K45, K51): their words are carried nowhere.
-    pub held_unrecorded: Vec<Value>,
-    /// The `carry` entries a hold had no room left for whole under `CARRIES_BYTES` (K51, K57): carried clipped to the room
-    /// left, or, with none, not carried, so that what it already carries stays.
-    pub carries_full: Vec<Value>,
     /// The entries opened open from an act her line said she was doing now, which nothing in her turn did (K61), as they
     /// now stand: her next outcome tells each.
     pub now_opened: Vec<Value>,
@@ -402,16 +352,6 @@ pub(crate) fn apply(state: &Value, record: &Value, prose: &str, key: &str, now: 
             clear_receipt(entry);
         }
     }
-    // Released holds go as closed promises go; an open hold stays until the asker lets it go.
-    if let Some(holds) = state.get_mut("holds").and_then(Value::as_array_mut) {
-        let released_at = |hold: &Value| hold["releasedAt"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
-        for hold in holds.iter_mut().filter(|hold| hold["status"] == "released" && released_at(hold).is_none()) {
-            hold["releasedAt"] = json!(now.to_rfc3339());
-        }
-        let before = holds.len();
-        holds.retain(|hold| hold["status"] != "released" || released_at(hold).is_none_or(|at| at.with_timezone(&Utc) > kept_until));
-        applied.pruned += before - holds.len();
-    }
     if record.get("failed").is_some() || record["interpreter"].get("failed").is_some() {
         return (state, applied);
     }
@@ -425,68 +365,9 @@ pub(crate) fn apply(state: &Value, record: &Value, prose: &str, key: &str, now: 
             applied.refused.push(json!({ "proposal": raw, "reason": reason }));
         }
     }
-    rehold(&mut state, &applied);
-    carry_held(&mut state, record, &mut applied);
     block_on_failed_reads(&mut state, record, &mut applied);
     receive_reads(&mut state, record, key, now, &mut applied);
     (state, applied)
-}
-
-/// A hold this apply opened starts with what a hold it released had carried, when both are the same asker's over the same
-/// place (K56): an asker who lets a hold go and asks again in one wake asks for the same thing, and the texts held under
-/// the first are held under the second. The released hold keeps its own carries until it is pruned.
-fn rehold(state: &mut Value, applied: &Applied) {
-    for opened in &applied.held {
-        let Some(released) = applied.unheld.iter().find(|released| released["from"] == opened["from"] && released["room"] == opened["room"]) else {
-            continue;
-        };
-        let carried: Vec<Value> = released["carries"].as_array().cloned().unwrap_or_default();
-        if let Some(hold) = state.get_mut("holds").and_then(Value::as_array_mut).into_iter().flatten().find(|hold| hold["id"] == opened["id"]) {
-            hold["carries"] = json!(carried);
-        }
-    }
-}
-
-/// Each entry of the decision's `carry` (map 16.31.3, K51), written to its hold after the holds this apply opened: every
-/// draft she did not send while the hold was open, and nothing else decides it. The hold's handle is a hold listed to the
-/// Interpreter (`h1`), or the line an open hold opened from (`q3`). Each text is carried whole, a duplicate (the same
-/// text under `span::fold`) is skipped, and a text past the room `CARRIES_BYTES` leaves the hold is carried clipped to
-/// it, when the room holds a grapheme and the ellipsis, and the entry is reported in `carries_full`. A handle no open hold answers carries nothing, and is reported. The decision proposes and
-/// the commit writes.
-fn carry_held(state: &mut Value, record: &Value, applied: &mut Applied) {
-    let decision = &record["interpreter"];
-    for entry in decision["carry"].as_array().into_iter().flatten() {
-        let (Some(text), Some(handle)) = (entry["text"].as_str(), entry["hold"].as_str()) else {
-            applied.held_unrecorded.push(entry.clone());
-            continue;
-        };
-        let listed = decision["holds"].as_array().into_iter().flatten().find(|listed| listed["id"].as_str() == Some(handle)).map(|listed| listed["entry"].clone());
-        let line = decision["lines"].as_array().into_iter().flatten().find(|line| line["id"].as_str() == Some(handle)).map(|line| line["event"].clone());
-        let hold = state.get_mut("holds").and_then(Value::as_array_mut).into_iter().flatten().find(|hold| {
-            hold["status"] == "open" && (listed.as_ref().is_some_and(|entry| hold["id"] == *entry) || line.as_ref().is_some_and(|event| hold["event"] == *event))
-        });
-        let Some(hold) = hold else {
-            applied.held_unrecorded.push(entry.clone());
-            continue;
-        };
-        if !hold["carries"].is_array() {
-            hold["carries"] = json!([]);
-        }
-        let carries = hold["carries"].as_array_mut().expect("carries is an array");
-        if carries.iter().filter_map(Value::as_str).any(|carried| span::fold_text(carried) == span::fold_text(text)) {
-            continue;
-        }
-        let used: usize = carries.iter().filter_map(Value::as_str).map(str::len).sum();
-        if used + text.len() <= CARRIES_BYTES {
-            carries.push(json!(text));
-            continue;
-        }
-        let clipped = super::select::clip(text, CARRIES_BYTES.saturating_sub(used));
-        if clipped.len() <= CARRIES_BYTES.saturating_sub(used) && clipped != "…" {
-            carries.push(json!(clipped));
-        }
-        applied.carries_full.push(entry.clone());
-    }
 }
 
 /// The fields of a receipt on an entry.
@@ -616,18 +497,14 @@ fn held(listed: &Value, started: &Value) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn apply_one(state: &mut Value, started: &Value, proposal: &Proposal, record: &Value, prose: &str, key: &str, now: DateTime<Utc>, applied: &mut Applied) -> Result<(), Refusal> {
     let evidence = match proposal {
-        Proposal::PromiseOpen { evidence, .. } | Proposal::PromiseClose { evidence, .. } | Proposal::HoldOpen { evidence, .. } | Proposal::HoldRelease { evidence, .. } => evidence,
+        Proposal::PromiseOpen { evidence, .. } | Proposal::PromiseClose { evidence, .. } => evidence,
         Proposal::PromiseReopen { promise, words, needs, reached } => return reopen(state, started, record, prose, now, applied, Reopen { promise, words, needs: needs.as_ref(), reached: *reached }),
     };
     if !accepts(proposal, evidence) {
         return Err(Refusal::EvidenceNotAccepted);
     }
     let resolved = resolve(evidence, record, prose)?;
-    match (proposal, resolved) {
-        (Proposal::HoldOpen { words, place, .. }, Resolved::Heard { event, sender, room, at_ms, text, .. }) => hold_open(state, key, applied, words, *place, Ask { event, sender, room, at_ms, text }),
-        (Proposal::HoldRelease { hold, .. }, resolved) => hold_release(state, started, record, now, applied, hold, resolved),
-        (_, resolved) => apply_promise(state, started, proposal, resolved, record, prose, key, now, applied),
-    }
+    apply_promise(state, started, proposal, resolved, record, prose, key, now, applied)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -778,82 +655,9 @@ fn apply_promise(state: &mut Value, started: &Value, proposal: &Proposal, resolv
             applied.closed.push(json!({ "entry": entry.clone(), "how": how, "to_name": listed["to_name"], "by": who, "by_id": by_id }));
             Ok(())
         }
-        (Proposal::PromiseOpen { .. } | Proposal::HoldOpen { .. } | Proposal::HoldRelease { .. }, _) => Err(Refusal::EvidenceNotAccepted),
+        (Proposal::PromiseOpen { .. }, _) => Err(Refusal::EvidenceNotAccepted),
         (Proposal::PromiseReopen { .. }, _) => unreachable!("a reopen returns before its evidence is resolved"),
     }
-}
-
-/// Who may open a hold (Q-J, map 16.28.9): anyone she heard, Minds included, as recommended (a). The one place a
-/// different ruling changes: humans only would test `sender` against the operators here.
-fn may_hold(_sender: &str) -> bool {
-    true
-}
-
-/// The asker's line a hold opens from.
-struct Ask {
-    event: String,
-    sender: String,
-    room: String,
-    at_ms: u64,
-    text: String,
-}
-
-fn rfc3339_of(at_ms: u64) -> Value {
-    i64::try_from(at_ms).ok().and_then(DateTime::<Utc>::from_timestamp_millis).map_or(Value::Null, |at| json!(at.to_rfc3339()))
-}
-
-/// `hold_open` (map 16.28.5): the asker's line, the words of it that name what is held and where, located in it, and
-/// where it covers, the room derived by code. One hold per line. Her agreement is not asked: the ask binds. An ask code
-/// can attribute to a listed line holds whether or not its words could be quoted (map 16.30.4, K47): words that are not at
-/// least `PROSE_MIN_WORDS` words standing in the asker's line (`span::locate`) open it with `words: null`, the asker's line
-/// its evidence.
-fn hold_open(state: &mut Value, key: &str, applied: &mut Applied, words: &str, place: Where, asked: Ask) -> Result<(), Refusal> {
-    if !may_hold(&asked.sender) {
-        return Err(Refusal::EvidenceNotAccepted);
-    }
-    let quote = words.trim();
-    let located = (super::narrate::words(quote) >= PROSE_MIN_WORDS).then(|| span::locate(&asked.text, quote)).flatten();
-    if !state["holds"].is_array() {
-        state["holds"] = json!([]);
-    }
-    let holds = state["holds"].as_array_mut().expect("holds is an array");
-    if holds.iter().any(|hold| hold["event"] == asked.event.as_str()) {
-        return Err(Refusal::AlreadyHeld);
-    }
-    let hold = json!({
-        "id": format!("h-{key}-{}", applied.held.len() + 1), "from": asked.sender, "room": match place { Where::Here => json!(asked.room), Where::Anywhere => Value::Null },
-        "event": asked.event, "madeAt": rfc3339_of(asked.at_ms), "words": located.map(|span| &asked.text[span.start..span.end]), "status": "open", "releasedAt": null, "releasedBy": null
-    });
-    holds.push(hold.clone());
-    applied.held.push(hold);
-    Ok(())
-}
-
-/// `hold_release` (map 16.28.5, 16.29.3): an open hold listed to the Interpreter, let go by a line from its asker after the
-/// ask, and by nothing else.
-fn hold_release(state: &mut Value, started: &Value, record: &Value, now: DateTime<Utc>, applied: &mut Applied, id: &str, resolved: Resolved) -> Result<(), Refusal> {
-    let listed = record["interpreter"]["holds"].as_array().into_iter().flatten().find(|shown| shown["id"].as_str() == Some(id.trim())).ok_or(Refusal::NoSuchHold)?;
-    let hold = state["holds"].as_array_mut().into_iter().flatten().find(|hold| hold["id"] == listed["entry"]).ok_or(Refusal::OutsidePutRemovedTarget)?;
-    if hold["status"] != "open" {
-        return Err(Refusal::NoSuchHold);
-    }
-    if !started["holds"].as_array().into_iter().flatten().any(|found| found["id"] == listed["entry"] && listed["held"] == *found) {
-        return Err(Refusal::OutsidePutChanged);
-    }
-    let Resolved::Heard { event, sender, at_ms, .. } = resolved else { return Err(Refusal::EvidenceNotAccepted) };
-    if hold["from"].as_str() != Some(sender.as_str()) {
-        return Err(Refusal::ReleaseNotByAsker);
-    }
-    let made = hold["madeAt"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| millis(at.with_timezone(&Utc)));
-    if made.is_none_or(|made| at_ms <= made) {
-        return Err(Refusal::ReleaseBeforeHold);
-    }
-    let by = json!({ "act": "heard", "event": event });
-    hold["status"] = json!("released");
-    hold["releasedAt"] = json!(now.to_rfc3339());
-    hold["releasedBy"] = by;
-    applied.unheld.push(hold.clone());
-    Ok(())
 }
 
 /// Whether a promise needing `needs` is open rather than blocked (map 16.25.2): words open; a read opens when code found

@@ -146,9 +146,6 @@ pub struct SelectTuning {
     /// What she has said and read in this conversation, in her view, in bytes, heading included (map 16.24.1): past it the
     /// window shrinks from its old end.
     pub exchange_bytes: usize,
-    /// What one hold has held, in the Interpreter's list of holds, in bytes (map 16.31.3, K51): her carried drafts, oldest
-    /// first, while they fit; the rest are counted.
-    pub hold_bytes: usize,
     pub stimulus_bytes: usize,
     /// What was said to her, verbatim, for the Persona stage: on a chat turn, the room's earlier lines too, before the new
     /// ones (map 16.20.3).
@@ -254,7 +251,6 @@ impl Default for SelectTuning {
             promises_bytes: 2000,
             domain_bytes: 4000,
             exchange_bytes: 3000,
-            hold_bytes: 1600,
             stimulus_bytes: 1500,
             heard_bytes: 2500,
             addressed_bytes: 8 * 1024,
@@ -340,7 +336,6 @@ impl Tuning {
             ("select.promises_bytes", select.promises_bytes),
             ("select.domain_bytes", select.domain_bytes),
             ("select.exchange_bytes", select.exchange_bytes),
-            ("select.hold_bytes", select.hold_bytes),
             ("select.stimulus_bytes", select.stimulus_bytes),
             ("select.heard_bytes", select.heard_bytes),
             ("select.identity_bytes", select.identity_bytes),

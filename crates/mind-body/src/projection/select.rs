@@ -340,8 +340,6 @@ pub(crate) struct Packet {
     /// Her promises the packet shows her, open and closed in this conversation, for the Interpreter's list (map 16.22.1,
     /// 16.28.3).
     pub promises: Vec<Promised>,
-    /// The open holds others asked of her, for the Interpreter's list by id (map 16.28.5).
-    pub holds: Vec<Hold>,
     /// The lines of her domain the packet shows her, for the Interpreter's view by id (map 16.22.2).
     pub domain: Vec<DomainLine>,
     /// The window the domain section shows and what it left out: the report's, never a model's.
@@ -350,7 +348,7 @@ pub(crate) struct Packet {
     /// verbatim; her open promises; then her domain, rendered by code, whole and without ids, for the Persona after the
     /// narration. Never the Projector's.
     pub in_view: String,
-    /// Her promises and her holds took more than `promises_bytes`: every one is still shown, and the report says so.
+    /// Her promises took more than `promises_bytes`: every one is still shown, and the report says so.
     pub promises_over: bool,
     /// When the turn is, unix ms: when the lines she posts this turn were written.
     pub now_ms: u64,
@@ -373,9 +371,6 @@ pub(crate) struct Amendable {
     pub event: String,
     pub room: String,
     pub text: String,
-    /// When it went out, in ms, when the record says (`Posted.at_ms`): a hold's words gate counts it only when it is
-    /// later than the hold (K51), and counts it when the time is unknown.
-    pub at_ms: Option<u64>,
 }
 
 /// A line of someone else's she may reply to (K20): one this packet shows her, in the turn's room. The Interpreter cites it
@@ -391,9 +386,6 @@ pub(crate) struct Quotable {
     pub sender: String,
     pub at_ms: u64,
     pub text: String,
-    /// Said to her this turn: one of the chat turn's new lines to her, which her stimulus lists under "Said to {her}". The
-    /// answer judges each for a hold (K59, map 16.33.5): it opens one, or is listed in `no_hold`.
-    pub to_her: bool,
 }
 
 /// A promise of hers as this packet lists it (map 16.22.1, 16.28.3): for the Interpreter, by `id` (`c1`, `c2`), to propose a
@@ -417,26 +409,6 @@ pub(crate) struct Promised {
     pub needs: Option<Needs>,
     /// The entry whole, as her state held it when the packet was built: the turn's starting copy, which the commit
     /// compares the entry against, so an outside put wins on any field it changed (4.4, B6). Never shown to a model.
-    pub held: Value,
-}
-
-/// An open hold as this packet lists it (map 16.28.5): for the Interpreter, by `id` (`h1`, `h2`), for a draft to name or a
-/// release to cite; `entry` is the state's id, never shown to a model; `held` the hold whole as the turn began, which the
-/// commit holds a release against (4.4).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct Hold {
-    pub id: String,
-    pub entry: String,
-    /// Who asked, by Matrix id and as the packet names them.
-    pub from: String,
-    pub from_name: String,
-    /// The room it covers; none for anywhere.
-    pub room: Option<String>,
-    pub made: DateTime<Utc>,
-    /// The asker's words naming what is held and where; none when the record could not quote them (K47).
-    pub words: Option<String>,
-    /// Her own drafts she did not send while it was open (map 16.31.3, K51), oldest first: what code's words gate holds.
-    pub carries: Vec<String>,
     pub held: Value,
 }
 
@@ -1063,11 +1035,6 @@ impl Addressed<'_> {
     fn not_shown(&self, obj: &str) -> String {
         format!("({} more said to {obj}, not shown)", self.left_out)
     }
-}
-
-/// Whether a line is said to her this turn (K59): a chat turn's new message to her, never an earlier line of the room's.
-fn said_to_her_now(inputs: &Inputs, line: &RoomLine) -> bool {
-    inputs.kind == TurnKind::Chat && line.to_her && inputs.room.messages.iter().any(|new| new.event == line.event)
 }
 
 fn said_to_her<'a>(to_her: &[&'a RoomLine], render: impl Fn(&RoomLine, &str) -> String, ceiling: usize) -> Addressed<'a> {
@@ -2024,55 +1991,6 @@ fn open_promises(inputs: &Inputs, her: Forms) -> (Vec<Promised>, String) {
     (shown, block)
 }
 
-/// Her holds in her view (map 16.28.5): every open hold in her state's `holds`, oldest first, whole, never dropped, as her
-/// promises are; and the Interpreter's list of them, by id. State in code's words, with no pronoun of hers: the Persona's
-/// frame says nothing of them.
-fn holds_in_view(inputs: &Inputs) -> (Vec<Hold>, String) {
-    let mut open: Vec<(DateTime<Utc>, &Value)> = items(inputs.state, &["holds"])
-        .iter()
-        .filter(|hold| text(hold, &["status"]) == "open")
-        .map(|hold| (DateTime::parse_from_rfc3339(text(hold, &["madeAt"])).map_or(inputs.now, |at| at.with_timezone(&Utc)), hold))
-        .collect();
-    open.sort_by_key(|(at, _)| *at);
-    let listed: Vec<Hold> = open
-        .iter()
-        .enumerate()
-        .map(|(at, (made, hold))| Hold {
-            id: format!("h{}", at + 1),
-            entry: text(hold, &["id"]).to_owned(),
-            from: text(hold, &["from"]).to_owned(),
-            from_name: sender_name(text(hold, &["from"]), inputs),
-            room: hold["room"].as_str().map(str::to_owned),
-            made: *made,
-            words: hold["words"].as_str().map(str::trim).filter(|words| !words.is_empty()).map(str::to_owned),
-            carries: items(hold, &["carries"]).iter().filter_map(Value::as_str).map(str::to_owned).collect(),
-            held: (*hold).clone(),
-        })
-        .collect();
-    if listed.is_empty() {
-        return (listed, String::new());
-    }
-    // Each hold, then what she has held for it, in her own words (K45): her view only, which I16.7 does not bind.
-    let lines: Vec<String> = listed
-        .iter()
-        .map(|hold| {
-            let carried = hold.carries.iter().map(|text| format!("\n  - you have held, for {}: {}", hold.from_name, spoken(text))).collect::<String>();
-            format!("- {}{carried}", hold_line(hold, &coarse(hold.made, inputs.now)))
-        })
-        .collect();
-    (listed, format!("Held for others:
-{}", lines.join("\n")))
-}
-
-/// A hold in code's words, after its id or its dash: whose, when and where asked, the asker's words, and where it covers.
-/// A hold the record could not quote (K47) says so in their words' place: it holds all the same.
-pub(crate) fn hold_line(hold: &Hold, when: &str) -> String {
-    let asked = hold.room.as_deref().map_or_else(String::new, |room| format!(" in {room}"));
-    let covers = hold.room.as_deref().map_or_else(|| "anywhere".to_owned(), |room| format!("in {room}"));
-    let what = hold.words.as_deref().map_or_else(|| "; the record could not quote what".to_owned(), |words| format!(": {}", spoken(words)));
-    format!("held for {}, asked {when}{asked}{what}. Not to go {covers} until {} lets it go.", hold.from_name, hold.from_name)
-}
-
 /// Her domain in her view (map 16.23.1, 16.23.3, 16.23.5): every item of the window, whole, newest first, under headings
 /// that state the window: `New since {she} last looked ({time}):` for what came after her last wake, `Earlier, since
 /// {time}:` for the floor's earlier items. Never a count, never a mention of what fell out: when the whole window does not
@@ -2292,7 +2210,7 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         .into_iter()
         .filter(|line| line.sender != inputs.people.own_sender && !line.event.is_empty() && Some(line.room.as_str()) == turn_room(inputs))
         .enumerate()
-        .map(|(at, line)| Quotable { id: format!("q{}", at + 1), event: line.event.clone(), room: line.room.clone(), who: name_of(line, inputs), sender: line.sender.clone(), at_ms: line.at_ms, text: line.text.clone(), to_her: said_to_her_now(inputs, line) })
+        .map(|(at, line)| Quotable { id: format!("q{}", at + 1), event: line.event.clone(), room: line.room.clone(), who: name_of(line, inputs), sender: line.sender.clone(), at_ms: line.at_ms, text: line.text.clone() })
         .collect();
     // What came of her last turn, first and under its own guard in each place, so nothing else can crowd it out (map
     // 16.20.5, I16.11), in the one table's two forms (map 16.29.10): the Projector's packet opens with the events, no quote
@@ -2321,9 +2239,6 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         unshown = told.unshown;
     }
     let (promises, promises_view) = open_promises(inputs, her);
-    // Her holds follow her promises, in the same guard (map 16.28.5).
-    let (holds, holds_view) = holds_in_view(inputs);
-    let promises_view = [promises_view, holds_view].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
     let present_ids: BTreeSet<String> = present.iter().map(|(id, _)| id.clone()).collect();
     let bonds = items(inputs.state, &["affect", "socialBonds"]);
     context.force(Section::Here, format!("- now: {}, {}", inputs.now.format("%A %-d %B"), part_of_day(inputs.now)));
@@ -2447,7 +2362,7 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         .flat_map(|last| &last.posted)
         .filter(|posted| Some(posted.room.as_str()) == here)
         .enumerate()
-        .map(|(at, posted)| Amendable { id: format!("a{}", at + 1), event: posted.event.clone(), room: posted.room.clone(), text: posted.text.clone(), at_ms: posted.at_ms })
+        .map(|(at, posted)| Amendable { id: format!("a{}", at + 1), event: posted.event.clone(), room: posted.room.clone(), text: posted.text.clone() })
         .collect();
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
     // Her view (map 16.23.1, 16.29.10): what came of her last turn, then her promises, then her domain; the room follows
@@ -2462,5 +2377,5 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     (sections.promises, sections.domain) = (promises_view.len(), domain_view.len());
     let now_ms = u64::try_from(inputs.now.timestamp_millis()).unwrap_or_default();
     let readers = here.filter(|room| room_kind(inputs, room) == RoomKind::Direct).map(|room| readers(inputs, room)).unwrap_or_default();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning).iter().map(|line| (name_of(line, inputs), line.sender.clone())).collect(), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), readers, bodies, private, clipped, amendable, quotable, promises, holds, domain, domain_shown, in_view, promises_over, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, refused_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning).iter().map(|line| (name_of(line, inputs), line.sender.clone())).collect(), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), readers, bodies, private, clipped, amendable, quotable, promises, domain, domain_shown, in_view, promises_over, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, refused_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
 }

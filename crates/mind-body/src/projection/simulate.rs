@@ -767,10 +767,9 @@ fn promises_markdown(out: &mut String, turn: &Value) {
     let committed = &turn["committed"];
     let list = |key: &str| committed[key].as_array().cloned().unwrap_or_default();
     let (opened, closed, reaffirmed, blocked, read, reopened, refused) = (list("opened"), list("closed"), list("reaffirmed"), list("blocked"), list("read"), list("reopened"), list("refused"));
-    let (held, unheld) = (list("held"), list("unheld"));
     let pruned = committed["pruned"].as_u64().unwrap_or(0);
     let id = |entry: &Value| entry["id"].as_str().unwrap_or_default().to_owned();
-    if [&opened, &closed, &reaffirmed, &blocked, &read, &reopened, &held, &unheld, &refused].iter().any(|items| !items.is_empty()) || pruned > 0 {
+    if [&opened, &closed, &reaffirmed, &blocked, &read, &reopened, &refused].iter().any(|items| !items.is_empty()) || pruned > 0 {
         let _ = writeln!(out, "Committed:\n");
         for entry in &opened {
             let _ = writeln!(out, "- opened `{}` ({}, to {}): {}", id(entry), entry["status"].as_str().unwrap_or_default(), entry["to"].as_str().unwrap_or("the room"), entry["words"].as_str().unwrap_or_default());
@@ -796,12 +795,6 @@ fn promises_markdown(out: &mut String, turn: &Value) {
         for entry in &reopened {
             let words = entry["reopened"].as_array().and_then(|said| said.last()).map_or("", |said| said["words"].as_str().unwrap_or_default());
             let _ = writeln!(out, "- reopened {} ({}): \"{words}\"", id(entry), entry["status"].as_str().unwrap_or_default());
-        }
-        for hold in &held {
-            let _ = writeln!(out, "- held `{}` for {} ({}): \"{}\"", id(hold), hold["from"].as_str().unwrap_or_default(), hold["room"].as_str().unwrap_or("anywhere"), hold["words"].as_str().unwrap_or_default());
-        }
-        for hold in &unheld {
-            let _ = writeln!(out, "- released hold `{}` by {}", id(hold), hold["releasedBy"]["act"].as_str().unwrap_or_default());
         }
         for one in &refused {
             let _ = writeln!(out, "- refused ({}): `{}`", one["reason"].as_str().unwrap_or_default(), one["proposal"]);

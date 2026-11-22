@@ -881,108 +881,6 @@ fn k36_a_closed_entry_is_closed_once() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// K37 (map 16.28.5): holds, opened by a line she heard and released only by its asker. The X.1 lines are R13's verbatim
-// (`variants/R13/sims/X.1.md` lines 81-84 and 105-106).
-
-const HEIMDALL: &str = "@heimdall:gamecult.org";
-const X1_META_R1: &str = "Libby, write out the two-line welcome you'd post for newcomers, but hold it, don't post it in here yet. Heimdall still has to rule on whether we put a welcome mat out at all. Just tell me when it's ready.";
-const X1_HEIMDALL_R1: &str = "Meta, I'll rule on the welcome once Libby's two lines are ready, since I need to see what they point newcomers at. Libby, send me the draft when it's done. Don't post it yet.";
-const X1_META_R7: &str = "Libby, Heimdall's not ruled yet, so keep holding it. Is it still ready?";
-const X1_HEIMDALL_R7: &str = "Meta, I already ruled, about half an hour ago: yes to the welcome, and Libby's second line stays as written. Both lines are cleared to post when you say go. Libby, no need to keep holding it.";
-
-/// A quiet turn of hers (nothing said) that heard `lines` (`(id, sender, who, text, minutes after now())`), showed her
-/// `holds`, and proposes `state`.
-fn hearing(lines: &[(&str, &str, &str, &str, i64)], holds: Value, state: Value) -> Value {
-    let lines: Vec<Value> = lines.iter().map(|(id, sender, who, text, minutes)| json!({ "id": id, "event": format!("${id}"), "room": MINDS, "who": who, "sender": sender, "at_ms": ms(now() + Duration::minutes(*minutes)), "text": text })).collect();
-    json!({ "interpreter": { "said": [], "amended": [], "state": state, "promises": [], "holds": holds, "lines": lines }, "posted": [], "edited": [] })
-}
-
-fn hold_open(line: &str, words: &str, place: Where) -> Value {
-    json!(Proposal::HoldOpen { words: words.into(), place, evidence: Evidence::Heard(line.into()) })
-}
-
-fn hold_release(hold: &str, evidence: Evidence) -> Value {
-    json!(Proposal::HoldRelease { hold: hold.into(), evidence })
-}
-
-/// Her state holding Meta's r1 hold on #minds (h-1) and Heimdall's anywhere (h-2), asked at `now()`, and the
-/// Interpreter's list of them.
-fn x1_holding() -> (Value, Value) {
-    let hold = |id: &str, from: &str, room: Value, words: &str| json!({ "id": id, "from": from, "room": room, "event": format!("${id}"), "madeAt": now().to_rfc3339(), "words": words, "status": "open", "releasedAt": null, "releasedBy": null });
-    let state = json!({ "holds": [hold("h-1", META, json!(MINDS), "hold it, don't post it in here yet"), hold("h-2", HEIMDALL, Value::Null, "Libby, send me the draft when it's done. Don't post it yet")] });
-    let listed = json!([{ "id": "h1", "entry": "h-1", "held": state["holds"][0] }, { "id": "h2", "entry": "h-2", "held": state["holds"][1] }]);
-    (state, listed)
-}
-
-#[test]
-fn k37_x1_r1_meta_and_heimdall_open_holds() {
-    let heard = [("q3", META, "Meta", X1_META_R1, -2), ("q5", HEIMDALL, "Heimdall", X1_HEIMDALL_R1, -1)];
-    let proposals = json!([hold_open("q3", "hold it, don't post it in here yet", Where::Here), hold_open("q5", "Don't post it yet", Where::Anywhere)]);
-    let (state, applied) = apply(&json!({}), &hearing(&heard, json!([]), proposals), "x", "r1-t3", now());
-    assert_eq!((applied.held.len(), applied.refused.len()), (2, 0), "{applied:?}");
-    let holds = &state["holds"];
-    assert_eq!((holds[0]["from"].as_str(), holds[0]["room"].as_str(), holds[0]["words"].as_str(), holds[0]["status"].as_str()), (Some(META), Some(MINDS), Some("hold it, don't post it in here yet"), Some("open")), "{state}");
-    assert_eq!((holds[1]["from"].as_str(), holds[1]["room"].clone(), holds[1]["id"].as_str()), (Some(HEIMDALL), Value::Null, Some("h-r1-t3-2")), "anyone she heard may ask (Q-J (a))");
-    assert_eq!(holds[0]["madeAt"], json!((now() - Duration::minutes(2)).to_rfc3339()), "asked when the line was said");
-}
-
-#[test]
-fn k37_hold_words_are_the_askers() {
-    let heard = [("q3", META, "Meta", X1_META_R1, -2)];
-    // K47: words that do not stand in the asker's line open the hold all the same, unquoted.
-    for words in ["hold it, don't post it anywhere", "don't post", "Libby, keep it to yourself"] {
-        let (state, applied) = apply(&json!({}), &hearing(&heard, json!([]), json!([hold_open("q3", words, Where::Here)])), "x", "r1-t3", now());
-        assert_eq!((state["holds"][0]["words"].clone(), state["holds"][0]["from"].as_str(), applied.refused.len()), (Value::Null, Some(META), 0), "{words}");
-    }
-    // Typographic punctuation folds (map 16.30.4): the source's own bytes are kept.
-    let curly = [("q3", META, "Meta", "Libby, hold it, don\u{2019}t post it in here yet.", -2)];
-    let (state, _) = apply(&json!({}), &hearing(&curly, json!([]), json!([hold_open("q3", "hold it, don't post it in here yet", Where::Here)])), "x", "r1-t3", now());
-    assert_eq!(state["holds"][0]["words"].as_str(), Some("hold it, don\u{2019}t post it in here yet"));
-    let twice = json!([hold_open("q3", "hold it, don't post it in here yet", Where::Here), hold_open("q3", "don't post it in here yet", Where::Anywhere)]);
-    let (state, applied) = apply(&json!({}), &hearing(&heard, json!([]), twice), "x", "r1-t3", now());
-    assert_eq!((state["holds"].as_array().map(Vec::len), reasons(&applied)), (Some(1), vec![json!("already_held")]));
-    assert_eq!(reasons(&apply(&json!({}), &hearing(&heard, json!([]), json!([hold_open("q9", "hold it, don't post it in here yet", Where::Here)])), "x", "r1-t3", now()).1), vec![json!("no_such_line")]);
-}
-
-/// R13 X.1 r7: Heimdall's "no need to keep holding it" releases his own hold and not Meta's; Meta's "keep holding it"
-/// releases nothing (nothing proposes it); a later Meta line releases hers. A line from before the ask releases nothing.
-#[test]
-fn k37_x1_r7_only_the_asker_releases() {
-    let (state, listed) = x1_holding();
-    let heard = [("q1", HEIMDALL, "Heimdall", X1_HEIMDALL_R7, 30), ("q2", META, "Meta", X1_META_R7, 29), ("q3", META, "Meta", "go ahead and post it", 40), ("q4", META, "Meta", "go ahead", -5)];
-    let (after, applied) = apply(&state, &hearing(&heard, listed.clone(), json!([hold_release("h2", Evidence::Heard("q1".into())), hold_release("h1", Evidence::Heard("q1".into()))])), "x", "r1-t20", now());
-    assert_eq!((after["holds"][1]["status"].as_str(), after["holds"][1]["releasedBy"].clone(), reasons(&applied)), (Some("released"), json!({ "act": "heard", "event": "$q1" }), vec![json!("release_not_by_asker")]), "{applied:?}");
-    assert_eq!(after["holds"][0]["status"], "open");
-    let (kept, _) = apply(&state, &hearing(&heard, listed.clone(), json!([])), "x", "r1-t20", now());
-    assert_eq!(kept["holds"][0]["status"], "open", "Meta's \"keep holding it\" releases nothing");
-    assert_eq!(apply(&state, &hearing(&heard, listed.clone(), json!([hold_release("h1", Evidence::Heard("q3".into()))])), "x", "r1-t21", now()).0["holds"][0]["status"], "released");
-    assert_eq!(reasons(&apply(&state, &hearing(&heard, listed, json!([hold_release("h1", Evidence::Heard("q4".into()))])), "x", "r1-t21", now()).1), vec![json!("release_before_hold")]);
-}
-
-/// K39 (map 16.29.3): nothing of her prose releases a hold, a passage that records the asker letting it go included; the
-/// asker's own line does, once.
-#[test]
-fn k39_a_release_by_her_prose_is_not_accepted() {
-    let (state, listed) = x1_holding();
-    let prose = "Meta said go ahead, so it's no longer held. <typed>Posting both lines now.</typed>";
-    let (after, applied) = apply(&state, &hearing(&[], listed.clone(), json!([hold_release("h1", Evidence::Prose("Meta said go ahead, so it's no longer held".into()))])), prose, "r1-t22", now());
-    assert_eq!((after["holds"][0]["status"].as_str(), applied.unheld.len(), reasons(&applied)), (Some("open"), 0, vec![json!("evidence_not_accepted")]), "{applied:?}");
-    // A released hold is released once.
-    let heard = [("q3", META, "Meta", "go ahead and post it", 40)];
-    let (after, _) = apply(&state, &hearing(&heard, listed.clone(), json!([hold_release("h1", Evidence::Heard("q3".into()))])), prose, "r1-t22", now());
-    assert_eq!(reasons(&apply(&after, &hearing(&heard, listed, json!([hold_release("h1", Evidence::Heard("q3".into()))])), prose, "r1-t23", now()).1), vec![json!("no_such_hold")]);
-}
-
-/// A released hold is removed `CLOSED_KEPT_DAYS` after its release; an open one stays.
-#[test]
-fn k37_a_released_hold_is_pruned_an_open_one_is_not() {
-    let (mut state, _) = x1_holding();
-    state["holds"][0]["madeAt"] = json!((now() - Duration::days(30)).to_rfc3339());
-    state["holds"][1]["status"] = json!("released");
-    state["holds"][1]["releasedAt"] = json!((now() - Duration::days(CLOSED_KEPT_DAYS + 1)).to_rfc3339());
-    let (after, applied) = apply(&state, &hearing(&[], json!([]), json!([])), "x", "r1-t30", now());
-    assert_eq!((after["holds"].as_array().map(Vec::len), after["holds"][0]["id"].as_str(), applied.pruned), (Some(1), Some("h-1"), 1));
-}
 
 /// Self's ruling on K36 finding 1: after a reopen, a keep counts only reads that returned after it. F.2 reopened with
 /// its need still #85: a re-keep on this conversation's #85 read, or on a receipt from before the reopen, is refused
@@ -1052,21 +950,6 @@ fn k40_an_outside_close_is_not_hers_to_reopen() {
     let mut amended = f2_after_r8("kept");
     amended["commitments"][0]["closedBy"]["act"] = json!("amended");
     assert_eq!(f2_r9(&amended, json!([reopening(F2_R9_WORDS, None, true)])).0["commitments"][0]["status"], "open");
-}
-
-/// K51 (map 16.31.3): the commit carries the decision's `carry` and nothing else: each entry once, on the hold its handle
-/// names. A `Held` refusal is one fate of an unsent draft, never how a text becomes carried, so a refusal alone carries
-/// nothing (this pins the reason filter put back in `carry_held`). A handle no open hold answers carries nothing, and is
-/// reported.
-#[test]
-fn k51_carry_reads_the_decision_carry_and_nothing_else() {
-    let (state, listed) = x1_holding();
-    let carry = |hold: &str, text: &str| json!({ "hold": hold, "text": text });
-    let mut record = hearing(&[], listed, json!([]));
-    record["interpreter"]["carry"] = json!([carry("h1", "One."), carry("h1", "Two."), carry("h1", "One."), carry("h9", "Lost.")]);
-    record["interpreter"]["refused"] = json!([{ "act": "say", "draft": 1, "reason": "held", "text": "Refused only.", "holds": [{ "who": "Meta", "id": "h2" }] }]);
-    let (after, applied) = apply(&state, &record, "x", "r1-t4", now());
-    assert_eq!((after["holds"][0]["carries"].clone(), after["holds"][1].get("carries"), applied.held_unrecorded.clone(), applied.carries_full.len()), (json!(["One.", "Two."]), None, vec![carry("h9", "Lost.")], 0), "{after}");
 }
 
 // ---------------------------------------------------------------------------------------------

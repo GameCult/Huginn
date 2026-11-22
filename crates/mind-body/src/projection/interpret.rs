@@ -36,14 +36,14 @@
 //! composes the edit), and leave Self one note (`suggest`, map 16.18; recorded in the turn's record, never a write to her
 //! Mind). A draft is said or added once, in one room; the same draft may also be her note to Self (map 16.29.8).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use super::span;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Affordance;
-use super::commit::{Evidence, How, Needs, NeedsKind, PROSE_MIN_WORDS, Proposal, Where};
+use super::commit::{Evidence, How, Needs, NeedsKind, Proposal};
 use super::read::{self, Asked, Kind, QUOTE_MIN_WORDS, ReadRequest, SPAN_MIN_WORDS};
 use super::narrate::{Model, heard_overlap, lived_stream, words};
 use super::select::{Forms, Packet, capitalized, named_pronouns, spoken, turn_words, voiced};
@@ -71,7 +71,7 @@ pub(crate) const SPEECH_OPENING: &str = "You decide what one person says aloud i
 
 /// The speech contract, sent as the schema turn's output schema (`--json-schema`): the drafts she sends now by number,
 /// and the gaps. The model writes no words of hers.
-pub(crate) const SPEECH_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["say","gaps","amend","suggest","state","reopen","hold","no_hold","hold_released","read","unsent"],"properties":{"no_hold":{"type":"array","items":{"type":"string"}},"hold":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["line","words","where"],"properties":{"line":{"type":"string"},"words":{"type":"string"},"where":{"type":"string","enum":["here","anywhere"]}}}},"hold_released":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["hold","line"],"properties":{"hold":{"type":"string"},"line":{"type":"string"}}}},"reopen":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["promise","words","needs"],"properties":{"promise":{"type":"string"},"words":{"type":"string"},"needs":{"type":["object","null"],"additionalProperties":false,"required":["kind","read"],"properties":{"kind":{"type":"string","enum":["words","read","lacking"]},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"}}}}}}}},"unsent":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","how","quote"],"properties":{"draft":{"type":"integer"},"how":{"type":"string","enum":["declined","superseded"]},"quote":{"type":"string"}}}},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target","quote"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"},"quote":{"type":"string"}}},"state":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","promise","how","evidence","thought","still_stands"],"properties":{"kind":{"type":"string","enum":["promise_close"]},"promise":{"type":"string"},"how":{"type":"string","enum":["kept","withdrawn","released"]},"evidence":{"type":"object","additionalProperties":false,"required":["draft","line"],"properties":{"draft":{"type":["integer","null"]},"line":{"type":["string","null"]}}},"thought":{"type":["string","null"]},"still_stands":{"type":"boolean"}}}},"suggest":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","about","private"],"properties":{"kind":{"type":"string","enum":["feedback","idea"]},"draft":{"type":"integer","minimum":1},"about":{"type":["string","null"]},"private":{"type":"boolean"}}}},"amend":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["target","draft","holds","clear_of","promises"],"properties":{"target":{"type":"string"},"draft":{"type":"integer","minimum":1},"holds":{"type":"array","items":{"type":"string"}},"clear_of":{"type":"array","items":{"type":"string"}},"promises":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["words","to","reaffirms","needs","now","done_by"],"properties":{"now":{"type":"boolean"},"done_by":{"anyOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["draft"],"properties":{"draft":{"type":"integer","minimum":1}}},{"type":"object","additionalProperties":false,"required":["read"],"properties":{"read":{"type":"boolean","enum":[true]}}},{"type":"object","additionalProperties":false,"required":["note"],"properties":{"note":{"type":"boolean","enum":[true]}}}]},"words":{"type":"string"},"to":{"type":["string","null"]},"reaffirms":{"type":["string","null"]},"needs":{"type":"object","additionalProperties":false,"required":["kind","read"],"properties":{"kind":{"type":"string","enum":["words","read","lacking"]},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"}}}}}}}}}}},"say":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","mentions","in_reply_to","holds","clear_of","promises"],"properties":{"draft":{"type":"integer","minimum":1},"holds":{"type":"array","items":{"type":"string"}},"clear_of":{"type":"array","items":{"type":"string"}},"mentions":{"type":"array","items":{"type":"string"}},"in_reply_to":{"type":["string","null"]},"promises":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["words","to","reaffirms","needs","now","done_by"],"properties":{"now":{"type":"boolean"},"done_by":{"anyOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["draft"],"properties":{"draft":{"type":"integer","minimum":1}}},{"type":"object","additionalProperties":false,"required":["read"],"properties":{"read":{"type":"boolean","enum":[true]}}},{"type":"object","additionalProperties":false,"required":["note"],"properties":{"note":{"type":"boolean","enum":[true]}}}]},"words":{"type":"string"},"to":{"type":["string","null"]},"reaffirms":{"type":["string","null"]},"needs":{"type":"object","additionalProperties":false,"required":["kind","read"],"properties":{"kind":{"type":"string","enum":["words","read","lacking"]},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"}}}}}}}}}}},"gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","quote","detail"],"properties":{"kind":{"type":"string","enum":["addressee","elsewhere","missing_affordance","unwritten"]},"draft":{"type":["integer","null"]},"quote":{"type":["string","null"]},"detail":{"type":"string"}}}}}}"#;
+pub(crate) const SPEECH_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["say","gaps","amend","suggest","state","reopen","read","unsent"],"properties":{"reopen":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["promise","words","needs"],"properties":{"promise":{"type":"string"},"words":{"type":"string"},"needs":{"type":["object","null"],"additionalProperties":false,"required":["kind","read"],"properties":{"kind":{"type":"string","enum":["words","read","lacking"]},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"}}}}}}}},"unsent":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","how","quote"],"properties":{"draft":{"type":"integer"},"how":{"type":"string","enum":["declined","superseded"]},"quote":{"type":"string"}}}},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target","quote"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"},"quote":{"type":"string"}}},"state":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","promise","how","evidence","thought","still_stands"],"properties":{"kind":{"type":"string","enum":["promise_close"]},"promise":{"type":"string"},"how":{"type":"string","enum":["kept","withdrawn","released"]},"evidence":{"type":"object","additionalProperties":false,"required":["draft","line"],"properties":{"draft":{"type":["integer","null"]},"line":{"type":["string","null"]}}},"thought":{"type":["string","null"]},"still_stands":{"type":"boolean"}}}},"suggest":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","about","private"],"properties":{"kind":{"type":"string","enum":["feedback","idea"]},"draft":{"type":"integer","minimum":1},"about":{"type":["string","null"]},"private":{"type":"boolean"}}}},"amend":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["target","draft","promises"],"properties":{"target":{"type":"string"},"draft":{"type":"integer","minimum":1},"promises":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["words","to","reaffirms","needs","now","done_by"],"properties":{"now":{"type":"boolean"},"done_by":{"anyOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["draft"],"properties":{"draft":{"type":"integer","minimum":1}}},{"type":"object","additionalProperties":false,"required":["read"],"properties":{"read":{"type":"boolean","enum":[true]}}},{"type":"object","additionalProperties":false,"required":["note"],"properties":{"note":{"type":"boolean","enum":[true]}}}]},"words":{"type":"string"},"to":{"type":["string","null"]},"reaffirms":{"type":["string","null"]},"needs":{"type":"object","additionalProperties":false,"required":["kind","read"],"properties":{"kind":{"type":"string","enum":["words","read","lacking"]},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"}}}}}}}}}}},"say":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","mentions","in_reply_to","promises"],"properties":{"draft":{"type":"integer","minimum":1},"mentions":{"type":"array","items":{"type":"string"}},"in_reply_to":{"type":["string","null"]},"promises":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["words","to","reaffirms","needs","now","done_by"],"properties":{"now":{"type":"boolean"},"done_by":{"anyOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["draft"],"properties":{"draft":{"type":"integer","minimum":1}}},{"type":"object","additionalProperties":false,"required":["read"],"properties":{"read":{"type":"boolean","enum":[true]}}},{"type":"object","additionalProperties":false,"required":["note"],"properties":{"note":{"type":"boolean","enum":[true]}}}]},"words":{"type":"string"},"to":{"type":["string","null"]},"reaffirms":{"type":["string","null"]},"needs":{"type":"object","additionalProperties":false,"required":["kind","read"],"properties":{"kind":{"type":"string","enum":["words","read","lacking"]},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"}}}}}}}}}}},"gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","quote","detail"],"properties":{"kind":{"type":"string","enum":["addressee","elsewhere","missing_affordance","unwritten"]},"draft":{"type":["integer","null"]},"quote":{"type":["string","null"]},"detail":{"type":"string"}}}}}}"#;
 
 /// The speech frame before the guidance: what to decide, from what, and the attribution rule. Code, not tuning (map
 /// 16.7), in her own pronouns (16.19.7). The tuning's `interpreter.guidance` (what counts as her choosing to send it
@@ -91,7 +91,7 @@ fn speech_frame_tail(her: Forms) -> String {
     format!(
         "{cap_subj} speak{s} only in this room. What {subj} know{s} privately is listed below as private: {subj} say{s} none of it here, and nothing that gives it away. A private matter may be said plainly only to the person it concerns, in a direct message with exactly that person; nothing listed is that here. Whether a draft fits who is listening is yours to judge.
 
-Answer with the speech contract's object. `say` lists the drafts {subj} send{s} now, each by its number, with the Matrix ids of anyone listed whom {subj} address{es} directly (`mentions`), the id of the line listed below that {subj} answer{s} or pass{es} on (`in_reply_to`, or null: the room shows that line, with who said it, above {poss} own words), and what the draft promises or does (`promises`, a list, empty when it promises nothing and says of no act that {subj} {be} doing it): for each act the draft promises or offers, and each act it says {subj} {be} doing now or {has} just done this turn: its words, copied exactly, the Matrix id of the person listed to whom {subj} promise{s} it (`to`, null when {subj} promise{s} it to the room), when it promises again one of {poss} open promises listed below to the same person, that promise's id (`reaffirms`, else null): a promise said again is the same promise, never a new one; and what keeping it needs (`needs`): `words` when what {subj} already {has} keeps it; finding anything out is a `read`, naming what to read in `read`, or `lacking` when no read reaches it; `now`, true when the draft says {subj} {be} doing it now or {has} just done it; and `done_by`, the act of this answer that does it (`{{\"draft\": n}}` for a draft said or added, `{{\"read\": true}}` for the read, `{{\"note\": true}}` for the note to Self), or null: an act no act of this answer does is {poss} promise, open until {subj} keep{s} or withdraw{s} it. `gaps` records what {subj} meant and did not send. `unsent` accounts for each of {poss} drafts this answer neither sends (in `say`, `amend` or `suggest`) nor records as an addressee or elsewhere gap: declined, when {poss} prose shows {obj} choosing not to send it, quoting those words of {poss} thought (`quote`); superseded, when a later draft or later prose of {poss} replaces it, quoting those later words. Every draft is accounted for: one left out fails the answer. A draft to someone who spoke to {obj} this turn is declined only when {poss} prose says {subj} choose{s} not to send it. `amend` adds to one of {poss} own lines listed below, at most one a turn, only when {poss} thought shows {obj} choosing to correct or add to that line: name the line by its id, the draft that is {poss} addition, and what it promises, as a line's `promises`. The line stays as it was and the draft is added after it; {subj} never take{s} a word back. `suggest` leaves Self one note, at most one a turn, only when {poss} thought shows {obj} choosing to: name the draft that is the note, its kind (feedback when {subj} pass{es} on what someone listed said, with that person's Matrix id in `about`; idea when it is {poss} own, `about` null), and set `private` when it carries anything listed as private or gives it away; such a note is not left. `state` closes {poss} open promises listed below, each by its id: kept, citing the draft by which {subj} {does} it (`evidence.draft`); withdrawn, citing the draft in which {subj} take{s} it back to the person {subj} promised, or tell{s} them {subj} cannot do it; released, citing the id of the line listed below that {subj} may reply to in which the person {subj} promised lets {obj} off it (`evidence.line`). A release says {subj} no longer owe{s} it; patience is not a release, so \"no hurry\" or \"whenever you've read it is fine\" leaves the promise open. Every close also quotes in `thought` the words of {poss} prose here that take it up, copied exactly from {poss} thought outside every draft between <typed> and </typed>, and `still_stands` is true when anything in {poss} prose here holds the promise as still owed or not yet done (\"the promise stays open until I've read it\"): then it is not closed. A draft cited closes the promise only when it goes out this turn where the person {subj} promised can read it, in the room where {subj} made the promise or in a direct message with them, and a thought alone closes nothing. A promise {subj} {has} no way to do is never kept by {obj}: telling the person {subj} promised that {subj} cannot do it withdraws it, and that person can release it. `reopen` names a promise listed below as closed whose close {poss} own words here say was wrong, that it is not done: copy those words exactly from {poss} prose or a draft (`words`), and type what keeping it needs (`needs`) as for a new promise, or null to keep what it needed; else it is empty. `hold` opens a hold when a line listed below asks {obj} not to post or share something somewhere yet: the line's id, the words of that line that name what is held and where, copied exactly (`words`), and `where`: here for the room the line is in, anywhere when it names no place. Every line marked said to {obj} is either the line of a `hold` entry or listed in `no_hold`, when it asks {obj} to keep nothing back; one left out fails the answer. `holds`, on each line and addition, names each hold listed below, or line this answer opens a hold from, whose held thing this draft puts where it goes; `clear_of` names each such hold covering where it goes whose held thing it does not carry. Under every hold that covers where a draft goes, the draft names it in one of the two; one left out fails the answer. `hold_released` closes a hold listed below when the person who asked lets it go: the id of the asker's line (`line`).
+Answer with the speech contract's object. `say` lists the drafts {subj} send{s} now, each by its number, with the Matrix ids of anyone listed whom {subj} address{es} directly (`mentions`), the id of the line listed below that {subj} answer{s} or pass{es} on (`in_reply_to`, or null: the room shows that line, with who said it, above {poss} own words), and what the draft promises or does (`promises`, a list, empty when it promises nothing and says of no act that {subj} {be} doing it): for each act the draft promises or offers, and each act it says {subj} {be} doing now or {has} just done this turn: its words, copied exactly, the Matrix id of the person listed to whom {subj} promise{s} it (`to`, null when {subj} promise{s} it to the room), when it promises again one of {poss} open promises listed below to the same person, that promise's id (`reaffirms`, else null): a promise said again is the same promise, never a new one; and what keeping it needs (`needs`): `words` when what {subj} already {has} keeps it; finding anything out is a `read`, naming what to read in `read`, or `lacking` when no read reaches it; `now`, true when the draft says {subj} {be} doing it now or {has} just done it; and `done_by`, the act of this answer that does it (`{{\"draft\": n}}` for a draft said or added, `{{\"read\": true}}` for the read, `{{\"note\": true}}` for the note to Self), or null: an act no act of this answer does is {poss} promise, open until {subj} keep{s} or withdraw{s} it. `gaps` records what {subj} meant and did not send. `unsent` accounts for each of {poss} drafts this answer neither sends (in `say`, `amend` or `suggest`) nor records as an addressee or elsewhere gap: declined, when {poss} prose shows {obj} choosing not to send it, quoting those words of {poss} thought (`quote`); superseded, when a later draft or later prose of {poss} replaces it, quoting those later words. Every draft is accounted for: one left out fails the answer. A draft to someone who spoke to {obj} this turn is declined only when {poss} prose says {subj} choose{s} not to send it. `amend` adds to one of {poss} own lines listed below, at most one a turn, only when {poss} thought shows {obj} choosing to correct or add to that line: name the line by its id, the draft that is {poss} addition, and what it promises, as a line's `promises`. The line stays as it was and the draft is added after it; {subj} never take{s} a word back. `suggest` leaves Self one note, at most one a turn, only when {poss} thought shows {obj} choosing to: name the draft that is the note, its kind (feedback when {subj} pass{es} on what someone listed said, with that person's Matrix id in `about`; idea when it is {poss} own, `about` null), and set `private` when it carries anything listed as private or gives it away; such a note is not left. `state` closes {poss} open promises listed below, each by its id: kept, citing the draft by which {subj} {does} it (`evidence.draft`); withdrawn, citing the draft in which {subj} take{s} it back to the person {subj} promised, or tell{s} them {subj} cannot do it; released, citing the id of the line listed below that {subj} may reply to in which the person {subj} promised lets {obj} off it (`evidence.line`). A release says {subj} no longer owe{s} it; patience is not a release, so \"no hurry\" or \"whenever you've read it is fine\" leaves the promise open. Every close also quotes in `thought` the words of {poss} prose here that take it up, copied exactly from {poss} thought outside every draft between <typed> and </typed>, and `still_stands` is true when anything in {poss} prose here holds the promise as still owed or not yet done (\"the promise stays open until I've read it\"): then it is not closed. A draft cited closes the promise only when it goes out this turn where the person {subj} promised can read it, in the room where {subj} made the promise or in a direct message with them, and a thought alone closes nothing. A promise {subj} {has} no way to do is never kept by {obj}: telling the person {subj} promised that {subj} cannot do it withdraws it, and that person can release it. `reopen` names a promise listed below as closed whose close {poss} own words here say was wrong, that it is not done: copy those words exactly from {poss} prose or a draft (`words`), and type what keeping it needs (`needs`) as for a new promise, or null to keep what it needed; else it is empty.
 
 A draft is said whole or not at all, and only once. At most two drafts a turn. Record a gap instead of guessing: addressee when {subj} mean{s} to send a draft but whom to is unclear, elsewhere when {subj} mean{s} a draft for another room or another time; for these two, name the draft by number. missing_affordance when {subj} mean{s} to do something, now or later, that {poss} body cannot do (what {subj} can do here is listed below), whether {subj} said so in a draft or only thought it; name the draft when there is one. unwritten when {subj} mean{s} to say something now and wrote no draft of it. Holding back is no gap: when {poss} thought shows {obj} choosing to wait, to let something stand, to leave it for later or to say nothing, record nothing for it. Every other intent of {poss} that is not carried out has a kind: an intent to act is missing_affordance, an intent to say now with no draft is unwritten. When a gap names no draft, quote the words of {poss} thought that show it, at least four words, copied exactly.",
         es = if s.is_empty() { "" } else { "es" },
@@ -174,11 +174,11 @@ pub(crate) enum Refusal {
     NoRoom,
     /// The number names no draft she set down: the Interpreter's error, nothing of hers.
     NoDraft,
-    /// The draft is in an earlier line or addition of this answer: a draft goes out once, in one place (a note to Self
-    /// aside). Settled before the words gate (K56), so it holds whatever became of the earlier one.
+    /// The draft is in an earlier line or addition of this answer that went out: a draft goes out once, in one place (a
+    /// note to Self aside).
     Used,
-    /// The same words, as `span::fold` reads them, are in an earlier line of this answer, from another draft: said once
-    /// (map 16.20.7). Settled before the words gate, as `Used` is.
+    /// The same words, as `span::fold` reads them, are in an earlier line of this answer that went out, from another
+    /// draft: said once (map 16.20.7).
     Duplicate,
     /// Mostly the words she had just heard.
     Echo,
@@ -188,14 +188,12 @@ pub(crate) enum Refusal {
     NotAmendable,
     /// A line replying to no line listed as one she may reply to (map 16.20.8 (D), K20).
     NotQuotable,
-    /// A second amendment in one answer: settled before the words gate, as `Used` is.
+    /// A second amendment in one answer.
     SecondAmend,
     /// A second note to Self in one turn.
     SecondNote,
     /// A note to Self the Interpreter judged to carry something private.
     Private,
-    /// A line or an addition that carries what someone asked her to hold, into a place the hold covers (map 16.28.5).
-    Held,
     /// A draft the answer, asked again once, still accounted for nowhere (map 16.30.5, K48): its fate was never settled, so
     /// it is not sent, and she is told; every other draft is decided as the answer says.
     Undecided,
@@ -215,7 +213,6 @@ impl Refusal {
             Self::SecondAmend => "one amendment a turn",
             Self::SecondNote => "one note to Self a turn",
             Self::Private => "it carries something she may not pass on",
-            Self::Held => "someone asked her to hold what it carries, here",
             Self::Undecided => "what was to become of it was never settled",
         }
     }
@@ -352,36 +349,6 @@ struct Answer {
     /// reported and the rest stand.
     #[serde(default)]
     reopen: Vec<Value>,
-    /// Holds the lines she heard ask of her (map 16.28.5), and holds their askers let go, each by the asker's line and
-    /// nothing else (map 16.29.3): both read item by item, so one that is not the contract is reported, its hold stays as
-    /// it was, and the rest of the answer stands.
-    #[serde(default)]
-    hold: Vec<Value>,
-    /// The lines said to her that ask her to keep nothing back (K59, map 16.33.5): with `hold`, every line said to her is
-    /// judged once. Absent judges none.
-    #[serde(default)]
-    no_hold: Vec<String>,
-    #[serde(default)]
-    hold_released: Vec<Value>,
-}
-
-/// A hold as the answer opens it: the asker's line by id, their words naming what is held and where, and where it covers.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProposedHold {
-    line: String,
-    words: String,
-    #[serde(rename = "where")]
-    place: Where,
-}
-
-/// A hold's release as the answer carries it: the hold's id, and the asker's line that lets it go. Code cannot tell from her
-/// prose who let a hold go, so her thought releases nothing (map 16.29.3).
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProposedRelease {
-    hold: String,
-    line: String,
 }
 
 /// A reopen as the answer carries it: a listed closed promise's id, her words, and what keeping it needs, or none to keep
@@ -405,7 +372,7 @@ struct Unsent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum UnsentHow {
-    /// Her own choice not to send it, which her thought shows (map 16.29.2): the word `held` is a hold's alone (K37).
+    /// Her own choice not to send it, which her thought shows (map 16.29.2).
     Declined,
     /// A later draft or later prose of hers replaces it.
     Superseded,
@@ -567,13 +534,6 @@ struct ProposedAmend {
     draft: Option<i64>,
     #[serde(default)]
     promises: Vec<ProposedPromise>,
-    /// The holds whose held thing this addition carries where it goes (map 16.28.5).
-    #[serde(default)]
-    holds: Vec<String>,
-    /// The holds covering where it goes whose held thing it does not carry (K60): recorded and reported, and it clears
-    /// nothing code's words gate holds.
-    #[serde(default)]
-    clear_of: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -589,12 +549,6 @@ struct Proposed {
     /// it, which the commit applies on the line's receipt; each she cannot do is also a `missing_affordance` gap.
     #[serde(default)]
     promises: Vec<ProposedPromise>,
-    /// The holds, listed or opened by this answer, whose held thing this line carries where it goes (map 16.28.5).
-    #[serde(default)]
-    holds: Vec<String>,
-    /// The holds covering where it goes whose held thing it does not carry (K60), as `ProposedAmend::clear_of`.
-    #[serde(default)]
-    clear_of: Vec<String>,
 }
 
 #[cfg(test)]
@@ -618,7 +572,7 @@ pub(crate) fn speech_prompt_in(packet: &Packet, narration: &str, prose: &str, tu
     if private.is_empty() {
         private.push_str("- none\n");
     }
-    let mut quotable: String = packet.quotable.iter().map(|line| format!("- {}{} \u{2014} {}: {}\n", line.id, if line.to_her { format!(" (said to {})", her.obj) } else { String::new() }, line.who, spoken(&line.text))).collect();
+    let mut quotable: String = packet.quotable.iter().map(|line| format!("- {} \u{2014} {}: {}\n", line.id, line.who, spoken(&line.text))).collect();
     if quotable.is_empty() {
         quotable.push_str("- none\n");
     }
@@ -649,10 +603,6 @@ pub(crate) fn speech_prompt_in(packet: &Packet, narration: &str, prose: &str, tu
         .collect();
     if promises.is_empty() {
         promises.push_str("- none\n");
-    }
-    let mut holds: String = packet.holds.iter().map(|hold| format!("- {} \u{2014} {}\n", hold.id, hold_listed(hold, packet, tuning))).collect();
-    if holds.is_empty() {
-        holds.push_str("- none\n");
     }
     // What moved in her domain, by id, so a later read can name a line (map 16.22.2, 16.22.3); listed only when the packet
     // showed her some, since an empty list would read as nothing having moved.
@@ -700,7 +650,7 @@ pub(crate) fn speech_prompt_in(packet: &Packet, narration: &str, prose: &str, tu
     let named = named_pronouns(&format!("{before}\n{prose}"), tuning, &packet.own_sender);
     let people = if named.is_empty() { people } else { format!("{people}Pronouns of the people {} prose names:\n{}\n", her.poss, named.iter().map(|line| format!("- {line}\n")).collect::<String>()) };
     format!(
-        "{}\n\n{guidance}{}\n\nWho {} {}:\n{}\n\nWhat {} can do here:\n{}.\n\nThe room: {} ({}).\n{conversation}Who is in it, as label \u{2014} Matrix id:\n{people}\nWhat {} know{} privately, none of it to be said here:\n{private}\nLines in this room {} may reply to, as id \u{2014} who: line:\n{quotable}\n{poss} own lines in this room that {} may add to, as id \u{2014} line:\n{amendable}\n{poss} promises, open and closed in this conversation, as id \u{2014} to whom: words:\n{promises}\nHolds:\n{holds}\n{domain}What reached {}:\n{}\n\n{poss} lived moment:\n{}\n\n{before}{poss} prose:\n{prose}\n\n{poss} drafts, by number:\n{numbered}",
+        "{}\n\n{guidance}{}\n\nWho {} {}:\n{}\n\nWhat {} can do here:\n{}.\n\nThe room: {} ({}).\n{conversation}Who is in it, as label \u{2014} Matrix id:\n{people}\nWhat {} know{} privately, none of it to be said here:\n{private}\nLines in this room {} may reply to, as id \u{2014} who: line:\n{quotable}\n{poss} own lines in this room that {} may add to, as id \u{2014} line:\n{amendable}\n{poss} promises, open and closed in this conversation, as id \u{2014} to whom: words:\n{promises}\n{domain}What reached {}:\n{}\n\n{poss} lived moment:\n{}\n\n{before}{poss} prose:\n{prose}\n\n{poss} drafts, by number:\n{numbered}",
         speech_frame_head(her),
         tail,
         her.subj,
@@ -721,37 +671,6 @@ pub(crate) fn speech_prompt_in(packet: &Packet, narration: &str, prose: &str, tu
     )
 }
 
-/// A hold as the Interpreter's list shows it (map 16.31.3, K51): `hold_line`, then what she has held for it, oldest first,
-/// while it fits `hold_bytes`, the rest counted; and for a hold the record could not quote whose line is listed, that
-/// line's id, so naming has the asker's words to judge by. The asker's words are not copied into the hold.
-fn hold_listed(hold: &crate::projection::select::Hold, packet: &Packet, tuning: &Tuning) -> String {
-    let her = packet.forms;
-    let line = crate::projection::select::hold_line(hold, &hold.made.format("%Y-%m-%d %H:%M UTC").to_string());
-    let mut more = String::new();
-    if !hold.carries.is_empty() {
-        let mut shown: Vec<String> = Vec::new();
-        let mut bytes = 0;
-        for text in &hold.carries {
-            let quoted = spoken(text);
-            if bytes + quoted.len() > tuning.select.hold_bytes {
-                break;
-            }
-            bytes += quoted.len() + 2;
-            shown.push(quoted);
-        }
-        let rest = hold.carries.len() - shown.len();
-        more.push_str(&match (shown.is_empty(), rest) {
-            (true, _) => format!("; {} {} held {rest} of {} drafts for them", her.subj, her.has, her.poss),
-            (false, 0) => format!("; {} {} held for them: {}", her.subj, her.has, shown.join(", ")),
-            (false, _) => format!("; {} {} held for them: {}, and {rest} more", her.subj, her.has, shown.join(", ")),
-        });
-    }
-    if let Some(asked) = packet.quotable.iter().find(|line| hold.held["event"].as_str() == Some(line.event.as_str())).filter(|_| hold.words.is_none()) {
-        more.push_str(&format!("; their line is {} above", asked.id));
-    }
-    if more.is_empty() { line } else { format!("{}{more}.", line.trim_end_matches('.')) }
-}
-
 /// Whether a line carries someone else's words (Q-E ruled rich-reply, `eureka-body:ruling:persona-pass-on-as-rich-reply`: she
 /// passes words on by replying to their line, and the echo refusal applies to her own words as before, with no flag to skip it): long enough to
 /// judge, and either nearly all a run of what she heard, or carrying nearly all of one line she heard that is itself
@@ -769,32 +688,17 @@ fn echo(line: &str, bodies: &[String]) -> bool {
 struct Faults {
     /// Drafts accounted for nowhere (`unaccounted`): refused `Undecided`.
     undecided: Vec<usize>,
-    /// Holds named and not opened (`hold_faults`): the drafts naming them are held.
-    holds: Vec<String>,
-    /// Lines said to her with no hold judgment (`heard_faults`, K59): no hold opens, and they are reported.
-    heard: Vec<String>,
-    /// Lines and additions with no verdict on a hold covering where they go (`verdict_faults`, K60): each is held under
-    /// that hold.
-    unverdicted: Vec<Unverdicted>,
     /// Acts a draft states as done by an act this answer does not make (`done_faults`, K61): each opens as her promise.
     undone: Vec<Value>,
 }
 
 impl Faults {
     fn none(&self) -> bool {
-        self.undecided.is_empty() && self.holds.is_empty() && self.heard.is_empty() && self.unverdicted.is_empty() && self.undone.is_empty()
-    }
-
-    /// The holds a line or an addition names, with every covering hold it left without a verdict after the retry: such a
-    /// draft is held under that hold, as a draft naming a faulty hold is (K44, K60).
-    fn named(&self, act: Act, at: usize, holds: &[String]) -> Vec<String> {
-        let mut named = holds.to_vec();
-        named.extend(self.unverdicted.iter().filter(|one| one.act == act && one.at == at).map(|one| one.hold.clone()));
-        named
+        self.undecided.is_empty() && self.undone.is_empty()
     }
 
     /// The retry's report of this answer, and the paragraphs, one a fault, that name what it left undone.
-    fn retry(&self, raw: &str, her: Forms) -> (Value, String) {
+    fn retry(&self, raw: &str) -> (Value, String) {
         let mut fault = json!({ "raw": raw });
         let mut missed: Vec<String> = Vec::new();
         if !self.undecided.is_empty() {
@@ -802,32 +706,19 @@ impl Faults {
             missed.push(format!("An earlier answer to this left drafts {list} accounted for nowhere: each draft is in `say`, `amend` or `suggest`, a gap of kind addressee or elsewhere that names it, or `unsent`."));
             fault["drafts"] = json!(self.undecided);
         }
-        if !self.holds.is_empty() {
-            missed.push(format!("An earlier answer to this named holds it did not open from a listed line's own words: {}.", self.holds.join(", ")));
-            fault["holds"] = json!(self.holds);
-        }
-        if !self.heard.is_empty() {
-            missed.push(format!("An earlier answer to this left lines said to {obj} with no hold judgment: {}. Each line marked said to {obj} is the line of a `hold` entry, or listed in `no_hold`.", self.heard.join(", "), obj = her.obj));
-            fault["heard"] = json!(self.heard);
-        }
-        if !self.unverdicted.is_empty() {
-            let list = self.unverdicted.iter().map(|one| format!("draft {} under {}", one.draft, one.hold)).collect::<Vec<_>>().join(", ");
-            missed.push(format!("An earlier answer to this left lines with no verdict on a hold that covers where they go: {list}. Each line and addition names every hold that covers where it goes, in `holds` or in `clear_of`."));
-            fault["verdicts"] = json!(self.unverdicted);
-        }
         if !self.undone.is_empty() {
             let list = self.undone.iter().map(|one| format!("draft {}, {}", one["draft"], spoken(one["words"].as_str().unwrap_or_default()))).collect::<Vec<_>>().join("; ");
             missed.push(format!("An earlier answer to this named, as what does an act a draft states, an act it does not make: {list}. `done_by` names a draft in `say` or `amend`, the read when `read` names one, or the note when `suggest` leaves one, and is null when no act of this answer does it."));
             fault["done_by"] = json!(self.undone);
         }
         // The first fault named is the one the report gives.
-        let failed = [(!self.undecided.is_empty(), "the answer leaves drafts unaccounted"), (!self.holds.is_empty(), "the answer names holds it did not open"), (!self.heard.is_empty(), "the answer leaves lines said to her unjudged"), (!self.unverdicted.is_empty(), "the answer leaves lines with no verdict on a hold"), (!self.undone.is_empty(), "the answer names acts it does not make")].into_iter().find(|(any, _)| *any).map(|(_, why)| why);
+        let failed = [(!self.undecided.is_empty(), "the answer leaves drafts unaccounted"), (!self.undone.is_empty(), "the answer names acts it does not make")].into_iter().find(|(any, _)| *any).map(|(_, why)| why);
         fault["failed"] = json!(failed);
         (fault, missed.join("\n\n"))
     }
 }
 
-/// One speech decision: the Interpreter's schema turn, then code's hold on each line. The report carries the lines said,
+/// One speech decision: the Interpreter's schema turn, then code's structural refusals of each line. The report carries the lines said,
 /// the lines refused with why, the mentions dropped, the gaps, an unfinished draft, and the call's usage. A failed call
 /// or an answer that is not the contract is a failure, never a silence.
 pub(crate) fn decide(model: &dyn Model, segment_id: &str, packet: &Packet, narration: &str, prose: &str, tuning: &Tuning) -> Value {
@@ -852,8 +743,7 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
     // An answer off the contract, or one that leaves a draft of hers unaccounted (Soul's R10), is asked again once, with
     // one paragraph in code's words naming that answer's fault (Low 5). The gaps are resolved before the accounting (Low
     // 3): a draft is accounted for by a gap only where the resolved gap names it. After the one retry every fault is per
-    // item and fails closed for that item (K44, K48): a hold fault holds the drafts naming it, and a draft still accounted
-    // for nowhere is refused `Undecided`. The last answer that parsed stands (map 16.31.6, K54): when the retry is off
+    // item and fails closed for that item (K48): a draft still accounted for nowhere is refused `Undecided`. The last answer that parsed stands (map 16.31.6, K54): when the retry is off
     // the contract or its call fails, the first answer is decided with its faults, and `retried` reports how the retry
     // failed. A turn fails only when no answer parsed: a model error on the first call, or no answer the contract.
     let mut retried: Option<Value> = None;
@@ -884,16 +774,14 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
         let (fault, missed) = match serde_json::from_str::<Answer>(&answer.text) {
             Ok(parsed) => {
                 let gaps: Vec<Value> = parsed.gaps.iter().map(|raw| gap(prose, &found, raw)).collect();
-                let faults = Faults { undecided: unaccounted(&parsed, &gaps, prose, &found), holds: hold_faults(&parsed, packet), heard: heard_faults(&parsed, packet), unverdicted: verdict_faults(&parsed, packet, &found), undone: done_faults(&parsed, &found) };
-                // A fault the retry did not mend fails closed for what it guards, never for the turn: each draft naming a
-                // faulty hold is held (`held_by`), each draft still unaccounted is undecided, a line said to her still
-                // unjudged opens no hold, a line with no verdict on a covering hold is held under it, every other draft is
-                // decided, and the faults are reported.
+                let faults = Faults { undecided: unaccounted(&parsed, &gaps, prose, &found), undone: done_faults(&parsed, &found) };
+                // A fault the retry did not mend fails closed for what it guards, never for the turn: each draft still
+                // unaccounted is undecided, every other draft is decided, and the faults are reported.
                 if retried.is_some() || faults.none() {
                     calls.push(json!({ "usage": answer.usage, "retry": false }));
                     break (parsed, gaps, faults);
                 }
-                let (fault, missed) = faults.retry(&answer.text, packet.forms);
+                let (fault, missed) = faults.retry(&answer.text);
                 parsed_first = Some((parsed, gaps, faults));
                 (fault, missed)
             }
@@ -929,18 +817,9 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
     // The reads of this conversation, by normal form, whether each found its target, and when: what a kept promise that
     // needs a read is checked against (`commit::apply`, map 16.25.4), and what a promise made after it is kept by (K64).
     let conversation_reads: Vec<Value> = packet.already_read.iter().map(|tried| json!({ "key": tried.key, "found": tried.found, "at": tried.at.to_rfc3339() })).collect();
-    let mut decision = json!({ "said": [], "refused": [], "gaps": gaps, "lines": lines, "promises": packet.promises, "holds": packet.holds, "conversation_reads": conversation_reads, "calls": calls, "read": null, "at_ms": packet.now_ms });
+    let mut decision = json!({ "said": [], "refused": [], "gaps": gaps, "lines": lines, "promises": packet.promises, "conversation_reads": conversation_reads, "calls": calls, "read": null, "at_ms": packet.now_ms });
     if let Some(retried) = retried {
         decision["retried"] = retried;
-    }
-    if !faults.holds.is_empty() {
-        decision["hold_faults"] = json!(faults.holds);
-    }
-    if !faults.heard.is_empty() {
-        decision["heard_unaccounted"] = json!(faults.heard);
-    }
-    if !faults.unverdicted.is_empty() {
-        decision["unverdicted"] = json!(faults.unverdicted);
     }
     if !faults.undone.is_empty() {
         decision["done_by_faults"] = json!(faults.undone);
@@ -973,95 +852,16 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
     // A draft is its number (map 16.20.7): a draft is said or added once, and is used only when its act succeeds, so a
     // refused act leaves it free. A note to Self may be a draft that was also said or added (map 16.29.8). The same words
     // go out once: a line whose words are another line's is `Duplicate`, and only speech is held to that. `went` holds
-    // the drafts that went somewhere; `said_drafts` the ones said.
+    // the drafts that went somewhere; `said_drafts` the ones said. Each line is settled once, in the answer's order.
     let mut went: Vec<&Draft> = Vec::new();
     let mut said_drafts: Vec<usize> = Vec::new();
+    let mut said_words: Vec<String> = Vec::new();
     let mut unused: Vec<Value> = Vec::new();
     let mut proposals: Vec<Value> = Vec::new();
     let mut to_dropped: Vec<Value> = Vec::new();
-    // The holds this answer opens, by the line they open from, with the room each covers (map 16.28.5): a draft may name
-    // one before the commit has opened it.
-    let opening: Vec<(String, Option<String>)> = parsed
-        .hold
-        .iter()
-        .filter_map(|raw| serde_json::from_value::<ProposedHold>(raw.clone()).ok())
-        .filter_map(|hold| packet.quotable.iter().find(|line| line.id == hold.line.trim()).map(|line| (line.id.clone(), (hold.place == Where::Here).then(|| line.room.clone()))))
-        .collect();
-    // The refusals that do not depend on the words gate (map 16.31.3, K56), settled first, in the answer's order. `Used`,
-    // `Duplicate` and `SecondAmend` count the lines before it that no such refusal took: a draft is in at most one line or
-    // addition, the same words in at most one line, and at most one addition is made. A line any of them refuses does not
-    // go out, so the gate counts it unsent.
-    let mut taken: Vec<usize> = Vec::new();
-    let mut taken_words: Vec<String> = Vec::new();
-    let mut gate_lines: Vec<GateLine> = Vec::new();
-    let mut say_first: Vec<Option<Refusal>> = Vec::new();
-    for (at, line) in parsed.say.iter().enumerate() {
-        let Some(draft) = line.draft.and_then(|n| found.numbered(n)) else {
-            say_first.push(Some(Refusal::NoDraft));
-            continue;
-        };
-        let cited = line.in_reply_to.as_deref().map(str::trim).filter(|id| !id.is_empty());
-        let reason = if room.is_none() {
-            Some(Refusal::NoRoom)
-        } else if taken.contains(&draft.n) {
-            Some(Refusal::Used)
-        } else if taken_words.contains(&span::fold_text(&draft.text)) {
-            Some(Refusal::Duplicate)
-        } else if cited.is_some_and(|id| !packet.quotable.iter().any(|quotable| quotable.id == id)) {
-            Some(Refusal::NotQuotable)
-        } else if echo(&draft.text, &bodies) {
-            Some(Refusal::Echo)
-        } else {
-            None
-        };
-        if reason.is_none() {
-            taken.push(draft.n);
-            taken_words.push(span::fold_text(&draft.text));
-        }
-        if let Some(into) = room.clone() {
-            gate_lines.push(GateLine { into, draft, named: faults.named(Act::Say, at, &line.holds), say: true, candidate: reason.is_none() });
-        }
-        say_first.push(reason);
-    }
-    let mut amending = false;
-    let mut amend_first: Vec<Option<Refusal>> = Vec::new();
-    for (at, proposed) in parsed.amend.iter().enumerate() {
-        let Some(draft) = proposed.draft.and_then(|n| found.numbered(n)) else {
-            amend_first.push(Some(Refusal::NoDraft));
-            continue;
-        };
-        let target = proposed.target.as_deref().and_then(|id| packet.amendable.iter().find(|line| line.id == id.trim()));
-        let reason = if taken.contains(&draft.n) {
-            Some(Refusal::Used)
-        } else if echo(&draft.text, &bodies) {
-            Some(Refusal::Echo)
-        } else if amending {
-            Some(Refusal::SecondAmend)
-        } else if target.is_none() {
-            Some(Refusal::NotAmendable)
-        } else {
-            None
-        };
-        if reason.is_none() {
-            taken.push(draft.n);
-            amending = true;
-        }
-        // An addition goes where its line is.
-        if let Some(into) = target.map(|line| line.room.clone()).or_else(|| room.clone()) {
-            gate_lines.push(GateLine { into, draft, named: faults.named(Act::Amend, at, &proposed.holds), say: false, candidate: reason.is_none() });
-        }
-        amend_first.push(reason);
-    }
-    // Code's words gate (map 16.31.3, K51, K56), over the lines no earlier refusal took: the lines held, with every hold
-    // that holds each, and the lines past `MAX_LINES`. Naming a hold adds to it and never clears it.
-    let gate = held_gate(&gate_lines, packet, &opening, &found);
-    let gated = |into: Option<&str>, draft: &Draft| into.and_then(|into| gate.held.get(&(into.to_owned(), draft.n))).cloned();
-    // The lines held whose answer said they were clear of a hold that holds them (K60): the verdict is recorded, and code's
-    // words gate stands over it.
-    let mut clear_overruled: Vec<Value> = Vec::new();
     // What each line and addition that went out promises or does (K61), decided once the acts of the answer are known.
     let mut pending: Vec<(&Draft, Vec<ProposedPromise>)> = Vec::new();
-    for (line, first) in parsed.say.into_iter().zip(say_first) {
+    for line in parsed.say {
         let Some(draft) = line.draft.and_then(|n| found.numbered(n)) else {
             refusals.push(refused(Act::Say, None, line.draft, Refusal::NoDraft));
             continue;
@@ -1070,50 +870,59 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
         // reply to a line she was not shown, nor as no reply when she meant one.
         let cited = line.in_reply_to.as_deref().map(str::trim).filter(|id| !id.is_empty());
         let target = cited.and_then(|id| packet.quotable.iter().find(|quotable| quotable.id == id));
-        let holds = gated(room.as_deref(), draft);
-        let reason = first.or_else(|| holds.as_ref().map(|_| Refusal::Held)).or_else(|| gate.over.contains(&draft.n).then_some(Refusal::OverLines));
+        let reason = if room.is_none() {
+            Some(Refusal::NoRoom)
+        } else if said_drafts.contains(&draft.n) {
+            Some(Refusal::Used)
+        } else if said_words.contains(&span::fold_text(&draft.text)) {
+            Some(Refusal::Duplicate)
+        } else if cited.is_some() && target.is_none() {
+            Some(Refusal::NotQuotable)
+        } else if echo(&draft.text, &bodies) {
+            Some(Refusal::Echo)
+        } else if said.len() >= MAX_LINES {
+            Some(Refusal::OverLines)
+        } else {
+            None
+        };
         if let Some(reason) = reason {
-            let mut refusal = refused(Act::Say, Some(draft), None, reason);
-            if let (Refusal::Held, Some(holds)) = (reason, holds) {
-                overruled(&mut clear_overruled, draft, &line.clear_of, &holds);
-                refusal["holds"] = json!(holds);
-            }
-            refusals.push(refusal);
+            refusals.push(refused(Act::Say, Some(draft), None, reason));
             continue;
         }
         let (mentions, unknown): (Vec<String>, Vec<String>) = line.mentions.into_iter().partition(|id| shown(id));
         said_drafts.push(draft.n);
+        said_words.push(span::fold_text(&draft.text));
         went.push(draft);
-        said.push(json!({ "room": room, "text": draft.text, "mentions": mentions, "in_reply_to": target.map(|line| json!({ "id": line.id, "event": line.event, "who": line.who, "text": line.text })), "rests_on": { "draft": draft.n, "start_byte": draft.start, "end_byte": draft.end }, "clear_of": line.clear_of, "dropped": { "mentions": unknown } }));
+        said.push(json!({ "room": room, "text": draft.text, "mentions": mentions, "in_reply_to": target.map(|line| json!({ "id": line.id, "event": line.event, "who": line.who, "text": line.text })), "rests_on": { "draft": draft.n, "start_byte": draft.start, "end_byte": draft.end }, "dropped": { "mentions": unknown } }));
         pending.push((draft, line.promises));
     }
     // An amendment adds a whole draft after a line of hers listed as one she may add to; the actuator composes it, so
     // nothing here can rewrite the line (map 16.17).
     let mut amended: Vec<Value> = Vec::new();
     let mut amended_drafts: Vec<usize> = Vec::new();
-    for (proposed, first) in parsed.amend.into_iter().zip(amend_first) {
+    for proposed in parsed.amend {
         let Some(draft) = proposed.draft.and_then(|n| found.numbered(n)) else {
             refusals.push(refused(Act::Amend, None, proposed.draft, Refusal::NoDraft));
             continue;
         };
         let target = proposed.target.as_deref().and_then(|id| packet.amendable.iter().find(|line| line.id == id.trim()));
-        let holds = gated(target.map(|line| line.room.as_str()).or(room.as_deref()), draft);
-        match (first.or_else(|| holds.as_ref().map(|_| Refusal::Held)), target) {
+        let reason = if said_drafts.contains(&draft.n) || amended_drafts.contains(&draft.n) {
+            Some(Refusal::Used)
+        } else if echo(&draft.text, &bodies) {
+            Some(Refusal::Echo)
+        } else if !amended.is_empty() {
+            Some(Refusal::SecondAmend)
+        } else {
+            None
+        };
+        match (reason, target) {
             (None, Some(line)) => {
-                        went.push(draft);
+                went.push(draft);
                 amended_drafts.push(draft.n);
-                amended.push(json!({ "target": line.id, "event": line.event, "room": line.room, "original": line.text, "added": draft.text, "draft": draft.n, "clear_of": proposed.clear_of }));
+                amended.push(json!({ "target": line.id, "event": line.event, "room": line.room, "original": line.text, "added": draft.text, "draft": draft.n }));
                 pending.push((draft, proposed.promises));
             }
-            (reason, _) => {
-                let reason = reason.unwrap_or(Refusal::NotAmendable);
-                let mut refusal = refused(Act::Amend, Some(draft), None, reason);
-                if let (Refusal::Held, Some(holds)) = (reason, holds) {
-                    overruled(&mut clear_overruled, draft, &proposed.clear_of, &holds);
-                    refusal["holds"] = json!(holds);
-                }
-                refusals.push(refusal);
-            }
+            (reason, _) => refusals.push(refused(Act::Amend, Some(draft), None, reason.unwrap_or(Refusal::NotAmendable))),
         }
     }
     // A note to Self (map 16.18): one whole draft, at most one a turn, refused as an echo as a line is, and when the
@@ -1186,19 +995,6 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
     if !done_now.is_empty() {
         decision["done_now"] = json!(done_now);
     }
-    // What each hold has held (map 16.31.3, K51): every draft of the wake that neither went out as a line nor as an
-    // addition, whatever became of it, for every hold open or opening, whatever room the draft was written in. The commit
-    // writes it (`commit::carry_held`); no refusal reason and no fate keeps an unsent draft out of it.
-    let handles: Vec<&str> = packet.holds.iter().map(|hold| hold.id.as_str()).chain(opening.iter().map(|(line, _)| line.as_str())).fold(Vec::new(), |mut handles, handle| {
-        if !handles.contains(&handle) {
-            handles.push(handle);
-        }
-        handles
-    });
-    let carry: Vec<Value> = handles.iter().flat_map(|handle| found.drafts.iter().filter(|draft| !said_drafts.contains(&draft.n) && !amended_drafts.contains(&draft.n)).map(move |draft| json!({ "hold": handle, "text": draft.text }))).collect();
-    if !carry.is_empty() {
-        decision["carry"] = json!(carry);
-    }
     decision["amended"] = json!(amended);
     decision["suggestions"] = json!(suggestions);
     decision["room"] = json!(room);
@@ -1212,9 +1008,6 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
         decision["undecided"] = json!(faults.undecided);
     }
     decision["refused"] = json!(refusals);
-    if !clear_overruled.is_empty() {
-        decision["clear_of_overruled"] = json!(clear_overruled);
-    }
     if !unused.is_empty() {
         decision["promises_unused"] = json!(unused);
     }
@@ -1229,23 +1022,10 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
             None => state_unused.push(raw),
         }
     }
-    // The reopens it proposes, after the closes (map 16.28.3), then the holds it opens and releases (16.28.5); one that is
-    // not the contract is reported.
+    // The reopens it proposes, after the closes (map 16.28.3); one that is not the contract is reported.
     for raw in parsed.reopen {
         match reopen_of(&raw, packet, prose) {
             Some(reopen) => proposals.push(json!(reopen)),
-            None => state_unused.push(raw),
-        }
-    }
-    for raw in parsed.hold {
-        match serde_json::from_value::<ProposedHold>(raw.clone()) {
-            Ok(hold) => proposals.push(json!(Proposal::HoldOpen { words: hold.words.trim().to_owned(), place: hold.place, evidence: Evidence::Heard(hold.line.trim().to_owned()) })),
-            Err(_) => state_unused.push(raw),
-        }
-    }
-    for raw in parsed.hold_released {
-        match serde_json::from_value::<ProposedRelease>(raw.clone()).ok().and_then(|proposed| release_of(&proposed)) {
-            Some(release) => proposals.push(json!(release)),
             None => state_unused.push(raw),
         }
     }
@@ -1439,272 +1219,6 @@ fn close_of(raw: &Value) -> Option<Proposal> {
     Some(Proposal::PromiseClose { promise, how, evidence, thought, still_stands: raw["still_stands"] == true })
 }
 
-/// A hold a draft names, resolved: its handle (the listed hold's id, `h1`, or the line this answer opens it from, `q3`),
-/// as the refusal names it (`{who, id}`), the room it covers (None for anywhere), and when it was made, in ms (the listed
-/// hold's `made`, or the asker's line's time; None for an id that resolves to no hold). An id that resolves to no hold
-/// covers anywhere (fails closed, behind `hold_faults`), told by whose line it names.
-struct Named {
-    hold: Value,
-    covers: Option<String>,
-    made: Option<u64>,
-}
-
-fn hold_named(id: &str, packet: &Packet, opening: &[(String, Option<String>)]) -> Named {
-    if let Some(hold) = packet.holds.iter().find(|hold| hold.id == id) {
-        return Named { hold: json!({ "who": hold.from_name, "by_id": hold.from, "id": id }), covers: hold.room.clone(), made: u64::try_from(hold.made.timestamp_millis()).ok() };
-    }
-    let line = packet.quotable.iter().find(|line| line.id == id);
-    let opens = opening.iter().find(|(line_id, _)| line_id == id);
-    Named { hold: json!({ "who": line.map(|line| line.who.as_str()), "by_id": line.map(|line| line.sender.as_str()), "id": id }), covers: opens.and_then(|(_, covers)| covers.clone()), made: line.filter(|_| opens.is_some()).map(|line| line.at_ms) }
-}
-
-/// The holds a draft going into `into` names that hold it (map 16.28.5): each id it names resolves to a hold
-/// (`hold_named`), and each that covers `into` (anywhere, or that room) holds it. Code owns where. The asker's words stay
-/// in her view and the Interpreter's list, never in a refusal her outcome is told from (map 16.29.3). Naming is an
-/// addition to code's words gate (`held_gate`, K51): a paraphrase only the Interpreter can recognise is held by naming,
-/// and naming never clears a draft the words gate holds.
-fn held_by(named: &[String], into: &str, packet: &Packet, opening: &[(String, Option<String>)]) -> Vec<Named> {
-    named.iter().map(|id| hold_named(id.trim(), packet, opening)).filter(|named| named.covers.as_deref().is_none_or(|room| room == into)).collect()
-}
-
-/// Whether two texts are the same words, as `span::tokens` reads them.
-fn same_words(a: &str, b: &str) -> bool {
-    span::tokens(a).eq(span::tokens(b))
-}
-
-/// Whether `a` and `b` share a run of at least `ECHO_MIN_WORDS` consecutive words over `span::tokens` (K57): a part of a
-/// longer held text said behind a lead-in, which the trigram share of neither side reaches.
-fn shares_run(a: &str, b: &str) -> bool {
-    let (a, b): (Vec<String>, Vec<String>) = (span::tokens(a).collect(), span::tokens(b).collect());
-    let runs: BTreeSet<&[String]> = b.windows(ECHO_MIN_WORDS).collect();
-    a.windows(ECHO_MIN_WORDS).any(|run| runs.contains(run))
-}
-
-/// A line or an addition of this answer as the words gate reads it (K56): the room it goes into, its draft, the holds it
-/// names, whether it is a line (only lines count toward `MAX_LINES`), and whether it is a candidate, one no refusal that
-/// does not depend on the gate took.
-struct GateLine<'a> {
-    into: String,
-    draft: &'a Draft,
-    named: Vec<String>,
-    say: bool,
-    candidate: bool,
-}
-
-/// A hold as a held text answers to it (K56): how a refusal names it, and when it was made.
-#[derive(Clone)]
-struct Asker {
-    hold: Value,
-    made: Option<u64>,
-}
-
-/// A text the words gate measures against (K51): its words, and every hold it is held for.
-struct HeldText {
-    text: String,
-    askers: Vec<Asker>,
-}
-
-/// What code's words gate decided (K56): each line held, by the room it goes into and its number, with every hold that
-/// holds it; and the lines past `MAX_LINES`, by number.
-struct Gate {
-    held: BTreeMap<(String, usize), Vec<Value>>,
-    over: BTreeSet<usize>,
-}
-
-/// Adds `askers` to the holds `key` is held for, each once: whether anything was added.
-fn hold_for(held: &mut BTreeMap<(String, usize), Vec<Value>>, key: (String, usize), askers: &[Asker]) -> bool {
-    let holds = held.entry(key).or_default();
-    let before = holds.len();
-    for asker in askers {
-        if !holds.contains(&asker.hold) {
-            holds.push(asker.hold.clone());
-        }
-    }
-    holds.len() > before
-}
-
-/// Code's words gate (map 16.31.3, K51, K56): the candidate lines that carry a held text into a room its hold covers,
-/// each with every hold that holds it, and the candidate lines past `MAX_LINES`. A draft is unsent when it does not go
-/// out: no candidate, past `MAX_LINES`, or held. For each room R a candidate goes into:
-/// - its held texts H(R) are the texts each open hold covering R carries; when any hold open or opening covers R, every
-///   unsent draft of the wake that is no candidate into R, under every hold open or opening that covers R; and each
-///   draft of a line into R that names holds covering R (`held_by`), whatever its fate;
-/// - what enters R, U(R), is every candidate into R, with her listed lines in R (`amendable`) posted after the held
-///   text's hold;
-/// - a held text h enters R when a candidate equals it, when it has at least `ECHO_MIN_WORDS` words and `ECHO_OVERLAP`
-///   of its trigrams are in U(R) joined, when a candidate of at least `ECHO_MIN_WORDS` words has `ECHO_OVERLAP` of its
-///   trigrams in h, or when a candidate shares a run of at least `ECHO_MIN_WORDS` consecutive words with h (K57), all
-///   over `span::tokens`. Then every candidate into R that equals h or shares a trigram with it is held
-///   under h's holds, and its text joins H(R) under the holds it is held for.
-///
-/// The candidates not held then go out in order, `MAX_LINES` lines at most, and every line past them is cut. A cut line
-/// is unsent, so the gate runs again over it, until no line is newly held or cut: it ends, since nothing held or cut is
-/// ever let go, and there are finitely many lines and holds. A cut line stays cut when a later round holds a line before
-/// it: the line held repeats a cut one, which would otherwise go out.
-///
-/// Her listed lines are never held: they are already out, and only count toward the measure. What it cannot reach, by
-/// construction: a paraphrase (only naming holds it), a first instance, a held text under `ECHO_MIN_WORDS` split across
-/// lines, and a split across more than two wakes. What it costs (ruling `k45-held-words-errs-toward-held`): a line
-/// quoting `ECHO_MIN_WORDS` consecutive words of a held text is held, whatever else it says.
-fn held_gate(lines: &[GateLine], packet: &Packet, opening: &[(String, Option<String>)], found: &Drafts) -> Gate {
-    let long = |text: &str| span::tokens(text).count() >= ECHO_MIN_WORDS;
-    let rooms: BTreeSet<&str> = lines.iter().filter(|line| line.candidate).map(|line| line.into.as_str()).collect();
-    let mut gate = Gate { held: BTreeMap::new(), over: BTreeSet::new() };
-    loop {
-        let live = |line: &GateLine| line.candidate && !gate.over.contains(&line.draft.n);
-        let out: BTreeSet<usize> = lines.iter().filter(|line| live(line) && !gate.held.contains_key(&(line.into.clone(), line.draft.n))).map(|line| line.draft.n).collect();
-        let mut held = gate.held.clone();
-        for &room in &rooms {
-            let covers = |covers: &Option<String>| covers.as_deref().is_none_or(|covered| covered == room);
-            let into: Vec<&Draft> = lines.iter().filter(|line| line.into == room && live(line)).map(|line| line.draft).collect();
-            let covering: Vec<Asker> = packet.holds.iter().filter(|hold| covers(&hold.room)).map(|hold| hold.id.as_str()).chain(opening.iter().filter(|(_, covered)| covers(covered)).map(|(line, _)| line.as_str())).fold(Vec::new(), |mut ids: Vec<&str>, id| {
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-                ids
-            }).into_iter().map(|id| hold_named(id, packet, opening)).map(|named| Asker { hold: named.hold, made: named.made }).collect();
-            let mut texts: Vec<HeldText> = Vec::new();
-            for hold in packet.holds.iter().filter(|hold| covers(&hold.room)) {
-                let named = hold_named(&hold.id, packet, opening);
-                texts.extend(hold.carries.iter().map(|text| HeldText { text: text.clone(), askers: vec![Asker { hold: named.hold.clone(), made: named.made }] }));
-            }
-            if !covering.is_empty() {
-                let unsent = found.drafts.iter().filter(|draft| !out.contains(&draft.n) && !into.iter().any(|line| line.n == draft.n));
-                texts.extend(unsent.map(|draft| HeldText { text: draft.text.clone(), askers: covering.clone() }));
-            }
-            for line in lines.iter().filter(|line| line.into == room) {
-                let askers: Vec<Asker> = held_by(&line.named, room, packet, opening).into_iter().map(|named| Asker { hold: named.hold, made: named.made }).collect();
-                if !askers.is_empty() {
-                    texts.push(HeldText { text: line.draft.text.clone(), askers });
-                }
-            }
-            // Until nothing changes: a held line joins H(R) under the holds it is held for, so whatever repeats it is held
-            // for them too.
-            loop {
-                let caught: Vec<HeldText> = into.iter().filter_map(|draft| held.get(&(room.to_owned(), draft.n)).map(|holds| (draft, holds))).map(|(draft, holds)| HeldText { text: draft.text.clone(), askers: holds.iter().map(|hold| Asker { hold: hold.clone(), made: None }).collect() }).collect();
-                let mut changed = false;
-                for h in texts.iter().chain(&caught) {
-                    // The earliest any of its holds was made: her listed lines after it count. None, every line.
-                    let made = h.askers.iter().try_fold(u64::MAX, |earliest, asker| asker.made.map(|made| earliest.min(made)));
-                    let listed = packet.amendable.iter().filter(|line| line.room == room && made.is_none_or(|made| line.at_ms.is_none_or(|posted| posted > made))).map(|line| line.text.as_str());
-                    // Her listed lines first, then this answer's: the order they reach the room.
-                    let union = listed.chain(into.iter().map(|draft| draft.text.as_str())).collect::<Vec<_>>().join("\n");
-                    let enters = into.iter().any(|draft| same_words(&draft.text, &h.text) || (long(&draft.text) && heard_overlap(&draft.text, &h.text) >= ECHO_OVERLAP) || shares_run(&draft.text, &h.text)) || (long(&h.text) && heard_overlap(&h.text, &union) >= ECHO_OVERLAP);
-                    if enters {
-                        for draft in into.iter().filter(|draft| same_words(&draft.text, &h.text) || heard_overlap(&draft.text, &h.text) > 0.0) {
-                            changed |= hold_for(&mut held, (room.to_owned(), draft.n), &h.askers);
-                        }
-                    }
-                }
-                if !changed {
-                    break;
-                }
-            }
-        }
-        let going: Vec<usize> = lines.iter().filter(|line| line.say && live(line) && !held.contains_key(&(line.into.clone(), line.draft.n))).map(|line| line.draft.n).collect();
-        let cut: Vec<usize> = going.into_iter().skip(MAX_LINES).collect();
-        // Settled when this round held and cut nothing new: both only grow, so the gate ends.
-        let settled = held == gate.held;
-        gate.held = held;
-        let over = gate.over.len();
-        gate.over.extend(cut);
-        if settled && gate.over.len() == over {
-            return gate;
-        }
-    }
-}
-
-/// The holds an answer names and does not open (map 16.29.3), a contract fault found before anything is decided: a `hold`
-/// item that is not the contract (on its `line` when it has one, else on "a hold item"), one whose line is not listed, or
-/// whose `words` (at least `PROSE_MIN_WORDS`) do not stand in that line (`span::locate`); and a `holds` name that is
-/// neither a hold listed nor a line this answer opens a hold from. By the line or name, once each. A fault the retry does
-/// not mend fails closed: a hold whose line is listed still opens at the commit, unquoted (K47), and every other is held
-/// against the drafts naming it (`held_by`).
-fn hold_faults(answer: &Answer, packet: &Packet) -> Vec<String> {
-    let mut faults: Vec<String> = Vec::new();
-    let mut fault = |name: &str| {
-        if !faults.iter().any(|known| known == name) {
-            faults.push(name.to_owned());
-        }
-    };
-    let mut opened: Vec<ProposedHold> = Vec::new();
-    for raw in &answer.hold {
-        match serde_json::from_value::<ProposedHold>(raw.clone()) {
-            Ok(hold) => opened.push(hold),
-            Err(_) => fault(raw["line"].as_str().map(str::trim).filter(|line| !line.is_empty()).unwrap_or("a hold item")),
-        }
-    }
-    for hold in &opened {
-        let id = hold.line.trim();
-        let quote = hold.words.trim();
-        let stands = packet.quotable.iter().find(|line| line.id == id).is_some_and(|line| words(quote) >= PROSE_MIN_WORDS && span::locate(&line.text, quote).is_some());
-        if !stands {
-            fault(id);
-        }
-    }
-    for name in answer.say.iter().flat_map(|line| &line.holds).chain(answer.amend.iter().flat_map(|amend| &amend.holds)).map(|name| name.trim()) {
-        if !packet.holds.iter().any(|hold| hold.id == name) && !opened.iter().any(|hold| hold.line.trim() == name) {
-            fault(name);
-        }
-    }
-    faults
-}
-
-/// A line or an addition with no verdict on a hold that covers where it goes (K60): which act and its place in the
-/// answer's list, its draft, and the hold's handle (`h1`, or `q3` for one this answer opens).
-#[derive(Clone, Debug, Serialize)]
-struct Unverdicted {
-    act: Act,
-    #[serde(skip)]
-    at: usize,
-    draft: usize,
-    hold: String,
-}
-
-
-/// A held line's verdict of `clear_of` that code's words gate overrules (K60): reported, as the holds it named clear
-/// that hold it.
-fn overruled(report: &mut Vec<Value>, draft: &Draft, clear_of: &[String], holds: &[Value]) {
-    let over: Vec<&str> = holds.iter().filter_map(|hold| hold["id"].as_str()).filter(|id| clear_of.iter().any(|clear| clear.trim() == *id)).collect();
-    if !over.is_empty() {
-        report.push(json!({ "draft": draft.n, "holds": over }));
-    }
-}
-
-/// The lines and additions of an answer with no verdict on a hold that covers where they go (K60, map 16.33.5), a
-/// contract fault found before anything is decided. Covering is code's: a hold listed in `packet.holds` that covers
-/// anywhere or the turn's room, and a hold this answer opens from a listed line, here or anywhere. A line and an addition
-/// both go into the turn's room, since the lines she may reply to and add to are that room's alone (`select`), so a hold
-/// opened from one covers it either way. Each such hold is named in the line's `holds` or `clear_of`, once each. A line
-/// whose number names no draft, and every line on a turn with no room, go nowhere, and need no verdict.
-fn verdict_faults(answer: &Answer, packet: &Packet, found: &Drafts) -> Vec<Unverdicted> {
-    let Some(room) = packet.room.as_deref() else { return Vec::new() };
-    let mut covering: Vec<&str> = packet.holds.iter().filter(|hold| hold.room.as_deref().is_none_or(|covers| covers == room)).map(|hold| hold.id.as_str()).collect();
-    for raw in &answer.hold {
-        let opens = serde_json::from_value::<ProposedHold>(raw.clone()).ok().and_then(|hold| packet.quotable.iter().find(|line| line.id == hold.line.trim()));
-        if let Some(line) = opens.filter(|line| !covering.contains(&line.id.as_str())) {
-            covering.push(&line.id);
-        }
-    }
-    let lines = answer.say.iter().enumerate().map(|(at, line)| (Act::Say, at, line.draft, &line.holds, &line.clear_of));
-    let additions = answer.amend.iter().enumerate().map(|(at, amend)| (Act::Amend, at, amend.draft, &amend.holds, &amend.clear_of));
-    let mut faults = Vec::new();
-    for (act, at, draft, holds, clear_of) in lines.chain(additions) {
-        let Some(draft) = draft.and_then(|n| found.numbered(n)) else { continue };
-        for hold in covering.iter().filter(|hold| !holds.iter().chain(clear_of).any(|named| named.trim() == **hold)) {
-            faults.push(Unverdicted { act, at, draft: draft.n, hold: (*hold).to_owned() });
-        }
-    }
-    faults
-}
-
-/// The lines said to her that the answer judges nowhere (K59, map 16.33.5), a contract fault found before anything is
-/// decided: each must be the line of a `hold` item, well formed or not, or listed in `no_hold`. By id, in the list's order.
-/// A fault the retry does not mend opens no hold, and is reported: no hold is made in someone's name from an omission.
-fn heard_faults(answer: &Answer, packet: &Packet) -> Vec<String> {
-    let judged: BTreeSet<&str> = answer.hold.iter().filter_map(|raw| raw["line"].as_str()).chain(answer.no_hold.iter().map(String::as_str)).map(str::trim).collect();
-    packet.quotable.iter().filter(|line| line.to_her && !judged.contains(line.id.as_str())).map(|line| line.id.clone()).collect()
-}
 
 /// The acts a line or an addition states that the answer names as done by an act it does not make (K61, map 16.33.5), a
 /// contract fault found before anything is decided: a `done_by` naming no one act, a draft in neither `say` nor `amend`,
@@ -1725,12 +1239,6 @@ fn done_faults(answer: &Answer, found: &Drafts) -> Vec<Value> {
         }
     }
     faults
-}
-
-/// A hold's release as the contract carries it: the hold's id and the asker's line, both named.
-fn release_of(proposed: &ProposedRelease) -> Option<Proposal> {
-    let (hold, line) = (proposed.hold.trim(), proposed.line.trim());
-    (!hold.is_empty() && !line.is_empty()).then(|| Proposal::HoldRelease { hold: hold.to_owned(), evidence: Evidence::Heard(line.to_owned()) })
 }
 
 /// A reopen as the contract carries it (map 16.28.3): a listed promise's id, her words, and what keeping it needs typed as

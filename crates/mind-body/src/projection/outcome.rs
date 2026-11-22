@@ -205,7 +205,6 @@ pub(crate) struct Posted {
     pub room: String,
     pub text: String,
     /// When it went out, in ms: the receipt's own time, else the decision's (`at_ms`); none when the record has neither.
-    /// What a hold measures her listed lines against (K51).
     pub at_ms: Option<u64>,
 }
 
@@ -282,14 +281,6 @@ enum Part {
     /// A draft she chose not to send (`unsent`, declined): it did not go out, and the thought the Interpreter cited as her
     /// choice is shown beside it, so a misread decline is a record she can see (map 16.26, 16.29.2).
     Declined { room: Option<String>, text: Words, thought: Words, reach: bool },
-    /// A draft code did not send because someone asked her to hold what it carries there (`Held`, map 16.28.5): each who
-    /// asked (K56).
-    /// Their words are in her "Held for others" view, never here (map 16.29.3). `text` is her draft, kept only so that
-    /// `settle` can check it against the receipts (K49); it is never rendered.
-    HeldFor { room: Option<String>, askers: Vec<Person>, text: Words, reach: bool },
-    /// Words of hers a receipt shows in a room a hold covers, from a draft code refused `Held` (K45): a broken hold, told
-    /// so that a leak by any path is a record she sees, never an omission. Who asked; never the words.
-    HoldBroken { room: String, askers: Vec<Person> },
     /// A read she performed (map 16.22.3): what, in code's words; never its content, which is in her view while the
     /// conversation lasts (K26), and no sentence about what she lacks.
     Read { what: ReadName },
@@ -317,8 +308,6 @@ pub(crate) struct Outcome {
     /// What the record held that she is not told, and why: reported, never shown to her.
     pub omitted: Vec<String>,
     pub posted: Vec<Posted>,
-    /// The held drafts a receipt shows in a room their hold covers (K45): told as `HoldBroken`, and reported here.
-    pub hold_broken: Vec<String>,
 }
 
 fn words(value: &Value) -> Option<String> {
@@ -390,15 +379,6 @@ pub(crate) fn outcome_of(record: &Value, names: &Names) -> Option<Outcome> {
                 outcome.parts.push(Part::NotAmended { refusal: None, room: room.clone(), added, reach: false });
             }
             (Ok(reason @ (Refusal::Private | Refusal::SecondNote)), Some(_)) => outcome.parts.push(Part::NoteRefused(reason)),
-            // A `Held` refusal is always told (K45), and rows with the same text once.
-            (Ok(Refusal::Held), Some(text)) => match outcome.parts.iter().position(|part| matches!(part, Part::HeldFor { room: held, text: told, .. } if *held == room && *told == text)) {
-                Some(told) => rows.push((&refusal["draft"], told)),
-                None => {
-                    let askers = refusal["holds"].as_array().into_iter().flatten().filter_map(|hold| person(&hold["who"], &hold["by_id"])).collect();
-                    rows.push((&refusal["draft"], at));
-                    outcome.parts.push(Part::HeldFor { room: room.clone(), askers, text, reach: false });
-                }
-            },
             _ => outcome.omitted.push(format!("a refusal she is not told ({}): {}", refusal["reason"], refusal["why"])),
         }
     }
@@ -583,9 +563,8 @@ pub(crate) fn outcome_of(record: &Value, names: &Names) -> Option<Outcome> {
 
 /// The one owner of "reached" (K49, I16.10): every row that says words of hers did not reach a room is checked against
 /// the receipts, by the row's own room and text, here and nowhere else. A posted line there, or an addition there whose
-/// `edited` receipt has no refusal, means her words reached it, so the row would be false: it is omitted and reported,
-/// except a held draft, which is told as a broken hold (K45) and reported. Rows that are receipts (`Said`, `Promise`,
-/// `Amended`) are untouched.
+/// `edited` receipt has no refusal, means her words reached it, so the row would be false: it is omitted and reported.
+/// Rows that are receipts (`Said`, `Promise`, `Amended`) are untouched.
 fn settle(outcome: &mut Outcome, receipts: &[Posted], record: &Value) {
     let added = |room: &str, text: &Words| {
         record["interpreter"]["amended"].as_array().into_iter().flatten().any(|amended| {
@@ -598,23 +577,7 @@ fn settle(outcome: &mut Outcome, receipts: &[Posted], record: &Value) {
             outcome.parts.push(part);
             continue;
         };
-        match part {
-            Part::HeldFor { askers, .. } => {
-                outcome.hold_broken.push(format!("{room}: {text}"));
-                outcome.parts.push(Part::HoldBroken { room, askers });
-            }
-            part => outcome.omitted.push(format!("a {} of words a receipt shows reached {room}: {text}", part.row())),
-        }
-    }
-}
-
-/// Each person in `people`, in this form, as one name: "A", "A and B", "A, B and C"; someone, when the record names no one.
-fn named(form: Form, people: &[Person]) -> String {
-    let names: Vec<String> = people.iter().map(|person| form.person(person)).collect();
-    match names.split_last() {
-        None => "someone".to_owned(),
-        Some((last, [])) => last.clone(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        outcome.omitted.push(format!("a {} of words a receipt shows reached {room}: {text}", part.row()));
     }
 }
 
@@ -632,14 +595,14 @@ impl Part {
     /// Whether a reach she cannot do names this row's draft (K63).
     fn reaches(&self) -> bool {
         match self {
-            Self::Refused { reach, .. } | Self::Gap { reach, .. } | Self::NotAmended { reach, .. } | Self::Declined { reach, .. } | Self::HeldFor { reach, .. } => *reach,
+            Self::Refused { reach, .. } | Self::Gap { reach, .. } | Self::NotAmended { reach, .. } | Self::Declined { reach, .. } => *reach,
             _ => false,
         }
     }
 
     /// Tells this draft's row that a reach she cannot do names it (K63).
     fn add_reach(&mut self) {
-        if let Self::Refused { reach, .. } | Self::Gap { reach, .. } | Self::NotAmended { reach, .. } | Self::Declined { reach, .. } | Self::HeldFor { reach, .. } = self {
+        if let Self::Refused { reach, .. } | Self::Gap { reach, .. } | Self::NotAmended { reach, .. } | Self::Declined { reach, .. } = self {
             *reach = true;
         }
     }
@@ -648,7 +611,7 @@ impl Part {
     /// receipts. None for a row that is a receipt, or that carries no words of hers.
     fn own_words(&self) -> Option<(Option<&str>, &Words)> {
         match self {
-            Self::Refused { room, text, .. } | Self::Unfinished { room, text, .. } | Self::Declined { room, text, .. } | Self::HeldFor { room, text, .. } => Some((room.as_deref(), text)),
+            Self::Refused { room, text, .. } | Self::Unfinished { room, text, .. } | Self::Declined { room, text, .. } => Some((room.as_deref(), text)),
             Self::Gap { room, quote: Quote::Wrote(text), .. } => Some((room.as_deref(), text)),
             Self::NotAmended { room, added, .. } => Some((room.as_deref(), added)),
             _ => None,
@@ -662,7 +625,6 @@ impl Part {
             Self::Gap { .. } => "gap",
             Self::Unfinished { .. } => "unfinished draft",
             Self::Declined { .. } => "declined draft",
-            Self::HeldFor { .. } => "held draft",
             Self::NotAmended { .. } => "unmade addition",
             _ => "row",
         }
@@ -673,7 +635,7 @@ impl Part {
     fn rank(&self) -> u8 {
         match self {
             Self::Failed => 0,
-            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::Declined { .. } | Self::HeldFor { .. } | Self::HoldBroken { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) | Self::NowUndone { .. } | Self::StillOpen { .. } | Self::ReadFailed { .. } | Self::ReadRefused { .. } => 1,
+            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::Declined { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) | Self::NowUndone { .. } | Self::StillOpen { .. } | Self::ReadFailed { .. } | Self::ReadRefused { .. } => 1,
             Self::Promise { .. } | Self::Amended { promise: true, .. } => 2,
             Self::Said { .. } | Self::Amended { .. } | Self::NoteLeft(_) | Self::Closed { .. } | Self::Read { .. } => 3,
             Self::BrokeAfter { .. } => 4,
@@ -706,12 +668,11 @@ impl Part {
             },
             Self::Refused { reason: Refusal::Echo, room, .. } | Self::Gap { kind: GapKind::Unwritten | GapKind::Unresolved, room, .. } => format!("Nothing reached {}.", place(room)),
             Self::Refused { reason: Refusal::NoRoom, .. } => "Nothing reached anyone.".to_owned(),
-            Self::Refused { room, .. } | Self::Unfinished { room, .. } | Self::Declined { room, .. } | Self::HeldFor { room, .. } => format!("Nothing of this reached {}:", place(room)),
+            Self::Refused { room, .. } | Self::Unfinished { room, .. } | Self::Declined { room, .. } => format!("Nothing of this reached {}:", place(room)),
             Self::Gap { kind: GapKind::Addressee | GapKind::Elsewhere, .. } => "Nothing reached anyone.".to_owned(),
             Self::Gap { kind: GapKind::MissingAffordance, .. } => "Nothing happened.".to_owned(),
             Self::NotAmended { refusal: None, room, .. } => format!("Nothing changed, and nothing reached {}:", place(room)),
             Self::NotAmended { refusal: Some(_), room, .. } => format!("Nothing changed in {}:", place(room)),
-            Self::HoldBroken { room, askers } => format!("{} has words {subj} wrote that {} asked {obj} to hold there.", capitalized(room), named(form, askers)),
             Self::NoteRefused(Refusal::SecondNote) => "No second note was left:".to_owned(),
             Self::NoteRefused(_) => "No note was left:".to_owned(),
             Self::Failed => format!("Nothing reached the room, and nothing {subj} meant last time happened:"),
@@ -780,8 +741,6 @@ impl Part {
             Self::Unfinished { text, by_limit: false, .. } => format!(" the turn ended before {subj} finished writing it.{}", drafted(text)),
             Self::Unfinished { text, by_limit: true, .. } => format!(" the length limit cut it before {subj} finished writing it.{}", drafted(text)),
             Self::Declined { text, thought, .. } => format!(" {subj} chose not to send it.{}{}", shown(&Quote::Thought(thought.clone())), drafted(text)),
-            Self::HeldFor { askers, .. } => format!(" {} asked {obj} to hold it, and it was not sent.{reach}", named(form, askers)),
-            Self::HoldBroken { .. } => String::new(),
             Self::NotAmended { refusal: None, added, .. } => format!(" the line {subj} meant to add to is not one {subj} can add to here.{}", drafted(added)),
             Self::NotAmended { refusal: Some(refusal), added, .. } => {
                 let why = match refusal {
