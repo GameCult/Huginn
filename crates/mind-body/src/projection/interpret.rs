@@ -867,7 +867,9 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
         let answer = match model.ask(&request_id, &tuning.interpreter.model, &asking, Some(SPEECH_SCHEMA)) {
             Ok(answer) => answer,
             Err(failed) => {
-                calls.push(json!({ "usage": failed.usage, "retry": false }));
+                // A failed call names why, as the connector said it (K66): a turn cut at the output cap reads "the model's
+                // turn ended early: MaxOutputTokens".
+                calls.push(json!({ "usage": failed.usage, "retry": false, "failed": failed.reason }));
                 let mut fault = json!({ "failed": failed.reason });
                 if let Some(first) = parsed_first.take() {
                     fault["retried"] = retried.take().unwrap_or_default();
