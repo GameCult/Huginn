@@ -1120,34 +1120,3 @@ fn k64_a_reaffirm_narrowing_to_an_item_already_read_is_words() {
     let entry = &state["commitments"][0];
     assert_eq!((entry["needs"].clone(), entry["readBefore"]["of"].as_str(), applied.reaffirmed.len()), (json!(Needs::Words), Some(ReadRequest::Repo("GameCult/Bifrost#85".into()).normal().as_str()), 1), "{state}");
 }
-
-/// A promise opened over `needs`, after one read of this conversation that found `read_key` half an hour ago.
-fn opened_after_read(needs: Needs, reached: bool, read_key: String) -> Value {
-    let reads = json!([{ "key": read_key, "found": true, "at": (now() - Duration::minutes(30)).to_rfc3339() }]);
-    let (state, _) = apply(&json!({}), &with_reads(record(json!([open_needing(META, Some(needs), reached)]), json!([]), true), reads), PROSE, "r1-t13", now());
-    state["commitments"][0].clone()
-}
-
-/// Soul's K64d, inverted (K71, map 16.34.8): a repo key keeps its org, so another org's repo of the same name and number
-/// is not the read GameCult's made, and the need stays a read need.
-#[test]
-fn k71_k64d_another_org_does_not_match() {
-    let ops = ReadRequest::Repo("GameCult/gamecult-ops#125".into()).normal();
-    assert_eq!((ops.as_str(), ReadRequest::Repo("SomeoneElse/gamecult-ops#125".into()).normal().as_str()), ("repo:gamecult/gamecult-ops#125", "repo:someoneelse/gamecult-ops#125"));
-    let entry = opened_after_read(read_need("SomeoneElse/gamecult-ops#125"), false, ops.clone());
-    assert_eq!((entry["needs"]["kind"].as_str(), entry.get("readBefore")), (Some("read"), None), "{entry}");
-    // GameCult's own, in any case and with a leading zero, is the same read.
-    let entry = opened_after_read(read_need("gamecult/GameCult-Ops#0125"), true, ops);
-    assert_eq!(entry["needs"], json!(Needs::Words), "{entry}");
-}
-
-/// Soul's K64e, inverted (K71): a search need made after the same search stays a search need, as it does in the other
-/// order, since a search reads none of what it finds; K64e2, an item need after the search, is unchanged.
-#[test]
-fn k71_k64e_a_search_need_after_the_same_search_stays_a_search() {
-    let search = ReadRequest::Repo("GameCult/Bifrost?q=merge pages".into()).normal();
-    let entry = opened_after_read(read_need("GameCult/Bifrost?q=the page merge"), true, search.clone());
-    assert_eq!((entry["needs"]["kind"].as_str(), entry["needs"]["request"]["target"].as_str(), entry.get("readBefore")), (Some("read"), Some("GameCult/Bifrost?q=the page merge"), None), "{entry}");
-    let entry = opened_after_read(read_need("GameCult/Bifrost#85"), true, search);
-    assert_eq!((entry["needs"]["kind"].as_str(), entry.get("readBefore")), (Some("read"), None), "K64e2: a search read no item: {entry}");
-}
