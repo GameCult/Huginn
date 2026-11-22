@@ -437,7 +437,7 @@ fn carry_held(state: &mut Value, record: &Value, applied: &mut Applied) {
         };
         let listed = decision["holds"].as_array().into_iter().flatten().find(|listed| listed["id"].as_str() == Some(handle)).map(|listed| listed["entry"].clone());
         let line = decision["lines"].as_array().into_iter().flatten().find(|line| line["id"].as_str() == Some(handle)).map(|line| line["event"].clone());
-        let hold = state["holds"].as_array_mut().into_iter().flatten().find(|hold| {
+        let hold = state.get_mut("holds").and_then(Value::as_array_mut).into_iter().flatten().find(|hold| {
             hold["status"] == "open" && (listed.as_ref().is_some_and(|entry| hold["id"] == *entry) || line.as_ref().is_some_and(|event| hold["event"] == *event))
         });
         let Some(hold) = hold else {

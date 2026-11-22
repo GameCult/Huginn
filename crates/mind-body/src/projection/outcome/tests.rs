@@ -442,7 +442,12 @@ fn k49_every_row_with_words_is_settled_by_its_room() {
         let here = at(MINDS);
         let not_reached = |outcome: &Outcome| outcome.lines(packet().forms).into_iter().filter(|line| line.starts_with("- Nothing")).count();
         assert_eq!(not_reached(&here), 0, "{row}: {:?}", here.lines(packet().forms));
-        assert!(here.omitted.iter().any(|why| why == &format!("a {row} of words a receipt shows reached {MINDS}: {SENTINEL}")), "{row}: {:?}", here.omitted);
+        if row == "held draft" {
+            // K45: a held draft that reached its room is a broken hold, told and reported, never omitted.
+            assert_eq!(here.hold_broken, [format!("{MINDS}: {SENTINEL}")], "{row}: {:?}", here.omitted);
+        } else {
+            assert!(here.omitted.iter().any(|why| why == &format!("a {row} of words a receipt shows reached {MINDS}: {SENTINEL}")), "{row}: {:?}", here.omitted);
+        }
         let elsewhere = at(SWARM);
         assert_eq!(not_reached(&elsewhere), 1, "{row}: {:?}", elsewhere.lines(packet().forms));
         assert!(!elsewhere.omitted.iter().any(|why| why.contains("a receipt shows reached")), "{row}: {:?}", elsewhere.omitted);

@@ -1763,7 +1763,7 @@ fn k39_held_for_quotes_no_askers_words() {
     packet.holds = vec![listed];
     let decision = answered(&packet, X1_LIBBY_R1, json!({ "say": [say_holding(1, json!(["h1"])), say_holding(2, json!([]))], "gaps": [] }));
     let refused = &decision["refused"][0];
-    assert_eq!((refused["reason"].as_str(), refused["hold"].clone()), (Some("held"), json!({ "who": "Meta" })), "{decision}");
+    assert_eq!((refused["reason"].as_str(), refused["hold"].clone()), (Some("held"), json!({ "who": "Meta", "id": "h1" })), "{decision}");
     let posted: Vec<Value> = decision["said"].as_array().unwrap().iter().map(|line| json!({ "event": "9", "room": line["room"], "text": line["text"] })).collect();
     let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": [] })).unwrap().lines(packet.forms);
     let held = told.iter().find(|line| line.contains("asked him to hold it")).unwrap_or_else(|| panic!("{told:?}"));
@@ -1780,7 +1780,8 @@ fn k39_unquoted_hold_is_retried() {
     assert_eq!((decision["retried"]["failed"].as_str(), decision["retried"]["holds"].clone()), (Some("the answer names holds it did not open"), json!(["q3"])), "{decision}");
     let prompts = speech_prompts(&model);
     assert!(prompts.len() == 2 && prompts[1].contains("named holds it did not open from a listed line's own words: q3."), "{prompts:?}");
-    assert_eq!((texts(&decision), decision["refused"][0]["reason"].as_str()), (vec!["Meta, the draft is ready, and I'm holding it".to_owned()], Some("held")), "{decision}");
+    // K45: draft 2 repeats draft 1, so it is held by its words.
+    assert_eq!((texts(&decision), decision["refused"][0]["reason"].as_str()), (Vec::<String>::new(), Some("held")), "{decision}");
     let (state, applied) = committed(&decision, X1_LIBBY_R1);
     assert_eq!((applied.held.len(), state["holds"][0]["words"].as_str()), (1, Some("hold it, don't post it in here yet")), "{applied:?}");
     // Her next turn's packet lists it.
