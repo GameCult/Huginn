@@ -35,6 +35,10 @@ use super::read::{ReadRequest, answers, repo_name};
 pub(crate) const CLOSED_KEPT_DAYS: i64 = 7;
 /// How many reaffirmations, and how many reopenings, an entry keeps: the newest.
 const REAFFIRMED_KEPT: usize = 3;
+/// The most of her own held drafts a hold carries (K45): the oldest drop.
+const CARRIES_KEPT: usize = 4;
+/// The most bytes of one held draft a hold carries (K45).
+const CARRY_BYTES: usize = 1200;
 /// The fewest words a passage of her prose cited as evidence may be (section 4.1's `source_quote`).
 pub(crate) const PROSE_MIN_WORDS: usize = 4;
 
@@ -361,6 +365,8 @@ pub(crate) struct Applied {
     /// The holds opened (`hold_open`, map 16.28.5), and the holds released (`hold_release`), as they now stand.
     pub held: Vec<Value>,
     pub unheld: Vec<Value>,
+    /// The `Held` refusals whose hold no hold of hers answers (K45): their words are carried nowhere.
+    pub held_unrecorded: Vec<Value>,
 }
 
 /// The one applier: her state with one turn's proposals applied, as deltas to `state` as it stands at commit, and what
@@ -412,9 +418,43 @@ pub(crate) fn apply(state: &Value, record: &Value, prose: &str, key: &str, now: 
             applied.refused.push(json!({ "proposal": raw, "reason": reason }));
         }
     }
+    carry_held(&mut state, record, &mut applied);
     block_on_failed_reads(&mut state, record, &mut applied);
     receive_reads(&mut state, record, key, now, &mut applied);
     (state, applied)
+}
+
+/// Each `Held` refusal's draft, carried by its hold (map 16.30.2, K45), after the holds this apply opened: the hold's
+/// handle is a hold listed to the Interpreter (`h1`), or the line an open hold opened from (`q3`). Duplicates are
+/// skipped, at most `CARRIES_KEPT` are kept (the oldest drop), and each is held to `CARRY_BYTES`. A handle no open hold
+/// answers carries nothing, and is reported. The decision proposes and the commit writes.
+fn carry_held(state: &mut Value, record: &Value, applied: &mut Applied) {
+    let decision = &record["interpreter"];
+    for refusal in decision["refused"].as_array().into_iter().flatten().filter(|refusal| refusal["reason"] == "held") {
+        let (Some(text), Some(handle)) = (refusal["text"].as_str(), refusal["hold"]["id"].as_str()) else {
+            applied.held_unrecorded.push(refusal.clone());
+            continue;
+        };
+        let listed = decision["holds"].as_array().into_iter().flatten().find(|listed| listed["id"].as_str() == Some(handle)).map(|listed| listed["entry"].clone());
+        let line = decision["lines"].as_array().into_iter().flatten().find(|line| line["id"].as_str() == Some(handle)).map(|line| line["event"].clone());
+        let hold = state["holds"].as_array_mut().into_iter().flatten().find(|hold| {
+            hold["status"] == "open" && (listed.as_ref().is_some_and(|entry| hold["id"] == *entry) || line.as_ref().is_some_and(|event| hold["event"] == *event))
+        });
+        let Some(hold) = hold else {
+            applied.held_unrecorded.push(refusal.clone());
+            continue;
+        };
+        let text = super::select::clip(text, CARRY_BYTES);
+        if !hold["carries"].is_array() {
+            hold["carries"] = json!([]);
+        }
+        let carries = hold["carries"].as_array_mut().expect("carries is an array");
+        if !carries.iter().any(|carried| carried.as_str() == Some(text.as_str())) {
+            carries.push(json!(text));
+            let over = carries.len().saturating_sub(CARRIES_KEPT);
+            carries.drain(..over);
+        }
+    }
 }
 
 /// The fields of a receipt on an entry.

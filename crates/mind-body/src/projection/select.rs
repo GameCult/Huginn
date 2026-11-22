@@ -433,6 +433,8 @@ pub(crate) struct Hold {
     pub room: Option<String>,
     pub made: DateTime<Utc>,
     pub words: String,
+    /// Her own drafts code refused `Held` for this hold (map 16.30.2, K45), oldest first: what code's words gate holds.
+    pub carries: Vec<String>,
     pub held: Value,
 }
 
@@ -1949,13 +1951,21 @@ fn holds_in_view(inputs: &Inputs) -> (Vec<Hold>, String) {
             room: hold["room"].as_str().map(str::to_owned),
             made: *made,
             words: text(hold, &["words"]).to_owned(),
+            carries: items(hold, &["carries"]).iter().filter_map(Value::as_str).map(str::to_owned).collect(),
             held: (*hold).clone(),
         })
         .collect();
     if listed.is_empty() {
         return (listed, String::new());
     }
-    let lines: Vec<String> = listed.iter().map(|hold| format!("- {}", hold_line(hold, &coarse(hold.made, inputs.now)))).collect();
+    // Each hold, then what she has held for it, in her own words (K45): her view only, which I16.7 does not bind.
+    let lines: Vec<String> = listed
+        .iter()
+        .map(|hold| {
+            let carried = hold.carries.iter().map(|text| format!("\n  - you have held, for {}: {}", hold.from_name, spoken(text))).collect::<String>();
+            format!("- {}{carried}", hold_line(hold, &coarse(hold.made, inputs.now)))
+        })
+        .collect();
     (listed, format!("Held for others:
 {}", lines.join("\n")))
 }

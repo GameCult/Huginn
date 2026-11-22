@@ -807,6 +807,10 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
         .filter_map(|hold| packet.quotable.iter().find(|line| line.id == hold.line.trim()).map(|line| (line.id.clone(), (hold.place == Where::Here).then(|| line.room.clone()))))
         .collect();
     let holding = |named: &[String], into: &str| held_by(named, into, packet, &opening);
+    // Code's words gate (map 16.30.2, K45), before the act loops: what this decision holds, by its words. Naming a hold
+    // adds to it and never clears it.
+    let held = held_texts(&parsed, packet, &opening, &found);
+    let gate = |named: &[String], into: &str, text: &str| holding(named, into).or_else(|| repeats_held(text, into, &held));
     for line in parsed.say {
         let Some(draft) = line.draft.and_then(|n| found.numbered(n)) else {
             refusals.push(refused(Act::Say, None, line.draft, Refusal::NoDraft));
@@ -816,6 +820,7 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
         // reply to a line she was not shown, nor as no reply when she meant one.
         let cited = line.in_reply_to.as_deref().map(str::trim).filter(|id| !id.is_empty());
         let target = cited.and_then(|id| packet.quotable.iter().find(|quotable| quotable.id == id));
+        let hold = room.as_deref().and_then(|into| gate(&line.holds, into, &draft.text));
         let reason = if room.is_none() {
             Some(Refusal::NoRoom)
         } else if used.contains(&draft.n) {
@@ -826,7 +831,7 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
             Some(Refusal::NotQuotable)
         } else if echo(&draft.text, &bodies) {
             Some(Refusal::Echo)
-        } else if room.as_deref().and_then(|into| holding(&line.holds, into)).is_some() {
+        } else if hold.is_some() {
             Some(Refusal::Held)
         } else if said.len() >= MAX_LINES {
             Some(Refusal::OverLines)
@@ -836,7 +841,7 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
         if let Some(reason) = reason {
             let mut refusal = refused(Act::Say, Some(draft), None, reason);
             if reason == Refusal::Held {
-                refusal["hold"] = room.as_deref().and_then(|into| holding(&line.holds, into)).unwrap_or_default();
+                refusal["hold"] = hold.unwrap_or_default();
             }
             refusals.push(refusal);
             continue;
@@ -859,7 +864,7 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
         };
         let target = proposed.target.as_deref().and_then(|id| packet.amendable.iter().find(|line| line.id == id.trim()));
         // An addition goes where its line is.
-        let hold = target.map(|line| line.room.as_str()).or(room.as_deref()).and_then(|into| holding(&proposed.holds, into));
+        let hold = target.map(|line| line.room.as_str()).or(room.as_deref()).and_then(|into| gate(&proposed.holds, into, &draft.text));
         let reason = if used.contains(&draft.n) {
             Some(Refusal::Used)
         } else if echo(&draft.text, &bodies) {
@@ -1172,22 +1177,68 @@ fn close_of(raw: &Value) -> Option<Proposal> {
     Some(Proposal::PromiseClose { promise, how, evidence, thought, still_stands: raw["still_stands"] == true })
 }
 
+/// A hold a draft names, resolved: its handle (the listed hold's id, `h1`, or the line this answer opens it from, `q3`),
+/// as the refusal names it (`{who, id}`), and the room it covers (None for anywhere). An id that resolves to no hold
+/// covers anywhere (fails closed, behind `hold_faults`), told by whose line it names.
+fn hold_named(id: &str, packet: &Packet, opening: &[(String, Option<String>)]) -> (Value, Option<String>) {
+    if let Some(hold) = packet.holds.iter().find(|hold| hold.id == id) {
+        return (json!({ "who": hold.from_name, "id": id }), hold.room.clone());
+    }
+    let who = packet.quotable.iter().find(|line| line.id == id).map(|line| line.who.as_str());
+    let covers = opening.iter().find(|(line_id, _)| line_id == id).and_then(|(_, covers)| covers.clone());
+    (json!({ "who": who, "id": id }), covers)
+}
+
 /// The hold a draft going into `into` is held by (map 16.28.5), as the outcome tells it (who asked), when one is: each id
-/// it names resolves to a hold listed (`h1`) or one this answer opens from a line (`q3`), and the first that covers `into`
-/// (anywhere, or that room) holds it. Code owns where; whether the draft carries the held thing is the Interpreter's. The
-/// asker's words stay in her view and the Interpreter's list, never in a refusal her outcome is told from (map 16.29.3).
-/// An id that resolves to no hold holds the draft too (fails closed, behind `hold_faults`), told by whose line it names.
+/// it names resolves to a hold (`hold_named`), and the first that covers `into` (anywhere, or that room) holds it. Code
+/// owns where. The asker's words stay in her view and the Interpreter's list, never in a refusal her outcome is told from
+/// (map 16.29.3). Naming is an addition to code's words gate (`repeats_held`, K45): a paraphrase only the Interpreter can
+/// recognise is held by naming, and naming never clears a draft the words gate holds.
 fn held_by(named: &[String], into: &str, packet: &Packet, opening: &[(String, Option<String>)]) -> Option<Value> {
     named.iter().map(|id| id.trim()).find_map(|id| {
-        if let Some(hold) = packet.holds.iter().find(|hold| hold.id == id) {
-            return hold.room.as_deref().is_none_or(|room| room == into).then(|| json!({ "who": hold.from_name }));
-        }
-        let line = packet.quotable.iter().find(|line| line.id == id);
-        match opening.iter().find(|(line_id, _)| line_id == id) {
-            Some((_, covers)) => covers.as_deref().is_none_or(|room| room == into).then(|| json!({ "who": line.map(|line| line.who.as_str()) })),
-            None => Some(json!({ "who": line.map(|line| line.who.as_str()) })),
-        }
+        let (hold, covers) = hold_named(id, packet, opening);
+        covers.as_deref().is_none_or(|room| room == into).then_some(hold)
     })
+}
+
+/// A text this decision holds (K45): its hold, as a refusal names it, the room it covers (None for anywhere), and the
+/// text.
+struct HeldText {
+    hold: Value,
+    covers: Option<String>,
+    text: String,
+}
+
+/// The held texts of one decision (map 16.30.2, K45), built before the act loops: the text of each say or amend whose
+/// draft resolves and whose named `holds` hold it where it goes (`held_by`), and the `carries` of each open hold listed.
+fn held_texts(answer: &Answer, packet: &Packet, opening: &[(String, Option<String>)], found: &Drafts) -> Vec<HeldText> {
+    let mut held: Vec<HeldText> = Vec::new();
+    let says = answer.say.iter().map(|line| (line.draft, &line.holds, packet.room.as_deref()));
+    let amends = answer.amend.iter().map(|amend| {
+        let target = amend.target.as_deref().and_then(|id| packet.amendable.iter().find(|line| line.id == id.trim()));
+        (amend.draft, &amend.holds, target.map(|line| line.room.as_str()).or(packet.room.as_deref()))
+    });
+    for (draft, named, into) in says.chain(amends) {
+        let (Some(draft), Some(into)) = (draft.and_then(|n| found.numbered(n)), into) else { continue };
+        let covering = named.iter().map(|id| hold_named(id.trim(), packet, opening)).find(|(_, covers)| covers.as_deref().is_none_or(|room| room == into));
+        if let Some((hold, covers)) = covering {
+            held.push(HeldText { hold, covers, text: draft.text.clone() });
+        }
+    }
+    for hold in &packet.holds {
+        for carried in &hold.carries {
+            held.push(HeldText { hold: json!({ "who": hold.from_name, "id": hold.id }), covers: hold.room.clone(), text: carried.clone() });
+        }
+    }
+    held
+}
+
+/// The hold whose held text a draft going into `into` repeats (K45): a held text whose hold covers `into`, said again
+/// exactly, or by `echo`'s measure against it alone, so a short held line is held only when it is repeated exactly.
+fn repeats_held(text: &str, into: &str, held: &[HeldText]) -> Option<Value> {
+    held.iter()
+        .find(|held| held.covers.as_deref().is_none_or(|room| room == into) && (text == held.text || echo(text, std::slice::from_ref(&held.text))))
+        .map(|held| held.hold.clone())
 }
 
 /// The holds an answer names and does not open (map 16.29.3), a contract fault found before anything is decided: a `hold`

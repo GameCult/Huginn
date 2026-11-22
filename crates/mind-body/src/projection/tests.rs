@@ -2960,3 +2960,17 @@ fn k37_her_view_shows_what_she_holds() {
     assert!(speech.contains("Holds:\n- h1 \u{2014} held for Meta, the operator, asked 2026-11-19 13:35 UTC in #swarm:gamecult.org: \"hold it, don't post it in here yet\". Not to go in #swarm:gamecult.org until Meta, the operator lets it go.\n- h2 \u{2014} "), "{speech}");
     assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("don't tell Kiko"), "the Projector gets nothing of them");
 }
+
+/// K45 (map 16.30.2): under each hold in her view, what she has held for it, in her own words; the Interpreter's list and
+/// the Projector carry none of it.
+#[test]
+fn k45_her_view_shows_what_she_has_held() {
+    let mut with = promising(1);
+    with["holds"] = json!([{ "id": "h-1", "from": OPERATOR, "room": "#swarm:gamecult.org", "event": "$h-1", "madeAt": (now() - chrono::Duration::minutes(30)).to_rfc3339(), "words": "hold it, don't post it in here yet", "carries": ["Hello, and welcome, we're glad you're here.", "Kiko, here it is: the welcome."], "status": "open", "releasedAt": null, "releasedBy": null }]);
+    let packet = packet_of(TurnKind::Chat, &with, &chat_room(), &History::default(), 1);
+    let block = "Held for others:\n- held for Meta, the operator, asked about half an hour ago in #swarm:gamecult.org: \"hold it, don't post it in here yet\". Not to go in #swarm:gamecult.org until Meta, the operator lets it go.\n  - you have held, for Meta, the operator: \"Hello, and welcome, we're glad you're here.\"\n  - you have held, for Meta, the operator: \"Kiko, here it is: the welcome.\"";
+    assert!(packet.in_view.contains(block), "{}", packet.in_view);
+    assert_eq!(packet.holds[0].carries.len(), 2);
+    assert!(!interpret::speech_prompt(&packet, "The room is warm.", "y", &Tuning::default()).contains("glad you're here"), "the Interpreter's list carries none of it");
+    assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("glad you're here"), "the Projector gets nothing of them");
+}

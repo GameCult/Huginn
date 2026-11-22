@@ -68,7 +68,7 @@
     },
     "holds": {
       "type": "array",
-      "description": "What others asked her not to post or share somewhere yet, open and released in the last seven days (map 16.28.5). Written by her turn's commit: a hold opens only from a line she heard, and is released only by its asker's line or as her thought records the asker let it go; Self and Life may put entries from outside. A draft into a place an open hold covers that carries the held thing is not sent.",
+      "description": "What others asked her not to post or share somewhere yet, open and released in the last seven days (map 16.28.5). Written by her turn's commit: a hold opens only from a line she heard, and is released only by its asker's line; Self and Life may put entries from outside. A draft into a place an open hold covers that carries the held thing is not sent.",
       "items": {
         "$ref": "#/definitions/hold"
       }
@@ -1098,7 +1098,7 @@
     },
     "hold": {
       "type": "object",
-      "description": "One hold. from: the asker's Matrix id. room: the room it covers, null for anywhere. event: the asker's line. words: the asker's words naming what is held and where, copied from that line. releasedBy: the act that released it, heard (the asker's line, by event) or prose (her thought recording it).",
+      "description": "One hold. from: the asker's Matrix id. room: the room it covers, null for anywhere. event: the asker's line. words: the asker's words naming what is held and where, copied from that line. carries: her own drafts her turn's commit refused as held for this hold, at most four, oldest first; a draft into a place the hold covers that repeats one is not sent. releasedBy: the act that released it, heard (the asker's line, by event).",
       "additionalProperties": false,
       "properties": {
         "id": {
@@ -1123,6 +1123,14 @@
         "words": {
           "type": "string",
           "minLength": 1
+        },
+        "carries": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         },
         "status": {
           "type": "string",

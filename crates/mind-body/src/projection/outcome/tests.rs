@@ -456,3 +456,37 @@ fn k49_reached_is_decided_once() {
     assert_eq!(own.matches("reached(room, text)").count(), 1, "settle is the only place a row is checked against the receipts");
     assert!(!own.contains("let reached = |text: &str|"), "no loop-local reached check");
 }
+
+// ---------------------------------------------------------------------------------------------
+// K45 (map 16.30.2): a `Held` refusal is never omitted; its words reaching a room its hold covers are a broken hold.
+
+/// A record with a `held` refusal and a receipt of its words in #minds, which the hold covers: she is told the hold was
+/// broken, by whom it was asked, and it is reported. One decision cannot produce it after K45; the row exists so that a
+/// leak by any other path is a record she sees. This replaces `k44_a_refusal_of_words_a_receipt_shows_is_not_told_as_unsent`.
+#[test]
+fn k45_a_broken_hold_is_told() {
+    let text = "Hello, and welcome, we're glad you're here.";
+    let record = |room: &str| json!({
+        "interpreter": { "room": MINDS, "said": [], "gaps": [], "amended": [], "refused": [{ "act": "say", "draft": 1, "reason": "held", "text": text, "hold": { "who": "Meta", "id": "h1" } }] },
+        "posted": [{ "event": "40", "room": room, "text": text }],
+        "edited": [],
+    });
+    let broken = outcome_of(&record(MINDS)).unwrap();
+    assert_eq!(broken.lines(packet().forms)[0], "- #minds:gamecult.org has words he wrote that Meta asked him to hold there.", "{:?}", broken.lines(packet().forms));
+    assert_eq!(broken.hold_broken, [format!("{MINDS}: {text}")]);
+    assert!(!broken.lines(packet().forms).iter().any(|line| line.contains("not sent")), "never told as unsent");
+    assert_eq!(broken.event(0, packet().forms), broken.told(0, packet().forms, usize::MAX), "it carries no words of hers or anyone's");
+    // Negative: posted elsewhere, the hold is told as held, and nothing is broken.
+    let held = outcome_of(&record(SWARM)).unwrap();
+    assert!(held.lines(packet().forms).iter().any(|line| line == "- Nothing of this reached #minds:gamecult.org: Meta asked him to hold it, and it was not sent.") && held.hold_broken.is_empty(), "{:?}", held.lines(packet().forms));
+}
+
+/// K45: a `Held` refusal is always told, and two with the same text once.
+#[test]
+fn k45_a_held_refusal_is_never_omitted_and_told_once_by_its_text() {
+    let refused = |draft: u64, text: &str| json!({ "act": "say", "draft": draft, "reason": "held", "text": text, "hold": { "who": "Meta", "id": "q3" } });
+    let record = json!({ "interpreter": { "room": MINDS, "said": [], "gaps": [], "amended": [], "refused": [refused(1, "Same words."), refused(2, "Same words."), refused(3, "Other words.")] }, "posted": [], "edited": [] });
+    let outcome = outcome_of(&record).unwrap();
+    assert_eq!(outcome.len(), 2, "{:?}", outcome.lines(packet().forms));
+    assert!(outcome.omitted.is_empty(), "{:?}", outcome.omitted);
+}
