@@ -985,7 +985,8 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
     if let Some(raw) = parsed.read.filter(|raw| !raw.is_null()) {
         match reading(&raw, packet, prose, &found, wake) {
             Ok(read) => decision["read"] = read,
-            Err((why, what)) => read_refused.push(json!({ "read": raw, "why": why, "what": what })),
+            // A refused read that resolved carries its request, so her outcome names it in each form by type (K46).
+            Err((why, request)) => read_refused.push(json!({ "read": raw, "why": why, "what": request.as_ref().map(|request| request.what(packet.forms)), "request": request })),
         }
     }
     if !read_refused.is_empty() {
@@ -995,9 +996,9 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
 }
 
 /// A read the answer names, resolved: its request, what it is in code's words, and the passage of her thought in this
-/// segment that reaches for it. Why not, when not, with what it was in code's words when it resolved (Soul's R7: a read
-/// she already made is told by name).
-fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake) -> Result<Value, (&'static str, Option<String>)> {
+/// segment that reaches for it. Why not, when not, with its request when it resolved (Soul's R7: a read she already made
+/// is told by name).
+fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake) -> Result<Value, (&'static str, Option<ReadRequest>)> {
     let asked: Asked = serde_json::from_value(raw.clone()).map_err(|_| ("not_the_contract", None))?;
     // In front of her is her prose and what she was sent, never what she read: a read cannot chain from a fetched page
     // (Soul's p1b), so no page can steer her to the next. The one reach rule decides it, as at a promise's open (16.25.5).
@@ -1007,8 +1008,8 @@ fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake
     let key = request.normal();
     let this_wake = wake.earlier.into_iter().flat_map(|earlier| earlier["reads"].as_array().cloned().unwrap_or_default()).find(|done| (done["ok"] == true || done["failure"] == "not_found") && serde_json::from_value::<ReadRequest>(done["request"].clone()).is_ok_and(|done| done.normal() == key)).map(|done| done["ok"] == true);
     match packet.already_read.iter().find(|tried| tried.key == key).map(|tried| tried.found).or(this_wake) {
-        Some(true) => return Err(("in_view", Some(request.what(packet.forms)))),
-        Some(false) => return Err(("in_view_not_found", Some(request.what(packet.forms)))),
+        Some(true) => return Err(("in_view", Some(request))),
+        Some(false) => return Err(("in_view_not_found", Some(request))),
         None => {}
     }
     // The reach is located in her thought in this segment: the Interpreter's quote, or failing that the longest run of at

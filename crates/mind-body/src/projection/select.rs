@@ -2209,7 +2209,11 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     if let Some(outcome) = &inputs.history.last {
         let heading = Section::Outcome.heading(her);
         let room = tuning.select.outcome_bytes.saturating_sub(heading.len());
-        let events = guarded_outcome(outcome.len(), &|at, _| outcome.event(at, her), room, her);
+        // Her domain's repos and campaigns: the only ones the Projector is told a read by name (K46).
+        let domain: Vec<String> = inputs.domain.into_iter().flat_map(|digest| &digest.items).map(|item| match &item.about {
+            About::Repo(name) | About::Campaign(name) => name.clone(),
+        }).collect();
+        let events = guarded_outcome(outcome.len(), &|at, _| outcome.event(at, her, &domain), room, her);
         for line in events.lines {
             context.force(Section::Outcome, line);
         }

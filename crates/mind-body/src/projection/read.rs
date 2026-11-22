@@ -113,14 +113,20 @@ impl ReadRequest {
     /// What she read, in code's words for her outcome and her bridge: never a model's words (a recall's query is the
     /// Interpreter's, so it is not repeated).
     pub(crate) fn what(&self, her: Forms) -> String {
+        self.named().unwrap_or_else(|| format!("{} own mind", her.poss))
+    }
+
+    /// `what`, for every read but one of her own mind, whose words are her pronoun's: what her outcome's told form names
+    /// it by (`outcome::ReadName`).
+    pub(crate) fn named(&self) -> Option<String> {
         match self {
-            Self::Mind(_) => format!("{} own mind", her.poss),
-            Self::Campaign(slug) => format!("what was ruled lately in {slug}"),
-            Self::Repo(target) => match target.split_once("?q=") {
+            Self::Mind(_) => None,
+            Self::Campaign(slug) => Some(format!("what was ruled lately in {slug}")),
+            Self::Repo(target) => Some(match target.split_once("?q=") {
                 Some((repo, words)) => format!("a search of {repo} for {}", spoken(words.trim())),
                 None => format!("{target} on the forge"),
-            },
-            Self::Web(url) => url.clone(),
+            }),
+            Self::Web(url) => Some(url.clone()),
         }
     }
 }

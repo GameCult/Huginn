@@ -447,7 +447,7 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
             ended = Some(cap);
             // A read a cap refuses is recorded with what it was, and told to her next wake (`outcome`).
             let mut refused = decision["read_refused"].as_array().cloned().unwrap_or_default();
-            refused.push(json!({ "read": read, "why": cap, "what": read["what"] }));
+            refused.push(json!({ "read": read, "why": cap, "what": read["what"], "request": read["request"] }));
             decision["read_refused"] = json!(refused);
             break;
         }

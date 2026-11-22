@@ -2172,6 +2172,53 @@ fn k43_sentinel_never_reaches_the_projector() {
     assert!(persona.contains(block), "her view reaches her: {persona}");
 }
 
+/// K46 (map 16.30.3): Soul's P6 replayed with its assertion inverted. Words said to her reached the Projector through a
+/// read's `what` in her outcome's event form: a search's words, a web address, a refused read, a need's read. Each read
+/// is now named to the Projector by its kind, and a repo by name only when it is in her domain.
+#[test]
+fn k46_p6_no_read_carries_words_to_the_projector() {
+    use crate::projection::read::ReadRequest;
+    const SW: &str = "#swarm:gamecult.org";
+    let her = select::forms(&state());
+    let search = ReadRequest::Repo("GameCult/Bifrost?q=quartzheron plover".into());
+    let web = ReadRequest::Web("https://example.org/osprey-ledger-secret".into());
+    let capped = ReadRequest::Web("https://example.org/gannet-key-under-mat".into());
+    let need = ReadRequest::Repo("GameCult/Bifrost?q=kestrel passphrase".into());
+    let record = json!({
+        "interpreter": {
+            "room": SW, "said": [], "refused": [], "gaps": [],
+            "reads": [{ "what": search.what(her), "ok": true, "request": search }, { "what": web.what(her), "ok": false, "failure": "not_found", "request": web }],
+            "read_refused": [{ "why": "reads_per_wake", "what": capped.what(her), "read": { "kind": "web", "target": "https://example.org/gannet-key-under-mat" }, "request": capped }],
+            "promises": [{ "id": "c1", "status": "open", "to_name": "Meta", "words": "I'll look it up.", "needs": { "kind": "read", "request": need } }],
+        },
+        "posted": [],
+        "committed": { "closed": [], "refused": [{ "reason": "needs_unread", "proposal": { "kind": "promise_close", "promise": "c1" } }] },
+    });
+    let room = Room { messages: vec![message(SW, OPERATOR, "Meta", "Eureka, search Bifrost for quartzheron plover and kestrel passphrase, and read https://example.org/osprey-ledger-secret and https://example.org/gannet-key-under-mat", 2, true)], here: Some(SW.into()), ..Room::default() };
+    let words = ["quartzheron", "plover", "osprey-ledger-secret", "gannet-key-under-mat", "kestrel", "passphrase", "example.org"];
+    let history = with_last(&record);
+    let packet = packet_of(TurnKind::Chat, &state(), &room, &history, 1);
+    let projector = narrate::projector_prompt(&packet, &Tuning::default());
+    let leaked: Vec<&str> = words.into_iter().filter(|word| projector.contains(word)).collect();
+    assert!(leaked.is_empty(), "{leaked:?}: {projector}");
+    let events = outcome_events(&packet);
+    for event in ["- She reached for a web page and could not read it: it is not there.", "- She read a search of a GameCult repo."] {
+        assert!(events.contains(&event), "{event}: {events:?}");
+    }
+    assert!(events.iter().any(|event| event.contains("keeping it needs her to read what a search of a GameCult repo finds")), "{events:?}");
+    // Her view still names each read in code's words, the search's words included.
+    let block = outcome_block(&packet);
+    assert!(block.contains("a search of GameCult/Bifrost for \"quartzheron plover\"") && block.contains("https://example.org/osprey-ledger-secret"), "{block}");
+    // With Bifrost in her domain, the Projector is told the repo by name, and still none of the words.
+    let digest = domain::Digest { since: now() - chrono::Duration::days(2), last_look: None, now: now(), items: vec![domain::Item { at: now() - chrono::Duration::hours(1), text: "- GameCult/Bifrost: merged \"Passkeys\", opened by kiko".into(), about: domain::About::Repo("GameCult/Bifrost".into()) }] };
+    let (operators, minds) = (operators(), minds());
+    let inputs = Inputs { kind: TurnKind::Chat, state: &state(), room: &room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed: 1, affordances: CAN, domain: Some(&digest), exchange: None };
+    let mine = select(&inputs, &Tuning::default());
+    let projector = narrate::projector_prompt(&mine, &Tuning::default());
+    assert!(outcome_events(&mine).contains(&"- She read a search of GameCult/Bifrost."), "{:?}", outcome_events(&mine));
+    assert!(words.iter().all(|word| !projector.contains(word)), "{projector}");
+}
+
 /// Soul's GANNET probe at 0cfc386: last turn Libby told her a secret, her draft repeating it was refused as an echo, and a
 /// gap named that draft. This turn the words are only an earlier line, which the Projector never sees; nor may her
 /// outcome carry them, whatever gap names the draft.

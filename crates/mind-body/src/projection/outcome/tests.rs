@@ -238,14 +238,12 @@ fn every_row() -> Vec<Value> {
 fn i16_10_every_lines_first_clause_is_what_its_receipt_says_reached_the_room() {
     let her = packet().forms;
     let mut rows = 0;
-    let told = |text: &str| Some(spoken(text));
-    let event = |_: &str| -> Option<String> { None };
     for record in every_row() {
         let outcome = outcome_of(&record).unwrap();
         for part in &outcome.parts {
-            for (form, quoted) in [("told", &told as &dyn Fn(&str) -> Option<String>), ("event", &event)] {
-                let (reached, rest) = (part.reached(her, quoted), part.rest(her, quoted));
-                let line = if form == "told" { part.told(her, usize::MAX) } else { part.event(her) };
+            for (form, rendered) in [("told", Form::Told(usize::MAX)), ("event", Form::Event(&[]))] {
+                let (reached, rest) = (part.reached(her, rendered), part.rest(her, rendered));
+                let line = if form == "told" { part.told(her, usize::MAX) } else { part.event(her, &[]) };
                 assert_eq!(line, format!("- {reached}{rest}"), "{form}: {part:?}");
                 // "{Room} has" only on a receipt that a line went out or was added to.
                 let receipt = matches!(part, Part::Said { .. } | Part::Promise { .. } | Part::Amended { .. });
@@ -259,30 +257,6 @@ fn i16_10_every_lines_first_clause_is_what_its_receipt_says_reached_the_room() {
         }
     }
     assert!(rows >= 16, "{rows}");
-}
-
-/// K43 (map 16.29.10): one table, two forms. The told form carries her words; the event form is the same row with every
-/// quote clause removed, so it holds no quotation and none of her words, and a row with no quote is the same in both.
-#[test]
-fn k43_every_row_tells_her_words_and_its_event_carries_none() {
-    for pronouns in ["she/her", "he/him", "any"] {
-        let her = crate::projection::select::forms(&json!({ "presentation": { "pronouns": pronouns } }));
-        let mut quoted = 0;
-        for record in every_row() {
-            let outcome = outcome_of(&record).unwrap();
-            for at in 0..outcome.len() {
-                let (told, event) = (outcome.told(at, her, usize::MAX), outcome.event(at, her));
-                assert!(!event.contains('"') && !event.contains("  ") && !event.contains(" .") && !event.contains("..") && event.ends_with(['.', ':']), "{pronouns}: {event}");
-                if told.contains('"') {
-                    quoted += 1;
-                    assert_ne!(told, event, "{pronouns}");
-                } else {
-                    assert_eq!(told, event, "{pronouns}: a row with no quote has one form");
-                }
-            }
-        }
-        assert!(quoted >= 10, "{pronouns}: {quoted}");
-    }
 }
 
 #[test]
@@ -480,7 +454,7 @@ fn k45_a_broken_hold_is_told() {
     assert_eq!(broken.lines(packet().forms)[0], "- #minds:gamecult.org has words he wrote that Meta asked him to hold there.", "{:?}", broken.lines(packet().forms));
     assert_eq!(broken.hold_broken, [format!("{MINDS}: {text}")]);
     assert!(!broken.lines(packet().forms).iter().any(|line| line.contains("not sent")), "never told as unsent");
-    assert_eq!(broken.event(0, packet().forms), broken.told(0, packet().forms, usize::MAX), "it carries no words of hers or anyone's");
+    assert_eq!(broken.event(0, packet().forms, &[]), broken.told(0, packet().forms, usize::MAX), "it carries no words of hers or anyone's");
     // Negative: posted elsewhere, the hold is told as held, and nothing is broken.
     let held = outcome_of(&record(SWARM)).unwrap();
     assert!(held.lines(packet().forms).iter().any(|line| line == "- Nothing of this reached #minds:gamecult.org: Meta asked him to hold it, and it was not sent.") && held.hold_broken.is_empty(), "{:?}", held.lines(packet().forms));
@@ -494,4 +468,173 @@ fn k45_a_held_refusal_is_never_omitted_and_told_once_by_its_text() {
     let outcome = outcome_of(&record).unwrap();
     assert_eq!(outcome.len(), 2, "{:?}", outcome.lines(packet().forms));
     assert!(outcome.omitted.is_empty(), "{:?}", outcome.omitted);
+}
+
+// ---------------------------------------------------------------------------------------------
+// K46 (map 16.30.3): the Projector's outcome line has no text slot.
+
+/// The kind of a part, by an exhaustive match with no wildcard: a new variant of `Part` fails to compile here until it is
+/// named, and `k46_every_part_has_an_event_without_its_words` then fails until `fixtures` lists it.
+fn variant(part: &Part) -> &'static str {
+    match part {
+        Part::Said { .. } => "said",
+        Part::Promise { .. } => "promise",
+        Part::Refused { .. } => "refused",
+        Part::Gap { .. } => "gap",
+        Part::Unfinished { .. } => "unfinished",
+        Part::Amended { .. } => "amended",
+        Part::NotAmended { .. } => "not_amended",
+        Part::NoteLeft(_) => "note_left",
+        Part::NoteRefused(_) => "note_refused",
+        Part::Failed => "failed",
+        Part::BrokeAfter { .. } => "broke_after",
+        Part::Closed { .. } => "closed",
+        Part::StillOpen { .. } => "still_open",
+        Part::Declined { .. } => "declined",
+        Part::HeldFor { .. } => "held_for",
+        Part::HoldBroken { .. } => "hold_broken",
+        Part::Read { .. } => "read",
+        Part::ReadFailed { .. } => "read_failed",
+        Part::ReadRefused { .. } => "read_refused",
+    }
+}
+
+const VARIANTS: usize = 19;
+
+/// Every row kind, and every arm that renders a different sentence, with `s` in every text of a record it carries and in
+/// every read's target; and whether her told form shows those words (an echo, a held draft, a pull request or commit
+/// read and a read of her own mind show none, by design).
+fn fixtures(s: &str) -> Vec<(Part, bool)> {
+    let w = || Words::new(format!("{s} at the door"));
+    let room = || Some(MINDS.to_owned());
+    let web = || ReadName::of(&ReadRequest::Web(format!("https://example.org/{s}")));
+    let search = || ReadName::of(&ReadRequest::Repo(format!("GameCult/Bifrost?q={s} plover")));
+    let mut out: Vec<(Part, bool)> = vec![(Part::Said { room: MINDS.into(), text: w() }, true), (Part::Promise { room: MINDS.into(), text: w() }, true)];
+    for reason in [Refusal::OverLines, Refusal::NoRoom, Refusal::NotQuotable, Refusal::SecondAmend] {
+        out.push((Part::Refused { reason, room: room(), text: w() }, true));
+    }
+    out.push((Part::Refused { reason: Refusal::Echo, room: room(), text: w() }, false));
+    for kind in [GapKind::Addressee, GapKind::Elsewhere, GapKind::MissingAffordance, GapKind::Unwritten] {
+        out.push((Part::Gap { kind, room: room(), quote: Quote::Wrote(w()) }, true));
+        out.push((Part::Gap { kind, room: room(), quote: Quote::Thought(w()) }, true));
+    }
+    out.push((Part::Gap { kind: GapKind::Addressee, room: room(), quote: Quote::Sent }, false));
+    for by_limit in [false, true] {
+        out.push((Part::Unfinished { room: room(), text: w(), by_limit }, true));
+    }
+    for promise in [false, true] {
+        out.push((Part::Amended { room: MINDS.into(), added: w(), promise }, true));
+    }
+    for refusal in [None, Some(EditRefusal::NotFound), Some(EditRefusal::NotHers), Some(EditRefusal::TooLong)] {
+        out.push((Part::NotAmended { refusal, room: room(), added: w() }, true));
+    }
+    out.push((Part::NoteLeft(w()), true));
+    out.push((Part::NoteRefused(Refusal::Private), false));
+    out.push((Part::NoteRefused(Refusal::SecondNote), false));
+    out.push((Part::Failed, false));
+    out.push((Part::BrokeAfter { room: room() }, false));
+    for how in [How::Kept, How::Withdrawn, How::Released] {
+        out.push((Part::Closed { how, to: "Meta".into(), words: w(), room: MINDS.into(), by: "Meta".into() }, true));
+    }
+    for (reason, read) in [
+        (StateRefusal::DraftNotSent, None),
+        (StateRefusal::BlockedNotKeepable, None),
+        (StateRefusal::ReleaseNotByPromisee, None),
+        (StateRefusal::ReleaseBeforePromise, None),
+        (StateRefusal::CloseContradicted, None),
+        (StateRefusal::CloseUnquoted, None),
+        (StateRefusal::NeedsUnread, Some(search())),
+        (StateRefusal::NeedsUnread, Some(web())),
+        (StateRefusal::NeedsUnread, None),
+        (StateRefusal::NeedsMalformed, None),
+        (StateRefusal::NotWherePromised, None),
+        (StateRefusal::OutsidePutChanged, None),
+    ] {
+        for status in [Status::Open, Status::Blocked] {
+            out.push((Part::StillOpen { reason, to: "Meta".into(), words: w(), status, read: read.clone() }, true));
+        }
+    }
+    out.push((Part::Declined { room: room(), text: w(), thought: w() }, true));
+    out.push((Part::HeldFor { room: room(), who: Some("Meta".into()), text: w() }, false));
+    out.push((Part::HoldBroken { room: MINDS.into(), who: Some("Meta".into()) }, false));
+    for (request, shows) in [
+        (ReadRequest::Web(format!("https://example.org/{s}")), true),
+        (ReadRequest::Repo(format!("GameCult/Bifrost?q={s} plover")), true),
+        (ReadRequest::Repo(format!("GameCult/Bifrost/docs/{s}.md")), true),
+        (ReadRequest::Repo("GameCult/Bifrost#85".into()), false),
+        (ReadRequest::Repo("GameCult/Bifrost@abc1234".into()), false),
+        (ReadRequest::Repo(format!("GameCult/{s}")), true),
+        (ReadRequest::Campaign(s.to_owned()), true),
+        (ReadRequest::Mind(format!("{s} words")), false),
+    ] {
+        out.push((Part::Read { what: ReadName::of(&request) }, shows));
+    }
+    out.push((Part::ReadFailed { what: web(), failure: ReadFailure::NotFound }, true));
+    for why in [ReadRefusal::InView, ReadRefusal::InViewNotFound, ReadRefusal::ReadsPerWake] {
+        out.push((Part::ReadRefused { what: Some(search()), why }, true));
+    }
+    out.push((Part::ReadRefused { what: None, why: ReadRefusal::WebAddressNotInFrontOfHer }, false));
+    out
+}
+
+/// K46: every part's event is free of the sentinel its record's texts and read targets carry, and its told form shows it
+/// wherever the row shows her words. This replaces `k43_every_row_tells_her_words_and_its_event_carries_none`, and keeps
+/// its check that an event is a whole sentence with no quote left in it.
+#[test]
+fn k46_every_part_has_an_event_without_its_words() {
+    const S: &str = "ospreyledger";
+    let parts = fixtures(S);
+    let kinds: std::collections::BTreeSet<&str> = parts.iter().map(|(part, _)| variant(part)).collect();
+    assert_eq!(kinds.len(), VARIANTS, "fixtures lists every variant: {kinds:?}");
+    for pronouns in ["she/her", "he/him", "any"] {
+        let her = crate::projection::select::forms(&json!({ "presentation": { "pronouns": pronouns } }));
+        for (part, shows) in &parts {
+            let (told, event) = (part.told(her, usize::MAX), part.event(her, &[]));
+            assert!(!event.to_lowercase().contains(S), "{pronouns}: {part:?}: {event}");
+            assert!(!event.contains('"') && !event.contains("  ") && !event.contains(" .") && !event.contains("..") && event.ends_with(['.', ':']), "{pronouns}: {event}");
+            assert!(!event.contains("example.org") && !event.contains("plover") && !event.contains("Bifrost"), "{pronouns}: no address, search word or repo outside her domain: {event}");
+            assert_eq!(told.contains(S), *shows, "{pronouns}: {part:?}: {told}");
+        }
+    }
+    // Her own repos and campaigns are named to the Projector, and only hers.
+    let her = packet().forms;
+    let read = |request: ReadRequest| Part::Read { what: ReadName::of(&request) };
+    let repo = |target: &str| read(ReadRequest::Repo(target.into()));
+    let domain = ["GameCult/Bifrost".to_owned(), "a-campaign".to_owned()];
+    assert_eq!(repo(&format!("GameCult/Bifrost?q={S} plover")).event(her, &domain), "- He read a search of GameCult/Bifrost.");
+    assert_eq!(repo(&format!("GameCult/bifrost/docs/{S}.md")).event(her, &domain), "- He read a file in GameCult/bifrost.");
+    assert_eq!(repo("GameCult/Bifrost#85").event(her, &domain), "- He read pull request #85 in GameCult/Bifrost.");
+    assert_eq!(repo("GameCult/Bifrost#85").event(her, &[]), "- He read a pull request in a GameCult repo.");
+    assert_eq!(repo("GameCult/Bifrost").event(her, &domain), "- He read GameCult/Bifrost on the forge.");
+    assert_eq!(repo(&format!("GameCult/{S}")).event(her, &domain), "- He read a GameCult repo on the forge.");
+    assert_eq!(read(ReadRequest::Campaign("a-campaign".into())).event(her, &domain), "- He read what was ruled lately in a-campaign.");
+    assert_eq!(read(ReadRequest::Campaign("b-campaign".into())).event(her, &domain), "- He read what was ruled lately in a campaign.");
+    assert_eq!(read(ReadRequest::Mind("the kettle".into())).event(her, &domain), "- He read his own mind.");
+}
+
+/// K46: `Words` has no `Display`, `AsRef<str>` or `Deref`, so no format string and no `&str` borrow reads one; only
+/// `Form::words` does. Checked when this module compiles, as `static_assertions::assert_not_impl_any!` does: a probe trait
+/// is implemented twice for a type that has the trait, so its `_` cannot be inferred and the module does not compile. (A
+/// `compile_fail` doctest cannot name a private type, so it would pass for the wrong reason.)
+#[test]
+fn k46_words_cannot_be_formatted_or_borrowed_as_text() {
+    trait NotDisplay<A> {
+        fn probe() {}
+    }
+    impl<T: ?Sized> NotDisplay<()> for T {}
+    impl<T: ?Sized + std::fmt::Display> NotDisplay<u8> for T {}
+    let () = <Words as NotDisplay<_>>::probe();
+    trait NotAsStr<A> {
+        fn probe() {}
+    }
+    impl<T: ?Sized> NotAsStr<()> for T {}
+    impl<T: ?Sized + AsRef<str>> NotAsStr<u8> for T {}
+    let () = <Words as NotAsStr<_>>::probe();
+    trait NotDeref<A> {
+        fn probe() {}
+    }
+    impl<T: ?Sized> NotDeref<()> for T {}
+    impl<T: ?Sized + std::ops::Deref> NotDeref<u8> for T {}
+    let () = <Words as NotDeref<_>>::probe();
+    assert_eq!(format!("{:?}", Words::new("ospreyledger".into())), "Words(12 bytes)", "its Debug shows no words either");
 }
