@@ -367,6 +367,9 @@ pub(crate) struct Amendable {
     pub event: String,
     pub room: String,
     pub text: String,
+    /// When it went out, in ms, when the record says (`Posted.at_ms`): a hold's words gate counts it only when it is
+    /// later than the hold (K51), and counts it when the time is unknown.
+    pub at_ms: Option<u64>,
 }
 
 /// A line of someone else's she may reply to (K20): one this packet shows her, in the turn's room. The Interpreter cites it
@@ -423,7 +426,7 @@ pub(crate) struct Hold {
     pub made: DateTime<Utc>,
     /// The asker's words naming what is held and where; none when the record could not quote them (K47).
     pub words: Option<String>,
-    /// Her own drafts code refused `Held` for this hold (map 16.30.2, K45), oldest first: what code's words gate holds.
+    /// Her own drafts she did not send while it was open (map 16.31.3, K51), oldest first: what code's words gate holds.
     pub carries: Vec<String>,
     pub held: Value,
 }
@@ -2331,7 +2334,7 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         .flat_map(|last| &last.posted)
         .filter(|posted| Some(posted.room.as_str()) == here)
         .enumerate()
-        .map(|(at, posted)| Amendable { id: format!("a{}", at + 1), event: posted.event.clone(), room: posted.room.clone(), text: posted.text.clone() })
+        .map(|(at, posted)| Amendable { id: format!("a{}", at + 1), event: posted.event.clone(), room: posted.room.clone(), text: posted.text.clone(), at_ms: posted.at_ms })
         .collect();
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
     // Her view (map 16.23.1, 16.29.10): what came of her last turn, then her promises, then her domain; the room follows

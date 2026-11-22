@@ -180,6 +180,9 @@ pub(crate) struct Posted {
     pub event: String,
     pub room: String,
     pub text: String,
+    /// When it went out, in ms: the receipt's own time, else the decision's (`at_ms`); none when the record has neither.
+    /// What a hold measures her listed lines against (K51).
+    pub at_ms: Option<u64>,
 }
 
 /// Her words as she is shown them: a draft she wrote, or a passage of her thought; or, for a draft refused as an echo,
@@ -329,7 +332,8 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
             outcome.omitted.push(format!("a receipt without its event, room or text: {receipt}"));
             continue;
         };
-        receipts.push(Posted { event, room, text });
+        let at_ms = receipt["at_ms"].as_u64().or_else(|| decision["at_ms"].as_u64());
+        receipts.push(Posted { event, room, text, at_ms });
     }
     for line in decision["said"].as_array().into_iter().flatten() {
         let went = receipts.iter().any(|posted| Some(posted.room.as_str()) == line["room"].as_str() && Some(posted.text.as_str()) == line["text"].as_str());

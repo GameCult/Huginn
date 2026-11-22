@@ -2079,7 +2079,7 @@ fn what_she_may_add_to_is_her_last_turns_lines_in_this_room_only() {
         { "event": "ev-there", "room": "#elsewhere:gamecult.org", "text": "Elsewhere line." },
     ] });
     let packet = packet_of(TurnKind::Chat, &state(), &chat_room(), &with_last(&record), 1);
-    let amendable = |id: &str, event: &str, text: &str| super::select::Amendable { id: id.into(), event: event.into(), room: "#swarm:gamecult.org".into(), text: text.into() };
+    let amendable = |id: &str, event: &str, text: &str| super::select::Amendable { id: id.into(), event: event.into(), room: "#swarm:gamecult.org".into(), text: text.into(), at_ms: None };
     assert_eq!(packet.amendable, [amendable("a1", "ev-here", "I'll send it.")]);
     assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("- a1 "), "the Projector never sees the ids");
     assert_eq!(packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1).amendable, []);

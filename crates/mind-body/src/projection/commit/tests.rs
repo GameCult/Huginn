@@ -1052,13 +1052,17 @@ fn k40_an_outside_close_is_not_hers_to_reopen() {
     assert_eq!(f2_r9(&amended, json!([reopening(F2_R9_WORDS, None, true)])).0["commitments"][0]["status"], "open");
 }
 
-/// K45 (map 16.30.2): each `Held` refusal's draft is carried by its hold once, at most four, the oldest dropping.
+/// K51 (map 16.31.3): the commit carries the decision's `carry` and nothing else: each entry once, on the hold its handle
+/// names. A `Held` refusal is one fate of an unsent draft, never how a text becomes carried, so a refusal alone carries
+/// nothing (this pins the reason filter put back in `carry_held`). A handle no open hold answers carries nothing, and is
+/// reported.
 #[test]
-fn k45_a_hold_carries_each_held_draft_once_and_at_most_four() {
+fn k51_carry_reads_the_decision_carry_and_nothing_else() {
     let (state, listed) = x1_holding();
-    let held = |text: &str| json!({ "act": "say", "draft": 1, "reason": "held", "text": text, "hold": { "who": "Meta", "id": "h1" } });
+    let carry = |hold: &str, text: &str| json!({ "hold": hold, "text": text });
     let mut record = hearing(&[], listed, json!([]));
-    record["interpreter"]["refused"] = json!([held("One."), held("Two."), held("One."), held("Three."), held("Four."), held("Five.")]);
+    record["interpreter"]["carry"] = json!([carry("h1", "One."), carry("h1", "Two."), carry("h1", "One."), carry("h9", "Lost.")]);
+    record["interpreter"]["refused"] = json!([{ "act": "say", "draft": 1, "reason": "held", "text": "Refused only.", "hold": { "who": "Meta", "id": "h2" } }]);
     let (after, applied) = apply(&state, &record, "x", "r1-t4", now());
-    assert_eq!((after["holds"][0]["carries"].clone(), after["holds"][1].get("carries"), applied.held_unrecorded.len()), (json!(["Two.", "Three.", "Four.", "Five."]), None, 0), "{after}");
+    assert_eq!((after["holds"][0]["carries"].clone(), after["holds"][1].get("carries"), applied.held_unrecorded.clone(), applied.carries_full.len()), (json!(["One.", "Two."]), None, vec![carry("h9", "Lost.")], 0), "{after}");
 }

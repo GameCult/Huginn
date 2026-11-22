@@ -35,8 +35,10 @@ use super::read::{ReadRequest, answers, repo_name};
 pub(crate) const CLOSED_KEPT_DAYS: i64 = 7;
 /// How many reaffirmations, and how many reopenings, an entry keeps: the newest.
 const REAFFIRMED_KEPT: usize = 3;
-/// The most of her own held drafts a hold carries (K45): the oldest drop.
-const CARRIES_KEPT: usize = 4;
+/// The most bytes of her own drafts one hold carries, all of them together (map 16.31.3, K51): about 8 drafts at
+/// `CARRY_BYTES`. Past it nothing new is carried and `carries_full` is reported: the oldest stay, since the text written
+/// right after the ask is the likeliest held thing.
+const CARRIES_BYTES: usize = 9600;
 /// The most bytes of one held draft a hold carries (K45).
 const CARRY_BYTES: usize = 1200;
 /// The fewest words a passage of her prose cited as evidence may be (section 4.1's `source_quote`).
@@ -362,8 +364,11 @@ pub(crate) struct Applied {
     /// The holds opened (`hold_open`, map 16.28.5), and the holds released (`hold_release`), as they now stand.
     pub held: Vec<Value>,
     pub unheld: Vec<Value>,
-    /// The `Held` refusals whose hold no hold of hers answers (K45): their words are carried nowhere.
+    /// The decision's `carry` entries whose hold no open hold of hers answers (K45, K51): their words are carried nowhere.
     pub held_unrecorded: Vec<Value>,
+    /// The `carry` entries a hold had no room left for under `CARRIES_BYTES` (K51): not carried, so that what it already
+    /// carries stays.
+    pub carries_full: Vec<Value>,
 }
 
 /// The one applier: her state with one turn's proposals applied, as deltas to `state` as it stands at commit, and what
@@ -421,15 +426,16 @@ pub(crate) fn apply(state: &Value, record: &Value, prose: &str, key: &str, now: 
     (state, applied)
 }
 
-/// Each `Held` refusal's draft, carried by its hold (map 16.30.2, K45), after the holds this apply opened: the hold's
-/// handle is a hold listed to the Interpreter (`h1`), or the line an open hold opened from (`q3`). Duplicates are
-/// skipped, at most `CARRIES_KEPT` are kept (the oldest drop), and each is held to `CARRY_BYTES`. A handle no open hold
-/// answers carries nothing, and is reported. The decision proposes and the commit writes.
+/// Each entry of the decision's `carry` (map 16.31.3, K51), written to its hold after the holds this apply opened: every
+/// draft she did not send while the hold was open, and nothing else decides it. The hold's handle is a hold listed to the
+/// Interpreter (`h1`), or the line an open hold opened from (`q3`). Each text is held to `CARRY_BYTES`, a duplicate is
+/// skipped, and past `CARRIES_BYTES` for the hold nothing new is carried and the entry is reported in `carries_full`. A
+/// handle no open hold answers carries nothing, and is reported. The decision proposes and the commit writes.
 fn carry_held(state: &mut Value, record: &Value, applied: &mut Applied) {
     let decision = &record["interpreter"];
-    for refusal in decision["refused"].as_array().into_iter().flatten().filter(|refusal| refusal["reason"] == "held") {
-        let (Some(text), Some(handle)) = (refusal["text"].as_str(), refusal["hold"]["id"].as_str()) else {
-            applied.held_unrecorded.push(refusal.clone());
+    for entry in decision["carry"].as_array().into_iter().flatten() {
+        let (Some(text), Some(handle)) = (entry["text"].as_str(), entry["hold"].as_str()) else {
+            applied.held_unrecorded.push(entry.clone());
             continue;
         };
         let listed = decision["holds"].as_array().into_iter().flatten().find(|listed| listed["id"].as_str() == Some(handle)).map(|listed| listed["entry"].clone());
@@ -438,7 +444,7 @@ fn carry_held(state: &mut Value, record: &Value, applied: &mut Applied) {
             hold["status"] == "open" && (listed.as_ref().is_some_and(|entry| hold["id"] == *entry) || line.as_ref().is_some_and(|event| hold["event"] == *event))
         });
         let Some(hold) = hold else {
-            applied.held_unrecorded.push(refusal.clone());
+            applied.held_unrecorded.push(entry.clone());
             continue;
         };
         let text = super::select::clip(text, CARRY_BYTES);
@@ -446,10 +452,14 @@ fn carry_held(state: &mut Value, record: &Value, applied: &mut Applied) {
             hold["carries"] = json!([]);
         }
         let carries = hold["carries"].as_array_mut().expect("carries is an array");
-        if !carries.iter().any(|carried| carried.as_str() == Some(text.as_str())) {
+        if carries.iter().any(|carried| carried.as_str() == Some(text.as_str())) {
+            continue;
+        }
+        let used: usize = carries.iter().filter_map(Value::as_str).map(str::len).sum();
+        if used + text.len() > CARRIES_BYTES {
+            applied.carries_full.push(entry.clone());
+        } else {
             carries.push(json!(text));
-            let over = carries.len().saturating_sub(CARRIES_KEPT);
-            carries.drain(..over);
         }
     }
 }
