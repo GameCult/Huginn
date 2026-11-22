@@ -734,6 +734,14 @@ impl Faults {
         self.undecided.is_empty() && self.holds.is_empty() && self.heard.is_empty() && self.unverdicted.is_empty()
     }
 
+    /// The holds a line or an addition names, with every covering hold it left without a verdict after the retry: such a
+    /// draft is held under that hold, as a draft naming a faulty hold is (K44, K60).
+    fn named(&self, act: Act, at: usize, holds: &[String]) -> Vec<String> {
+        let mut named = holds.to_vec();
+        named.extend(self.unverdicted.iter().filter(|one| one.act == act && one.at == at).map(|one| one.hold.clone()));
+        named
+    }
+
     /// The retry's report of this answer, and the paragraphs, one a fault, that name what it left undone.
     fn retry(&self, raw: &str, her: Forms) -> (Value, String) {
         let mut fault = json!({ "raw": raw });
@@ -1575,15 +1583,6 @@ struct Unverdicted {
     hold: String,
 }
 
-impl Faults {
-    /// The holds a line or an addition names, with every covering hold it left without a verdict after the retry: such a
-    /// draft is held under that hold, as a draft naming a faulty hold is (K44, K60).
-    fn named(&self, act: Act, at: usize, holds: &[String]) -> Vec<String> {
-        let mut named = holds.to_vec();
-        named.extend(self.unverdicted.iter().filter(|one| one.act == act && one.at == at).map(|one| one.hold.clone()));
-        named
-    }
-}
 
 /// A held line's verdict of `clear_of` that code's words gate overrules (K60): reported, as the holds it named clear
 /// that hold it.
