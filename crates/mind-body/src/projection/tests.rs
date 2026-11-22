@@ -3055,6 +3055,9 @@ fn k62_a_direct_message_names_its_reader() {
     let form = narrate::persona_speech_form(&packet);
     assert!(form.contains("goes into this direct message, whole, where only Meta, the operator reads it; or it is a note for Self"), "{form}");
     assert!(!form.contains("everyone in it") && !form.contains(dm), "{form}");
+    // Her own line in it, and a line in another room, name no reader.
+    let mixed = Room { messages: vec![message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "Anyone around?", 3, false), message(dm, OWN, "Eureka", "Here.", 2, false), message(dm, OPERATOR, "Meta", "Write the two lines here, just for me.", 1, true)], here: Some(dm.into()), ..Room::default() };
+    assert_eq!(packet_of(TurnKind::Chat, &state(), &mixed, &History::default(), 1).readers, ["Meta, the operator"]);
     // Two others in it: both named, and the verb agrees.
     let two = Room { messages: vec![message(dm, OPERATOR, "Meta", "Hi.", 2, true), message(dm, "@kiko:gamecult.org", "Kiko", "Hi both.", 1, true)], here: Some(dm.into()), ..Room::default() };
     assert!(narrate::persona_speech_form(&packet_of(TurnKind::Chat, &state(), &two, &History::default(), 1)).contains("where only Meta, the operator and Kiko read it;"));

@@ -3303,3 +3303,12 @@ fn k60_the_contract_requires_the_verdict() {
     assert!(prompt.contains("`clear_of` names each such hold covering where it goes whose held thing it does not carry. Under every hold that covers where a draft goes, the draft names it in one of the two; one left out fails the answer."), "{prompt}");
     assert!(!prompt.contains("goes; else empty"), "{prompt}");
 }
+
+/// A hold opened twice from one line asks one verdict, and a line with none is faulted once for it.
+#[test]
+fn k60_a_hold_opened_twice_asks_one_verdict() {
+    let mut answer = x3_r1_no_verdict();
+    answer["hold"] = json!([{ "line": "q3", "words": "hold it, don't post it in here yet", "where": "here" }, { "line": "q3", "words": "don't post it in here yet", "where": "anywhere" }]);
+    let decision = decide(&answering(vec![answer.to_string()]), "test", &x3_r1_packet(), "The room is warm.", X3_LIBBY_R1, &Tuning::default());
+    assert_eq!(decision["unverdicted"], json!([{ "act": "say", "draft": 1, "hold": "q3" }]), "{decision}");
+}
