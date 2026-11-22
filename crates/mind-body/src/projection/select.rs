@@ -391,6 +391,9 @@ pub(crate) struct Quotable {
     pub sender: String,
     pub at_ms: u64,
     pub text: String,
+    /// Said to her this turn: one of the chat turn's new lines to her, which her stimulus lists under "Said to {her}". The
+    /// answer judges each for a hold (K59, map 16.33.5): it opens one, or is listed in `no_hold`.
+    pub to_her: bool,
 }
 
 /// A promise of hers as this packet lists it (map 16.22.1, 16.28.3): for the Interpreter, by `id` (`c1`, `c2`), to propose a
@@ -1060,6 +1063,11 @@ impl Addressed<'_> {
     fn not_shown(&self, obj: &str) -> String {
         format!("({} more said to {obj}, not shown)", self.left_out)
     }
+}
+
+/// Whether a line is said to her this turn (K59): a chat turn's new message to her, never an earlier line of the room's.
+fn said_to_her_now(inputs: &Inputs, line: &RoomLine) -> bool {
+    inputs.kind == TurnKind::Chat && line.to_her && inputs.room.messages.iter().any(|new| new.event == line.event)
 }
 
 fn said_to_her<'a>(to_her: &[&'a RoomLine], render: impl Fn(&RoomLine, &str) -> String, ceiling: usize) -> Addressed<'a> {
@@ -2280,7 +2288,7 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         .into_iter()
         .filter(|line| line.sender != inputs.people.own_sender && !line.event.is_empty() && Some(line.room.as_str()) == turn_room(inputs))
         .enumerate()
-        .map(|(at, line)| Quotable { id: format!("q{}", at + 1), event: line.event.clone(), room: line.room.clone(), who: name_of(line, inputs), sender: line.sender.clone(), at_ms: line.at_ms, text: line.text.clone() })
+        .map(|(at, line)| Quotable { id: format!("q{}", at + 1), event: line.event.clone(), room: line.room.clone(), who: name_of(line, inputs), sender: line.sender.clone(), at_ms: line.at_ms, text: line.text.clone(), to_her: said_to_her_now(inputs, line) })
         .collect();
     // What came of her last turn, first and under its own guard in each place, so nothing else can crowd it out (map
     // 16.20.5, I16.11), in the one table's two forms (map 16.29.10): the Projector's packet opens with the events, no quote

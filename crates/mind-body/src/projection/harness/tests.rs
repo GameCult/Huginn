@@ -47,7 +47,9 @@ impl Scripted {
 pub(crate) fn drafted_lines(prompt: &str) -> String {
     let numbered = prompt.rsplit("drafts, by number:\n").next().unwrap_or_default();
     let say: Vec<Value> = (1..).take_while(|n| numbered.lines().any(|line| line.starts_with(&format!("{n}. ")))).map(|n| json!({ "draft": n, "mentions": [], "in_reply_to": null })).collect();
-    json!({ "say": say, "gaps": [] }).to_string()
+    // Every line the prompt marks said to her asks her to hold nothing (K59).
+    let no_hold: Vec<&str> = prompt.lines().filter_map(|line| line.strip_prefix("- ")?.split_once(" (said to ")).map(|(id, _)| id).filter(|id| !id.contains(' ')).collect();
+    json!({ "say": say, "gaps": [], "no_hold": no_hold }).to_string()
 }
 
 impl Model for Scripted {
