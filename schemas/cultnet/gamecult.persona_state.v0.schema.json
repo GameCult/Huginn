@@ -1098,7 +1098,7 @@
     },
     "hold": {
       "type": "object",
-      "description": "One hold. from: the asker's Matrix id. room: the room it covers, null for anywhere. event: the asker's line. words: the asker's words naming what is held and where, copied from that line. carries: her own drafts her turn's commit refused as held for this hold, at most four, oldest first; a draft into a place the hold covers that repeats one is not sent. releasedBy: the act that released it, heard (the asker's line, by event).",
+      "description": "One hold. from: the asker's Matrix id. room: the room it covers, null for anywhere. event: the asker's line. words: the asker's words naming what is held and where, copied from that line, or null when they could not be quoted; the hold holds all the same. carries: her own drafts her turn's commit refused as held for this hold, at most four, oldest first; a draft into a place the hold covers that repeats one is not sent. releasedBy: the act that released it, heard (the asker's line, by event).",
       "additionalProperties": false,
       "properties": {
         "id": {
@@ -1121,7 +1121,10 @@
           "format": "date-time"
         },
         "words": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1
         },
         "carries": {

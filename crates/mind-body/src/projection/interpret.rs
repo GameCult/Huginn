@@ -38,7 +38,7 @@
 
 use std::collections::BTreeSet;
 
-use ghostlight_persona_projection::SourceSpan;
+use super::span;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -272,7 +272,7 @@ impl GapKind {
 /// One gap as the report keeps it: its typed kind (with what the model declared when that is no kind), and what of her
 /// prose it shows her, by `from`:
 /// - `draft`: the draft it names, by number, with that draft's words: "you wrote:" (K9);
-/// - `thought`: a passage of her thought outside every draft, located by `SourceSpan::locate` and at least
+/// - `thought`: a passage of her thought outside every draft, located by `span::locate` and at least
 ///   `GAP_QUOTE_MIN_WORDS` words, with its bytes: "in your thought:" (K9). Found in her prose, not certified as her
 ///   intent: whether it is her reach or her report of someone else's words was the Interpreter's reading;
 /// - `unlocated`: neither; the model's quote is kept for the trace and never shown to her.
@@ -304,7 +304,7 @@ fn gap(prose: &str, found: &Drafts, raw: &Value) -> Value {
         gap["words"] = json!(draft.text);
         return gap;
     }
-    let located = (words(quote) >= GAP_QUOTE_MIN_WORDS).then(|| found.thought(prose).into_iter().find_map(|(start, end)| SourceSpan::locate(&prose[start..end], quote).map(|span| (start + span.start_byte(), start + span.end_byte())))).flatten();
+    let located = (words(quote) >= GAP_QUOTE_MIN_WORDS).then(|| found.thought(prose).into_iter().find_map(|(start, end)| span::locate(&prose[start..end], quote).map(|span| (start + span.start, start + span.end)))).flatten();
     match located {
         Some((start, end)) => {
             gap["from"] = json!("thought");
@@ -431,10 +431,10 @@ fn unsent_cited<'a>(unsent: &Unsent, prose: &'a str, found: &'a Drafts) -> Optio
         return None;
     }
     let (start, end) = match unsent.how {
-        UnsentHow::Declined => found.thought(prose).into_iter().find_map(|(start, end)| SourceSpan::locate(&prose[start..end], quote).map(|span| (start + span.start_byte(), start + span.end_byte())))?,
+        UnsentHow::Declined => found.thought(prose).into_iter().find_map(|(start, end)| span::locate(&prose[start..end], quote).map(|span| (start + span.start, start + span.end)))?,
         UnsentHow::Superseded => {
             let from = draft.end.min(prose.len());
-            SourceSpan::locate(&prose[from..], quote).map(|span| (from + span.start_byte(), from + span.end_byte()))?
+            span::locate(&prose[from..], quote).map(|span| (from + span.start, from + span.end))?
         }
     };
     Some((draft, &prose[start..end]))
@@ -1054,8 +1054,8 @@ fn reading(raw: &Value, packet: &Packet, prose: &str, found: &Drafts, wake: Wake
     let locate = |text: &str| {
         found.thought(prose).into_iter().filter(|(_, end)| *end > wake.from).find_map(|(start, end)| {
             let start = start.max(wake.from);
-            SourceSpan::locate(&prose[start..end], text)
-                .map(|span| (start + span.start_byte(), start + span.end_byte()))
+            span::locate(&prose[start..end], text)
+                .map(|span| (start + span.start, start + span.end))
                 // The anchor is looked for across the paragraph the quote stands in, within this segment: not only its
                 // sentence (Soul's R9: "I'll start with #86. The saga code will say…" names #86), and not a paragraph
                 // apart, where "Meta's notes link asked for nothing" names a link she is not reaching for (Soul's R12
@@ -1242,9 +1242,11 @@ fn repeats_held(text: &str, into: &str, held: &[HeldText]) -> Option<Value> {
 }
 
 /// The holds an answer names and does not open (map 16.29.3), a contract fault found before anything is decided: a `hold`
-/// whose line is not listed, or whose `words` (at least `PROSE_MIN_WORDS`) do not stand in that line; and a `holds` name
-/// that is neither a hold listed nor a line this answer opens a hold from. By the line or name, once each. So every line a
-/// draft is gated by in an answer that passes has its hold opened at the commit, whose `HoldUnquoted` is the second guard.
+/// item that is not the contract (on its `line` when it has one, else on "a hold item"), one whose line is not listed, or
+/// whose `words` (at least `PROSE_MIN_WORDS`) do not stand in that line (`span::locate`); and a `holds` name that is
+/// neither a hold listed nor a line this answer opens a hold from. By the line or name, once each. A fault the retry does
+/// not mend fails closed: a hold whose line is listed still opens at the commit, unquoted (K47), and every other is held
+/// against the drafts naming it (`held_by`).
 fn hold_faults(answer: &Answer, packet: &Packet) -> Vec<String> {
     let mut faults: Vec<String> = Vec::new();
     let mut fault = |name: &str| {
@@ -1252,11 +1254,17 @@ fn hold_faults(answer: &Answer, packet: &Packet) -> Vec<String> {
             faults.push(name.to_owned());
         }
     };
-    let opened: Vec<ProposedHold> = answer.hold.iter().filter_map(|raw| serde_json::from_value::<ProposedHold>(raw.clone()).ok()).collect();
+    let mut opened: Vec<ProposedHold> = Vec::new();
+    for raw in &answer.hold {
+        match serde_json::from_value::<ProposedHold>(raw.clone()) {
+            Ok(hold) => opened.push(hold),
+            Err(_) => fault(raw["line"].as_str().map(str::trim).filter(|line| !line.is_empty()).unwrap_or("a hold item")),
+        }
+    }
     for hold in &opened {
         let id = hold.line.trim();
         let quote = hold.words.trim();
-        let stands = packet.quotable.iter().find(|line| line.id == id).is_some_and(|line| words(quote) >= PROSE_MIN_WORDS && SourceSpan::locate(&line.text, quote).is_some());
+        let stands = packet.quotable.iter().find(|line| line.id == id).is_some_and(|line| words(quote) >= PROSE_MIN_WORDS && span::locate(&line.text, quote).is_some());
         if !stands {
             fault(id);
         }

@@ -432,7 +432,8 @@ pub(crate) struct Hold {
     /// The room it covers; none for anywhere.
     pub room: Option<String>,
     pub made: DateTime<Utc>,
-    pub words: String,
+    /// The asker's words naming what is held and where; none when the record could not quote them (K47).
+    pub words: Option<String>,
     /// Her own drafts code refused `Held` for this hold (map 16.30.2, K45), oldest first: what code's words gate holds.
     pub carries: Vec<String>,
     pub held: Value,
@@ -1950,7 +1951,7 @@ fn holds_in_view(inputs: &Inputs) -> (Vec<Hold>, String) {
             from_name: sender_name(text(hold, &["from"]), inputs),
             room: hold["room"].as_str().map(str::to_owned),
             made: *made,
-            words: text(hold, &["words"]).to_owned(),
+            words: hold["words"].as_str().map(str::trim).filter(|words| !words.is_empty()).map(str::to_owned),
             carries: items(hold, &["carries"]).iter().filter_map(Value::as_str).map(str::to_owned).collect(),
             held: (*hold).clone(),
         })
@@ -1971,10 +1972,12 @@ fn holds_in_view(inputs: &Inputs) -> (Vec<Hold>, String) {
 }
 
 /// A hold in code's words, after its id or its dash: whose, when and where asked, the asker's words, and where it covers.
+/// A hold the record could not quote (K47) says so in their words' place: it holds all the same.
 pub(crate) fn hold_line(hold: &Hold, when: &str) -> String {
     let asked = hold.room.as_deref().map_or_else(String::new, |room| format!(" in {room}"));
     let covers = hold.room.as_deref().map_or_else(|| "anywhere".to_owned(), |room| format!("in {room}"));
-    format!("held for {}, asked {when}{asked}: {}. Not to go {covers} until {} lets it go.", hold.from_name, spoken(&hold.words), hold.from_name)
+    let what = hold.words.as_deref().map_or_else(|| "; the record could not quote what".to_owned(), |words| format!(": {}", spoken(words)));
+    format!("held for {}, asked {when}{asked}{what}. Not to go {covers} until {} lets it go.", hold.from_name, hold.from_name)
 }
 
 /// Her domain in her view (map 16.23.1, 16.23.3, 16.23.5): every item of the window, whole, newest first, under headings

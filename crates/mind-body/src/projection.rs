@@ -29,6 +29,7 @@ mod outcome;
 mod read;
 mod select;
 mod simulate;
+mod span;
 mod tuning;
 
 use std::path::PathBuf;

@@ -927,10 +927,15 @@ fn k37_x1_r1_meta_and_heimdall_open_holds() {
 #[test]
 fn k37_hold_words_are_the_askers() {
     let heard = [("q3", META, "Meta", X1_META_R1, -2)];
+    // K47: words that do not stand in the asker's line open the hold all the same, unquoted.
     for words in ["hold it, don't post it anywhere", "don't post", "Libby, keep it to yourself"] {
         let (state, applied) = apply(&json!({}), &hearing(&heard, json!([]), json!([hold_open("q3", words, Where::Here)])), "x", "r1-t3", now());
-        assert_eq!((state.get("holds").cloned(), reasons(&applied)), (None, vec![json!("hold_unquoted")]), "{words}");
+        assert_eq!((state["holds"][0]["words"].clone(), state["holds"][0]["from"].as_str(), applied.refused.len()), (Value::Null, Some(META), 0), "{words}");
     }
+    // Typographic punctuation folds (map 16.30.4): the source's own bytes are kept.
+    let curly = [("q3", META, "Meta", "Libby, hold it, don\u{2019}t post it in here yet.", -2)];
+    let (state, _) = apply(&json!({}), &hearing(&curly, json!([]), json!([hold_open("q3", "hold it, don't post it in here yet", Where::Here)])), "x", "r1-t3", now());
+    assert_eq!(state["holds"][0]["words"].as_str(), Some("hold it, don\u{2019}t post it in here yet"));
     let twice = json!([hold_open("q3", "hold it, don't post it in here yet", Where::Here), hold_open("q3", "don't post it in here yet", Where::Anywhere)]);
     let (state, applied) = apply(&json!({}), &hearing(&heard, json!([]), twice), "x", "r1-t3", now());
     assert_eq!((state["holds"].as_array().map(Vec::len), reasons(&applied)), (Some(1), vec![json!("already_held")]));

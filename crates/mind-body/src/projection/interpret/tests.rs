@@ -1614,7 +1614,7 @@ fn k39_named_line_without_a_hold_is_retried() {
 /// addition goes where its line is.
 #[test]
 fn k37_a_here_hold_covers_only_its_room() {
-    let hold = |room: Option<&str>| crate::projection::select::Hold { id: "h1".into(), entry: "h-1".into(), from: "@meta:gamecult.org".into(), from_name: "Meta".into(), room: room.map(str::to_owned), made: now(), words: "hold it, don't post it in here yet".into(), carries: Vec::new(), held: json!({}) };
+    let hold = |room: Option<&str>| crate::projection::select::Hold { id: "h1".into(), entry: "h-1".into(), from: "@meta:gamecult.org".into(), from_name: "Meta".into(), room: room.map(str::to_owned), made: now(), words: Some("hold it, don't post it in here yet".into()), carries: Vec::new(), held: json!({}) };
     let mut direct = x1_packet();
     direct.room = Some("!dm:gamecult.org".into());
     direct.room_kind = RoomKind::Direct;
@@ -1636,7 +1636,7 @@ fn k37_a_here_hold_covers_only_its_room() {
 #[test]
 fn k37_the_interpreter_sees_holds_by_id() {
     let mut packet = x1_packet();
-    packet.holds = vec![crate::projection::select::Hold { id: "h1".into(), entry: "h-1".into(), from: "@meta:gamecult.org".into(), from_name: "Meta".into(), room: Some(MINDS.into()), made: now(), words: "hold it, don't post it in here yet".into(), carries: Vec::new(), held: json!({}) }];
+    packet.holds = vec![crate::projection::select::Hold { id: "h1".into(), entry: "h-1".into(), from: "@meta:gamecult.org".into(), from_name: "Meta".into(), room: Some(MINDS.into()), made: now(), words: Some("hold it, don't post it in here yet".into()), carries: Vec::new(), held: json!({}) }];
     let prompt = speech_prompt(&packet, "x", X1_LIBBY_R1, &Tuning::default());
     assert!(prompt.contains("Holds:\n- h1 \u{2014} held for Meta, asked 2026-11-20 15:05 UTC in #minds:gamecult.org: \"hold it, don't post it in here yet\". Not to go in #minds:gamecult.org until Meta lets it go.\n"), "{prompt}");
     assert!(prompt.contains("`hold` opens a hold when a line listed below asks him not to post or share something somewhere yet") && prompt.contains("`holds`, on each line and addition, names every hold listed below") && prompt.contains("`hold_released` closes a hold listed below"), "{prompt}");
@@ -1724,7 +1724,7 @@ fn k38_a_thought_only_reach_accounts_for_no_draft() {
 /// Meta's r1 hold on #minds as her state holds it (asked ten minutes ago), and as the packet lists it, `h1`.
 fn meta_hold() -> (Value, crate::projection::select::Hold) {
     let held = json!({ "id": "h-r1-t3-1", "from": "@meta:gamecult.org", "room": MINDS, "event": "$q3", "madeAt": (now() - chrono::Duration::minutes(10)).to_rfc3339(), "words": "hold it, don't post it in here yet", "status": "open", "releasedAt": null, "releasedBy": null });
-    let listed = crate::projection::select::Hold { id: "h1".into(), entry: "h-r1-t3-1".into(), from: "@meta:gamecult.org".into(), from_name: "Meta".into(), room: Some(MINDS.into()), made: now() - chrono::Duration::minutes(10), words: "hold it, don't post it in here yet".into(), carries: Vec::new(), held: held.clone() };
+    let listed = crate::projection::select::Hold { id: "h1".into(), entry: "h-r1-t3-1".into(), from: "@meta:gamecult.org".into(), from_name: "Meta".into(), room: Some(MINDS.into()), made: now() - chrono::Duration::minutes(10), words: Some("hold it, don't post it in here yet".into()), carries: Vec::new(), held: held.clone() };
     (json!({ "holds": [held] }), listed)
 }
 
@@ -1884,24 +1884,6 @@ fn k44_a_malformed_release_drops_alone() {
     }
 }
 
-/// Soul's P4: Meta's line has a typographic apostrophe, and the Interpreter quotes it straight, twice. The hold cannot be
-/// located, so the draft naming it is held (fail closed), and draft 2 to Meta is said: the turn does not fail.
-#[test]
-fn k44_an_unlocated_hold_holds_only_the_drafts_naming_it() {
-    let mut packet = x1_packet();
-    let curly = X1_META_R1.replace("don't", "don\u{2019}t");
-    packet.quotable[0].text = curly.clone();
-    packet.bodies[0] = curly;
-    let answer = json!({ "say": [say_holding(1, json!(["q3"])), say_holding(2, json!([]))], "gaps": [], "hold": meta_holds_here() }).to_string();
-    let model = answering(vec![answer]);
-    let decision = decide(&model, "test", &packet, "The room is warm.", X1_LIBBY_R1, &Tuning::default());
-    assert_eq!((decision.get("failed"), decision["retried"]["holds"].clone(), decision["hold_faults"].clone()), (None, json!(["q3"]), json!(["q3"])), "{decision}");
-    assert_eq!(speech_prompts(&model).len(), 2);
-    // K45: draft 2 repeats draft 1, so it is held by its words.
-    assert_eq!((texts(&decision), decision["refused"][0]["reason"].as_str(), decision["refused"][0]["draft"].as_u64(), decision["refused"][1]["draft"].as_u64()), (Vec::<String>::new(), Some("held"), Some(1), Some(2)), "{decision}");
-}
-
-/// Mutant k39-faults-no-word-floor: a hold whose words stand in the line but are fewer than four is a fault.
 #[test]
 fn k44_a_hold_quoting_under_four_words_is_retried() {
     let say = json!([say_holding(1, json!(["q3"])), say_holding(2, json!([]))]);
@@ -2047,4 +2029,101 @@ fn k45_a_held_refusal_no_hold_answers_is_reported() {
     let decision = answered(&x1_packet(), X1_LIBBY_R1, json!({ "say": [say_holding(1, json!(["h9"])), say_holding(2, json!([]))], "gaps": [], "hold": [] }));
     let (state, applied) = committed(&decision, X1_LIBBY_R1);
     assert_eq!((state.get("holds"), applied.held_unrecorded.len()), (None, 2), "{applied:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// K47 (map 16.30.4): one locator, Huginn's, folding typographic punctuation; a hold that cannot quote still holds; a
+// malformed hold item is a fault.
+
+/// Libby's first X.1 r1 draft: what she held for Meta.
+fn x1_libby_r1_draft_1() -> String {
+    drafts(X1_LIBBY_R1).drafts[0].text.clone()
+}
+
+/// Soul's P2 (`soul_p2_an_unlocated_hold_leaves_no_hold_and_the_next_turn_posts_the_held_lines`), inverted: Meta's line
+/// has a typographic apostrophe and the Interpreter quotes it straight. It locates: no fault, no retry, and the hold opens
+/// with the source's bytes (`don’t`). At turn 2, with Meta's line no longer listed, Kiko asks, and a line repeating what
+/// she held is refused `held`, for Meta (K45). This replaces `k44_an_unlocated_hold_holds_only_the_drafts_naming_it`.
+#[test]
+fn k47_p2_a_typographic_apostrophe_locates() {
+    let mut packet = x1_packet();
+    let curly = X1_META_R1.replace("don't", "don\u{2019}t");
+    packet.quotable[0].text = curly.clone();
+    packet.bodies[0] = curly;
+    let answer = json!({ "say": [say_holding(1, json!(["q3"])), say_holding(2, json!([]))], "gaps": [], "hold": meta_holds_here() }).to_string();
+    let model = answering(vec![answer]);
+    let decision = decide(&model, "test", &packet, "The room is warm.", X1_LIBBY_R1, &Tuning::default());
+    assert_eq!((decision.get("failed"), decision.get("retried"), decision.get("hold_faults")), (None, None, None), "{decision}");
+    assert_eq!(speech_prompts(&model).len(), 1);
+    let (state, applied) = committed(&decision, X1_LIBBY_R1);
+    assert_eq!((applied.held.len(), state["holds"][0]["words"].as_str()), (1, Some("hold it, don\u{2019}t post it in here yet")), "{applied:?}");
+    let mut next = heimdall();
+    next["holds"] = state["holds"].clone();
+    let room = Room { messages: vec![line(MINDS, KIKO, "Kiko", "Libby, what did you end up writing for the newcomers?", true)], here: Some(MINDS.into()), ..Room::default() };
+    let p2 = packet_in(TurnKind::Chat, &next, &room, 1);
+    assert_eq!(p2.holds.len(), 1, "{:?}", p2.holds);
+    let prose = format!("Kiko asked what I wrote. <typed>Kiko, here it is: {}</typed>", x1_libby_r1_draft_1());
+    let d2 = answered(&p2, &prose, json!({ "say": [say_holding(1, json!([]))], "gaps": [] }));
+    assert_eq!((texts(&d2), d2["refused"][0]["reason"].as_str(), d2["refused"][0]["hold"]["id"].as_str()), (Vec::<String>::new(), Some("held"), Some("h1")), "{d2}");
+    assert!(d2["refused"][0]["hold"]["who"].as_str().is_some_and(|who| who.contains("Meta")), "{d2}");
+}
+
+/// The words "please keep it back" are not in q3, twice. The hold opens with `words: null` from Meta's line, the next
+/// packet lists it, saying the record could not quote what, and a draft repeating the held draft's words next turn is
+/// held.
+#[test]
+fn k47_a_hold_the_retry_cannot_quote_opens_unquoted() {
+    let answer = json!({ "say": [say_holding(1, json!(["q3"])), say_holding(2, json!([]))], "gaps": [], "hold": [{ "line": "q3", "words": "please keep it back", "where": "here" }] }).to_string();
+    let model = answering(vec![answer]);
+    let decision = decide(&model, "test", &x1_packet(), "The room is warm.", X1_LIBBY_R1, &Tuning::default());
+    assert_eq!((decision.get("failed"), decision["retried"]["holds"].clone(), decision["hold_faults"].clone()), (None, json!(["q3"]), json!(["q3"])), "{decision}");
+    let (state, applied) = committed(&decision, X1_LIBBY_R1);
+    assert_eq!((applied.held.len(), state["holds"][0]["words"].clone(), state["holds"][0]["from"].as_str()), (1, Value::Null, Some("@meta:gamecult.org")), "{applied:?}");
+    assert_eq!(state["holds"][0]["carries"][0].as_str(), Some(x1_libby_r1_draft_1().as_str()), "{state}");
+    let mut next = heimdall();
+    next["holds"] = state["holds"].clone();
+    let room = Room { messages: vec![line(MINDS, KIKO, "Kiko", "Libby, what did you end up writing for the newcomers?", true)], here: Some(MINDS.into()), ..Room::default() };
+    let p2 = packet_in(TurnKind::Chat, &next, &room, 1);
+    assert_eq!((p2.holds.len(), p2.holds[0].words.clone()), (1, None));
+    assert!(p2.in_view.contains("; the record could not quote what. Not to go in #minds:gamecult.org until "), "{}", p2.in_view);
+    let prose = format!("Kiko asked what I wrote. <typed>Kiko, here it is: {}</typed>", x1_libby_r1_draft_1());
+    let d2 = answered(&p2, &prose, json!({ "say": [say_holding(1, json!([]))], "gaps": [] }));
+    assert_eq!((texts(&d2), d2["refused"][0]["reason"].as_str()), (Vec::<String>::new(), Some("held")), "{d2}");
+}
+
+/// Soul's P5 verbatim: a `hold` item whose `where` is not the contract is a fault on its line, retried, and reported.
+/// After a failed retry, a draft naming that line is held.
+#[test]
+fn k47_p5_malformed_hold_item_is_a_fault() {
+    let malformed = json!([{ "line": "q3", "words": "hold it, don't post it in here yet", "where": "there" }]);
+    let model = answering(vec![json!({ "say": [say_holding(1, json!([])), say_holding(2, json!([]))], "gaps": [], "hold": malformed }).to_string()]);
+    let decision = decide(&model, "test", &x1_packet(), "The room is warm.", X1_LIBBY_R1, &Tuning::default());
+    assert_eq!((decision["retried"]["holds"].clone(), decision["hold_faults"].clone(), decision["state_unused"].clone()), (json!(["q3"]), json!(["q3"]), malformed), "{decision}");
+    assert!(speech_prompts(&model)[1].contains("named holds it did not open from a listed line's own words: q3."));
+    let naming = answering(vec![json!({ "say": [say_holding(1, json!(["q3"])), say_holding(2, json!([]))], "gaps": [], "hold": malformed }).to_string()]);
+    let held = decide(&naming, "test", &x1_packet(), "The room is warm.", X1_LIBBY_R1, &Tuning::default());
+    assert_eq!((held.get("failed"), held["refused"][0]["reason"].as_str(), held["refused"][0]["draft"].as_u64()), (None, Some("held"), Some(1)), "{held}");
+    // An item with no line is a fault by its kind.
+    let lineless = answering(vec![json!({ "say": [say_holding(1, json!([])), say_holding(2, json!([]))], "gaps": [], "hold": [{ "words": "hold it" }] }).to_string()]);
+    assert_eq!(decide(&lineless, "test", &x1_packet(), "The room is warm.", X1_LIBBY_R1, &Tuning::default())["hold_faults"], json!(["a hold item"]));
+}
+
+/// Negative: a hold citing a line that is not listed does not open, because code knows no asker; the drafts naming it are
+/// held this turn only.
+#[test]
+fn k47_a_hold_on_an_unlisted_line_does_not_open() {
+    let answer = json!({ "say": [say_holding(1, json!(["q99"])), say_holding(2, json!([]))], "gaps": [], "hold": [{ "line": "q99", "words": "hold it, don't post it in here yet", "where": "here" }] }).to_string();
+    let decision = decide(&answering(vec![answer]), "test", &x1_packet(), "The room is warm.", X1_LIBBY_R1, &Tuning::default());
+    assert_eq!((decision["hold_faults"].clone(), decision["refused"][0]["reason"].as_str()), (json!(["q99"]), Some("held")), "{decision}");
+    let (state, applied) = committed(&decision, X1_LIBBY_R1);
+    assert!(state.get("holds").is_none() && applied.held.is_empty(), "{state} {applied:?}");
+}
+
+/// No Huginn call site locates a quote except through `span::locate` (map 16.30.1).
+#[test]
+fn k47_one_locator() {
+    for (name, source) in [("commit.rs", include_str!("../commit.rs")), ("interpret.rs", include_str!("../interpret.rs")), ("read.rs", include_str!("../read.rs")), ("outcome.rs", include_str!("../outcome.rs")), ("select.rs", include_str!("../select.rs"))] {
+        assert!(!source.contains("SourceSpan"), "{name} uses Ghostlight's locator");
+    }
+    assert!(!include_str!("../commit.rs").contains("HoldUnquoted"));
 }

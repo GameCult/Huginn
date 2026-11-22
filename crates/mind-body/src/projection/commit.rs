@@ -23,7 +23,7 @@
 //! `CLOSED_KEPT_DAYS` after they were released; open ones are never removed by the commit.
 
 use chrono::{DateTime, Duration, Utc};
-use ghostlight_persona_projection::SourceSpan;
+use super::span;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -231,9 +231,6 @@ pub(crate) enum Refusal {
     ClosedThisTurn,
     /// A second hold from the same line.
     AlreadyHeld,
-    /// A hold whose words are not at least `PROSE_MIN_WORDS` words standing in the asker's line: the second guard, behind
-    /// the Interpreter's contract check (`interpret::hold_faults`, map 16.29.3).
-    HoldUnquoted,
     /// A release of a hold by a line from someone other than the asker.
     ReleaseNotByAsker,
     /// A release of a hold by a line said before the ask.
@@ -289,7 +286,7 @@ fn resolve(evidence: &Evidence, record: &Value, prose: &str) -> Result<Resolved,
     match evidence {
         Evidence::Prose(quote) => {
             let found = drafts(prose);
-            let located = (words(quote) >= PROSE_MIN_WORDS).then(|| found.thought(prose).into_iter().find_map(|(start, end)| SourceSpan::locate(&prose[start..end], quote))).flatten();
+            let located = (words(quote) >= PROSE_MIN_WORDS).then(|| found.thought(prose).into_iter().find_map(|(start, end)| span::locate(&prose[start..end], quote))).flatten();
             located.map(|_| Resolved::Prose).ok_or(Refusal::ProseNotFound)
         }
         Evidence::Draft(n) => {
@@ -741,13 +738,16 @@ fn rfc3339_of(at_ms: u64) -> Value {
 }
 
 /// `hold_open` (map 16.28.5): the asker's line, the words of it that name what is held and where, located in it, and
-/// where it covers, the room derived by code. One hold per line. Her agreement is not asked: the ask binds.
+/// where it covers, the room derived by code. One hold per line. Her agreement is not asked: the ask binds. An ask code
+/// can attribute to a listed line holds whether or not its words could be quoted (map 16.30.4, K47): words that are not at
+/// least `PROSE_MIN_WORDS` words standing in the asker's line (`span::locate`) open it with `words: null`, the asker's line
+/// its evidence.
 fn hold_open(state: &mut Value, key: &str, applied: &mut Applied, words: &str, place: Where, asked: Ask) -> Result<(), Refusal> {
     if !may_hold(&asked.sender) {
         return Err(Refusal::EvidenceNotAccepted);
     }
     let quote = words.trim();
-    let located = (super::narrate::words(quote) >= PROSE_MIN_WORDS).then(|| SourceSpan::locate(&asked.text, quote)).flatten().ok_or(Refusal::HoldUnquoted)?;
+    let located = (super::narrate::words(quote) >= PROSE_MIN_WORDS).then(|| span::locate(&asked.text, quote)).flatten();
     if !state["holds"].is_array() {
         state["holds"] = json!([]);
     }
@@ -757,7 +757,7 @@ fn hold_open(state: &mut Value, key: &str, applied: &mut Applied, words: &str, p
     }
     let hold = json!({
         "id": format!("h-{key}-{}", applied.held.len() + 1), "from": asked.sender, "room": match place { Where::Here => json!(asked.room), Where::Anywhere => Value::Null },
-        "event": asked.event, "madeAt": rfc3339_of(asked.at_ms), "words": &asked.text[located.start_byte()..located.end_byte()], "status": "open", "releasedAt": null, "releasedBy": null
+        "event": asked.event, "madeAt": rfc3339_of(asked.at_ms), "words": located.map(|span| &asked.text[span.start..span.end]), "status": "open", "releasedAt": null, "releasedBy": null
     });
     holds.push(hold.clone());
     applied.held.push(hold);
@@ -831,8 +831,8 @@ fn reopen(state: &mut Value, started: &Value, record: &Value, prose: &str, now: 
         return Err(Refusal::NotHerClose);
     }
     let quote = proposed.words.trim();
-    let located = (words(quote) >= PROSE_MIN_WORDS).then(|| SourceSpan::locate(prose, quote)).flatten().ok_or(Refusal::ReopenUnquoted)?;
-    let said = &prose[located.start_byte()..located.end_byte()];
+    let located = (words(quote) >= PROSE_MIN_WORDS).then(|| span::locate(prose, quote)).flatten().ok_or(Refusal::ReopenUnquoted)?;
+    let said = &prose[located.start..located.end];
     if let Some(needs) = proposed.needs {
         entry["needs"] = json!(needs);
     }
