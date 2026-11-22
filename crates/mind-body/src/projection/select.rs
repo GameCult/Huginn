@@ -1999,10 +1999,14 @@ fn open_promises(inputs: &Inputs, her: Forms) -> (Vec<Promised>, String) {
                 _ => String::new(),
             };
             // What an open promise needs read, exactly, and whether she has read that: her receipt on the entry (map 16.26,
-            // 16.27). A search finds things and reads none, so a promise that needs one needs what it finds read.
-            let reading = match (&promise.needs, promise.status.as_str()) {
-                (Some(Needs::Read { request }), "open") if request.search() => format!(" It needs {} to read what {} finds, and {} {} not read that yet.", her.obj, request.what(her), her.subj, her.has),
-                (Some(Needs::Read { request }), "open") => match crate::projection::commit::receipt(&promise.held) {
+            // 16.27), or a read of this conversation that found it (K64). A search finds things and reads none, so a promise
+            // that needs one needs what it finds read. A read made before the promise keeps it by what she has (K64).
+            let read_here = |request: &crate::projection::read::ReadRequest| inputs.exchange.and_then(|exchange| exchange.tried.iter().find(|tried| tried.found && tried.key == request.normal())).map(|tried| tried.at);
+            let before = promise.held["readBefore"]["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.with_timezone(&Utc));
+            let reading = match (&promise.needs, promise.status.as_str(), before) {
+                (Some(Needs::Words), "open", Some(at)) => format!(" {} read it {}, before this promise; what {} {} keeps it.", her.cap_subj, coarse(at, inputs.now), her.subj, her.has),
+                (Some(Needs::Read { request }), "open", _) if request.search() => format!(" It needs {} to read what {} finds, and {} {} not read that yet.", her.obj, request.what(her), her.subj, her.has),
+                (Some(Needs::Read { request }), "open", _) => match crate::projection::commit::receipt(&promise.held).or_else(|| read_here(request)) {
                     Some(at) => format!(" It needs {} to read {}: {} read it {}.", her.obj, request.what(her), her.subj, coarse(at, inputs.now)),
                     None => format!(" It needs {} to read {}, and {} {} not read it yet.", her.obj, request.what(her), her.subj, her.has),
                 },

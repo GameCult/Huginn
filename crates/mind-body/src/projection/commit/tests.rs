@@ -37,7 +37,7 @@ fn record(state: Value, promises: Value, posted: bool) -> Value {
 
 /// A promise opened on draft 1 needing `needs`, its read reached or not.
 fn open_needing(to: &str, needs: Option<Needs>, reached: bool) -> Value {
-    json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(to.into()), reaffirms: None, needs, reached, evidence: Evidence::Draft(1) })
+    json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(to.into()), reaffirms: None, needs, reached, now: false, evidence: Evidence::Draft(1) })
 }
 
 /// A promise her words keep (`can`), or one this body lacks.
@@ -156,7 +156,7 @@ fn a_closed_entry_is_removed_seven_days_after_it_closed() {
 /// only for what someone else did, a release.
 #[test]
 fn each_kind_accepts_only_its_rows_evidence() {
-    let heard_open = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: None, reaffirms: None, needs: Some(Needs::Words), reached: false, evidence: Evidence::Heard("q1".into()) });
+    let heard_open = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: None, reaffirms: None, needs: Some(Needs::Words), reached: false, now: false, evidence: Evidence::Heard("q1".into()) });
     let heard_keep = close(How::Kept, Evidence::Heard("q1".into()));
     let prose_release = close(How::Released, Evidence::Prose("She can't, not from here".into()));
     let (state, applied) = apply(&holding("open"), &record(json!([heard_open, heard_keep, prose_release, { "kind": "feel", "evidence": { "heard": "q1" } }]), shown("open"), true), PROSE, "r1-t2", now());
@@ -180,8 +180,8 @@ fn b1_telling_the_person_she_cannot_do_it_withdraws_a_blocked_promise() {
 /// same words to the same person twice open once. Nothing else merges them: a promise said again is one by `reaffirms`.
 #[test]
 fn b3_one_line_opens_one_entry_per_distinct_promise() {
-    let other = json!(Proposal::PromiseOpen { words: "the render tonight".into(), to: Some(META.into()), reaffirms: None, needs: Some(Needs::Words), reached: false, evidence: Evidence::Draft(1) });
-    let to_kiko = json!(Proposal::PromiseOpen { words: "the render tonight".into(), to: Some(KIKO.into()), reaffirms: None, needs: Some(Needs::Words), reached: false, evidence: Evidence::Draft(1) });
+    let other = json!(Proposal::PromiseOpen { words: "the render tonight".into(), to: Some(META.into()), reaffirms: None, needs: Some(Needs::Words), reached: false, now: false, evidence: Evidence::Draft(1) });
+    let to_kiko = json!(Proposal::PromiseOpen { words: "the render tonight".into(), to: Some(KIKO.into()), reaffirms: None, needs: Some(Needs::Words), reached: false, now: false, evidence: Evidence::Draft(1) });
     let (state, applied) = apply(&json!({}), &record(json!([open(false), other.clone(), to_kiko, other]), json!([]), true), PROSE, "r1-t1", now());
     let opened: Vec<(&str, &str)> = state["commitments"].as_array().unwrap().iter().map(|entry| (entry["words"].as_str().unwrap(), entry["to"].as_str().unwrap())).collect();
     assert_eq!(opened, [("send the render tonight", META), ("the render tonight", META), ("the render tonight", KIKO)], "{applied:?}");
@@ -256,7 +256,7 @@ fn b7_a_closed_entry_without_a_close_time_is_stamped_then_pruned_a_week_later() 
 fn k27_a_promise_said_again_reaffirms_the_entry_and_opens_none() {
     let again = |to: &str, status: &str| {
         let state = holding(status);
-        let proposal = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(to.into()), reaffirms: Some("c1".into()), needs: Some(Needs::Words), reached: false, evidence: Evidence::Draft(1) });
+        let proposal = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(to.into()), reaffirms: Some("c1".into()), needs: Some(Needs::Words), reached: false, now: false, evidence: Evidence::Draft(1) });
         apply(&state, &record(json!([proposal]), shown(status), true), PROSE, "r1-t2", now())
     };
     let (state, applied) = again(META, "open");
@@ -269,7 +269,7 @@ fn k27_a_promise_said_again_reaffirms_the_entry_and_opens_none() {
     // Said again over many turns: the three newest kept, one entry throughout (F.1's sequence).
     let mut state = holding("open");
     for turn in 2..7 {
-        let proposal = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(META.into()), reaffirms: Some("c1".into()), needs: Some(Needs::Words), reached: false, evidence: Evidence::Draft(1) });
+        let proposal = json!(Proposal::PromiseOpen { words: "send the render tonight".into(), to: Some(META.into()), reaffirms: Some("c1".into()), needs: Some(Needs::Words), reached: false, now: false, evidence: Evidence::Draft(1) });
         let mut listing = shown("open");
         listing[0]["held"] = state["commitments"][0].clone();
         state = apply(&state, &record(json!([proposal]), listing, true), PROSE, &format!("r1-t{turn}"), now()).0;
@@ -710,7 +710,7 @@ fn f2_r7(entry_needs: &Needs, needs: Option<Needs>) -> (Value, Applied) {
     c1["commitments"][0]["readAt"] = json!((now() - Duration::minutes(10)).to_rfc3339());
     c1["commitments"][0]["readId"] = json!("r1-t13-r1");
     c1["commitments"][0]["readOf"] = json!(ReadRequest::Repo(PASSKEY_SEARCH.into()).normal());
-    let again = json!(Proposal::PromiseOpen { words: "I'll open #85 next and come back with what it does.".into(), to: Some(KIKO.into()), reaffirms: Some("c1".into()), needs, reached: true, evidence: Evidence::Draft(1) });
+    let again = json!(Proposal::PromiseOpen { words: "I'll open #85 next and come back with what it does.".into(), to: Some(KIKO.into()), reaffirms: Some("c1".into()), needs, reached: true, now: false, evidence: Evidence::Draft(1) });
     apply(&c1, &turn_saying(&c1, KIKO, F2_R7_DRAFT, json!([again])), F2_R7_PROSE, "r1-t14", now())
 }
 
@@ -1067,4 +1067,56 @@ fn k51_carry_reads_the_decision_carry_and_nothing_else() {
     record["interpreter"]["refused"] = json!([{ "act": "say", "draft": 1, "reason": "held", "text": "Refused only.", "holds": [{ "who": "Meta", "id": "h2" }] }]);
     let (after, applied) = apply(&state, &record, "x", "r1-t4", now());
     assert_eq!((after["holds"][0]["carries"].clone(), after["holds"][1].get("carries"), applied.held_unrecorded.clone(), applied.carries_full.len()), (json!(["One.", "Two."]), None, vec![carry("h9", "Lost.")], 0), "{after}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// K64 (map 16.33.5): a promise never needs a read the body will refuse.
+
+const PASP: &str = "https://ccrma.stanford.edu/~jos/pasp/";
+
+/// `record` with this conversation's reads, as the decision lists them.
+fn with_reads(mut rec: Value, reads: Value) -> Value {
+    rec["interpreter"]["conversation_reads"] = reads;
+    rec
+}
+
+fn pasp_need() -> Needs {
+    Needs::Read { request: ReadRequest::Web(PASP.into()) }
+}
+
+fn pasp_read(found: bool, at: Value) -> Value {
+    json!([{ "key": ReadRequest::Web(PASP.into()).normal(), "found": found, "at": at }])
+}
+
+/// A read need on a target a read of this conversation found opens as her words, with the read it rests on; a target no
+/// read found, or one read with no time, opens needing the read as before.
+#[test]
+fn k64_a_read_need_on_a_target_already_read_is_words() {
+    let read_at = now() - Duration::minutes(30);
+    let (state, applied) = apply(&json!({}), &with_reads(record(json!([open_needing(META, Some(pasp_need()), true)]), json!([]), true), pasp_read(true, json!(read_at.to_rfc3339()))), PROSE, "r1-t13", now());
+    let entry = &state["commitments"][0];
+    assert_eq!((entry["needs"].clone(), entry["status"].as_str(), entry["readBefore"].clone()), (json!(Needs::Words), Some("open"), json!({ "at": read_at.to_rfc3339(), "of": ReadRequest::Web(PASP.into()).normal() })), "{state}");
+    assert_eq!(applied.opened.len(), 1);
+    // A keep later rests on her words alone.
+    let mut keep = turn_saying(&state, META, "I'll send the render tonight.", json!([close(How::Kept, Evidence::Draft(1))]));
+    keep["interpreter"]["promises"][0]["entry"] = entry["id"].clone();
+    let (_, kept) = apply(&state, &keep, PROSE, "r1-t14", now());
+    assert_eq!((kept.closed.len(), reasons(&kept)), (1, vec![]), "{kept:?}");
+    for reads in [pasp_read(false, json!(read_at.to_rfc3339())), pasp_read(true, Value::Null), json!([])] {
+        let (state, _) = apply(&json!({}), &with_reads(record(json!([open_needing(META, Some(pasp_need()), true)]), json!([]), true), reads.clone()), PROSE, "r1-t13", now());
+        let entry = &state["commitments"][0];
+        assert_eq!((entry["needs"].clone(), entry.get("readBefore")), (json!(pasp_need()), None), "{reads}: {state}");
+    }
+}
+
+/// A reaffirmation that narrows a search to one thing a read of this conversation already found narrows it to her words.
+#[test]
+fn k64_a_reaffirm_narrowing_to_an_item_already_read_is_words() {
+    let c1 = holding_one(KIKO, F2_PROMISE, &search_need(), "open");
+    let again = json!(Proposal::PromiseOpen { words: "I'll open #85 next and come back with what it does.".into(), to: Some(KIKO.into()), reaffirms: Some("c1".into()), needs: Some(read_need("GameCult/Bifrost#85")), reached: true, now: false, evidence: Evidence::Draft(1) });
+    let read_at = now() - Duration::minutes(5);
+    let reads = json!([{ "key": ReadRequest::Repo("GameCult/Bifrost#85".into()).normal(), "found": true, "at": read_at.to_rfc3339() }]);
+    let (state, applied) = apply(&c1, &with_reads(turn_saying(&c1, KIKO, F2_R7_DRAFT, json!([again])), reads), F2_R7_PROSE, "r1-t14", now());
+    let entry = &state["commitments"][0];
+    assert_eq!((entry["needs"].clone(), entry["readBefore"]["of"].as_str(), applied.reaffirmed.len()), (json!(Needs::Words), Some(ReadRequest::Repo("GameCult/Bifrost#85".into()).normal().as_str()), 1), "{state}");
 }

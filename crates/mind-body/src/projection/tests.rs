@@ -2122,7 +2122,7 @@ fn k16_ten_parts_past_the_guard_are_counted_and_reported_never_dropped_silently(
     assert!(shown >= 1 && more >= 1, "{block}");
     assert_eq!(section.last().copied(), Some(format!("- {more} more things from her last turn are not shown here.").as_str()), "{block}");
     assert_eq!(packet.unshown.len(), more, "{:?}", packet.unshown);
-    assert!(packet.unshown.iter().all(|line| line.starts_with("- Nothing of this reached") && line.contains(" She wrote: \"")), "{:?}", packet.unshown);
+    assert!(packet.unshown.iter().all(|line| line.starts_with("- Nothing of this reached") && line.contains(" She had drafted: \"")), "{:?}", packet.unshown);
     assert!(packet.sections.bound.contains(&"outcome"));
     // The Projector's events carry no quote, so all ten fit its guard.
     assert_eq!(outcome_events(&packet), vec!["- Nothing of this reached #swarm:gamecult.org: she had already sent two lines that turn."; 10], "{}", packet.context);
@@ -2222,7 +2222,9 @@ fn a_gap_naming_an_echo_refused_draft_quotes_nothing_next_turn() {
         assert_eq!(decision["refused"][0]["reason"], "echo", "{kind}");
         let record = json!({ "interpreter": decision, "posted": [] });
         let told = outcome::outcome_of(&record, &crate::projection::select::Names::none()).unwrap().lines(interpret::tests::packet().forms);
-        assert!(told.len() == 2 && told.iter().all(|line| !line.contains(S)), "{kind}: {told:?}");
+        // A reach is a clause of the echo's row (K63, one draft, one row); a routing gap is its own row.
+        let rows = if kind == "missing_affordance" { 1 } else { 2 };
+        assert!(told.len() == rows && told.iter().all(|line| !line.contains(S)), "{kind}: {told:?}");
         let packet = packet_of(TurnKind::Chat, &state(), &room, &with_last(&record), 1);
         let projector = narrate::projector_prompt(&packet, &Tuning::default());
         assert!(!projector.contains(S) && !projector.contains("blue mat"), "{kind}: {projector}");
@@ -2781,7 +2783,7 @@ fn k43_x1_r1_her_decline_is_hers_to_read() {
     let room = Room { messages: vec![message(MINDS, "@heimdall:gamecult.org", "Heimdall", X1_HEIMDALL_R15, 2, true)], here: Some(MINDS.into()), ..Room::default() };
     let packet = packet_of(TurnKind::Chat, &state(), &room, &with_last(&record), 1);
     // Golden: her view's outcome block and the Projector's outcome section.
-    assert_eq!(outcome_block(&packet), format!("What came of her last turn:\n- Nothing of this reached {MINDS}: she chose not to send it. In her thought: {}. She wrote: {}.", select::spoken(X1_LIBBY_R15_THOUGHT), select::spoken(&draft)), "{}", packet.in_view);
+    assert_eq!(outcome_block(&packet), format!("What came of her last turn:\n- Nothing of this reached {MINDS}: she chose not to send it. In her thought: {}. She had drafted: {}.", select::spoken(X1_LIBBY_R15_THOUGHT), select::spoken(&draft)), "{}", packet.in_view);
     assert_eq!(outcome_events(&packet), [format!("- Nothing of this reached {MINDS}: she chose not to send it.")], "{}", packet.context);
     let projector = narrate::projector_prompt(&packet, &Tuning::default());
     let section = packet.context.split("\nHere and now:\n").next().unwrap();

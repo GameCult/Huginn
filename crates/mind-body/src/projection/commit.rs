@@ -138,6 +138,9 @@ pub(crate) enum Proposal {
         needs: Option<Needs>,
         #[serde(default)]
         reached: bool,
+        /// Her line said she was doing it now or had just done it, and no act of her turn did it (K61, map 16.33.5).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        now: bool,
         evidence: Evidence,
     },
     /// Every close cites `thought`, a passage of her prose this turn that takes the close up, and says whether her prose
@@ -246,7 +249,7 @@ pub(crate) enum Refusal {
 ///
 /// | proposal | evidence | needs | bound |
 /// |---|---|---|---|
-/// | `promise_open` | `Draft` | the line went out | one promise per person per draft; `reaffirms` an open one of the same person's opens none, and narrows a search need to a read of one thing in its repo (`narrows`) |
+/// | `promise_open` | `Draft` | the line went out | one promise per person per draft; `reaffirms` an open one of the same person's opens none, and narrows a search need to a read of one thing in its repo (`narrows`); a read need on a target a read of this conversation found is `words`, with `readBefore` (K64) |
 /// | `promise_close` kept | `Draft` | the line went out; `needs` typed; for a `Read` need, a read of its target behind the line: this wake before the draft was typed, this conversation, or the entry's receipt | not a blocked entry; a line in the promise's room or a direct message with the person |
 /// | `promise_close` withdrawn | `Draft` | the line went out | a blocked entry too: a line telling the person she cannot do it; in the promise's room or a direct message with the person |
 /// | `promise_close` released | `Heard` | — | from the person promised, after the promise |
@@ -368,6 +371,9 @@ pub(crate) struct Applied {
     /// The `carry` entries a hold had no room left for whole under `CARRIES_BYTES` (K51, K57): carried clipped to the room
     /// left, or, with none, not carried, so that what it already carries stays.
     pub carries_full: Vec<Value>,
+    /// The entries opened open from an act her line said she was doing now, which nothing in her turn did (K61), as they
+    /// now stand: her next outcome tells each.
+    pub now_opened: Vec<Value>,
 }
 
 /// The one applier: her state with one turn's proposals applied, as deltas to `state` as it stands at commit, and what
@@ -569,6 +575,15 @@ fn narrows(entry: &Value, needs: &Needs) -> Option<ReadRequest> {
     (need.search() && !named.search() && one_thing).then(|| named.clone())
 }
 
+/// The read of this conversation that found what `request` reads, by its normal form, as `readBefore` records it (K64):
+/// when it was made, and what it read. None when no read of it found anything, or the record gives no time.
+fn read_before(request: &ReadRequest, record: &Value) -> Option<Value> {
+    let key = request.normal();
+    let read = record["interpreter"]["conversation_reads"].as_array()?.iter().find(|read| read["found"] == true && read["key"].as_str() == Some(key.as_str()))?;
+    let at = read["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok())?;
+    Some(json!({ "at": at.with_timezone(&Utc).to_rfc3339(), "of": key }))
+}
+
 /// The normal form of what a read's receipt read.
 fn read_key(read: &Value) -> Option<String> {
     serde_json::from_value::<ReadRequest>(read["request"].clone()).ok().map(|request| request.normal())
@@ -621,7 +636,7 @@ fn apply_promise(state: &mut Value, started: &Value, proposal: &Proposal, resolv
         state["commitments"] = json!([]);
     }
     match (proposal, resolved) {
-        (Proposal::PromiseOpen { words: promised, to, reaffirms, needs, reached, .. }, Resolved::Sent { event, room, text: posted, .. }) => {
+        (Proposal::PromiseOpen { words: promised, to, reaffirms, needs, reached, now: stated_now, .. }, Resolved::Sent { event, room, text: posted, .. }) => {
             // Distinct promises to one person each open their own entry (Soul's R7); a promise said again is one only by
             // `reaffirms`.
             if let Some(id) = reaffirms {
@@ -646,8 +661,15 @@ fn apply_promise(state: &mut Value, started: &Value, proposal: &Proposal, resolv
                 // narrows the need to it, and its receipt goes with the old target (map 16.28.6). Any other `needs` on a
                 // reaffirmation is ignored: a `words` one never drops a read need.
                 if let Some(narrower) = needs.as_ref().and_then(|needs| narrows(entry, needs)) {
-                    entry["needs"] = json!(Needs::Read { request: narrower });
                     clear_receipt(entry);
+                    // A read of this conversation already read the one thing (K64): what she has keeps it.
+                    match read_before(&narrower, record) {
+                        Some(before) => {
+                            entry["needs"] = json!(Needs::Words);
+                            entry["readBefore"] = before;
+                        }
+                        None => entry["needs"] = json!(Needs::Read { request: narrower }),
+                    }
                 }
                 applied.reaffirmed.push(entry.clone());
                 return Ok(());
@@ -658,6 +680,13 @@ fn apply_promise(state: &mut Value, started: &Value, proposal: &Proposal, resolv
                 return Err(Refusal::AlreadyOpen);
             }
             let words = words_of(&posted, promised);
+            // A read need whose target a read of this conversation already found is kept by what she has (K64): the body
+            // refuses that read again (K26), so the need is her words, and the read it rests on is recorded.
+            let before = match needs {
+                Some(Needs::Read { request }) => read_before(request, record),
+                _ => None,
+            };
+            let needs = if before.is_some() { Some(Needs::Words) } else { needs.clone() };
             // Whether it opens is derived (map 16.25.2): words open; a read opens when code found its target within reach;
             // something lacking, or a need not named, is blocked.
             let open = opens(needs.as_ref(), *reached);
@@ -668,7 +697,14 @@ fn apply_promise(state: &mut Value, started: &Value, proposal: &Proposal, resolv
             if let Some(needs) = needs {
                 entry["needs"] = json!(needs);
             }
+            if let Some(before) = before {
+                entry["readBefore"] = before;
+            }
             entries.push(entry.clone());
+            // Told once, as what nothing in her turn did, when it opens: a blocked one is told by her line's gap.
+            if *stated_now && open {
+                applied.now_opened.push(entry.clone());
+            }
             applied.opened.push(entry);
             Ok(())
         }

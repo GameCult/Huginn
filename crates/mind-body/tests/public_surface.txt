@@ -282,6 +282,8 @@ mind_body::projection::harness: pub use super :: simulate :: simulate ;
 mind_body::projection::harness: struct Fixture # [derive (Clone , Debug)] pub-fields[her: String, names: Vec < String >, kind: TurnKind, now: DateTime < Utc >, here: Option < String >, operators: Vec < String >, minds: Vec < String >, last_heard: Vec < (String , u64) >]
 mind_body::projection::harness: struct Harness< 'a >  pub-fields[instance: String, persona: Option < & 'a dyn PersonaSource >, model: Option < & 'a dyn Model >, tuning: PathBuf]
 mind_body::projection::harness: struct Message # [derive (Clone , Debug , Deserialize)] pub-fields[from: String, name: String, room: String, ago: Option < String >, round: Option < usize >, says: String, new: bool, tag: bool, mentions: Vec < String >, dm: bool, to: Option < String >, follow_up: bool, reply_to: Option < usize >]
+mind_body::projection::interpret: impl By
+mind_body::projection::interpret: impl DoneBy
 mind_body::projection::interpret: impl Drafts
 mind_body::projection::interpret: impl Faults
 mind_body::projection::interpret: impl GapKind
