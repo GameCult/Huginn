@@ -1334,8 +1334,8 @@ fn held_gate(answer: &Answer, packet: &Packet, opening: &[(String, Option<String
             let enters = into.iter().any(|(draft, _)| same_words(&draft.text, &h.text) || (long(&draft.text) && heard_overlap(&draft.text, &h.text) >= ECHO_OVERLAP)) || (long(&h.text) && heard_overlap(&h.text, &union) >= ECHO_OVERLAP);
             let mut caught: Vec<HeldText> = Vec::new();
             if enters {
-                for (draft, _) in into.iter().filter(|(draft, _)| !gated.contains_key(&(room.clone(), draft.n))) {
-                    if same_words(&draft.text, &h.text) || heard_overlap(&draft.text, &h.text) > 0.0 {
+                for (draft, _) in &into {
+                    if !gated.contains_key(&(room.clone(), draft.n)) && (same_words(&draft.text, &h.text) || heard_overlap(&draft.text, &h.text) > 0.0) {
                         gated.insert((room.clone(), draft.n), h.hold.clone());
                         caught.push(HeldText { text: draft.text.clone(), hold: h.hold.clone(), made: h.made });
                     }
