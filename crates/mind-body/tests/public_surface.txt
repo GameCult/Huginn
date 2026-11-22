@@ -305,6 +305,7 @@ mind_body::projection::outcome: impl std :: fmt :: Display for Status
 mind_body::projection::outcome::form: impl EventPhrase
 mind_body::projection::outcome::form: impl Form < '_ >
 mind_body::projection::outcome::form: impl Name
+mind_body::projection::outcome::form: impl Person
 mind_body::projection::outcome::form: impl ReadName
 mind_body::projection::outcome::form: impl Words
 mind_body::projection::outcome::form: impl std :: fmt :: Debug for Words
@@ -331,6 +332,8 @@ mind_body::projection::select: impl Packet
 mind_body::projection::select: impl People < '_ >
 mind_body::projection::select: impl RoomKind
 mind_body::projection::select: impl Section
+mind_body::projection::select: impl std :: fmt :: Display for Who
+mind_body::projection::select: impl< 'a > Inputs < 'a >
 mind_body::projection::simulate: fn simulate (harness : & Harness , plan_path : & Path) -> Result < String >
 mind_body::projection::simulate: impl HeartbeatView for Names < '_ >
 mind_body::projection::simulate: impl MouthReader for View < '_ >

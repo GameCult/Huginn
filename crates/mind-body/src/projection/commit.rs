@@ -689,12 +689,12 @@ fn apply_promise(state: &mut Value, started: &Value, proposal: &Proposal, resolv
                     Ok(_) => {}
                 }
             }
-            let (act, event, words, who) = match (how, resolved) {
+            let (act, event, words, who, by_id) = match (how, resolved) {
                 (How::Kept | How::Withdrawn, Resolved::Sent { act, event, text, room, mentions }) => {
                     if !reaches(entry, &room, &mentions, record) {
                         return Err(Refusal::NotWherePromised);
                     }
-                    (act, json!(event), json!(text), Value::Null)
+                    (act, json!(event), json!(text), Value::Null, Value::Null)
                 }
                 (How::Released, Resolved::Heard { event, sender, room, at_ms, who, .. }) => {
                     let by_promisee = match entry["to"].as_str() {
@@ -709,7 +709,7 @@ fn apply_promise(state: &mut Value, started: &Value, proposal: &Proposal, resolv
                         return Err(Refusal::ReleaseBeforePromise);
                     }
                     // The person's words are not copied into her state: the event points to them.
-                    ("released", json!(event), Value::Null, json!(who))
+                    ("released", json!(event), Value::Null, json!(who), json!(sender))
                 }
                 _ => return Err(Refusal::EvidenceNotAccepted),
             };
@@ -720,7 +720,7 @@ fn apply_promise(state: &mut Value, started: &Value, proposal: &Proposal, resolv
             });
             entry["closedAt"] = json!(now.to_rfc3339());
             entry["closedBy"] = json!({ "act": act, "event": event, "words": words });
-            applied.closed.push(json!({ "entry": entry.clone(), "how": how, "to_name": listed["to_name"], "by": who }));
+            applied.closed.push(json!({ "entry": entry.clone(), "how": how, "to_name": listed["to_name"], "by": who, "by_id": by_id }));
             Ok(())
         }
         (Proposal::PromiseOpen { .. } | Proposal::HoldOpen { .. } | Proposal::HoldRelease { .. }, _) => Err(Refusal::EvidenceNotAccepted),

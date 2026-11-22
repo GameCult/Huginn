@@ -1266,11 +1266,11 @@ struct Named {
 
 fn hold_named(id: &str, packet: &Packet, opening: &[(String, Option<String>)]) -> Named {
     if let Some(hold) = packet.holds.iter().find(|hold| hold.id == id) {
-        return Named { hold: json!({ "who": hold.from_name, "id": id }), covers: hold.room.clone(), made: u64::try_from(hold.made.timestamp_millis()).ok() };
+        return Named { hold: json!({ "who": hold.from_name, "by_id": hold.from, "id": id }), covers: hold.room.clone(), made: u64::try_from(hold.made.timestamp_millis()).ok() };
     }
     let line = packet.quotable.iter().find(|line| line.id == id);
     let opens = opening.iter().find(|(line_id, _)| line_id == id);
-    Named { hold: json!({ "who": line.map(|line| line.who.as_str()), "id": id }), covers: opens.and_then(|(_, covers)| covers.clone()), made: line.filter(|_| opens.is_some()).map(|line| line.at_ms) }
+    Named { hold: json!({ "who": line.map(|line| line.who.as_str()), "by_id": line.map(|line| line.sender.as_str()), "id": id }), covers: opens.and_then(|(_, covers)| covers.clone()), made: line.filter(|_| opens.is_some()).map(|line| line.at_ms) }
 }
 
 /// The hold a draft going into `into` names that holds it (map 16.28.5): each id it names resolves to a hold

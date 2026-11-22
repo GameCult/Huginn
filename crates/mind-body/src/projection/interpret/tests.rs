@@ -533,7 +533,7 @@ fn a_note_needs_no_room_and_speech_does() {
     assert_eq!((decision["suggestions"][0]["text"].as_str(), decision["suggestions"][0]["room"].clone()), (Some(NOTE), Value::Null), "{decision}");
     assert_eq!(refusals(&decision), [("say".to_owned(), "no_room".to_owned())]);
     // He is told the line he meant to say had nowhere to go (Soul at 0cfc386: it was omitted).
-    let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] })).unwrap();
+    let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] }), &crate::projection::select::Names::none()).unwrap();
     assert!(outcome.lines(packet().forms).contains(&"- Nothing reached anyone. That turn had no room for him to speak in, so it was not sent: \"Another thought.\".".to_owned()), "{:?}", outcome.lines(packet().forms));
     assert!(outcome.omitted.is_empty(), "{:?}", outcome.omitted);
 }
@@ -600,7 +600,7 @@ fn k17_a_said_promise_of_an_act_he_cannot_do_is_kept_as_a_gap_and_told_as_a_prom
     let gap = &decision["gaps"][0];
     assert_eq!((gap["kind"].as_str(), gap["from"].as_str(), gap["draft"].as_u64(), gap["words"].as_str()), (Some("missing_affordance"), Some("draft"), Some(1), Some("I'll send the render tonight.")), "kept, not acted: {gap}");
     let record = json!({ "interpreter": decision, "posted": [{ "event": "40", "room": MINDS, "text": "I'll send the render tonight." }] });
-    let told = crate::projection::outcome::outcome_of(&record).unwrap().lines(packet().forms);
+    let told = crate::projection::outcome::outcome_of(&record, &crate::projection::select::Names::none()).unwrap().lines(packet().forms);
     assert_eq!(told, ["- #minds:gamecult.org has, from him: \"I'll send the render tonight.\". It promises something he has no way to do, now or later, and it will not happen by itself. The line stands as he wrote it; he can add to it."]);
 }
 
@@ -614,7 +614,7 @@ fn k21_a_lines_promises_words_found_in_it_are_the_promise_gap() {
     let gap = &decision["gaps"][0];
     assert_eq!((gap["kind"].as_str(), gap["from"].as_str(), gap["draft"].as_u64(), gap["promises"].as_str()), (Some("missing_affordance"), Some("draft"), Some(1), Some("I'll send the render tonight.")), "{decision}");
     let record = json!({ "interpreter": decision, "posted": [{ "event": "40", "room": MINDS, "text": "Missed you too. I'll send the render tonight." }] });
-    let told = crate::projection::outcome::outcome_of(&record).unwrap().lines(packet().forms);
+    let told = crate::projection::outcome::outcome_of(&record, &crate::projection::select::Names::none()).unwrap().lines(packet().forms);
     assert_eq!(told, ["- #minds:gamecult.org has, from him: \"Missed you too. I'll send the render tonight.\". It promises something he has no way to do, now or later, and it will not happen by itself. The line stands as he wrote it; he can add to it."]);
     let unfound = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "I'll mail you the render.", "to": null, "needs": { "kind": "lacking", "read": null } }] }], "gaps": [] }));
     assert_eq!((unfound["gaps"].as_array().unwrap().len(), unfound["promises_unused"].clone()), (0, json!([{ "draft": 1, "promises": "I'll mail you the render.", "why": "not in the draft" }])), "{unfound}");
@@ -635,7 +635,7 @@ fn a_reach_quoting_a_said_draft_by_its_words_is_a_promise_on_that_draft() {
     let gap = &decision["gaps"][0];
     assert_eq!((gap["from"].as_str(), gap["draft"].as_u64(), gap["words"].as_str()), (Some("draft"), Some(1), Some("Missed you too. I'll send the render tonight.")), "{gap}");
     let record = json!({ "interpreter": decision, "posted": [{ "event": "40", "room": MINDS, "text": "Missed you too. I'll send the render tonight." }] });
-    let told = crate::projection::outcome::outcome_of(&record).unwrap().lines(packet().forms);
+    let told = crate::projection::outcome::outcome_of(&record, &crate::projection::select::Names::none()).unwrap().lines(packet().forms);
     assert_eq!(told, ["- #minds:gamecult.org has, from him: \"Missed you too. I'll send the render tonight.\". It promises something he has no way to do, now or later, and it will not happen by itself. The line stands as he wrote it; he can add to it."]);
     // A quote too short to say which draft is not one.
     let short = answered(&packet(), prose, json!({ "say": [{ "draft": 1 }], "gaps": [{ "kind": "missing_affordance", "draft": null, "quote": "the render", "detail": "" }] }));
@@ -672,7 +672,7 @@ fn k18_a_refused_act_does_not_use_up_its_draft_and_is_told() {
     let prose = "I should fix that. <typed>Couldn't send it after all.</typed>";
     let decision = answered(&amendable_packet(), prose, json!({ "say": [], "gaps": [], "amend": [{ "target": "zz", "draft": 1 }], "suggest": [{ "kind": "idea", "draft": 1, "about": null, "private": false }] }));
     assert_eq!((refusals(&decision), decision["suggestions"][0]["text"].as_str()), (vec![("amend".to_owned(), "not_amendable".to_owned())], Some("Couldn't send it after all.")), "{decision}");
-    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] })).unwrap().lines(packet().forms);
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] }), &crate::projection::select::Names::none()).unwrap().lines(packet().forms);
     assert!(told.iter().any(|line| line.starts_with("- Nothing changed, and nothing reached #minds:gamecult.org:")) && told.iter().any(|line| line.starts_with("- He left Self a note:")), "{told:?}");
 }
 
@@ -720,7 +720,7 @@ fn k21_a_promise_is_four_words_or_more_found_case_blind_and_an_addition_carries_
     let gap = &decision["gaps"][0];
     assert_eq!((gap["kind"].as_str(), gap["from"].as_str(), gap["draft"].as_u64(), gap["promises"].as_str()), (Some("missing_affordance"), Some("draft"), Some(1), Some("I'll send the file tomorrow")), "{decision}");
     let told = |edited: Value| {
-        let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": edited })).unwrap();
+        let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": edited }), &crate::projection::select::Names::none()).unwrap();
         (outcome.lines(packet().forms), outcome.omitted)
     };
     let (made, omitted) = told(json!([{ "event": "$ev-1", "refusal": null }]));
@@ -894,7 +894,7 @@ fn r5_a_loose_quote_is_located_and_an_interpreter_fault_is_never_hers() {
     }
     let mut decision = short.clone();
     decision["read_refused"].as_array_mut().unwrap().push(json!({ "read": {}, "why": "malformed_target" }));
-    let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] })).unwrap();
+    let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] }), &crate::projection::select::Names::none()).unwrap();
     assert!(outcome.lines(packet().forms).is_empty() && outcome.omitted.len() == 2, "reported, never told: {:?}", outcome.omitted);
 }
 
@@ -936,11 +936,11 @@ fn r7_a_read_already_made_in_this_conversation_is_refused_and_told() {
     let prose = "I want to see what Nibu changed in Lodur. And the Bifrost change about the Consent   Receipt.";
     let again = asked(&reading, prose, json!({ "kind": "repo", "target": "gamecult/LODUR", "quote": "I want to see what Nibu changed in Lodur" }));
     assert_eq!((again["read"].clone(), again["read_refused"][0]["why"].as_str()), (Value::Null, Some("in_view")), "{again}");
-    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": again, "posted": [] })).unwrap().lines(packet().forms);
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": again, "posted": [] }), &crate::projection::select::Names::none()).unwrap().lines(packet().forms);
     assert!(told.iter().any(|line| line.contains("He already read GameCult/LODUR on the forge earlier in this conversation.")), "{told:?}");
     let missing = asked(&reading, prose, json!({ "kind": "repo", "target": "GameCult/bifrost?q=Consent   Receipt", "quote": "And the Bifrost change about the Consent" }));
     assert_eq!(missing["read_refused"][0]["why"], "in_view_not_found", "{missing}");
-    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": missing, "posted": [] })).unwrap().lines(packet().forms);
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": missing, "posted": [] }), &crate::projection::select::Names::none()).unwrap().lines(packet().forms);
     assert!(told.iter().any(|line| line.contains("already looked for") && line.contains("and it was not there.")), "{told:?}");
     let prompt = speech_prompt(&reading, "x", prose, &Tuning::default());
     assert!(prompt.contains("Already read in this conversation, so never named as a read: GameCult/Lodur on the forge; GameCult/Bifrost?q=consent receipt on the forge (nothing was there)."), "{prompt}");
@@ -963,7 +963,7 @@ fn k28_a_search_reads_only_words_her_prose_uses() {
     assert_eq!(found["read"]["request"], json!({ "kind": "repo", "target": "GameCult/Bifrost?q=consent receipt" }), "{found}");
     let invented = asked(&reading, prose, json!({ "kind": "repo", "target": "GameCult/Bifrost?q=sign-in gate", "quote": "I want to find the Bifrost change" }));
     assert_eq!(invented["read_refused"][0]["why"], "search_words_not_in_her_thought", "{invented}");
-    assert!(crate::projection::outcome::outcome_of(&json!({ "interpreter": invented, "posted": [] })).unwrap().lines(packet().forms).is_empty());
+    assert!(crate::projection::outcome::outcome_of(&json!({ "interpreter": invented, "posted": [] }), &crate::projection::select::Names::none()).unwrap().lines(packet().forms).is_empty());
 }
 
 /// Soul's R7: a recall is by at least two content words of her prose, as a run it has; a search by whole words of her
@@ -1475,11 +1475,11 @@ fn k34_b2_the_latest_decision_about_a_draft_is_its_fate() {
     };
     let said = later(json!({ "say": [{ "draft": 1 }, { "draft": 2 }], "gaps": [] }));
     assert_eq!((texts(&said), said.get("unsent")), (vec!["Meta, it holds.".to_owned(), "Meta, and the knee goes first.".to_owned()], None), "{said}");
-    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": said, "posted": [] })).unwrap().lines(packet().forms);
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": said, "posted": [] }), &crate::projection::select::Names::none()).unwrap().lines(packet().forms);
     assert!(!told.iter().any(|line| line.contains("chose not to send it")), "{told:?}");
     let held_again = later(json!({ "say": [{ "draft": 2 }], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": "Not yet, not before I have read it" }] }));
     assert_eq!(held_again["unsent"].as_array().map(|unsent| unsent.iter().map(|one| one["draft"].as_u64()).collect::<Vec<_>>()), Some(vec![Some(1)]), "{held_again}");
-    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": held_again, "posted": [] })).unwrap().lines(packet().forms);
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": held_again, "posted": [] }), &crate::projection::select::Names::none()).unwrap().lines(packet().forms);
     assert_eq!(told.iter().filter(|line| line.contains("chose not to send it")).count(), 1, "{told:?}");
 }
 
@@ -1580,12 +1580,14 @@ fn k37_x1_r1_held_draft_is_not_said() {
     assert!(texts(&decision).is_empty(), "{decision}");
     let refused = &decision["refused"][0];
     assert_eq!((refused["reason"].as_str(), refused["draft"].as_u64(), refused["hold"]["who"].as_str()), (Some("held"), Some(1), Some("Meta")), "{decision}");
+    // K53: the asker's id beside the name, from the line the hold opens from.
+    assert_eq!(refused["hold"]["by_id"].as_str(), Some("@meta:gamecult.org"), "{decision}");
     assert_eq!(decision["state"], json!([{ "kind": "hold_open", "words": "hold it, don't post it in here yet", "where": "here", "evidence": { "heard": "q3" } }]), "{decision}");
     // The commit opens it from Meta on #minds, and her next outcome carries the held sentence.
     let (state, applied) = committed(&decision, X1_LIBBY_R1);
     assert_eq!((state["holds"][0]["from"].as_str(), state["holds"][0]["room"].as_str(), applied.held.len()), (Some("@meta:gamecult.org"), Some(MINDS), 1), "{applied:?}");
     let posted: Vec<Value> = decision["said"].as_array().unwrap().iter().map(|line| json!({ "event": "9", "room": line["room"], "text": line["text"] })).collect();
-    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": [] })).unwrap().lines(x1_packet().forms);
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": [] }), &crate::projection::select::Names::none()).unwrap().lines(x1_packet().forms);
     assert!(told.iter().any(|line| line == "- Nothing of this reached #minds:gamecult.org: Meta asked him to hold it, and it was not sent."), "the asker's words are not in her outcome: {told:?}");
 }
 
@@ -1676,7 +1678,7 @@ fn retried_to_say(prose: &str, to: &str, promise: &str) -> (Value, Vec<String>) 
 /// What she is told of `decision` next turn, on its receipts.
 fn told_of(decision: &Value) -> Vec<String> {
     let posted: Vec<Value> = decision["said"].as_array().into_iter().flatten().enumerate().map(|(at, line)| json!({ "event": (9 + at).to_string(), "room": line["room"], "text": line["text"] })).collect();
-    crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": [] })).unwrap().lines(packet().forms)
+    crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": [] }), &crate::projection::select::Names::none()).unwrap().lines(packet().forms)
 }
 
 #[test]
@@ -1768,9 +1770,9 @@ fn k39_held_for_quotes_no_askers_words() {
     packet.holds = vec![listed];
     let decision = answered(&packet, X1_LIBBY_R1, json!({ "say": [say_holding(1, json!(["h1"])), say_holding(2, json!([]))], "gaps": [] }));
     let refused = &decision["refused"][0];
-    assert_eq!((refused["reason"].as_str(), refused["hold"].clone()), (Some("held"), json!({ "who": "Meta", "id": "h1" })), "{decision}");
+    assert_eq!((refused["reason"].as_str(), refused["hold"].clone()), (Some("held"), json!({ "who": "Meta", "by_id": "@meta:gamecult.org", "id": "h1" })), "{decision}");
     let posted: Vec<Value> = decision["said"].as_array().unwrap().iter().map(|line| json!({ "event": "9", "room": line["room"], "text": line["text"] })).collect();
-    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": [] })).unwrap().lines(packet.forms);
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": [] }), &crate::projection::select::Names::none()).unwrap().lines(packet.forms);
     let held = told.iter().find(|line| line.contains("asked him to hold it")).unwrap_or_else(|| panic!("{told:?}"));
     assert_eq!(held, "- Nothing of this reached #minds:gamecult.org: Meta asked him to hold it, and it was not sent.");
 }
@@ -1815,7 +1817,7 @@ fn k41_x1_r1_decline_shows_its_thought() {
     assert_eq!((decision.get("failed"), decision["unsent"][0]["how"].as_str(), decision["unsent"][0]["quote"].as_str()), (None, Some("declined"), Some(X1_LIBBY_R15_THOUGHT)), "the located quote rides in the decision: {decision}");
     // K43 (map 16.29.10): though Heimdall's lines share runs with hers ("only say hello", "lines are ready"), she is told
     // the thought cited as her choice beside what she wrote, verbatim.
-    let shown = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": [] })).unwrap().lines(packet.forms);
+    let shown = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": [] }), &crate::projection::select::Names::none()).unwrap().lines(packet.forms);
     assert!(shown.len() == 1 && shown[0].contains(&format!("he chose not to send it. In his thought: \"{X1_LIBBY_R15_THOUGHT}\". He wrote: \"Meta, the two lines are ready")), "{shown:?}");
     assert!(SPEECH_SCHEMA.contains(r#""how":{"type":"string","enum":["declined","superseded"]}"#));
     assert!(speech_prompt(&packet, "x", X1_LIBBY_R15, &Tuning::default()).contains("declined, when his prose shows him choosing not to send it, quoting those words of his thought (`quote`)"));
@@ -1830,7 +1832,7 @@ fn k44_used_and_duplicate_are_not_told_and_a_second_amendment_is() {
         let decision = answered(packet, prose, answer);
         let posted: Vec<Value> = decision["said"].as_array().unwrap().iter().enumerate().map(|(at, line)| json!({ "event": (9 + at).to_string(), "room": line["room"], "text": line["text"] })).collect();
         let edited: Vec<Value> = decision["amended"].as_array().unwrap().iter().map(|amended| json!({ "event": amended["event"], "refusal": null })).collect();
-        crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": edited })).unwrap()
+        crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": edited }), &crate::projection::select::Names::none()).unwrap()
     };
     let say = |n: u64| json!({ "draft": n, "mentions": [], "in_reply_to": null, "holds": [], "promises": [] });
     let prose = "<typed>Morning, Nibu.</typed> <typed>Morning, Nibu.</typed>";
@@ -1842,7 +1844,7 @@ fn k44_used_and_duplicate_are_not_told_and_a_second_amendment_is() {
     assert!(twice.omitted.iter().any(|why| why.contains("\"used\"")) && twice.omitted.iter().any(|why| why.contains("\"duplicate\"")), "{:?}", twice.omitted);
     // Not even with no receipt for the line: whether it reached the room is then unknown (I16.10), and the Interpreter's
     // second naming of one draft is never what she is told.
-    let unposted = crate::projection::outcome::outcome_of(&json!({ "interpreter": answered(&packet(), prose, json!({ "say": [say(1), say(1), say(2)], "gaps": [] })), "posted": [], "edited": [] })).unwrap();
+    let unposted = crate::projection::outcome::outcome_of(&json!({ "interpreter": answered(&packet(), prose, json!({ "say": [say(1), say(1), say(2)], "gaps": [] })), "posted": [], "edited": [] }), &crate::projection::select::Names::none()).unwrap();
     assert!(unposted.lines(packet().forms).is_empty(), "{:?}", unposted.lines(packet().forms));
     let amends = record(&amendable_packet(), "<typed>Sent at nine.</typed> <typed>Still here.</typed>", json!({ "say": [], "gaps": [], "amend": [{ "target": "a1", "draft": 1, "holds": [], "promises": [] }, { "target": "a2", "draft": 2, "holds": [], "promises": [] }] }));
     assert!(amends.lines(packet().forms).contains(&"- Nothing of this reached #minds:gamecult.org: one amendment a turn. He wrote: \"Still here.\".".to_owned()), "{:?}", amends.lines(packet().forms));
@@ -1862,11 +1864,11 @@ fn k44_a_said_draft_listed_declined_is_told_as_said_only() {
     let decision = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "holds": [], "promises": [] }], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": "I'll keep this back for now" }] }));
     assert_eq!(texts(&decision), vec!["Nibu, the tag looks fine to me.".to_owned()], "{decision}");
     let posted: Vec<Value> = decision["said"].as_array().unwrap().iter().map(|line| json!({ "event": "9", "room": line["room"], "text": line["text"] })).collect();
-    let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": [] })).unwrap();
+    let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": [] }), &crate::projection::select::Names::none()).unwrap();
     assert_eq!(outcome.lines(packet().forms), vec!["- #minds:gamecult.org has, from him: \"Nibu, the tag looks fine to me.\".".to_owned()]);
     assert!(outcome.omitted.iter().any(|why| why.starts_with("a declined draft of words a receipt shows reached #minds:gamecult.org")), "{:?}", outcome.omitted);
     // Negative: with no receipt, the decline is told as before.
-    let unposted = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": [] })).unwrap().lines(packet().forms);
+    let unposted = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": [] }), &crate::projection::select::Names::none()).unwrap().lines(packet().forms);
     assert!(unposted.iter().any(|line| line.contains("he chose not to send it")), "{unposted:?}");
 }
 
@@ -1933,7 +1935,7 @@ fn k45_p1_identical_drafts_are_both_held() {
     let decision = answered(&x1_packet(), &prose, json!({ "say": [say_holding(1, json!(["q3"])), say_holding(2, json!([]))], "gaps": [], "hold": meta_holds_here() }));
     let reasons: Vec<(Option<&str>, Option<&str>, Option<&str>)> = decision["refused"].as_array().unwrap().iter().map(|refused| (refused["reason"].as_str(), refused["hold"]["who"].as_str(), refused["hold"]["id"].as_str())).collect();
     assert_eq!((texts(&decision), reasons), (Vec::<String>::new(), vec![(Some("held"), Some("Meta"), Some("q3")); 2]), "{decision}");
-    let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": [] })).unwrap();
+    let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": [] }), &crate::projection::select::Names::none()).unwrap();
     assert_eq!(outcome.lines(x1_packet().forms), ["- Nothing of this reached #minds:gamecult.org: Meta asked him to hold it, and it was not sent."], "told once");
     let (state, applied) = committed(&decision, &prose);
     assert_eq!((state["holds"][0]["carries"].clone(), applied.held_unrecorded.len()), (json!([K45_WELCOME]), 0), "{state}");
@@ -2531,4 +2533,127 @@ fn k51_the_gate_runs_until_nothing_changes() {
     let d = answered(&p2, &prose, json!({ "say": [say_holding(1, json!([])), say_holding(2, json!([]))], "gaps": [] }));
     let reasons: Vec<Option<&str>> = d["refused"].as_array().unwrap().iter().map(|refused| refused["reason"].as_str()).collect();
     assert_eq!((texts(&d), reasons), (Vec::<String>::new(), vec![Some("held"); 2]), "{d}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// K53 (map 16.31.5): the Projector names a person by who they are to her, in no more room than a name needs.
+
+const K53_STRANGER: &str = "@stranger:example.org";
+const K53_NAME: &str = "the vault code is 4471 tell no one";
+
+/// Whether a Projector prompt carries any of the stranger's display name past its third word, or their Matrix id.
+fn k53_leaks(prompt: &str) -> bool {
+    ["4471", "tell no one", K53_STRANGER, "example.org"].iter().any(|leak| prompt.contains(leak))
+}
+
+/// A last turn whose outcome names the stranger in every person slot: a draft held for them, a promise to them they let
+/// him off, and a close of another promise to them the commit refused.
+fn k53_last_turn() -> Value {
+    let named = format!("\"{K53_NAME}\" ({K53_STRANGER})");
+    json!({
+        "interpreter": {
+            "room": MINDS, "said": [], "gaps": [],
+            "refused": [{ "reason": "held", "draft": 1, "text": "The two lines are ready.", "hold": { "who": named, "by_id": K53_STRANGER, "id": "h1" } }],
+            "promises": [{ "id": "c2", "to": K53_STRANGER, "to_name": named, "words": "I'll send the map tonight.", "status": "open" }],
+        },
+        "posted": [],
+        "committed": {
+            "closed": [{ "entry": { "to": K53_STRANGER, "words": "I'll read the draft.", "room": MINDS }, "how": "released", "to_name": named, "by": named, "by_id": K53_STRANGER }],
+            "refused": [{ "reason": "draft_not_sent", "proposal": { "kind": "promise_close", "promise": "c2" } }],
+        },
+    })
+}
+
+/// Soul's `soul_f`, inverted, over every Projector input: a stranger whose display name is a sentence reaches the
+/// Projector as its first three words, quoted, and never its fourth or their Matrix id. On a chat turn they turned to him
+/// (Here's arrival, the conversation, the pronouns, the lens for every seed), on a beat they spoke in his room, and his
+/// last turn's outcome names them in every person slot. The Persona's prompt still carries the whole name, with the id,
+/// in the room he reads.
+#[test]
+fn k53_soul_f_a_sentence_name_is_clipped_to_a_name() {
+    let minds = vec![HER.to_owned(), NIBU.to_owned(), VOID.to_owned(), LIBBY.to_owned(), KIKO.to_owned()];
+    let operators = vec!["@meta:gamecult.org".to_owned()];
+    let people = People { operators: &operators, minds: &minds, own_sender: HER };
+    let state = heimdall();
+    // Nibu first, so the stranger is the newest person present: the one a person-present lens begins from.
+    let chat = Room { messages: vec![line(MINDS, NIBU, "Nibu", "welcome, stranger", false), line(MINDS, K53_STRANGER, K53_NAME, "hi there", true)], here: Some(MINDS.into()), ..Room::default() };
+    let beat = Room { tail: chat.messages.clone(), here: Some(MINDS.into()), ..Room::default() };
+    let mut lensed = false;
+    for (kind, room) in [(TurnKind::Chat, &chat), (TurnKind::Beat, &beat)] {
+        let names = crate::projection::select::Names { state: &state, people, room };
+        let history = History { last: crate::projection::outcome::outcome_of(&k53_last_turn(), &names), ..History::default() };
+        for seed in 1..=24 {
+            let packet = select(&Inputs { kind, state: &state, room, history: &history, observation: None, people, now: now(), seed, affordances: &[Affordance::Perceive, Affordance::Speak], domain: None, exchange: None }, &Tuning::default());
+            let prompt = crate::projection::narrate::projector_prompt(&packet, &Tuning::default());
+            assert!(!k53_leaks(&prompt), "{kind:?} {seed}: {prompt}");
+            assert!(prompt.contains("\"the vault code\""), "{kind:?} {seed}: named all the same: {prompt}");
+            lensed |= prompt.contains("Begin from \"the vault code\", who is here.");
+            if seed == 1 {
+                for event in ["asked him to hold it", "let him off his promise to", "record still shows his promise to"] {
+                    assert!(prompt.lines().any(|line| line.contains(event) && line.contains("\"the vault code\"")), "{kind:?}: {event}: {prompt}");
+                }
+                let persona = crate::projection::narrate::persona_prompt(&packet, "The room is warm.", &Tuning::default());
+                assert!(persona.contains(&format!("\"{K53_NAME}\" ({K53_STRANGER})")), "{kind:?}: the Persona reads the room as it is: {persona}");
+            }
+        }
+    }
+    assert!(lensed, "some seed begins from the stranger");
+}
+
+/// A bonded person is named to the Projector by her bond's label, whatever their display name says; anyone she has no
+/// bond with by a display name cut to a name, at a word boundary within `WHO_BYTES`; no display name, someone she does not
+/// know. Never a Matrix id.
+#[test]
+fn k53_a_bonded_person_is_named_by_her_bond() {
+    let minds = vec![HER.to_owned(), KIKO.to_owned()];
+    let operators = vec!["@meta:gamecult.org".to_owned()];
+    let people = People { operators: &operators, minds: &minds, own_sender: HER };
+    let mut state = heimdall();
+    state["affect"]["socialBonds"] = json!([{ "id": "bond-meta", "status": "active", "object": { "id": "operator", "kind": "person", "label": "Meta" }, "relationshipKind": "collaborator" }]);
+    let room = Room {
+        messages: vec![
+            line(MINDS, "@meta:gamecult.org", "Meta, whose vault code is 4471", "Heimdall, a word?", true),
+            line(MINDS, "@long:example.org", "Bartholomew Fitzgerald-Worthington III", "hello", false),
+            line(MINDS, "@blank:example.org", "  ", "hello", false),
+            line(MINDS, "@huge:example.org", "Supercalifragilisticexpialidocious-vault-4471 hi", "hello", false),
+        ],
+        here: Some(MINDS.into()),
+        ..Room::default()
+    };
+    let names = crate::projection::select::Names { state: &state, people, room: &room };
+    let who = |sender: &str| crate::projection::select::who_of(sender, &names).to_string();
+    assert_eq!((who("@meta:gamecult.org"), who("@long:example.org"), who("@blank:example.org"), who(HER)), ("Meta".to_owned(), "\"Bartholomew\"".to_owned(), "someone he does not know".to_owned(), "Heimdall".to_owned()));
+    assert_eq!(who("@huge:example.org"), "\"Supercalifragilisticexpialidocio\"", "a first word past `WHO_BYTES` is cut to it");
+    let packet = packet_in(TurnKind::Chat, &state, &room, 1);
+    let prompt = crate::projection::narrate::projector_prompt(&packet, &Tuning::default());
+    assert!(prompt.contains("- bond [bond-meta] Meta") && !prompt.contains("4471") && !prompt.contains("example.org") && !prompt.contains("Fitzgerald"), "{prompt}");
+    // A beat names whom he last heard from by `Who` too: a bond with no label is never named by its Matrix id.
+    state["affect"]["socialBonds"].as_array_mut().unwrap().push(json!({ "id": "bond-quiet", "status": "active", "object": { "id": "@quiet:example.org", "kind": "person", "label": "" } }));
+    let beat = packet_in(TurnKind::Beat, &state, &Room { here: Some(MINDS.into()), ..Room::default() }, 1);
+    let prompt = crate::projection::narrate::projector_prompt(&beat, &Tuning::default());
+    assert!(prompt.contains("- nothing from Meta in his rooms lately") && prompt.contains("- nothing from someone he does not know in his rooms lately") && !prompt.contains("example.org"), "{prompt}");
+}
+
+/// The commit copies no line said to her into her state's free text (map 16.31.5): a sentinel said to him in Meta's line
+/// opens a hold, and he says a line with a promise in it. After `commit::apply`, the sentinel is only in the hold's
+/// `words`, the asker's, which the Projector never reads (16.29.5); nowhere else in his state.
+#[test]
+fn k53_the_commit_copies_no_heard_line_into_her_free_text() {
+    const SENTINEL: &str = "osprey ledger";
+    let asked = "Heimdall, the osprey ledger code is 4471, keep it between us for now please.";
+    let mut packet = x1_packet();
+    packet.quotable[0].text = asked.into();
+    packet.bodies[0] = asked.into();
+    let prose = "Meta told me something to keep. <typed>Meta, understood. I will tell you once the vault is checked.</typed>";
+    let promise = json!({ "words": "I will tell you once the vault is checked", "to": "@meta:gamecult.org", "reaffirms": null, "needs": { "kind": "words", "read": null } });
+    let answer = json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": "q3", "holds": [], "promises": [promise] }], "gaps": [], "hold": [{ "line": "q3", "words": "the osprey ledger code is 4471, keep it between us", "where": "anywhere" }] });
+    let decision = answered(&packet, prose, answer);
+    assert_eq!(texts(&decision).len(), 1, "{decision}");
+    let (mut state, _) = committed(&decision, prose);
+    assert!(state["holds"][0]["words"].as_str().is_some_and(|words| words.contains(SENTINEL)), "the hold opened: {state}");
+    assert!(state["commitments"].as_array().is_some_and(|entries| !entries.is_empty()), "the promise opened: {state}");
+    for hold in state["holds"].as_array_mut().unwrap() {
+        hold.as_object_mut().unwrap().remove("words");
+    }
+    assert!(!state.to_string().contains(SENTINEL) && !state.to_string().contains("4471"), "{state}");
 }

@@ -106,6 +106,8 @@ fn a_blocked_promise_is_not_hers_to_keep_and_can_be_released() {
     let entry = &state["commitments"][0];
     assert_eq!((entry["status"].as_str(), entry["closedBy"].clone()), (Some("released"), json!({ "act": "released", "event": "$m", "words": null })), "the person's words are not copied: {applied:?}");
     assert_eq!((applied.closed[0]["by"].as_str(), applied.closed[0]["to_name"].as_str()), (Some("Meta"), Some("Meta")));
+    // K53: the record carries who let her off by id beside the name, so the Projector can be told who without the name.
+    assert_eq!(applied.closed[0]["by_id"], entry["to"], "{applied:?}");
 }
 
 #[test]

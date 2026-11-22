@@ -54,6 +54,9 @@ const MOVE_MIN: f64 = 0.03;
 const INCUBATION_UNRESOLVED_MAX: f64 = 2.0;
 /// The most bytes a bond's name or kind takes in its line.
 const NAME_BYTES: usize = 80;
+/// The most words, and bytes, of a display name the Projector is told a person she has no bond with by (K53, `Who`).
+const WHO_WORDS: usize = 3;
+const WHO_BYTES: usize = 32;
 /// The most bytes the line naming the unbonded people present takes.
 const ALSO_HERE_BYTES: usize = 300;
 /// The fewest bytes the pronoun line is clipped to when Here's room is short: its head and one name. Less is left out.
@@ -647,11 +650,11 @@ impl Draw {
     }
 }
 
-fn draw_lens(weights: &LensWeights, present: &[String], candidates: &[Candidate], draw: &mut Draw) -> Lens {
+fn draw_lens(weights: &LensWeights, present: &[Who], candidates: &[Candidate], draw: &mut Draw) -> Lens {
     let has = |pools: &[Pool]| candidates.iter().any(|candidate| pools.contains(&candidate.pool));
     let options = [
         (weights.body_and_hour, Lens::BodyAndHour),
-        (if present.is_empty() { 0.0 } else { weights.person_present }, Lens::PersonPresent(present.first().cloned().unwrap_or_default())),
+        (if present.is_empty() { 0.0 } else { weights.person_present }, Lens::PersonPresent(present.first().map(Who::to_string).unwrap_or_default())),
         (if has(&[Pool::Needs, Pool::Incubation]) { weights.unresolved_want } else { 0.0 }, Lens::UnresolvedWant),
         (if has(&[Pool::MemoriesAboutPresent, Pool::OtherMemories]) { weights.memory_surfacing } else { 0.0 }, Lens::MemorySurfacing),
         (if has(&[Pool::Incubation]) { weights.wondering } else { 0.0 }, Lens::Wondering),
@@ -811,12 +814,90 @@ fn cap_of(pool: Pool, tuning: &Tuning) -> usize {
 // ---------------------------------------------------------------------------------------------
 // The stimulus, the people present and the fixed slots.
 
-/// How a speaker reads: a bonded person by the bond's label; anyone else by their display name with the Matrix id beside
-/// it, so a stranger called "Meta" never reads as the operator.
+/// What naming a person reads (K53): her state (her own name, her bonds), who the people are, and the room's lines, which
+/// carry the display names the mouth reported.
+#[derive(Clone, Copy)]
+pub(crate) struct Names<'a> {
+    pub state: &'a Value,
+    pub people: People<'a>,
+    pub room: &'a Room,
+}
+
+impl<'a> Inputs<'a> {
+    pub(crate) fn names(&self) -> Names<'a> {
+        Names { state: self.state, people: self.people, room: self.room }
+    }
+}
+
+#[cfg(test)]
+impl Names<'static> {
+    /// No state, no one and no room: a test's, for an outcome whose Projector form it does not read.
+    pub(crate) fn none() -> Self {
+        static STATE: Value = Value::Null;
+        static ROOM: Room = Room { messages: Vec::new(), tail: Vec::new(), here: None, last_heard: Vec::new(), direct: Vec::new(), own: Vec::new() };
+        Names { state: &STATE, people: People { operators: &[], minds: &[], own_sender: "" }, room: &ROOM }
+    }
+}
+
+/// A person as the Projector is told of them (K53, I16.7): who they are to her, in no more room than a name needs. Her own
+/// name for her; the bond's label for someone she is bound to, which is her state's text; for anyone else their display
+/// name cut to at most `WHO_WORDS` words and `WHO_BYTES` bytes, quoted and escaped, or "someone she does not know". Never
+/// a Matrix id. Built by `who_of` alone, so no section or outcome row can name a person to the Projector with text a
+/// stranger chose without limit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Who(String);
+
+impl std::fmt::Display for Who {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The one constructor of `Who` (K53). The display name is the newest the room's lines carry for `sender`.
+pub(crate) fn who_of(sender: &str, names: &Names) -> Who {
+    let sender = sender.trim();
+    let own = text(names.state, &["publicName"]);
+    if !sender.is_empty() && sender == names.people.own_sender && !own.is_empty() {
+        return Who(clip(&one_line(own), NAME_BYTES));
+    }
+    if let Some(label) = bond_label(names, sender).filter(|_| !sender.is_empty()) {
+        return Who(clip(&one_line(&label), NAME_BYTES));
+    }
+    let display = names.room.messages.iter().chain(&names.room.tail).filter(|line| !sender.is_empty() && line.sender == sender && !line.display.trim().is_empty()).max_by_key(|line| line.at_ms).map(|line| name_cut(&line.display)).filter(|name| !name.is_empty());
+    match display {
+        Some(name) => Who(spoken(&name)),
+        None => {
+            let her = forms(names.state);
+            Who(format!("someone {} {} not know", her.subj, if her.s.is_empty() { "do" } else { "does" }))
+        }
+    }
+}
+
+/// A display name cut to a name's length (K53): its first `WHO_WORDS` words, as many of them as fit `WHO_BYTES`, and a
+/// first word longer than that cut between graphemes.
+fn name_cut(display: &str) -> String {
+    let mut out = String::new();
+    for word in display.split_whitespace().take(WHO_WORDS) {
+        if out.is_empty() && word.len() > WHO_BYTES {
+            let end = word.grapheme_indices(true).map(|(at, grapheme)| at + grapheme.len()).take_while(|end| *end <= WHO_BYTES).last().unwrap_or(0);
+            return word[..end].to_owned();
+        }
+        if out.len() + usize::from(!out.is_empty()) + word.len() > WHO_BYTES {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// How a speaker reads to the Persona and the Interpreter: a bonded person by the bond's label; anyone else by their
+/// display name with the Matrix id beside it, so a stranger called "Meta" never reads as the operator. Never the
+/// Projector's, which names a person by `who_of` (K53).
 fn name_of(line: &RoomLine, inputs: &Inputs) -> String {
-    let person = inputs.people.person_of(&line.sender);
-    let bonded = items(inputs.state, &["affect", "socialBonds"]).iter().find(|bond| live(bond) && inputs.people.person_of(text(bond, &["object", "id"])) == person).map(|bond| text(bond, &["object", "label"]).to_owned()).filter(|label| !label.is_empty());
-    match bonded {
+    match bond_label(&inputs.names(), &line.sender) {
         Some(label) => clip(&one_line(&label), NAME_BYTES),
         // A display name is the speaker's own text: quoted and escaped, at most `NAME_BYTES`, the real id always after it.
         None if !line.display.trim().is_empty() => format!("{} ({})", spoken(&clip(line.display.trim(), NAME_BYTES)), line.sender),
@@ -1018,12 +1099,12 @@ struct Listed<'a> {
 /// Rendered twice: first with every reply quoted, which selects the lines each page lists whole; then with a reply to one
 /// of those naming it instead. A name is never longer than the quote it replaces (`reply_parts`), so the second pass keeps
 /// every line the first one did and each name points at a line its page shows.
-fn chat_stimulus<'a>(inputs: &'a Inputs, tuning: &Tuning, present: &[(String, String)], turned: &[(String, String)]) -> (String, String, String, Overflow, Vec<&'a RoomLine>) {
+fn chat_stimulus<'a>(inputs: &'a Inputs, tuning: &Tuning, present: &[(String, Who)], turned: &[(String, String)]) -> (String, String, String, Overflow, Vec<&'a RoomLine>) {
     let (_, listed) = chat_page(inputs, tuning, present, turned, &Listed::default());
     chat_page(inputs, tuning, present, turned, &listed).0
 }
 
-fn chat_page<'a>(inputs: &'a Inputs, tuning: &Tuning, present: &[(String, String)], turned: &[(String, String)], listed: &Listed) -> ((String, String, String, Overflow, Vec<&'a RoomLine>), Listed<'a>) {
+fn chat_page<'a>(inputs: &'a Inputs, tuning: &Tuning, present: &[(String, Who)], turned: &[(String, String)], listed: &Listed) -> ((String, String, String, Overflow, Vec<&'a RoomLine>), Listed<'a>) {
     let messages: Vec<&RoomLine> = inputs.room.messages.iter().filter(|line| line.sender != inputs.people.own_sender).collect();
     if messages.is_empty() {
         return (("Nothing new was said.".into(), String::new(), String::new(), Overflow::default(), Vec::new()), Listed::default());
@@ -1117,10 +1198,10 @@ fn chat_page<'a>(inputs: &'a Inputs, tuning: &Tuning, present: &[(String, String
     let mut blocks: Vec<String> = Vec::new();
     for person in &people {
         let mut block: Vec<String> = Vec::new();
-        let name = present.iter().find(|(id, _)| id == person).map(|(_, name)| name.as_str());
+        let name = present.iter().find(|(id, _)| id == person).map(|(_, name)| name.to_string());
         let place = turned.iter().find(|(id, _)| id == person).map(|(_, place)| place.as_str());
         if let (Some(name), Some(place)) = (name, place) {
-            block.push(bridge(her, name, place));
+            block.push(bridge(her, &name, place));
         }
         block.extend(shown.iter().filter(|(line, _)| inputs.people.person_of(&line.sender) == *person).map(|(_, text)| text.clone()));
         blocks.push(block.join("\n"));
@@ -1216,7 +1297,7 @@ fn beat_contacts(inputs: &Inputs, tuning: &Tuning) -> String {
     let mut contacts: Vec<(Option<u64>, String)> = Vec::new();
     for bond in items(inputs.state, &["affect", "socialBonds"]).iter().filter(|bond| live(bond) && text(bond, &["object", "kind"]) == "person") {
         let person = inputs.people.person_of(text(bond, &["object", "id"]));
-        let label = clip(&one_line([text(bond, &["object", "label"]), text(bond, &["object", "id"])].into_iter().find(|name| !name.is_empty()).unwrap_or_default()), NAME_BYTES);
+        let label = who_of(text(bond, &["object", "id"]), &inputs.names());
         let heard = inputs.room.tail.iter().map(|line| (line.sender.as_str(), line.at_ms)).chain(inputs.room.last_heard.iter().map(|(sender, at)| (sender.as_str(), *at)));
         let last = heard.filter(|(sender, _)| inputs.people.person_of(sender) == person).map(|(_, at)| at).max();
         contacts.push((last, match last {
@@ -1289,8 +1370,9 @@ fn reflection_stimulus(inputs: &Inputs, tuning: &Tuning) -> String {
     if section.is_empty() { clip(&format!("Since {subj} last took stock: nothing new."), tuning.select.stimulus_bytes) } else { section }
 }
 
-/// The people present, newest first: who spoke to her or in her room this turn, or in the beat's lines.
-fn present_people(inputs: &Inputs, tuning: &Tuning) -> Vec<(String, String)> {
+/// The people present, newest first: who spoke to her or in her room this turn, or in the beat's lines; each as the
+/// Projector names them (`Who`, K53).
+fn present_people(inputs: &Inputs, tuning: &Tuning) -> Vec<(String, Who)> {
     let lines: Vec<&RoomLine> = match inputs.kind {
         TurnKind::Chat => inputs.room.messages.iter().collect(),
         TurnKind::Beat => {
@@ -1299,11 +1381,11 @@ fn present_people(inputs: &Inputs, tuning: &Tuning) -> Vec<(String, String)> {
         }
         TurnKind::FollowUp | TurnKind::Reflection => Vec::new(),
     };
-    let mut out: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<(String, Who)> = Vec::new();
     for line in lines.iter().rev().filter(|line| line.sender != inputs.people.own_sender) {
         let person = inputs.people.person_of(&line.sender);
         if !out.iter().any(|(id, _)| *id == person) {
-            out.push((person, name_of(line, inputs)));
+            out.push((person, who_of(&line.sender, &inputs.names())));
         }
     }
     out
@@ -1312,7 +1394,7 @@ fn present_people(inputs: &Inputs, tuning: &Tuning) -> Vec<(String, String)> {
 /// A bond line: the person, the kind of bond after a dash (a label may hold a comma: "Meta, the operator"), trust and
 /// friction as words when the bond carries them, and its summary; then, when the person turned to her this turn, that act
 /// and where (`turned`, map 16.21). What the bond does not carry is left out.
-fn bond_line(bond: &Value, name: &str, tuning: &Tuning, scope: Scope, her: Forms, turned: Option<&str>) -> String {
+fn bond_line(bond: &Value, name: &Who, tuning: &Tuning, scope: Scope, her: Forms, turned: Option<&str>) -> String {
     let feel: Vec<&str> = [number(bond, &["trust"]).map(trust_words), number(bond, &["tension"]).map(friction_words)].into_iter().flatten().collect();
     let custom = text(bond, &["customRelationshipKind"]);
     let kind = clip(&one_line(if custom.is_empty() { text(bond, &["relationshipKind"]) } else { custom }), NAME_BYTES);
@@ -1414,14 +1496,14 @@ fn is_mind(inputs: &Inputs, sender: &str) -> bool {
 }
 
 /// The label her bond with a sender gives them, when she has a live one.
-fn bond_label(inputs: &Inputs, sender: &str) -> Option<String> {
-    let person = inputs.people.person_of(sender);
-    items(inputs.state, &["affect", "socialBonds"]).iter().find(|bond| live(bond) && inputs.people.person_of(text(bond, &["object", "id"])) == person).map(|bond| text(bond, &["object", "label"]).to_owned()).filter(|label| !label.is_empty())
+fn bond_label(names: &Names, sender: &str) -> Option<String> {
+    let person = names.people.person_of(sender);
+    items(names.state, &["affect", "socialBonds"]).iter().find(|bond| live(bond) && names.people.person_of(text(bond, &["object", "id"])) == person).map(|bond| text(bond, &["object", "label"]).to_owned()).filter(|label| !label.is_empty())
 }
 
 /// The words a line may call its sender by: the Matrix localpart, the display name, and the bond's label when she has one.
 fn names_of(line: &RoomLine, inputs: &Inputs) -> Vec<String> {
-    [Some(localpart(&line.sender).to_owned()), Some(line.display.trim().to_owned()), bond_label(inputs, &line.sender)].into_iter().flatten().filter(|name| !name.is_empty()).collect()
+    [Some(localpart(&line.sender).to_owned()), Some(line.display.trim().to_owned()), bond_label(&inputs.names(), &line.sender)].into_iter().flatten().filter(|name| !name.is_empty()).collect()
 }
 
 /// The recent lines of one room, the one the group state and the pronouns describe: messages and tail together, each
@@ -1460,11 +1542,10 @@ fn recent_lines<'a>(inputs: &'a Inputs) -> Vec<&'a RoomLine> {
     lines
 }
 
-/// How a sender reads in the group-state and pronoun lines: her own pronoun for her; otherwise as every line names a
-/// sender (`name_of`): the bond's label, else the display name with the full Matrix id, else the id. Never a bare handle,
-/// which a stranger could share with a Mind of the swarm.
+/// How a sender reads in the group-state and pronoun lines: her own pronoun for her; otherwise as the Projector names a
+/// person (`who_of`, K53): the bond's label, else the display name cut to a name, never a Matrix id.
 fn label_of(line: &RoomLine, inputs: &Inputs) -> String {
-    if line.sender == inputs.people.own_sender { forms(inputs.state).subj.to_owned() } else { name_of(line, inputs) }
+    if line.sender == inputs.people.own_sender { forms(inputs.state).subj.to_owned() } else { who_of(&line.sender, &inputs.names()).to_string() }
 }
 
 /// The group state (`select.group_state`): the conversation as it stands over the room's last `group_lines` lines, in two
@@ -1555,17 +1636,17 @@ fn conversation(inputs: &Inputs, tuning: &Tuning) -> Conversation {
 
 /// The pronouns of everyone the packet names from the room: `tuning.pronouns` by Matrix id (the persona state has no
 /// pronoun field for another person; `presentation.pronouns` is hers alone), and they/them for anyone it does not list.
-/// Everyone the packet shows from the room, as (label, Matrix id), newest messages first, then the recent room lines:
-/// whom the pronoun line names, and whom the Interpreter may mention.
-fn people_in_view(inputs: &Inputs, tuning: &Tuning) -> Vec<(String, String)> {
-    let mut people: Vec<(String, String)> = Vec::new();
+/// Everyone the packet shows from the room, by a line of theirs, newest messages first, then the recent room lines: whom
+/// the pronoun line names (`label_of`), and whom the Interpreter may mention (`name_of`).
+fn people_in_view<'a>(inputs: &'a Inputs, tuning: &Tuning) -> Vec<&'a RoomLine> {
+    let mut people: Vec<&RoomLine> = Vec::new();
     let messages = inputs.room.messages.iter();
     let shown_tail = recent_lines(inputs).into_iter().rev().take(tuning.select.group_lines.max(tuning.select.beat_tail_lines));
     for line in messages.chain(shown_tail) {
-        if line.sender == inputs.people.own_sender || people.iter().any(|(_, id)| *id == line.sender) {
+        if line.sender == inputs.people.own_sender || people.iter().any(|seen| seen.sender == line.sender) {
             continue;
         }
-        people.push((label_of(line, inputs), line.sender.clone()));
+        people.push(line);
     }
     people
 }
@@ -1578,7 +1659,7 @@ pub(crate) fn named_pronouns(text: &str, tuning: &Tuning, own: &str) -> Vec<Stri
 }
 
 fn pronoun_line(inputs: &Inputs, tuning: &Tuning) -> Option<String> {
-    let parts: Vec<String> = people_in_view(inputs, tuning).iter().map(|(label, id)| format!("{label} \u{2014} {}", tuning.pronouns.get(id).map_or(UNKNOWN_PRONOUNS, String::as_str))).collect();
+    let parts: Vec<String> = people_in_view(inputs, tuning).iter().map(|line| format!("{} \u{2014} {}", label_of(line, inputs), tuning.pronouns.get(&line.sender).map_or(UNKNOWN_PRONOUNS, String::as_str))).collect();
     (!parts.is_empty()).then(|| clip(&format!("- pronouns: {}", parts.join("; ")), ALSO_HERE_BYTES))
 }
 
@@ -2238,7 +2319,7 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         let also = match turned {
             Some("here") => format!("{name}, who turned to {} just now", her.obj),
             Some(place) => format!("{name}, who turned to {} just now, {place}", her.obj),
-            None => name.clone(),
+            None => name.to_string(),
         };
         match bonds.iter().find(|bond| live(bond) && inputs.people.person_of(text(bond, &["object", "id"])) == *id) {
             Some(bond) if full < tuning.select.people_full => {
@@ -2323,8 +2404,9 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     // The same lines, the same bytes, rendered by pool rather than in the order the draw took them.
     context.sections[Section::Notes as usize].1 = taken.iter().map(|candidate| candidate.line.clone()).collect();
     // The lens is drawn from what the packet holds: never a want, a memory or a wondering it does not carry.
-    let present_names: Vec<String> = present.iter().map(|(_, name)| name.clone()).collect();
+    let present_names: Vec<Who> = present.iter().map(|(_, name)| name.clone()).collect();
     let lens = draw_lens(&tuning.lens, &present_names, &taken, &mut draw);
+    let present_names: Vec<String> = present_names.iter().map(Who::to_string).collect();
     ids.extend(taken.iter().map(|candidate| candidate.id.clone()));
     private.extend(taken.iter().filter_map(|candidate| candidate.private.clone()));
     clipped.extend(taken.iter().filter(|candidate| candidate.clipped).map(|candidate| candidate.id.clone()));
@@ -2348,5 +2430,5 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let mut sections = context.sizes();
     (sections.promises, sections.domain) = (promises_view.len(), domain_view.len());
     let now_ms = u64::try_from(inputs.now.timestamp_millis()).unwrap_or_default();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, quotable, promises, holds, domain, domain_shown, in_view, promises_over, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, refused_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning).iter().map(|line| (name_of(line, inputs), line.sender.clone())).collect(), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, quotable, promises, holds, domain, domain_shown, in_view, promises_over, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, refused_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
 }

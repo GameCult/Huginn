@@ -22,21 +22,22 @@
 //!
 //! That holds by type (map 16.30.3, K46): every text of a record a row carries is `Words`, which only `Form::words` reads,
 //! and the event form reads none; a read is named to the Projector by a closed `EventPhrase`, never by its address or
-//! search words.
+//! search words. A person a row names is a `Person` (K53): the record's name in her view, and to the Projector only a
+//! `Who`, built here from the id the record carries beside the name.
 
 use serde_json::Value;
 
-use self::form::{Form, ReadName, Words};
+use self::form::{Form, Person, ReadName, Words};
 use super::commit::{How, Needs, Refusal as StateRefusal};
 use super::interpret::{GapKind, MAX_LINES, Refusal};
 use super::read::{ReadFailure, ReadRefusal, ReadRequest};
-use super::select::{Forms, capitalized};
+use super::select::{Forms, Names, capitalized, who_of};
 
 /// Her words in a row, and the forms a row is rendered in (K46). The text a `Words` holds is private to this module, so
 /// nothing outside it can format one: a row's sentence asks its `Form` for each slot, and the event form answers none.
 mod form {
     use super::super::read::ReadRequest;
-    use super::super::select::{Forms, clip, spoken};
+    use super::super::select::{Forms, Who, clip, spoken};
 
     /// Words of a record's text: a draft, a line, a passage of her thought, a promise's words. No `Display`, `Deref`,
     /// `AsRef<str>` or accessor; its only reader is `Form::words`.
@@ -142,6 +143,21 @@ mod form {
         }
     }
 
+    /// A person a row names (K53): `told`, the record's name for them, which her view shows; `event`, who they are to
+    /// her as the Projector is told it (`Who`). Only `Form::person` reads either, so the event form cannot name anyone by
+    /// a display name or a Matrix id.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct Person {
+        told: String,
+        event: Who,
+    }
+
+    impl Person {
+        pub(super) fn new(told: String, event: Who) -> Self {
+            Self { told, event }
+        }
+    }
+
     /// The form a row is rendered in: `Told`, her view, her words verbatim and held to a byte count; `Event`, the
     /// Projector's, no words at all and each read by its phrase, under her domain; `Report`, what is reported and never
     /// shown to anyone, her words raw.
@@ -159,6 +175,14 @@ mod form {
                 Self::Told(quote_max) => Some(spoken(&clip(&words.0, *quote_max))),
                 Self::Report => Some(words.0.clone()),
                 Self::Event(_) => None,
+            }
+        }
+
+        /// Who a person is, in this form: the record's name, or the Projector's `Who`.
+        pub(super) fn person(&self, person: &Person) -> String {
+            match self {
+                Self::Event(_) => person.event.to_string(),
+                Self::Told(_) | Self::Report => person.told.clone(),
             }
         }
 
@@ -244,22 +268,22 @@ enum Part {
     Failed,
     /// Receipts went out, and a later step of the turn broke (C3c's `broke_after`, 16.20.7).
     BrokeAfter { room: Option<String> },
-    /// A promise of hers the commit closed (map 16.22.1, 16.22.7): told once, here, and never again. `by` is who let her
-    /// off it, for a release.
-    Closed { how: How, to: String, words: Words, room: String, by: String },
+    /// A promise of hers the commit closed (map 16.22.1, 16.22.7): told once, here, and never again. `to` is whom she
+    /// promised, none for the room; `by` is who let her off it, for a release.
+    Closed { how: How, to: Option<Person>, words: Words, room: String, by: Option<Person> },
     /// A close the commit refused: the promise stands as her record shows it (`status`, open or blocked), and why;
     /// `read` is the read keeping it needs, when it needs one.
-    StillOpen { reason: StateRefusal, to: String, words: Words, status: Status, read: Option<ReadName> },
+    StillOpen { reason: StateRefusal, to: Option<Person>, words: Words, status: Status, read: Option<ReadName> },
     /// A draft she chose not to send (`unsent`, declined): it did not go out, and the thought the Interpreter cited as her
     /// choice is shown beside it, so a misread decline is a record she can see (map 16.26, 16.29.2).
     Declined { room: Option<String>, text: Words, thought: Words },
     /// A draft code did not send because someone asked her to hold what it carries there (`Held`, map 16.28.5): who asked.
     /// Their words are in her "Held for others" view, never here (map 16.29.3). `text` is her draft, kept only so that
     /// `settle` can check it against the receipts (K49); it is never rendered.
-    HeldFor { room: Option<String>, who: Option<String>, text: Words },
+    HeldFor { room: Option<String>, who: Option<Person>, text: Words },
     /// Words of hers a receipt shows in a room a hold covers, from a draft code refused `Held` (K45): a broken hold, told
     /// so that a leak by any path is a record she sees, never an omission. Who asked; never the words.
-    HoldBroken { room: String, who: Option<String> },
+    HoldBroken { room: String, who: Option<Person> },
     /// A read she performed (map 16.22.3): what, in code's words; never its content, which is in her view while the
     /// conversation lasts (K26), and no sentence about what she lacks.
     Read { what: ReadName },
@@ -300,16 +324,19 @@ fn has_receipts(record: &Value) -> bool {
     ["posted", "edited"].iter().any(|key| record[*key].as_array().is_some_and(|receipts| !receipts.is_empty()))
 }
 
-/// What came of the turn `record` records; None when there is no record. A record with nothing to tell (a chosen silence,
+/// What came of the turn `record` records; None when there is no record. Each person a row names is named to the
+/// Projector by `who_of` over `names`, from the id the record carries beside the name (K53). A record with nothing to tell (a chosen silence,
 /// nothing drafted, nothing reached for) is an empty outcome, and no section is rendered from it.
 ///
 /// The record is one of two shapes, never both (C3c, map 16.20.7): `failed`, when the turn sent nothing and broke off; or
 /// the decision with its receipts, and `broke_after` naming the step when a later step broke. A record with both `failed`
 /// and receipts is malformed: she is told nothing of it, and it is reported.
-pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
+pub(crate) fn outcome_of(record: &Value, names: &Names) -> Option<Outcome> {
     if !record.is_object() {
         return None;
     }
+    // A person by the record's name and the id beside it; a record with no id names someone she does not know.
+    let person = |told: &Value, id: &Value| words(told).map(|told| Person::new(told, who_of(id.as_str().unwrap_or_default(), names)));
     let mut outcome = Outcome::default();
     let decision = &record["interpreter"];
     let failed = record.get("failed").is_some() || decision.get("failed").is_some();
@@ -351,7 +378,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
             // A `Held` refusal is always told (K45), and rows with the same text once.
             (Ok(Refusal::Held), Some(text)) => {
                 if !outcome.parts.iter().any(|part| matches!(part, Part::HeldFor { room: at, text: told, .. } if *at == room && *told == text)) {
-                    outcome.parts.push(Part::HeldFor { room: room.clone(), who: words(&refusal["hold"]["who"]), text });
+                    outcome.parts.push(Part::HeldFor { room: room.clone(), who: person(&refusal["hold"]["who"], &refusal["hold"]["by_id"]), text });
                 }
             }
             _ => outcome.omitted.push(format!("a refusal she is not told ({}): {}", refusal["reason"], refusal["why"])),
@@ -461,8 +488,9 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
             outcome.omitted.push(format!("a close without its kind or words: {done}"));
             continue;
         };
-        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-        outcome.parts.push(Part::Closed { how, to: text(&done["to_name"]), words, room: text(&done["entry"]["room"]), by: text(&done["by"]) });
+        // A promise to the room has no `to`.
+        let to = done["entry"]["to"].as_str().and_then(|_| person(&done["to_name"], &done["entry"]["to"]));
+        outcome.parts.push(Part::Closed { how, to, words, room: done["entry"]["room"].as_str().unwrap_or_default().to_owned(), by: person(&done["by"], &done["by_id"]) });
     }
     for refused in record["committed"]["refused"].as_array().into_iter().flatten() {
         let listed = decision["promises"].as_array().into_iter().flatten().find(|listed| listed["id"] == refused["proposal"]["promise"]);
@@ -487,7 +515,8 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
                     _ => None,
                 };
                 let status = if listed["status"] == "blocked" { Status::Blocked } else { Status::Open };
-                outcome.parts.push(Part::StillOpen { reason, to: listed["to_name"].as_str().unwrap_or("the room").to_owned(), words: Words::new(listed["words"].as_str().unwrap_or_default().to_owned()), status, read });
+                let to = listed["to"].as_str().and_then(|_| person(&listed["to_name"], &listed["to"]));
+                outcome.parts.push(Part::StillOpen { reason, to, words: Words::new(listed["words"].as_str().unwrap_or_default().to_owned()), status, read });
             }
             _ => outcome.omitted.push(format!("a state change the commit refused that she is not told ({}): {}", refused["reason"], refused["proposal"])),
         }
@@ -583,6 +612,9 @@ impl Part {
     fn reached(&self, her: Forms, form: Form) -> String {
         let Forms { subj, cap_subj, obj, poss, .. } = her;
         let place = |room: &Option<String>| room.clone().unwrap_or_else(|| "the room".to_owned());
+        // Whom a promise was to, the room when no one; who asked or let her off, someone when the record names no one.
+        let to = |to: &Option<Person>| to.as_ref().map_or_else(|| "the room".to_owned(), |to| form.person(to));
+        let who = |who: &Option<Person>| who.as_ref().map_or_else(|| "someone".to_owned(), |who| form.person(who));
         match self {
             Self::Said { room, text } | Self::Promise { room, text } => match form.words(text) {
                 Some(quote) => format!("{} has, from {obj}: {quote}.", capitalized(room)),
@@ -603,22 +635,22 @@ impl Part {
             Self::Gap { kind: GapKind::MissingAffordance, .. } => "Nothing happened.".to_owned(),
             Self::NotAmended { refusal: None, room, .. } => format!("Nothing changed, and nothing reached {}:", place(room)),
             Self::NotAmended { refusal: Some(_), room, .. } => format!("Nothing changed in {}:", place(room)),
-            Self::HoldBroken { room, who } => format!("{} has words {subj} wrote that {} asked {obj} to hold there.", capitalized(room), who.as_deref().unwrap_or("someone")),
+            Self::HoldBroken { room, who: asker } => format!("{} has words {subj} wrote that {} asked {obj} to hold there.", capitalized(room), who(asker)),
             Self::NoteRefused(Refusal::SecondNote) => "No second note was left:".to_owned(),
             Self::NoteRefused(_) => "No note was left:".to_owned(),
             Self::Failed => format!("Nothing reached the room, and nothing {subj} meant last time happened:"),
             Self::BrokeAfter { room } => format!("Nothing more reached {}:", place(room)),
-            Self::Closed { how: How::Released, by, to, words, .. } => match form.words(words) {
-                Some(quote) => format!("{by} let {obj} off {poss} promise: {quote}."),
-                None => format!("{by} let {obj} off {poss} promise to {to}."),
+            Self::Closed { how: How::Released, by, to: promisee, words, .. } => match form.words(words) {
+                Some(quote) => format!("{} let {obj} off {poss} promise: {quote}.", who(by)),
+                None => format!("{} let {obj} off {poss} promise to {}.", who(by), to(promisee)),
             },
-            Self::Closed { to, words, .. } => match form.words(words) {
-                Some(quote) => format!("{} promise to {to}, {quote}, is closed:", capitalized(poss)),
-                None => format!("{} promise to {to} is closed:", capitalized(poss)),
+            Self::Closed { to: promisee, words, .. } => match form.words(words) {
+                Some(quote) => format!("{} promise to {}, {quote}, is closed:", capitalized(poss), to(promisee)),
+                None => format!("{} promise to {} is closed:", capitalized(poss), to(promisee)),
             },
-            Self::StillOpen { to, words, status, .. } => match form.words(words) {
-                Some(quote) => format!("{} record still shows {poss} promise to {to}, {quote}, {status}:", capitalized(poss)),
-                None => format!("{} record still shows {poss} promise to {to} as {status}:", capitalized(poss)),
+            Self::StillOpen { to: promisee, words, status, .. } => match form.words(words) {
+                Some(quote) => format!("{} record still shows {poss} promise to {}, {quote}, {status}:", capitalized(poss), to(promisee)),
+                None => format!("{} record still shows {poss} promise to {} as {status}:", capitalized(poss), to(promisee)),
             },
             Self::Read { what } => format!("{cap_subj} read {}.", form.read(what, her)),
             Self::ReadFailed { what, .. } => format!("{cap_subj} reached for {} and could not read it:", form.read(what, her)),
@@ -672,7 +704,8 @@ impl Part {
             Self::Unfinished { text, by_limit: false, .. } => format!(" the turn ended before {subj} finished writing it.{}", wrote(text)),
             Self::Unfinished { text, by_limit: true, .. } => format!(" the length limit cut it before {subj} finished writing it.{}", wrote(text)),
             Self::Declined { text, thought, .. } => format!(" {subj} chose not to send it.{}{}", shown(&Quote::Thought(thought.clone())), wrote(text)),
-            Self::HeldFor { who, .. } => format!(" {} asked {obj} to hold it, and it was not sent.", who.as_deref().unwrap_or("someone")),
+            Self::HeldFor { who: Some(who), .. } => format!(" {} asked {obj} to hold it, and it was not sent.", form.person(who)),
+            Self::HeldFor { who: None, .. } => format!(" someone asked {obj} to hold it, and it was not sent."),
             Self::HoldBroken { .. } => String::new(),
             Self::NotAmended { refusal: None, added, .. } => format!(" the line {subj} meant to add to is not one {subj} can add to here.{}", wrote(added)),
             Self::NotAmended { refusal: Some(refusal), added, .. } => {
