@@ -220,8 +220,9 @@ pub(crate) enum Refusal {
     NotWherePromised,
     /// A reopen whose words are not at least `PROSE_MIN_WORDS` words standing in her prose this turn (map 16.28.3).
     ReopenUnquoted,
-    /// A reopen of a release: the other person's act, never hers to undo (map 16.28.3).
-    ReleasedNotReopenable,
+    /// A reopen of a close her own line did not make (map 16.28.1, 16.29.4): a release, the other person's act, or an
+    /// outside put's close; only a close whose `closedBy.act` is `said` or `amended` is hers to reopen.
+    NotHerClose,
     /// A reopen of an entry closed earlier in the same turn.
     ClosedThisTurn,
     /// A second hold from the same line.
@@ -247,7 +248,7 @@ pub(crate) enum Refusal {
 /// | `promise_close` kept | `Draft` | the line went out; `needs` typed; for a `Read` need, a read of its target behind the line: this wake before the draft was typed, this conversation, or the entry's receipt | not a blocked entry; a line in the promise's room or a direct message with the person |
 /// | `promise_close` withdrawn | `Draft` | the line went out | a blocked entry too: a line telling the person she cannot do it; in the promise's room or a direct message with the person |
 /// | `promise_close` released | `Heard` | — | from the person promised, after the promise |
-/// | `promise_reopen` | her words, located in her prose (no `Evidence`) | at least `PROSE_MIN_WORDS` words | a `kept` or `withdrawn` entry listed to her, not closed this turn |
+/// | `promise_reopen` | her words, located in her prose (no `Evidence`) | at least `PROSE_MIN_WORDS` words | a closed entry listed to her that her own line closed (`closedBy.act` `said` or `amended`), not closed this turn |
 /// | `hold_open` | `Heard` | `words` located in that line | one hold per line; anyone she heard may ask (Q-J (a), `may_hold`) |
 /// | `hold_release` | `Heard` | a line from the asker after the ask | an open hold listed to her |
 fn accepts(proposal: &Proposal, evidence: &Evidence) -> bool {
@@ -489,15 +490,17 @@ fn needed_read(entry: &Value) -> Option<String> {
     }
 }
 
-/// The read a reaffirmation's `needs` narrows the entry's need to, when it does (map 16.28.6): the entry needs a search,
-/// and `needs` is a read of one thing that is no search, in the same repo. Invariant: a search need changes only through
-/// a line of hers to the person that named the narrower thing.
+/// The read a reaffirmation's `needs` narrows the entry's need to, when it does (map 16.28.6, 16.29.4): the entry needs a
+/// search, and `needs` is a read of one thing in the same repo, a file, a pull request or a commit: no search, and not the
+/// repo itself, whose root read lists its pull requests and would answer the need without reading the thing. Invariant: a
+/// search need narrows only to one thing in its repo, and only through a line of hers to the person that named it.
 fn narrows(entry: &Value, needs: &Needs) -> Option<ReadRequest> {
     let Ok(Needs::Read { request: need }) = serde_json::from_value::<Needs>(entry["needs"].clone()) else { return None };
     let Needs::Read { request: named } = needs else { return None };
     let (ReadRequest::Repo(searched), ReadRequest::Repo(target)) = (&need, named) else { return None };
-    let same = repo_name(searched).is_some_and(|repo| repo_name(target).as_deref() == Some(repo.as_str()));
-    (need.search() && !named.search() && same).then(|| named.clone())
+    let repo = repo_name(searched).filter(|repo| repo_name(target).as_deref() == Some(repo.as_str()))?;
+    let one_thing = named.normal() != format!("repo:gamecult/{repo}");
+    (need.search() && !named.search() && one_thing).then(|| named.clone())
 }
 
 /// The normal form of what a read's receipt read.
@@ -767,7 +770,8 @@ struct Reopen<'a> {
 }
 
 /// `promise_reopen` (map 16.28.3): her own words this turn say a close she can see was wrong. Code checks only what it can
-/// see: the words stand in her prose, the entry is listed to her as closed, she closed it herself, and not this turn. The
+/// see: the words stand in her prose, the entry is listed to her as closed, her own line closed it (`closedBy.act` `said`
+/// or `amended`, map 16.29.4), and not this turn. The
 /// entry goes back to open or blocked by `opens`, its close and its receipt are cleared, so the read that kept it falsely
 /// keeps it no more, and `reopened` records her words. Whether the words say "not done" is the Interpreter's reading.
 fn reopen(state: &mut Value, started: &Value, record: &Value, prose: &str, now: DateTime<Utc>, applied: &mut Applied, proposed: Reopen) -> Result<(), Refusal> {
@@ -780,10 +784,11 @@ fn reopen(state: &mut Value, started: &Value, record: &Value, prose: &str, now: 
     if !held(listed, started) {
         return Err(Refusal::OutsidePutChanged);
     }
-    match entry["status"].as_str().unwrap_or_default() {
-        "kept" | "withdrawn" => {}
-        "released" => return Err(Refusal::ReleasedNotReopenable),
-        _ => return Err(Refusal::AlreadyOpen),
+    if !closed(entry["status"].as_str().unwrap_or_default()) {
+        return Err(Refusal::AlreadyOpen);
+    }
+    if !matches!(entry["closedBy"]["act"].as_str(), Some("said" | "amended")) {
+        return Err(Refusal::NotHerClose);
     }
     let quote = proposed.words.trim();
     let located = (words(quote) >= PROSE_MIN_WORDS).then(|| SourceSpan::locate(prose, quote)).flatten().ok_or(Refusal::ReopenUnquoted)?;

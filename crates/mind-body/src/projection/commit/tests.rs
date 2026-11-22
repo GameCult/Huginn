@@ -832,11 +832,13 @@ fn k36_reopen_words_must_be_hers_this_turn() {
     assert_eq!(f2_r9(&f2_after_r8("kept"), json!([reopening(thought, Some(Needs::Lacking), false)])).0["commitments"][0]["status"], "blocked");
 }
 
+/// K40 (map 16.29.4): a release is the other person's act, so it is not hers to reopen. Replaces K36's
+/// `k36_a_release_is_not_reopened`, whose `ReleasedNotReopenable` folds into `NotHerClose`.
 #[test]
-fn k36_a_release_is_not_reopened() {
+fn k40_a_release_is_not_hers() {
     let (state, applied) = f2_r9(&f2_after_r8("released"), json!([reopening(F2_R9_WORDS, None, true)]));
-    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("released"), vec![json!("released_not_reopenable")]));
-    // A withdrawal reopens.
+    assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("released"), vec![json!("not_her_close")]));
+    // A withdrawal her own line made reopens.
     assert_eq!(f2_r9(&f2_after_r8("withdrawn"), json!([reopening(F2_R9_WORDS, None, true)])).0["commitments"][0]["status"], "open");
 }
 
@@ -1001,4 +1003,44 @@ fn k36_a_reopen_spends_the_read_that_kept_it() {
     received["commitments"][0]["readId"] = json!("r1-t19-r1");
     received["commitments"][0]["readOf"] = json!("repo:gamecult/bifrost#85");
     assert_eq!(apply(&received, &keeping_c1(&received, json!([])), F2_PROSE, "r1-t20", later).0["commitments"][0]["status"], "kept");
+}
+
+// ---------------------------------------------------------------------------------------------
+// K40 (map 16.29.4): the commit's last edges. A reaffirmation narrows a search need only to one thing in its repo, and
+// she reopens only a close her own line made. F.2 r7 is R13's verbatim, as K35's.
+
+#[test]
+fn k40_a_bare_repo_reaffirm_does_not_widen_a_search() {
+    let need = read_need("GameCult/Bifrost?q=passkey enrolment");
+    let (state, applied) = f2_r7(&need, Some(read_need("GameCult/Bifrost")));
+    assert_eq!((state["commitments"][0]["needs"].clone(), applied.reaffirmed.len(), applied.refused.len()), (json!(need), 1, 0), "the need is unchanged: {state}");
+    // A root read of Bifrost, a list of its pull requests, then keeps nothing.
+    let (after, kept) = apply(&state, &keeping_c1(&state, json!([returned(1, "GameCult/Bifrost", "Bifrost: open pull requests #84, #85, #86", Some(0))])), F2_PROSE, "r1-t16", now());
+    assert_eq!((after["commitments"][0]["status"].as_str(), reasons(&kept)), (Some("open"), vec![json!("needs_unread")]), "{kept:?}");
+    // The same repo spelled otherwise is still the repo itself.
+    for bare in ["gamecult/bifrost", "GameCult/BIFROST"] {
+        assert_eq!(f2_r7(&need, Some(read_need(bare))).0["commitments"][0]["needs"], json!(need), "{bare}");
+    }
+}
+
+#[test]
+fn k40_an_item_reaffirm_still_narrows() {
+    for item in ["GameCult/Bifrost#85", "GameCult/Bifrost/src/passkey.rs", "GameCult/Bifrost@0123abcd"] {
+        let (state, applied) = f2_r7(&read_need("GameCult/Bifrost?q=passkey enrolment"), Some(read_need(item)));
+        assert_eq!((state["commitments"][0]["needs"].clone(), applied.reaffirmed.len()), (json!(read_need(item)), 1), "{item}: {state}");
+    }
+}
+
+#[test]
+fn k40_an_outside_close_is_not_hers_to_reopen() {
+    for closed_by in [json!({ "act": "put", "event": null, "words": null }), Value::Null] {
+        let mut kept = f2_after_r8("kept");
+        kept["commitments"][0]["closedBy"] = closed_by.clone();
+        let (state, applied) = f2_r9(&kept, json!([reopening(F2_R9_WORDS, None, true)]));
+        assert_eq!((state["commitments"][0]["status"].as_str(), reasons(&applied)), (Some("kept"), vec![json!("not_her_close")]), "{closed_by}");
+    }
+    // Her own addition's close is hers.
+    let mut amended = f2_after_r8("kept");
+    amended["commitments"][0]["closedBy"]["act"] = json!("amended");
+    assert_eq!(f2_r9(&amended, json!([reopening(F2_R9_WORDS, None, true)])).0["commitments"][0]["status"], "open");
 }
