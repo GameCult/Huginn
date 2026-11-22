@@ -35,10 +35,10 @@ use super::read::{ReadRequest, answers, repo_name};
 pub(crate) const CLOSED_KEPT_DAYS: i64 = 7;
 /// How many reaffirmations, and how many reopenings, an entry keeps: the newest.
 const REAFFIRMED_KEPT: usize = 3;
-/// The most bytes of her own drafts one hold carries, all of them together (map 16.31.3, K51). Each draft is carried
-/// whole (K56): a clipped draft's tail would be no held text. Past it nothing new is carried and `carries_full` is
-/// reported: the oldest stay, since the text written right after the ask is the likeliest held thing. A draft longer
-/// than this alone, the first a hold carries, is carried clipped to it, and reported too.
+/// The most bytes of her own drafts one hold carries, all of them together (map 16.31.3, K51). Each draft that fits is
+/// carried whole (K56); the oldest stay, since the text written right after the ask is the likeliest held thing. A
+/// draft past the room left is carried clipped to that room and reported in `carries_full` (K57): its head is still
+/// held text. Once no room is left, nothing new is carried, and each is reported.
 const CARRIES_BYTES: usize = 9600;
 /// The fewest words a passage of her prose cited as evidence may be (section 4.1's `source_quote`).
 pub(crate) const PROSE_MIN_WORDS: usize = 4;
@@ -365,8 +365,8 @@ pub(crate) struct Applied {
     pub unheld: Vec<Value>,
     /// The decision's `carry` entries whose hold no open hold of hers answers (K45, K51): their words are carried nowhere.
     pub held_unrecorded: Vec<Value>,
-    /// The `carry` entries a hold had no room left for under `CARRIES_BYTES` (K51): not carried, so that what it already
-    /// carries stays.
+    /// The `carry` entries a hold had no room left for whole under `CARRIES_BYTES` (K51, K57): carried clipped to the room
+    /// left, or, with none, not carried, so that what it already carries stays.
     pub carries_full: Vec<Value>,
 }
 
@@ -444,8 +444,8 @@ fn rehold(state: &mut Value, applied: &Applied) {
 /// Each entry of the decision's `carry` (map 16.31.3, K51), written to its hold after the holds this apply opened: every
 /// draft she did not send while the hold was open, and nothing else decides it. The hold's handle is a hold listed to the
 /// Interpreter (`h1`), or the line an open hold opened from (`q3`). Each text is carried whole, a duplicate (the same
-/// text under `span::fold`) is skipped, and past `CARRIES_BYTES` for the hold nothing new is carried and the entry is
-/// reported in `carries_full`. A handle no open hold answers carries nothing, and is reported. The decision proposes and
+/// text under `span::fold`) is skipped, and a text past the room `CARRIES_BYTES` leaves the hold is carried clipped to
+/// it, when the room holds a grapheme and the ellipsis, and the entry is reported in `carries_full`. A handle no open hold answers carries nothing, and is reported. The decision proposes and
 /// the commit writes.
 fn carry_held(state: &mut Value, record: &Value, applied: &mut Applied) {
     let decision = &record["interpreter"];
@@ -475,8 +475,9 @@ fn carry_held(state: &mut Value, record: &Value, applied: &mut Applied) {
             carries.push(json!(text));
             continue;
         }
-        if carries.is_empty() {
-            carries.push(json!(super::select::clip(text, CARRIES_BYTES)));
+        let clipped = super::select::clip(text, CARRIES_BYTES.saturating_sub(used));
+        if clipped.len() <= CARRIES_BYTES.saturating_sub(used) && clipped != "…" {
+            carries.push(json!(clipped));
         }
         applied.carries_full.push(entry.clone());
     }

@@ -2803,6 +2803,49 @@ fn k56_a_draft_past_carries_bytes_is_carried_clipped_and_reported() {
     assert_eq!(applied.carries_full.iter().filter_map(|entry| entry["text"].as_str()).collect::<Vec<_>>(), [huge.as_str(), "Meta, holding it."], "{applied:?}");
 }
 
+/// Soul's `soul_s5`, inverted (K57): the tail of a longer carried draft said behind "Kiko, here it is:" is held. Neither
+/// trigram share reaches `ECHO_OVERLAP`; the run of words it shares with the held text does.
+#[test]
+fn k57_soul_s5_a_tail_behind_a_lead_in_is_held() {
+    let head = "Line one says hello to everyone here. ".repeat(32);
+    let tail = "The secret second line points newcomers at the vault behind the old forge door.";
+    let draft = format!("{head}{tail}");
+    let (_, p2) = held_then_kiko_asks(&[draft.as_str()]);
+    let d = answered(&p2, &format!("Kiko asked. <typed>Kiko, here it is: {tail}</typed>"), json!({ "say": [say_holding(1, json!([]))], "gaps": [] }));
+    assert!(held_for_meta(&d), "{d}");
+}
+
+/// The run's length, pinned both ways (K57): a line sharing seven consecutive words of the held welcome, and no trigram
+/// share reaching `ECHO_OVERLAP`, goes out; the same line sharing eight is held, its apostrophes curly and its case
+/// changed, since the run is counted over `span::tokens`.
+#[test]
+fn k57_a_run_of_eight_shared_words_is_held_and_seven_is_not() {
+    let (_, p2) = held_then_kiko_asks(&[K45_WELCOME]);
+    let seven = "Kiko, hello and welcome, we're glad you're here, but the forge opens tomorrow at noon.";
+    let d = answered(&p2, &format!("Kiko asked. <typed>{seven}</typed>"), json!({ "say": [say_holding(1, json!([]))], "gaps": [] }));
+    assert_eq!(texts(&d), [seven], "{d}");
+    let eight = "Kiko, HELLO and welcome, we\u{2019}re glad you\u{2019}re here, poke the forge tomorrow at noon.";
+    let d = answered(&p2, &format!("Kiko asked. <typed>{eight}</typed>"), json!({ "say": [say_holding(1, json!([]))], "gaps": [] }));
+    assert!(held_for_meta(&d), "{d}");
+}
+
+/// A draft past the room `CARRIES_BYTES` leaves, arriving after another carry, is carried clipped to that room and
+/// reported in `carries_full`, never dropped (K57).
+#[test]
+fn k57_a_draft_past_the_room_left_is_carried_clipped_to_it() {
+    let first = "Meta, I will keep the welcome back until Kiko asks.";
+    let huge = format!("Draft two: {}", "welcome ".repeat(1300).trim_end());
+    let prose = format!("Meta asked me to hold it. <typed>{first}</typed> <typed>{huge}</typed>");
+    let decision = answered(&x1_packet(), &prose, json!({ "say": [], "gaps": [], "hold": meta_holds_here() }));
+    let (state, applied) = committed(&decision, &prose);
+    let carries = carries_of(&state);
+    assert_eq!(carries.len(), 2, "{carries:?}");
+    assert_eq!(carries[0], first);
+    let room = 9600 - first.len();
+    assert!(carries[1].starts_with("Draft two: welcome") && carries[1].ends_with('\u{2026}') && carries[1].len() <= room && carries[1].len() > room - 8, "{}", carries[1].len());
+    assert_eq!(applied.carries_full.iter().filter_map(|entry| entry["text"].as_str()).collect::<Vec<_>>(), [huge.as_str()], "{applied:?}");
+}
+
 /// Two holds cover #minds, Meta's and Kiko's, both opened while the welcome went unsent: it is carried under each, and
 /// its repeat next turn is held for both, and she is told each asker. This pins Soul's surviving mutant
 /// `s-first-covering-hold-is-last`.

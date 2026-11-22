@@ -1324,6 +1324,14 @@ fn same_words(a: &str, b: &str) -> bool {
     span::tokens(a).eq(span::tokens(b))
 }
 
+/// Whether `a` and `b` share a run of at least `ECHO_MIN_WORDS` consecutive words over `span::tokens` (K57): a part of a
+/// longer held text said behind a lead-in, which the trigram share of neither side reaches.
+fn shares_run(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<String>, Vec<String>) = (span::tokens(a).collect(), span::tokens(b).collect());
+    let runs: BTreeSet<&[String]> = b.windows(ECHO_MIN_WORDS).collect();
+    a.windows(ECHO_MIN_WORDS).any(|run| runs.contains(run))
+}
+
 /// A line or an addition of this answer as the words gate reads it (K56): the room it goes into, its draft, the holds it
 /// names, whether it is a line (only lines count toward `MAX_LINES`), and whether it is a candidate, one no refusal that
 /// does not depend on the gate took.
@@ -1376,8 +1384,9 @@ fn hold_for(held: &mut BTreeMap<(String, usize), Vec<Value>>, key: (String, usiz
 /// - what enters R, U(R), is every candidate into R, with her listed lines in R (`amendable`) posted after the held
 ///   text's hold;
 /// - a held text h enters R when a candidate equals it, when it has at least `ECHO_MIN_WORDS` words and `ECHO_OVERLAP`
-///   of its trigrams are in U(R) joined, or when a candidate of at least `ECHO_MIN_WORDS` words has `ECHO_OVERLAP` of its
-///   trigrams in h, all over `span::tokens`. Then every candidate into R that equals h or shares a trigram with it is held
+///   of its trigrams are in U(R) joined, when a candidate of at least `ECHO_MIN_WORDS` words has `ECHO_OVERLAP` of its
+///   trigrams in h, or when a candidate shares a run of at least `ECHO_MIN_WORDS` consecutive words with h (K57), all
+///   over `span::tokens`. Then every candidate into R that equals h or shares a trigram with it is held
 ///   under h's holds, and its text joins H(R) under the holds it is held for.
 ///
 /// The candidates not held then go out in order, `MAX_LINES` lines at most, and every line past them is cut. A cut line
@@ -1387,7 +1396,8 @@ fn hold_for(held: &mut BTreeMap<(String, usize), Vec<Value>>, key: (String, usiz
 ///
 /// Her listed lines are never held: they are already out, and only count toward the measure. What it cannot reach, by
 /// construction: a paraphrase (only naming holds it), a first instance, a held text under `ECHO_MIN_WORDS` split across
-/// lines, and a split across more than two wakes.
+/// lines, and a split across more than two wakes. What it costs (ruling `k45-held-words-errs-toward-held`): a line
+/// quoting `ECHO_MIN_WORDS` consecutive words of a held text is held, whatever else it says.
 fn held_gate(lines: &[GateLine], packet: &Packet, opening: &[(String, Option<String>)], found: &Drafts) -> Gate {
     let long = |text: &str| span::tokens(text).count() >= ECHO_MIN_WORDS;
     let rooms: BTreeSet<&str> = lines.iter().filter(|line| line.candidate).map(|line| line.into.as_str()).collect();
@@ -1431,7 +1441,7 @@ fn held_gate(lines: &[GateLine], packet: &Packet, opening: &[(String, Option<Str
                     let listed = packet.amendable.iter().filter(|line| line.room == room && made.is_none_or(|made| line.at_ms.is_none_or(|posted| posted > made))).map(|line| line.text.as_str());
                     // Her listed lines first, then this answer's: the order they reach the room.
                     let union = listed.chain(into.iter().map(|draft| draft.text.as_str())).collect::<Vec<_>>().join("\n");
-                    let enters = into.iter().any(|draft| same_words(&draft.text, &h.text) || (long(&draft.text) && heard_overlap(&draft.text, &h.text) >= ECHO_OVERLAP)) || (long(&h.text) && heard_overlap(&h.text, &union) >= ECHO_OVERLAP);
+                    let enters = into.iter().any(|draft| same_words(&draft.text, &h.text) || (long(&draft.text) && heard_overlap(&draft.text, &h.text) >= ECHO_OVERLAP) || shares_run(&draft.text, &h.text)) || (long(&h.text) && heard_overlap(&h.text, &union) >= ECHO_OVERLAP);
                     if enters {
                         for draft in into.iter().filter(|draft| same_words(&draft.text, &h.text) || heard_overlap(&draft.text, &h.text) > 0.0) {
                             changed |= hold_for(&mut held, (room.to_owned(), draft.n), &h.askers);
