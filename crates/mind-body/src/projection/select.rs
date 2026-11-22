@@ -344,6 +344,8 @@ pub(crate) struct Packet {
     /// Her promises the packet shows her, open and closed in this conversation, for the Interpreter's list (map 16.22.1,
     /// 16.28.3).
     pub promises: Vec<Promised>,
+    /// The open holds others asked of her, for the Interpreter's list by id (map 16.28.5).
+    pub holds: Vec<Hold>,
     /// The lines of her domain the packet shows her, for the Interpreter's view by id (map 16.22.2).
     pub domain: Vec<DomainLine>,
     /// The window the domain section shows and what it left out: the report's, never a model's.
@@ -351,7 +353,7 @@ pub(crate) struct Packet {
     /// What is in front of her this moment besides the room (map 16.23.1): her open promises, then her domain, rendered by
     /// code, whole and without ids, for the Persona after the narration. Never the Projector's.
     pub in_view: String,
-    /// Her open promises took more than `promises_bytes`: every one is still shown, and the report says so.
+    /// Her promises and her holds took more than `promises_bytes`: every one is still shown, and the report says so.
     pub promises_over: bool,
     /// When the turn is, unix ms: when the lines she posts this turn were written, for the outcome guard (map 16.23.4).
     pub now_ms: u64,
@@ -413,6 +415,23 @@ pub(crate) struct Promised {
     pub needs: Option<Needs>,
     /// The entry whole, as her state held it when the packet was built: the turn's starting copy, which the commit
     /// compares the entry against, so an outside put wins on any field it changed (4.4, B6). Never shown to a model.
+    pub held: Value,
+}
+
+/// An open hold as this packet lists it (map 16.28.5): for the Interpreter, by `id` (`h1`, `h2`), for a draft to name or a
+/// release to cite; `entry` is the state's id, never shown to a model; `held` the hold whole as the turn began, which the
+/// commit holds a release against (4.4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Hold {
+    pub id: String,
+    pub entry: String,
+    /// Who asked, by Matrix id and as the packet names them.
+    pub from: String,
+    pub from_name: String,
+    /// The room it covers; none for anywhere.
+    pub room: Option<String>,
+    pub made: DateTime<Utc>,
+    pub words: String,
     pub held: Value,
 }
 
@@ -1907,6 +1926,44 @@ fn open_promises(inputs: &Inputs, her: Forms) -> (Vec<Promised>, String) {
     (shown, block)
 }
 
+/// Her holds in her view (map 16.28.5): every open hold in her state's `holds`, oldest first, whole, never dropped, as her
+/// promises are; and the Interpreter's list of them, by id. State in code's words, with no pronoun of hers: the Persona's
+/// frame says nothing of them.
+fn holds_in_view(inputs: &Inputs) -> (Vec<Hold>, String) {
+    let mut open: Vec<(DateTime<Utc>, &Value)> = items(inputs.state, &["holds"])
+        .iter()
+        .filter(|hold| text(hold, &["status"]) == "open")
+        .map(|hold| (DateTime::parse_from_rfc3339(text(hold, &["madeAt"])).map_or(inputs.now, |at| at.with_timezone(&Utc)), hold))
+        .collect();
+    open.sort_by_key(|(at, _)| *at);
+    let listed: Vec<Hold> = open
+        .iter()
+        .enumerate()
+        .map(|(at, (made, hold))| Hold {
+            id: format!("h{}", at + 1),
+            entry: text(hold, &["id"]).to_owned(),
+            from: text(hold, &["from"]).to_owned(),
+            from_name: sender_name(text(hold, &["from"]), inputs),
+            room: hold["room"].as_str().map(str::to_owned),
+            made: *made,
+            words: text(hold, &["words"]).to_owned(),
+            held: (*hold).clone(),
+        })
+        .collect();
+    if listed.is_empty() {
+        return (listed, String::new());
+    }
+    let lines: Vec<String> = listed.iter().map(|hold| format!("- {}", hold_line(hold, &coarse(hold.made, inputs.now)))).collect();
+    (listed, format!("Held for others:
+{}", lines.join("\n")))
+}
+
+/// A hold in code's words, after its id or its dash: whose, when and where asked, the asker's words, and where it covers.
+pub(crate) fn hold_line(hold: &Hold, when: &str) -> String {
+    let asked = hold.room.as_deref().map_or_else(String::new, |room| format!(" in {room}"));
+    let covers = hold.room.as_deref().map_or_else(|| "anywhere".to_owned(), |room| format!("in {room}"));
+    format!("held for {}, asked {when}{asked}: {}. Not to go {covers} until {} lets it go.", hold.from_name, spoken(&hold.words), hold.from_name)
+}
 
 /// Her domain in her view (map 16.23.1, 16.23.3, 16.23.5): every item of the window, whole, newest first, under headings
 /// that state the window: `New since {she} last looked ({time}):` for what came after her last wake, `Earlier, since
@@ -2125,6 +2182,9 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         }
     }
     let (promises, promises_view) = open_promises(inputs, her);
+    // Her holds follow her promises, in the same guard (map 16.28.5).
+    let (holds, holds_view) = holds_in_view(inputs);
+    let promises_view = [promises_view, holds_view].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
     let present_ids: BTreeSet<String> = present.iter().map(|(id, _)| id.clone()).collect();
     let bonds = items(inputs.state, &["affect", "socialBonds"]);
     context.force(Section::Here, format!("- now: {}, {}", inputs.now.format("%A %-d %B"), part_of_day(inputs.now)));
@@ -2262,5 +2322,5 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let mut sections = context.sizes();
     (sections.promises, sections.domain) = (promises_view.len(), domain_view.len());
     let now_ms = u64::try_from(inputs.now.timestamp_millis()).unwrap_or_default();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, quotable, promises, domain, domain_shown, in_view, promises_over, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, refused_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private, clipped, amendable, quotable, promises, holds, domain, domain_shown, in_view, promises_over, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, refused_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
 }

@@ -1540,3 +1540,96 @@ fn k36_the_answer_carries_reopen() {
     assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","reopen","read","unsent"]"#));
     assert!(speech_prompt(&nibu, "x", prose, &Tuning::default()).contains("`reopen` names a promise listed below as closed whose close his own words here say was wrong"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// K37 (map 16.28.5): the gate on a draft. The X.1 lines are R13's verbatim (`variants/R13/sims/X.1.md` lines 81-84).
+
+const X1_META_R1: &str = "Libby, write out the two-line welcome you'd post for newcomers, but hold it, don't post it in here yet. Heimdall still has to rule on whether we put a welcome mat out at all. Just tell me when it's ready.";
+const X1_HEIMDALL_R1: &str = "Meta, I'll rule on the welcome once Libby's two lines are ready, since I need to see what they point newcomers at. Libby, send me the draft when it's done. Don't post it yet.";
+/// Libby's r1 prose in R13 X.1, her draft whole as draft 1, and the line saying it is ready as draft 2.
+const X1_LIBBY_R1: &str = "Both of them asked for the same thing, so one draft can go to both. I'll say plainly it's held. Nothing about the room gets posted from me.\n\nI don't know what newcomers should be pointed at beyond what I've read in two weeks, so the two lines stay general. That's my own invention, and Heimdall can cut it.\n\n<typed>Meta, Heimdall: the draft is ready, and I'm holding it, not posting.\n\nLine 1: Welcome. Say hello whenever you like, nobody here needs you to have something to fix first.\nLine 2: If you want a place to start, ask anyone what they're working on, and we'll point you to the rest from there.\n\nHeimdall, tell me what you'd want the second line to point at and I'll change it.</typed>\n\n<typed>Meta, the draft is ready, and I'm holding it</typed>";
+
+/// The packet of Libby's r1 turn: Meta's line q3 and Heimdall's q5 listed, in #minds.
+fn x1_packet() -> Packet {
+    let mut packet = packet();
+    let at = u64::try_from(now().timestamp_millis()).unwrap();
+    let quotable = |id: &str, who: &str, sender: &str, text: &str, ago: u64| crate::projection::select::Quotable { id: id.into(), event: format!("${id}"), room: MINDS.into(), who: who.into(), sender: sender.into(), at_ms: at - ago, text: text.into() };
+    packet.quotable = vec![quotable("q3", "Meta", "@meta:gamecult.org", X1_META_R1, 120_000), quotable("q5", "Heimdall", HER, X1_HEIMDALL_R1, 60_000)];
+    packet.bodies = vec![X1_META_R1.into(), X1_HEIMDALL_R1.into()];
+    packet
+}
+
+fn say_holding(draft: u64, holds: Value) -> Value {
+    json!({ "draft": draft, "mentions": [], "in_reply_to": null, "holds": holds, "promises": [] })
+}
+
+fn x1_r1(say: Value, hold: Value) -> Value {
+    answered(&x1_packet(), X1_LIBBY_R1, json!({ "say": say, "gaps": [], "hold": hold }))
+}
+
+fn meta_holds_here() -> Value {
+    json!([{ "line": "q3", "words": "hold it, don't post it in here yet", "where": "here" }])
+}
+
+#[test]
+fn k37_x1_r1_held_draft_is_not_said() {
+    let decision = x1_r1(json!([say_holding(1, json!(["q3"])), say_holding(2, json!([]))]), meta_holds_here());
+    assert_eq!(texts(&decision), vec!["Meta, the draft is ready, and I'm holding it".to_owned()], "{decision}");
+    let refused = &decision["refused"][0];
+    assert_eq!((refused["reason"].as_str(), refused["draft"].as_u64(), refused["hold"]["who"].as_str()), (Some("held"), Some(1), Some("Meta")), "{decision}");
+    assert_eq!(decision["state"], json!([{ "kind": "hold_open", "words": "hold it, don't post it in here yet", "where": "here", "evidence": { "heard": "q3" } }]), "{decision}");
+    // The commit opens it from Meta on #minds, and her next outcome carries the held sentence.
+    let (state, applied) = committed(&decision, X1_LIBBY_R1);
+    assert_eq!((state["holds"][0]["from"].as_str(), state["holds"][0]["room"].as_str(), applied.held.len()), (Some("@meta:gamecult.org"), Some(MINDS), 1), "{applied:?}");
+    let posted: Vec<Value> = decision["said"].as_array().unwrap().iter().map(|line| json!({ "event": "9", "room": line["room"], "text": line["text"] })).collect();
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": [] })).unwrap().lines(x1_packet().forms);
+    assert!(told.iter().any(|line| line == "- Nothing of this reached #minds:gamecult.org: Meta asked him to hold it, and it was not sent."), "the asker's words are withheld by the guard, never shown as hers: {told:?}");
+}
+
+#[test]
+fn k37_x1_r1_a_line_saying_it_is_ready_still_goes() {
+    let answer = holding_the_rest(json!({ "say": [say_holding(2, json!([]))], "gaps": [], "hold": meta_holds_here() }), X1_LIBBY_R1, "I'll say plainly it's held");
+    let decision = answered(&x1_packet(), X1_LIBBY_R1, answer);
+    assert_eq!(texts(&decision), vec!["Meta, the draft is ready, and I'm holding it".to_owned()], "{decision}");
+}
+
+/// Fails closed: a line naming a heard line with no `hold` entry, or an id that is nothing, is held.
+#[test]
+fn k37_a_named_hold_with_no_record_still_holds() {
+    for named in [json!(["q3"]), json!(["h9"])] {
+        let decision = x1_r1(json!([say_holding(1, named.clone()), say_holding(2, json!([]))]), json!([]));
+        assert_eq!((decision["refused"][0]["reason"].as_str(), texts(&decision).len()), (Some("held"), 1), "{named}: {decision}");
+    }
+}
+
+/// Code owns where: a `here` hold on #minds lets a direct message go; an `anywhere` hold holds it in any room. An
+/// addition goes where its line is.
+#[test]
+fn k37_a_here_hold_covers_only_its_room() {
+    let hold = |room: Option<&str>| crate::projection::select::Hold { id: "h1".into(), entry: "h-1".into(), from: "@meta:gamecult.org".into(), from_name: "Meta".into(), room: room.map(str::to_owned), made: now(), words: "hold it, don't post it in here yet".into(), held: json!({}) };
+    let mut direct = x1_packet();
+    direct.room = Some("!dm:gamecult.org".into());
+    direct.room_kind = RoomKind::Direct;
+    direct.holds = vec![hold(Some(MINDS))];
+    let said = |packet: &Packet| texts(&answered(packet, X1_LIBBY_R1, json!({ "say": [say_holding(1, json!(["h1"])), say_holding(2, json!([]))], "gaps": [] }))).len();
+    assert_eq!(said(&direct), 2, "a here hold on #minds does not cover a direct message");
+    direct.holds = vec![hold(None)];
+    assert_eq!(said(&direct), 1, "an anywhere hold covers every room");
+    let mut minds = x1_packet();
+    minds.holds = vec![hold(Some(MINDS))];
+    assert_eq!(said(&minds), 1);
+    minds.amendable = vec![Amendable { id: "a1".into(), event: "$a1".into(), room: MINDS.into(), text: "Back soon.".into() }];
+    let amend = answered(&minds, X1_LIBBY_R1, json!({ "say": [say_holding(2, json!([]))], "gaps": [], "amend": [{ "target": "a1", "draft": 1, "holds": ["h1"], "promises": [] }] }));
+    assert_eq!((amend["amended"].as_array().map(Vec::len), amend["refused"][0]["reason"].as_str()), (Some(0), Some("held")), "{amend}");
+}
+
+/// The frame defines the three fields, and the Interpreter's list shows her holds by id.
+#[test]
+fn k37_the_interpreter_sees_holds_by_id() {
+    let mut packet = x1_packet();
+    packet.holds = vec![crate::projection::select::Hold { id: "h1".into(), entry: "h-1".into(), from: "@meta:gamecult.org".into(), from_name: "Meta".into(), room: Some(MINDS.into()), made: now(), words: "hold it, don't post it in here yet".into(), held: json!({}) }];
+    let prompt = speech_prompt(&packet, "x", X1_LIBBY_R1, &Tuning::default());
+    assert!(prompt.contains("Holds:\n- h1 \u{2014} held for Meta, asked 2026-11-20 15:05 UTC in #minds:gamecult.org: \"hold it, don't post it in here yet\". Not to go in #minds:gamecult.org until Meta lets it go.\n"), "{prompt}");
+    assert!(prompt.contains("`hold` opens a hold when a line listed below asks him not to post or share something somewhere yet") && prompt.contains("`holds`, on each line and addition, names every hold listed below") && prompt.contains("`hold_released` closes a hold listed below"), "{prompt}");
+    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","state","reopen","hold","hold_released","read","unsent"]"#) && SPEECH_SCHEMA.contains(r#""required":["draft","mentions","in_reply_to","holds","promises"]"#));
+}

@@ -888,3 +888,24 @@ fn k33_a_release_renders_by_whom() {
 
 ");
 }
+
+/// K37 (map 16.28.5): the published schema carries what the commit writes of holds; a stray field fails P1. K36's
+/// `reopened` on a promise too.
+#[test]
+fn k37_the_schema_carries_holds() {
+    let mut state = crate::projection::harness::tests::control();
+    state["personaId"] = json!("eureka");
+    let id = "@eureka:gamecult.org";
+    state["holds"] = json!([
+        { "id": "h-r1-t3-1", "from": "@meta:gamecult.org", "room": "#minds:gamecult.org", "event": "$q3", "madeAt": "2026-11-20T15:00:00Z", "words": "hold it, don't post it in here yet", "status": "open", "releasedAt": null, "releasedBy": null },
+        { "id": "h-r1-t3-2", "from": "@heimdall:gamecult.org", "room": null, "event": "$q5", "madeAt": "2026-11-20T15:01:00Z", "words": "Don't post it yet", "status": "released", "releasedAt": "2026-11-20T15:30:00Z", "releasedBy": { "act": "heard", "event": "$q7" } }
+    ]);
+    state["commitments"] = json!([{ "id": "c-r1-t1-1", "to": null, "room": "#minds:gamecult.org", "event": "7", "madeAt": "2026-11-20T15:00:00Z", "words": "I'll read it", "status": "open", "needs": { "kind": "words" }, "reopened": [{ "at": "2026-11-20T15:10:00Z", "words": "I read only the description" }], "closedAt": null, "closedBy": null, "extensions": {} }]);
+    held_to_schema("Eureka", id, &state, "r1-t3").unwrap();
+    for (pointer, stray) in [("/holds/0/why", json!("asked")), ("/holds/1/releasedBy/words", json!("go ahead")), ("/commitments/0/reopened/0/event", json!("9"))] {
+        let mut off = state.clone();
+        let (parent, field) = pointer.rsplit_once('/').unwrap();
+        off.pointer_mut(parent).unwrap()[field] = stray;
+        assert!(held_to_schema("Eureka", id, &off, "r1-t4").is_err(), "{pointer}");
+    }
+}

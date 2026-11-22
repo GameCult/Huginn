@@ -2870,3 +2870,19 @@ fn k36_her_view_says_why_it_is_open_again() {
     let line = "- to Meta, the operator, Tuesday afternoon, in #swarm:gamecult.org, her promise: \"I'll send the render tonight, part 0.\". Reopened a few minutes ago: \"I read only the description, not the diff\". She has no way to do it yet.";
     assert!(view.lines().any(|shown| shown == line), "{view}");
 }
+
+/// K37 (map 16.28.5): her open holds stand in her view after her promises, oldest first, whole, in code's words; a
+/// released one is not shown. The Interpreter lists the open ones by id.
+#[test]
+fn k37_her_view_shows_what_she_holds() {
+    let mut with = promising(1);
+    let hold = |id: &str, room: Value, words: &str, ago: i64, status: &str| json!({ "id": id, "from": OPERATOR, "room": room, "event": format!("${id}"), "madeAt": (now() - chrono::Duration::minutes(ago)).to_rfc3339(), "words": words, "status": status, "releasedAt": null, "releasedBy": null });
+    with["holds"] = json!([hold("h-2", Value::Null, "don't tell Kiko yet", 5, "open"), hold("h-1", json!("#swarm:gamecult.org"), "hold it, don't post it in here yet", 30, "open"), hold("h-0", Value::Null, "RELEASED-ONE", 50, "released")]);
+    let packet = packet_of(TurnKind::Chat, &with, &chat_room(), &History::default(), 1);
+    let block = "Held for others:\n- held for Meta, the operator, asked about half an hour ago in #swarm:gamecult.org: \"hold it, don't post it in here yet\". Not to go in #swarm:gamecult.org until Meta, the operator lets it go.\n- held for Meta, the operator, asked a few minutes ago: \"don't tell Kiko yet\". Not to go anywhere until Meta, the operator lets it go.";
+    assert!(packet.in_view.contains(&format!("She has no way to do it yet.\n\n{block}")) && !packet.in_view.contains("RELEASED-ONE"), "{}", packet.in_view);
+    assert_eq!(packet.holds.iter().map(|hold| (hold.id.as_str(), hold.entry.as_str())).collect::<Vec<_>>(), [("h1", "h-1"), ("h2", "h-2")]);
+    let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &Tuning::default());
+    assert!(speech.contains("Holds:\n- h1 \u{2014} held for Meta, the operator, asked 2026-11-19 13:35 UTC in #swarm:gamecult.org: \"hold it, don't post it in here yet\". Not to go in #swarm:gamecult.org until Meta, the operator lets it go.\n- h2 \u{2014} "), "{speech}");
+    assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("don't tell Kiko"), "the Projector gets nothing of them");
+}

@@ -84,6 +84,9 @@ enum Part {
     StillOpen { reason: StateRefusal, to: String, words: String, status: String, read: Option<ReadRequest> },
     /// A draft she held back by her own choice (`unsent`, held): it did not go out (map 16.26).
     Held { room: Option<String>, text: String },
+    /// A draft code did not send because someone asked her to hold what it carries there (`Held`, map 16.28.5): who asked,
+    /// and their words naming it, when the refusal carries them.
+    HeldFor { room: Option<String>, who: Option<String>, asked: Option<String> },
     /// A read she performed (map 16.22.3): what, in code's words; never its content, which is in her view while the
     /// conversation lasts (K26), and no sentence about what she lacks.
     Read { what: String },
@@ -170,6 +173,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
             (Ok(reason @ (Refusal::Echo | Refusal::OverLines | Refusal::NoRoom | Refusal::NotQuotable)), Some(text)) => outcome.parts.push(Part::Refused { reason, room: room.clone(), text }),
             (Ok(Refusal::NotAmendable), Some(added)) => outcome.parts.push(Part::NotAmended { refusal: None, room: room.clone(), added }),
             (Ok(reason @ (Refusal::Private | Refusal::SecondNote)), Some(_)) => outcome.parts.push(Part::NoteRefused(reason)),
+            (Ok(Refusal::Held), Some(_)) => outcome.parts.push(Part::HeldFor { room: room.clone(), who: words(&refusal["hold"]["who"]), asked: words(&refusal["hold"]["words"]) }),
             _ => outcome.omitted.push(format!("a refusal she is not told ({}): {}", refusal["reason"], refusal["why"])),
         }
     }
@@ -332,7 +336,7 @@ impl Part {
     fn rank(&self) -> u8 {
         match self {
             Self::Failed => 0,
-            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::Held { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) | Self::StillOpen { .. } | Self::ReadFailed { .. } | Self::ReadRefused { .. } => 1,
+            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::Held { .. } | Self::HeldFor { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) | Self::StillOpen { .. } | Self::ReadFailed { .. } | Self::ReadRefused { .. } => 1,
             Self::Promise { .. } | Self::Amended { promise: true, .. } => 2,
             Self::Said { .. } | Self::Amended { .. } | Self::NoteLeft(_) | Self::Closed { .. } | Self::Read { .. } => 3,
             Self::BrokeAfter { .. } => 4,
@@ -351,7 +355,7 @@ impl Part {
             Self::NoteLeft(text) => format!("{cap_subj} left Self a note: {}.", quoted(text)),
             Self::Refused { reason: Refusal::Echo, room, .. } | Self::Gap { kind: GapKind::Unwritten | GapKind::Unresolved, room, .. } => format!("Nothing reached {}.", place(room)),
             Self::Refused { reason: Refusal::NoRoom, .. } => "Nothing reached anyone.".to_owned(),
-            Self::Refused { room, .. } | Self::Unfinished { room, .. } | Self::Held { room, .. } => format!("Nothing of this reached {}:", place(room)),
+            Self::Refused { room, .. } | Self::Unfinished { room, .. } | Self::Held { room, .. } | Self::HeldFor { room, .. } => format!("Nothing of this reached {}:", place(room)),
             Self::Gap { kind: GapKind::Addressee | GapKind::Elsewhere, .. } => "Nothing reached anyone.".to_owned(),
             Self::Gap { kind: GapKind::MissingAffordance, .. } => "Nothing happened.".to_owned(),
             Self::NotAmended { refusal: None, room, .. } => format!("Nothing changed, and nothing reached {}:", place(room)),
@@ -403,6 +407,11 @@ impl Part {
             Self::Unfinished { text, by_limit: false, .. } => format!(" the turn ended before {subj} finished writing it. {}", shown(&Quote::Wrote(text.clone()))),
             Self::Unfinished { text, by_limit: true, .. } => format!(" the length limit cut it before {subj} finished writing it. {}", shown(&Quote::Wrote(text.clone()))),
             Self::Held { text, .. } => format!(" {subj} held it back, and it was not sent. {}", shown(&Quote::Wrote(text.clone()))),
+            // The asker's words are theirs: shown only where the guard lets them through, else left out, never as hers.
+            Self::HeldFor { who, asked, .. } => {
+                let asked = asked.as_deref().map(quoted).filter(|shown| *shown != withheld(her)).map_or_else(String::new, |shown| format!(" ({shown})"));
+                format!(" {} asked {obj} to hold it{asked}, and it was not sent.", who.as_deref().unwrap_or("someone"))
+            }
             Self::NotAmended { refusal: None, added, .. } => format!(" the line {subj} meant to add to is not one {subj} can add to here. {}", shown(&Quote::Wrote(added.clone()))),
             Self::NotAmended { refusal: Some(refusal), added, .. } => {
                 let why = match refusal {

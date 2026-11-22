@@ -66,6 +66,13 @@
         "$ref": "#/definitions/commitment"
       }
     },
+    "holds": {
+      "type": "array",
+      "description": "What others asked her not to post or share somewhere yet, open and released in the last seven days (map 16.28.5). Written by her turn's commit: a hold opens only from a line she heard, and is released only by its asker's line or as her thought records the asker let it go; Self and Life may put entries from outside. A draft into a place an open hold covers that carries the held thing is not sent.",
+      "items": {
+        "$ref": "#/definitions/hold"
+      }
+    },
     "updatedAt": {
       "type": "string",
       "format": "date-time"
@@ -1087,6 +1094,85 @@
         "label",
         "summary",
         "updatedAt"
+      ]
+    },
+    "hold": {
+      "type": "object",
+      "description": "One hold. from: the asker's Matrix id. room: the room it covers, null for anywhere. event: the asker's line. words: the asker's words naming what is held and where, copied from that line. releasedBy: the act that released it, heard (the asker's line, by event) or prose (her thought recording it).",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "from": {
+          "type": "string"
+        },
+        "room": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event": {
+          "type": "string"
+        },
+        "madeAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "words": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "open",
+            "released"
+          ]
+        },
+        "releasedAt": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "releasedBy": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "act": {
+              "type": "string",
+              "enum": [
+                "heard",
+                "prose"
+              ]
+            },
+            "event": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "act",
+            "event"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "from",
+        "room",
+        "event",
+        "madeAt",
+        "words",
+        "status"
       ]
     },
     "commitment": {
