@@ -1855,7 +1855,7 @@ fn k44_a_said_draft_listed_declined_is_told_as_said_only() {
     let posted: Vec<Value> = decision["said"].as_array().unwrap().iter().map(|line| json!({ "event": "9", "room": line["room"], "text": line["text"] })).collect();
     let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": [] })).unwrap();
     assert_eq!(outcome.lines(packet().forms), vec!["- #minds:gamecult.org has, from him: \"Nibu, the tag looks fine to me.\".".to_owned()]);
-    assert!(outcome.omitted.iter().any(|why| why.starts_with("a declined draft a receipt shows went out")), "{:?}", outcome.omitted);
+    assert!(outcome.omitted.iter().any(|why| why.starts_with("a declined draft of words a receipt shows reached #minds:gamecult.org")), "{:?}", outcome.omitted);
     // Negative: with no receipt, the decline is told as before.
     let unposted = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": [] })).unwrap().lines(packet().forms);
     assert!(unposted.iter().any(|line| line.contains("he chose not to send it")), "{unposted:?}");
@@ -1939,7 +1939,7 @@ fn k44_a_refusal_of_words_a_receipt_shows_is_not_told_as_unsent() {
     let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": [] })).unwrap();
     let told = outcome.lines(x1_packet().forms);
     assert!(!told.iter().any(|line| line.starts_with("- Nothing of this reached")), "{told:?}");
-    assert!(outcome.omitted.iter().any(|why| why.starts_with("a refusal (\"held\") of words a receipt shows reached the room")), "{:?}", outcome.omitted);
+    assert!(outcome.omitted.iter().any(|why| why.starts_with("a held draft of words a receipt shows reached #minds:gamecult.org")), "{:?}", outcome.omitted);
     // Negative: with no receipt, the hold is told as before.
     let unposted = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": [] })).unwrap().lines(x1_packet().forms);
     assert!(unposted.iter().any(|line| line == "- Nothing of this reached #minds:gamecult.org: Meta asked him to hold it, and it was not sent."), "{unposted:?}");

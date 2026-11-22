@@ -347,3 +347,112 @@ fn k33_a_refused_close_and_a_held_draft_are_told() {
         "{omitted:?}"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// K49 (map 16.30.6): "reached" is derived once, by `settle`, for every row kind with words.
+
+const SWARM: &str = "#swarm:gamecult.org";
+
+/// Each line the decision said, as a receipt in its room.
+fn posted_as_said(decision: &Value) -> Vec<Value> {
+    decision["said"].as_array().into_iter().flatten().enumerate().map(|(at, line)| json!({ "event": (9 + at).to_string(), "room": line["room"], "text": line["text"] })).collect()
+}
+
+/// Soul's P4, inverted: two drafts in the same words, draft 2 said and an addressee gap naming draft 1. The receipt shows
+/// the words in #minds, so the gap is not told; it is reported.
+#[test]
+fn k49_p4_a_gap_on_words_that_went_out_is_not_told() {
+    let prose = "<typed>Morning, all of you.</typed> <typed>Morning, all of you.</typed>";
+    let decision = answered(&packet(), prose, json!({ "say": [{ "draft": 2, "mentions": [], "in_reply_to": null, "holds": [], "promises": [] }], "gaps": [{ "kind": "addressee", "draft": 1, "quote": null, "detail": "" }] }));
+    let outcome = outcome_of(&json!({ "interpreter": decision, "posted": posted_as_said(&decision), "edited": [] })).unwrap();
+    assert_eq!(outcome.lines(packet().forms), ["- #minds:gamecult.org has, from him: \"Morning, all of you.\"."]);
+    assert!(outcome.omitted.iter().any(|why| why == "a gap of words a receipt shows reached #minds:gamecult.org: Morning, all of you."), "{:?}", outcome.omitted);
+    // Negative: with no receipt, the gap is told.
+    let unposted = outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": [] })).unwrap().lines(packet().forms);
+    assert!(unposted.iter().any(|line| line.starts_with("- Nothing reached anyone.")), "{unposted:?}");
+}
+
+/// A record whose decision declines `text` in #minds, with an amendment adding `text` there (event `$ev-1`), the
+/// actuator's `edited` receipts, and the room's `posted` ones.
+fn declined_and_added(text: &str, edited: Value, posted: Value) -> Value {
+    json!({
+        "interpreter": {
+            "room": MINDS, "said": [], "refused": [], "gaps": [],
+            "amended": [{ "room": MINDS, "target": "a1", "draft": 1, "event": "$ev-1", "added": text }],
+            "unsent": [{ "draft": 1, "how": "declined", "quote": "I keep it back", "words": text }],
+        },
+        "posted": posted,
+        "edited": edited,
+    })
+}
+
+fn declined_told(record: &Value) -> bool {
+    outcome_of(record).unwrap().lines(packet().forms).iter().any(|line| line.contains("he chose not to send it"))
+}
+
+/// Mutant k44-reached-ignores-addition: an addition the actuator made is a receipt that her words reached the room.
+#[test]
+fn k49_an_addition_receipt_counts_as_reached() {
+    let record = declined_and_added("Sent at nine.", json!([{ "event": "$ev-1", "refusal": null }]), json!([]));
+    assert!(!declined_told(&record), "{:?}", outcome_of(&record).unwrap().lines(packet().forms));
+    assert!(outcome_of(&record).unwrap().omitted.iter().any(|why| why == "a declined draft of words a receipt shows reached #minds:gamecult.org: Sent at nine."));
+}
+
+/// Mutant k44-reached-any-room: a line posted in another room is no receipt for this one.
+#[test]
+fn k49_a_receipt_in_another_room_does_not_count() {
+    let elsewhere = declined_and_added("Sent at nine.", json!([]), json!([{ "event": "40", "room": SWARM, "text": "Sent at nine." }]));
+    assert!(declined_told(&elsewhere), "{:?}", outcome_of(&elsewhere).unwrap().lines(packet().forms));
+    let here = declined_and_added("Sent at nine.", json!([]), json!([{ "event": "40", "room": MINDS, "text": "Sent at nine." }]));
+    assert!(!declined_told(&here), "the same receipt in #minds counts");
+}
+
+/// Mutant k44-reached-added-without-receipt: an addition the actuator refused, or never answered, did not reach the room.
+#[test]
+fn k49_an_addition_the_actuator_refused_did_not_reach() {
+    for edited in [json!([{ "event": "$ev-1", "refusal": "too_long" }]), json!([{ "event": "$ev-2", "refusal": null }]), json!([])] {
+        let record = declined_and_added("Sent at nine.", edited.clone(), json!([]));
+        assert!(declined_told(&record), "{edited}: {:?}", outcome_of(&record).unwrap().lines(packet().forms));
+    }
+}
+
+/// Every row kind with words of hers that did not reach a room: with a sentinel posted in its room the row is omitted
+/// and reported, and with the sentinel posted elsewhere it is told.
+#[test]
+fn k49_every_row_with_words_is_settled_by_its_room() {
+    const SENTINEL: &str = "Osprey ledger at nine.";
+    let decision = |extra: Value| {
+        let mut decision = json!({ "room": MINDS, "said": [], "refused": [], "gaps": [], "amended": [], "unsent": [] });
+        for (key, value) in extra.as_object().unwrap() {
+            decision[key] = value.clone();
+        }
+        decision
+    };
+    let rows = [
+        ("refused line", decision(json!({ "refused": [{ "reason": "over_lines", "text": SENTINEL, "draft": 3 }] }))),
+        ("gap", decision(json!({ "gaps": [{ "kind": "elsewhere", "from": "draft", "draft": 1, "words": SENTINEL }] }))),
+        ("unfinished draft", decision(json!({ "unfinished": SENTINEL }))),
+        ("unfinished draft", decision(json!({ "cut_by_cap": [SENTINEL] }))),
+        ("declined draft", decision(json!({ "unsent": [{ "draft": 1, "how": "declined", "quote": "I keep it back", "words": SENTINEL }] }))),
+        ("held draft", decision(json!({ "refused": [{ "reason": "held", "text": SENTINEL, "draft": 1, "hold": { "who": "Meta" } }] }))),
+        ("unmade addition", decision(json!({ "refused": [{ "reason": "not_amendable", "text": SENTINEL, "draft": 1 }] }))),
+    ];
+    for (row, decision) in rows {
+        let at = |room: &str| outcome_of(&json!({ "interpreter": decision, "posted": [{ "event": "40", "room": room, "text": SENTINEL }], "edited": [] })).unwrap();
+        let here = at(MINDS);
+        let not_reached = |outcome: &Outcome| outcome.lines(packet().forms).into_iter().filter(|line| line.starts_with("- Nothing")).count();
+        assert_eq!(not_reached(&here), 0, "{row}: {:?}", here.lines(packet().forms));
+        assert!(here.omitted.iter().any(|why| why == &format!("a {row} of words a receipt shows reached {MINDS}: {SENTINEL}")), "{row}: {:?}", here.omitted);
+        let elsewhere = at(SWARM);
+        assert_eq!(not_reached(&elsewhere), 1, "{row}: {:?}", elsewhere.lines(packet().forms));
+        assert!(!elsewhere.omitted.iter().any(|why| why.contains("a receipt shows reached")), "{row}: {:?}", elsewhere.omitted);
+    }
+}
+
+/// K49: no outcome loop decides "reached" on its own; `settle` holds the one receipt check.
+#[test]
+fn k49_reached_is_decided_once() {
+    let own = include_str!("../outcome.rs");
+    assert_eq!(own.matches("reached(room, text)").count(), 1, "settle is the only place a row is checked against the receipts");
+    assert!(!own.contains("let reached = |text: &str|"), "no loop-local reached check");
+}

@@ -89,8 +89,9 @@ enum Part {
     /// choice is shown beside it, so a misread decline is a record she can see (map 16.26, 16.29.2).
     Declined { room: Option<String>, text: String, thought: String },
     /// A draft code did not send because someone asked her to hold what it carries there (`Held`, map 16.28.5): who asked.
-    /// Their words are in her "Held for others" view, never here (map 16.29.3).
-    HeldFor { room: Option<String>, who: Option<String> },
+    /// Their words are in her "Held for others" view, never here (map 16.29.3). `text` is her draft, kept only so that
+    /// `settle` can check it against the receipts (K49); it is never rendered.
+    HeldFor { room: Option<String>, who: Option<String>, text: String },
     /// A read she performed (map 16.22.3): what, in code's words; never its content, which is in her view while the
     /// conversation lasts (K26), and no sentence about what she lacks.
     Read { what: String },
@@ -159,28 +160,14 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
             outcome.omitted.push(format!("a line said with no receipt that it went out: {}", line["text"]));
         }
     }
-    // Whether these words reached `room` by a receipt: a line posted there, or an addition the actuator made there. The
-    // receipts alone say what reached a room (I16.10), so no row tells her "Nothing of this reached" a room her words
-    // reached, whatever else the decision says of their draft (a decline, a second amendment, a hold).
-    let reached = |text: &str| {
-        let posted = receipts.iter().any(|posted| room.as_deref() == Some(posted.room.as_str()) && posted.text == text);
-        let added = decision["amended"].as_array().into_iter().flatten().any(|amended| {
-            amended["room"].as_str() == room.as_deref() && amended["added"].as_str() == Some(text) && record["edited"].as_array().into_iter().flatten().any(|receipt| receipt["event"] == amended["event"] && receipt["refusal"].is_null())
-        });
-        posted || added
-    };
     for refusal in decision["refused"].as_array().into_iter().flatten() {
-        if words(&refusal["text"]).is_some_and(|text| reached(&text)) {
-            outcome.omitted.push(format!("a refusal ({}) of words a receipt shows reached the room: {}", refusal["reason"], refusal["text"]));
-            continue;
-        }
         // `Used` and `Duplicate` are the Interpreter naming one draft, or one draft's words, twice: they are not told, as
         // `NoDraft` is not (they fall to the last arm, and are reported).
         match (serde_json::from_value::<Refusal>(refusal["reason"].clone()), words(&refusal["text"])) {
             (Ok(reason @ (Refusal::Echo | Refusal::OverLines | Refusal::NoRoom | Refusal::NotQuotable | Refusal::SecondAmend)), Some(text)) => outcome.parts.push(Part::Refused { reason, room: room.clone(), text }),
             (Ok(Refusal::NotAmendable), Some(added)) => outcome.parts.push(Part::NotAmended { refusal: None, room: room.clone(), added }),
             (Ok(reason @ (Refusal::Private | Refusal::SecondNote)), Some(_)) => outcome.parts.push(Part::NoteRefused(reason)),
-            (Ok(Refusal::Held), Some(_)) => outcome.parts.push(Part::HeldFor { room: room.clone(), who: words(&refusal["hold"]["who"]) }),
+            (Ok(Refusal::Held), Some(text)) => outcome.parts.push(Part::HeldFor { room: room.clone(), who: words(&refusal["hold"]["who"]), text }),
             _ => outcome.omitted.push(format!("a refusal she is not told ({}): {}", refusal["reason"], refusal["why"])),
         }
     }
@@ -277,8 +264,6 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     // superseded one is not, since a later draft or later prose of hers stands in its place.
     for unsent in decision["unsent"].as_array().into_iter().flatten().filter(|unsent| unsent["how"] == "declined") {
         match (words(&unsent["words"]), words(&unsent["quote"])) {
-            // A receipt says the draft went out: the receipt wins, and the decline is not told.
-            (Some(text), Some(_)) if reached(&text) => outcome.omitted.push(format!("a declined draft a receipt shows went out: {unsent}")),
             (Some(text), Some(thought)) => outcome.parts.push(Part::Declined { room: room.clone(), text, thought }),
             _ => outcome.omitted.push(format!("a declined draft without its words or its thought: {unsent}")),
         }
@@ -324,9 +309,31 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     if words(&record["broke_after"]).is_some() {
         outcome.parts.push(Part::BrokeAfter { room });
     }
+    settle(&mut outcome, &receipts, record);
     outcome.parts.sort_by_key(Part::rank);
     outcome.posted = receipts;
     Some(outcome)
+}
+
+/// The one owner of "reached" (K49, I16.10): every row that says words of hers did not reach a room is checked against
+/// the receipts, by the row's own room and text, here and nowhere else. A posted line there, or an addition there whose
+/// `edited` receipt has no refusal, means her words reached it, so the row would be false: it is omitted and reported.
+/// Rows that are receipts (`Said`, `Promise`, `Amended`) are untouched.
+fn settle(outcome: &mut Outcome, receipts: &[Posted], record: &Value) {
+    let added = |room: &str, text: &str| {
+        record["interpreter"]["amended"].as_array().into_iter().flatten().any(|amended| {
+            amended["room"].as_str() == Some(room) && amended["added"].as_str() == Some(text) && record["edited"].as_array().into_iter().flatten().any(|receipt| receipt["event"] == amended["event"] && receipt["refusal"].is_null())
+        })
+    };
+    let reached = |room: &str, text: &str| receipts.iter().any(|posted| posted.room == room && posted.text == text) || added(room, text);
+    let omitted = &mut outcome.omitted;
+    outcome.parts.retain(|part| match part.own_words() {
+        Some((Some(room), text)) if reached(room, text) => {
+            omitted.push(format!("a {} of words a receipt shows reached {room}: {text}", part.row()));
+            false
+        }
+        _ => true,
+    });
 }
 
 /// The lines one turn may say, in words.
@@ -340,6 +347,30 @@ fn lines_word() -> String {
 }
 
 impl Part {
+    /// The words of hers this row says did not reach its room, and that room (K49): what `settle` checks against the
+    /// receipts. None for a row that is a receipt, or that carries no words of hers.
+    fn own_words(&self) -> Option<(Option<&str>, &str)> {
+        match self {
+            Self::Refused { room, text, .. } | Self::Unfinished { room, text, .. } | Self::Declined { room, text, .. } | Self::HeldFor { room, text, .. } => Some((room.as_deref(), text)),
+            Self::Gap { room, quote: Quote::Wrote(text), .. } => Some((room.as_deref(), text)),
+            Self::NotAmended { room, added, .. } => Some((room.as_deref(), added)),
+            _ => None,
+        }
+    }
+
+    /// The row's kind, as the report names it.
+    fn row(&self) -> &'static str {
+        match self {
+            Self::Refused { .. } => "refused line",
+            Self::Gap { .. } => "gap",
+            Self::Unfinished { .. } => "unfinished draft",
+            Self::Declined { .. } => "declined draft",
+            Self::HeldFor { .. } => "held draft",
+            Self::NotAmended { .. } => "unmade addition",
+            _ => "row",
+        }
+    }
+
     /// Where the part falls in what she is told (16.20.5): what broke, then what did not happen, then promises, then what
     /// reached the room, then a later step that broke.
     fn rank(&self) -> u8 {
