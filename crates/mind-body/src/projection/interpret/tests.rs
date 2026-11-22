@@ -2430,9 +2430,11 @@ fn k51_released_hold_carries_nothing() {
     let (state, _) = held_then_kiko_asks(&[K45_WELCOME]);
     let mut next = heimdall();
     next["holds"] = state["holds"].clone();
-    let room = Room { messages: vec![line(MINDS, "@meta:gamecult.org", "Meta", "Go ahead and post it, Libby.", true)], here: Some(MINDS.into()), ..Room::default() };
+    let at = u64::try_from(now().timestamp_millis()).unwrap();
+    let meta = RoomLine { event: "$go".into(), at_ms: at - 90_000, ..line(MINDS, "@meta:gamecult.org", "Meta", "Go ahead and post it, Libby.", true) };
+    let room = Room { messages: vec![meta, line(MINDS, KIKO, "Kiko", "Libby, what did you end up writing for the newcomers?", true)], here: Some(MINDS.into()), ..Room::default() };
     let p2 = packet_in(TurnKind::Chat, &next, &room, 1);
-    let go = p2.quotable[0].id.clone();
+    let go = p2.quotable.iter().find(|line| line.event == "$go").map(|line| line.id.clone()).unwrap_or_else(|| panic!("{:?}", p2.quotable));
     let prose = "Meta let it go, and I wait to post it. <typed>Thanks, Meta, posting it next.</typed>";
     let release = answered(&p2, prose, json!({ "say": [], "gaps": [], "hold_released": [{ "hold": "h1", "line": go }], "unsent": [{ "draft": 1, "how": "declined", "quote": "I wait to post it" }] }));
     let (after, applied) = crate::projection::commit::apply(&state, &json!({ "interpreter": release, "posted": [], "edited": [] }), prose, "r1-t3", now());

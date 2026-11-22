@@ -2988,8 +2988,8 @@ fn k37_her_view_shows_what_she_holds() {
     assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("don't tell Kiko"), "the Projector gets nothing of them");
 }
 
-/// K45 (map 16.30.2): under each hold in her view, what she has held for it, in her own words; the Interpreter's list and
-/// the Projector carry none of it.
+/// K45 (map 16.30.2): under each hold in her view, what she has held for it, in her own words; the Projector carries
+/// none of it. K51 (map 16.31.3): the Interpreter's list does, so naming has what a hold carries to judge by.
 #[test]
 fn k45_her_view_shows_what_she_has_held() {
     let mut with = promising(1);
@@ -2998,6 +2998,8 @@ fn k45_her_view_shows_what_she_has_held() {
     let block = "Held for others:\n- held for Meta, the operator, asked about half an hour ago in #swarm:gamecult.org: \"hold it, don't post it in here yet\". Not to go in #swarm:gamecult.org until Meta, the operator lets it go.\n  - you have held, for Meta, the operator: \"Hello, and welcome, we're glad you're here.\"\n  - you have held, for Meta, the operator: \"Kiko, here it is: the welcome.\"";
     assert!(packet.in_view.contains(block), "{}", packet.in_view);
     assert_eq!(packet.holds[0].carries.len(), 2);
-    assert!(!interpret::speech_prompt(&packet, "The room is warm.", "y", &Tuning::default()).contains("glad you're here"), "the Interpreter's list carries none of it");
+    let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &Tuning::default());
+    assert!(speech.contains("until Meta, the operator lets it go; she has held for them: \"Hello, and welcome, we're glad you're here.\", \"Kiko, here it is: the welcome.\".
+"), "{speech}");
     assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("glad you're here"), "the Projector gets nothing of them");
 }
