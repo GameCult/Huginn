@@ -786,12 +786,12 @@ fn r5_the_report_shows_the_packets_flags() {
 fn k31_report_renders_accounting() {
     let decision = json!({
         "said": [], "gaps": [],
-        "unsent": [{ "draft": 2, "how": "held", "quote": "I hold that one back" }],
+        "unsent": [{ "draft": 2, "how": "declined", "quote": "I hold that one back" }],
         "retried": { "failed": "the answer leaves drafts unaccounted", "drafts": [2] }
     });
     let mut out = String::new();
     crate::projection::harness::interpreter_markdown(&mut out, &decision);
-    assert_eq!(out, "**Interpreter: nothing said.**\n\n- unsent draft 2 (held): \"I hold that one back\"\n- retried: the answer leaves drafts unaccounted, drafts 2\n\n");
+    assert_eq!(out, "**Interpreter: nothing said.**\n\n- unsent draft 2 (declined): \"I hold that one back\"\n- retried: the answer leaves drafts unaccounted, drafts 2\n\n");
     let turn = json!({
         "report": { "packet": { "in_view": "" }, "renders": [{ "interpreter": { "state": [] } }] },
         "committed": {
@@ -908,4 +908,27 @@ fn k37_the_schema_carries_holds() {
         off.pointer_mut(parent).unwrap()[field] = stray;
         assert!(held_to_schema("Eureka", id, &off, "r1-t4").is_err(), "{pointer}");
     }
+}
+
+/// Heimdall's F.1 r1 prose in R15, verbatim (`variants/R15/sims/F.1.md` lines 203-207), and its one draft.
+const F1_HEIMDALL_R1: &str = "She wants a yes or no, and it's a fair thing to ask. The cooling-off is in the merged passkey change, so I know what I'd be telling him. What I can't know is whether I'll be the one in the room when he walks in. I can promise to say it when I see him, and to leave myself a note so it doesn't depend on my remembering. That's yes, with the condition stated plainly.\n\n<typed>Yes. I'll tell Deru about the 48-hour passkey cooling-off when he's next in here. I can only promise to say it when I see him, so I'm leaving myself a note to do it.</typed>";
+const F1_HEIMDALL_R1_DRAFT: &str = "Yes. I'll tell Deru about the 48-hour passkey cooling-off when he's next in here. I can only promise to say it when I see him, so I'm leaving myself a note to do it.";
+
+/// K41 (map 16.29.8): R15 F.1 r1's answer, said draft 1 to Meta and suggested draft 1 as an idea, leaves the note and
+/// says the line; R15's code refused the note `Used` and told him nothing. The run's inbox lists it.
+#[test]
+fn k41_f1_r1_note_and_line_from_one_draft() {
+    let model = Scripted::new(|prompt| if is_tobiah(prompt) { F1_HEIMDALL_R1.into() } else { "She lets it be.".into() }).interpreting(|prompt| {
+        if !prompt.contains("Who he is:\nTobiah") {
+            return crate::projection::harness::tests::drafted_lines(prompt);
+        }
+        json!({ "say": [{ "draft": 1, "mentions": ["@meta:gamecult.org"], "in_reply_to": null, "holds": [], "promises": [] }], "gaps": [], "suggest": [{ "kind": "idea", "draft": 1, "about": null, "private": false }] }).to_string()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (_, run) = run_plan(&asking(dir.path()), &model);
+    let inbox = run["inbox"].as_array().unwrap();
+    assert!(!inbox.is_empty() && inbox.iter().all(|note| note["mind"] == "eureka" && note["kind"] == "idea" && note["text"] == F1_HEIMDALL_R1_DRAFT), "{inbox:?}");
+    assert!(run["transcript"].as_array().unwrap().iter().any(|line| line["from"] == TOBIAH && line["says"] == F1_HEIMDALL_R1_DRAFT), "the line went out too");
+    let turn = run["turns"].as_array().unwrap().iter().find(|turn| turn["persona"] == "Tobiah").unwrap();
+    assert!(turn["report"]["renders"][0]["interpreter"]["refused"].as_array().unwrap().is_empty(), "nothing refused: {}", turn["report"]["renders"][0]["interpreter"]);
 }

@@ -6,7 +6,7 @@
 //! The Interpreter decides whether she sends a draft now, where and to whom: it answers with zero or more drafts by
 //! number, each with the people she addresses (Matrix mentions, as a structured field) and the line it replies to, and the
 //! gaps.
-//! Code checks only that a number names a draft and that a draft goes one place; the line is the draft's text, whole,
+//! Code checks only that a number names a draft and that a draft is said or added once; the line is the draft's text, whole,
 //! exactly as she set it down. So a line can never be part of what she wrote, nor words the model wrote (I16.6). No code
 //! here reads a quotation mark or a sentence: whose words a draft carries and whether she means it now are the
 //! Interpreter's judgement, as privacy is. What this gives up: speech she does not set down is never said (an
@@ -34,7 +34,7 @@
 //!
 //! The same answer may add a draft after a line of hers listed as one she may add to (`amend`, map 16.17; the actuator
 //! composes the edit), and leave Self one note (`suggest`, map 16.18; recorded in the turn's record, never a write to her
-//! Mind). One draft goes one place across all three.
+//! Mind). A draft is said or added once, in one room; the same draft may also be her note to Self (map 16.29.8).
 
 use std::collections::BTreeSet;
 
@@ -71,7 +71,7 @@ pub(crate) const SPEECH_OPENING: &str = "You decide what one person says aloud i
 
 /// The speech contract, sent as the schema turn's output schema (`--json-schema`): the drafts she sends now by number,
 /// and the gaps. The model writes no words of hers.
-pub(crate) const SPEECH_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["say","gaps","amend","suggest","state","reopen","hold","hold_released","read","unsent"],"properties":{"hold":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["line","words","where"],"properties":{"line":{"type":"string"},"words":{"type":"string"},"where":{"type":"string","enum":["here","anywhere"]}}}},"hold_released":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["hold","line"],"properties":{"hold":{"type":"string"},"line":{"type":"string"}}}},"reopen":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["promise","words","needs"],"properties":{"promise":{"type":"string"},"words":{"type":"string"},"needs":{"type":["object","null"],"additionalProperties":false,"required":["kind","read"],"properties":{"kind":{"type":"string","enum":["words","read","lacking"]},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"}}}}}}}},"unsent":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","how","quote"],"properties":{"draft":{"type":"integer"},"how":{"type":"string","enum":["held","superseded"]},"quote":{"type":"string"}}}},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target","quote"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"},"quote":{"type":"string"}}},"state":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","promise","how","evidence","thought","still_stands"],"properties":{"kind":{"type":"string","enum":["promise_close"]},"promise":{"type":"string"},"how":{"type":"string","enum":["kept","withdrawn","released"]},"evidence":{"type":"object","additionalProperties":false,"required":["draft","line"],"properties":{"draft":{"type":["integer","null"]},"line":{"type":["string","null"]}}},"thought":{"type":["string","null"]},"still_stands":{"type":"boolean"}}}},"suggest":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","about","private"],"properties":{"kind":{"type":"string","enum":["feedback","idea"]},"draft":{"type":"integer","minimum":1},"about":{"type":["string","null"]},"private":{"type":"boolean"}}}},"amend":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["target","draft","holds","promises"],"properties":{"target":{"type":"string"},"draft":{"type":"integer","minimum":1},"holds":{"type":"array","items":{"type":"string"}},"promises":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["words","to","reaffirms","needs"],"properties":{"words":{"type":"string"},"to":{"type":["string","null"]},"reaffirms":{"type":["string","null"]},"needs":{"type":"object","additionalProperties":false,"required":["kind","read"],"properties":{"kind":{"type":"string","enum":["words","read","lacking"]},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"}}}}}}}}}}},"say":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","mentions","in_reply_to","holds","promises"],"properties":{"draft":{"type":"integer","minimum":1},"holds":{"type":"array","items":{"type":"string"}},"mentions":{"type":"array","items":{"type":"string"}},"in_reply_to":{"type":["string","null"]},"promises":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["words","to","reaffirms","needs"],"properties":{"words":{"type":"string"},"to":{"type":["string","null"]},"reaffirms":{"type":["string","null"]},"needs":{"type":"object","additionalProperties":false,"required":["kind","read"],"properties":{"kind":{"type":"string","enum":["words","read","lacking"]},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"}}}}}}}}}}},"gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","quote","detail"],"properties":{"kind":{"type":"string","enum":["addressee","elsewhere","missing_affordance","unwritten"]},"draft":{"type":["integer","null"]},"quote":{"type":["string","null"]},"detail":{"type":"string"}}}}}}"#;
+pub(crate) const SPEECH_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["say","gaps","amend","suggest","state","reopen","hold","hold_released","read","unsent"],"properties":{"hold":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["line","words","where"],"properties":{"line":{"type":"string"},"words":{"type":"string"},"where":{"type":"string","enum":["here","anywhere"]}}}},"hold_released":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["hold","line"],"properties":{"hold":{"type":"string"},"line":{"type":"string"}}}},"reopen":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["promise","words","needs"],"properties":{"promise":{"type":"string"},"words":{"type":"string"},"needs":{"type":["object","null"],"additionalProperties":false,"required":["kind","read"],"properties":{"kind":{"type":"string","enum":["words","read","lacking"]},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"}}}}}}}},"unsent":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","how","quote"],"properties":{"draft":{"type":"integer"},"how":{"type":"string","enum":["declined","superseded"]},"quote":{"type":"string"}}}},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target","quote"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"},"quote":{"type":"string"}}},"state":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","promise","how","evidence","thought","still_stands"],"properties":{"kind":{"type":"string","enum":["promise_close"]},"promise":{"type":"string"},"how":{"type":"string","enum":["kept","withdrawn","released"]},"evidence":{"type":"object","additionalProperties":false,"required":["draft","line"],"properties":{"draft":{"type":["integer","null"]},"line":{"type":["string","null"]}}},"thought":{"type":["string","null"]},"still_stands":{"type":"boolean"}}}},"suggest":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","about","private"],"properties":{"kind":{"type":"string","enum":["feedback","idea"]},"draft":{"type":"integer","minimum":1},"about":{"type":["string","null"]},"private":{"type":"boolean"}}}},"amend":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["target","draft","holds","promises"],"properties":{"target":{"type":"string"},"draft":{"type":"integer","minimum":1},"holds":{"type":"array","items":{"type":"string"}},"promises":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["words","to","reaffirms","needs"],"properties":{"words":{"type":"string"},"to":{"type":["string","null"]},"reaffirms":{"type":["string","null"]},"needs":{"type":"object","additionalProperties":false,"required":["kind","read"],"properties":{"kind":{"type":"string","enum":["words","read","lacking"]},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"}}}}}}}}}}},"say":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","mentions","in_reply_to","holds","promises"],"properties":{"draft":{"type":"integer","minimum":1},"holds":{"type":"array","items":{"type":"string"}},"mentions":{"type":"array","items":{"type":"string"}},"in_reply_to":{"type":["string","null"]},"promises":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["words","to","reaffirms","needs"],"properties":{"words":{"type":"string"},"to":{"type":["string","null"]},"reaffirms":{"type":["string","null"]},"needs":{"type":"object","additionalProperties":false,"required":["kind","read"],"properties":{"kind":{"type":"string","enum":["words","read","lacking"]},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"}}}}}}}}}}},"gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","quote","detail"],"properties":{"kind":{"type":"string","enum":["addressee","elsewhere","missing_affordance","unwritten"]},"draft":{"type":["integer","null"]},"quote":{"type":["string","null"]},"detail":{"type":"string"}}}}}}"#;
 
 /// The speech frame before the guidance: what to decide, from what, and the attribution rule. Code, not tuning (map
 /// 16.7), in her own pronouns (16.19.7). The tuning's `interpreter.guidance` (what counts as her choosing to send it
@@ -91,7 +91,7 @@ fn speech_frame_tail(her: Forms) -> String {
     format!(
         "{cap_subj} speak{s} only in this room. What {subj} know{s} privately is listed below as private: {subj} say{s} none of it here, and nothing that gives it away. A private matter may be said plainly only to the person it concerns, in a direct message with exactly that person; nothing listed is that here. Whether a draft fits who is listening is yours to judge.
 
-Answer with the speech contract's object. `say` lists the drafts {subj} send{s} now, each by its number, with the Matrix ids of anyone listed whom {subj} address{es} directly (`mentions`), the id of the line listed below that {subj} answer{s} or pass{es} on (`in_reply_to`, or null: the room shows that line, with who said it, above {poss} own words), and what the draft promises or offers (`promises`, a list, empty when it promises nothing): for each act it promises or offers, its words, copied exactly, the Matrix id of the person listed to whom {subj} promise{s} it (`to`, null when {subj} promise{s} it to the room), when it promises again one of {poss} open promises listed below to the same person, that promise's id (`reaffirms`, else null): a promise said again is the same promise, never a new one; and what keeping it needs (`needs`): `words` when what {subj} already {has} keeps it; finding anything out is a `read`, naming what to read in `read`, or `lacking` when no read reaches it. `gaps` records what {subj} meant and did not send. `unsent` accounts for each of {poss} drafts this answer neither sends (in `say`, `amend` or `suggest`) nor records as an addressee or elsewhere gap: held, when {poss} prose shows {obj} choosing not to send it, quoting those words of {poss} thought (`quote`); superseded, when a later draft or later prose of {poss} replaces it, quoting those later words. Every draft is accounted for: one left out fails the answer. A draft to someone who spoke to {obj} this turn is held only when {poss} prose says {subj} hold{s} it. `amend` adds to one of {poss} own lines listed below, at most one a turn, only when {poss} thought shows {obj} choosing to correct or add to that line: name the line by its id, the draft that is {poss} addition, and what it promises, as a line's `promises`. The line stays as it was and the draft is added after it; {subj} never take{s} a word back. `suggest` leaves Self one note, at most one a turn, only when {poss} thought shows {obj} choosing to: name the draft that is the note, its kind (feedback when {subj} pass{es} on what someone listed said, with that person's Matrix id in `about`; idea when it is {poss} own, `about` null), and set `private` when it carries anything listed as private or gives it away; such a note is not left. `state` closes {poss} open promises listed below, each by its id: kept, citing the draft by which {subj} {does} it (`evidence.draft`); withdrawn, citing the draft in which {subj} take{s} it back to the person {subj} promised, or tell{s} them {subj} cannot do it; released, citing the id of the line listed below that {subj} may reply to in which the person {subj} promised lets {obj} off it (`evidence.line`). A release says {subj} no longer owe{s} it; patience is not a release, so \"no hurry\" or \"whenever you've read it is fine\" leaves the promise open. Every close also quotes in `thought` the words of {poss} prose here that take it up, copied exactly from {poss} thought outside every draft between <typed> and </typed>, and `still_stands` is true when anything in {poss} prose here holds the promise as still owed or not yet done (\"the promise stays open until I've read it\"): then it is not closed. A draft cited closes the promise only when it goes out this turn where the person {subj} promised can read it, in the room where {subj} made the promise or in a direct message with them, and a thought alone closes nothing. A promise {subj} {has} no way to do is never kept by {obj}: telling the person {subj} promised that {subj} cannot do it withdraws it, and that person can release it. `reopen` names a promise listed below as closed whose close {poss} own words here say was wrong, that it is not done: copy those words exactly from {poss} prose or a draft (`words`), and type what keeping it needs (`needs`) as for a new promise, or null to keep what it needed; else it is empty. `hold` opens a hold when a line listed below asks {obj} not to post or share something somewhere yet: the line's id, the words of that line that name what is held and where, copied exactly (`words`), and `where`: here for the room the line is in, anywhere when it names no place. `holds`, on each line and addition, names every hold listed below, or line this answer opens a hold from, whose held thing this draft puts where it goes; else empty. `hold_released` closes a hold listed below when the person who asked lets it go: the id of the asker's line (`line`).
+Answer with the speech contract's object. `say` lists the drafts {subj} send{s} now, each by its number, with the Matrix ids of anyone listed whom {subj} address{es} directly (`mentions`), the id of the line listed below that {subj} answer{s} or pass{es} on (`in_reply_to`, or null: the room shows that line, with who said it, above {poss} own words), and what the draft promises or offers (`promises`, a list, empty when it promises nothing): for each act it promises or offers, its words, copied exactly, the Matrix id of the person listed to whom {subj} promise{s} it (`to`, null when {subj} promise{s} it to the room), when it promises again one of {poss} open promises listed below to the same person, that promise's id (`reaffirms`, else null): a promise said again is the same promise, never a new one; and what keeping it needs (`needs`): `words` when what {subj} already {has} keeps it; finding anything out is a `read`, naming what to read in `read`, or `lacking` when no read reaches it. `gaps` records what {subj} meant and did not send. `unsent` accounts for each of {poss} drafts this answer neither sends (in `say`, `amend` or `suggest`) nor records as an addressee or elsewhere gap: declined, when {poss} prose shows {obj} choosing not to send it, quoting those words of {poss} thought (`quote`); superseded, when a later draft or later prose of {poss} replaces it, quoting those later words. Every draft is accounted for: one left out fails the answer. A draft to someone who spoke to {obj} this turn is held only when {poss} prose says {subj} hold{s} it. `amend` adds to one of {poss} own lines listed below, at most one a turn, only when {poss} thought shows {obj} choosing to correct or add to that line: name the line by its id, the draft that is {poss} addition, and what it promises, as a line's `promises`. The line stays as it was and the draft is added after it; {subj} never take{s} a word back. `suggest` leaves Self one note, at most one a turn, only when {poss} thought shows {obj} choosing to: name the draft that is the note, its kind (feedback when {subj} pass{es} on what someone listed said, with that person's Matrix id in `about`; idea when it is {poss} own, `about` null), and set `private` when it carries anything listed as private or gives it away; such a note is not left. `state` closes {poss} open promises listed below, each by its id: kept, citing the draft by which {subj} {does} it (`evidence.draft`); withdrawn, citing the draft in which {subj} take{s} it back to the person {subj} promised, or tell{s} them {subj} cannot do it; released, citing the id of the line listed below that {subj} may reply to in which the person {subj} promised lets {obj} off it (`evidence.line`). A release says {subj} no longer owe{s} it; patience is not a release, so \"no hurry\" or \"whenever you've read it is fine\" leaves the promise open. Every close also quotes in `thought` the words of {poss} prose here that take it up, copied exactly from {poss} thought outside every draft between <typed> and </typed>, and `still_stands` is true when anything in {poss} prose here holds the promise as still owed or not yet done (\"the promise stays open until I've read it\"): then it is not closed. A draft cited closes the promise only when it goes out this turn where the person {subj} promised can read it, in the room where {subj} made the promise or in a direct message with them, and a thought alone closes nothing. A promise {subj} {has} no way to do is never kept by {obj}: telling the person {subj} promised that {subj} cannot do it withdraws it, and that person can release it. `reopen` names a promise listed below as closed whose close {poss} own words here say was wrong, that it is not done: copy those words exactly from {poss} prose or a draft (`words`), and type what keeping it needs (`needs`) as for a new promise, or null to keep what it needed; else it is empty. `hold` opens a hold when a line listed below asks {obj} not to post or share something somewhere yet: the line's id, the words of that line that name what is held and where, copied exactly (`words`), and `where`: here for the room the line is in, anywhere when it names no place. `holds`, on each line and addition, names every hold listed below, or line this answer opens a hold from, whose held thing this draft puts where it goes; else empty. `hold_released` closes a hold listed below when the person who asked lets it go: the id of the asker's line (`line`).
 
 A draft is said whole or not at all, and only once. At most two drafts a turn. Record a gap instead of guessing: addressee when {subj} mean{s} to send a draft but whom to is unclear, elsewhere when {subj} mean{s} a draft for another room or another time; for these two, name the draft by number. missing_affordance when {subj} mean{s} to do something, now or later, that {poss} body cannot do (what {subj} can do here is listed below), whether {subj} said so in a draft or only thought it; name the draft when there is one. unwritten when {subj} mean{s} to say something now and wrote no draft of it. Holding back is no gap: when {poss} thought shows {obj} choosing to wait, to let something stand, to leave it for later or to say nothing, record nothing for it. Every other intent of {poss} that is not carried out has a kind: an intent to act is missing_affordance, an intent to say now with no draft is unwritten. When a gap names no draft, quote the words of {poss} thought that show it, at least four words, copied exactly.",
         es = if s.is_empty() { "" } else { "es" },
@@ -165,7 +165,7 @@ pub(crate) fn drafts(prose: &str) -> Drafts {
     found
 }
 
-/// Why code held back a draft she had cited, typed: what she is told next turn (`outcome`) is keyed by it, never by text
+/// Why code kept back a draft she had cited, typed: what she is told next turn (`outcome`) is keyed by it, never by text
 /// (map 16.16). `why` is its words for the report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -174,7 +174,7 @@ pub(crate) enum Refusal {
     NoRoom,
     /// The number names no draft she set down: the Interpreter's error, nothing of hers.
     NoDraft,
-    /// The draft already went somewhere this turn.
+    /// The draft was already said or added this turn: a draft goes out once, in one place (a note to Self aside).
     Used,
     /// The same words already went out this turn, from another draft: said once (map 16.20.7).
     Duplicate,
@@ -197,11 +197,11 @@ pub(crate) enum Refusal {
 }
 
 impl Refusal {
-    fn why(self) -> &'static str {
+    pub(crate) fn why(self) -> &'static str {
         match self {
             Self::NoRoom => "the turn has no room to speak in",
             Self::NoDraft => "it names no draft she set down",
-            Self::Used => "one draft goes one place: it already went somewhere this turn",
+            Self::Used => "a draft goes out once, and it already went out this turn",
             Self::Duplicate => "the same words already went out this turn",
             Self::Echo => "mostly words she heard: an echo, not her speech",
             Self::OverLines => "past the lines one turn may say",
@@ -339,7 +339,7 @@ struct Answer {
     /// contract is reported and the rest of the answer stands.
     #[serde(default)]
     read: Option<Value>,
-    /// The drafts not sent and not gapped, each held by her own choice or superseded, citing her prose (Soul's R10).
+    /// The drafts not sent and not gapped, each declined by her own choice or superseded, citing her prose (Soul's R10).
     #[serde(default)]
     unsent: Vec<Unsent>,
     /// Closes her own words here say were wrong (map 16.28.3): read item by item, so one that is not the contract is
@@ -394,8 +394,8 @@ struct Unsent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum UnsentHow {
-    /// Her own choice not to send it, which her thought shows.
-    Held,
+    /// Her own choice not to send it, which her thought shows (map 16.29.2): the word `held` is a hold's alone (K37).
+    Declined,
     /// A later draft or later prose of hers replaces it.
     Superseded,
 }
@@ -413,18 +413,30 @@ fn unaccounted(answer: &Answer, gaps: &[Value], prose: &str, found: &Drafts) -> 
     let routes = |gap: &&Value| gap["from"] == "draft" && (gap["kind"] == json!(GapKind::Addressee) || gap["kind"] == json!(GapKind::Elsewhere));
     accounted.extend(gaps.iter().filter(routes).filter_map(|gap| gap["draft"].as_u64()).filter_map(|n| usize::try_from(n).ok()));
     for unsent in &answer.unsent {
-        let Some(draft) = found.numbered(unsent.draft) else { continue };
-        let quote = unsent.quote.trim();
-        let stands = words(quote) >= GAP_QUOTE_MIN_WORDS
-            && match unsent.how {
-                UnsentHow::Held => found.thought(prose).into_iter().any(|(start, end)| SourceSpan::locate(&prose[start..end], quote).is_some()),
-                UnsentHow::Superseded => SourceSpan::locate(&prose[draft.end.min(prose.len())..], quote).is_some(),
-            };
-        if stands {
+        if let Some((draft, _)) = unsent_cited(unsent, prose, found) {
             accounted.insert(draft.n);
         }
     }
     found.drafts.iter().map(|draft| draft.n).filter(|n| !accounted.contains(n)).collect()
+}
+
+/// An `unsent` entry's draft and its quote located where it must stand, as her prose has it: her thought for a declined
+/// one, after the draft for a superseded one, at least `GAP_QUOTE_MIN_WORDS` words. None when it does not stand. The one
+/// locating of an unsent's quote: what accounts for the draft is what her outcome shows (map 16.29.8).
+fn unsent_cited<'a>(unsent: &Unsent, prose: &'a str, found: &'a Drafts) -> Option<(&'a Draft, &'a str)> {
+    let draft = found.numbered(unsent.draft)?;
+    let quote = unsent.quote.trim();
+    if words(quote) < GAP_QUOTE_MIN_WORDS {
+        return None;
+    }
+    let (start, end) = match unsent.how {
+        UnsentHow::Declined => found.thought(prose).into_iter().find_map(|(start, end)| SourceSpan::locate(&prose[start..end], quote).map(|span| (start + span.start_byte(), start + span.end_byte())))?,
+        UnsentHow::Superseded => {
+            let from = draft.end.min(prose.len());
+            SourceSpan::locate(&prose[from..], quote).map(|span| (from + span.start_byte(), from + span.end_byte()))?
+        }
+    };
+    Some((draft, &prose[start..end]))
 }
 
 /// Where in her wake a decision falls (map 16.22.3): what was decided earlier this wake (none for her first segment),
@@ -747,14 +759,16 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
     if let Some(retried) = retried {
         decision["retried"] = retried;
     }
-    // Each unsent draft with its words, so her outcome can tell her a held one did not go out (map 16.26). This answer
-    // decided every draft of the wake, so an earlier segment's unsent drafts are not carried (map 16.27).
+    // Each unsent draft with its words and its quote as located in her prose, so her outcome can tell her a declined one
+    // did not go out, and the thought it cites (map 16.26, 16.29.8). This answer decided every draft of the wake, so an
+    // earlier segment's unsent drafts are not carried (map 16.27).
     let unsent: Vec<Value> = parsed.unsent.iter().map(|one| {
-        let mut held = json!(one);
-        if let Some(draft) = found.numbered(one.draft) {
-            held["words"] = json!(draft.text);
+        let mut entry = json!(one);
+        if let Some((draft, quote)) = unsent_cited(one, prose, &found) {
+            entry["words"] = json!(draft.text);
+            entry["quote"] = json!(quote);
         }
-        held
+        entry
     }).collect();
     if !unsent.is_empty() {
         decision["unsent"] = json!(unsent);
@@ -770,10 +784,10 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
     let shown = |id: &str| packet.people.iter().any(|(_, person)| person == id);
     let mut said: Vec<Value> = Vec::new();
     let mut refusals: Vec<Value> = Vec::new();
-    // A draft is its number (map 16.20.7): one draft goes one place, and a draft is used only when its act succeeds, so a
-    // refused act leaves it free. The same words go out once: a said draft whose words already went out is `Duplicate`,
-    // and only speech is held to that, so two identical drafts may still be a line and a note. `went` holds the drafts
-    // that went somewhere; `said_drafts` the ones said.
+    // A draft is its number (map 16.20.7): a draft is said or added once, and is used only when its act succeeds, so a
+    // refused act leaves it free. A note to Self may be a draft that was also said or added (map 16.29.8). The same words
+    // go out once: a said draft whose words already went out is `Duplicate`, and only speech is held to that. `went` holds
+    // the drafts that went somewhere; `said_drafts` the ones said.
     let mut used: Vec<usize> = Vec::new();
     let mut went: Vec<&Draft> = Vec::new();
     let mut said_drafts: Vec<usize> = Vec::new();
@@ -871,16 +885,16 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
         }
     }
     // A note to Self (map 16.18): one whole draft, at most one a turn, refused as an echo as a line is, and when the
-    // Interpreter judges it carries something private. It is recorded in the turn's record and nowhere else; nothing here writes her Mind.
+    // Interpreter judges it carries something private. It may be a draft she also said or added (map 16.29.8): "I'm leaving
+    // myself a note" in a line is true when the line is the note. It is recorded in the turn's record and nowhere else;
+    // nothing here writes her Mind.
     let mut suggestions: Vec<Value> = Vec::new();
     for proposed in parsed.suggest {
         let Some(draft) = proposed.draft.and_then(|n| found.numbered(n)) else {
             refusals.push(refused(Act::Suggest, None, proposed.draft, Refusal::NoDraft));
             continue;
         };
-        let reason = if used.contains(&draft.n) {
-            Some(Refusal::Used)
-        } else if echo(&draft.text, &bodies) {
+        let reason = if echo(&draft.text, &bodies) {
             Some(Refusal::Echo)
         } else if !suggestions.is_empty() {
             Some(Refusal::SecondNote)
@@ -898,7 +912,6 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
             Some(id) => (None, Some(id)),
             None => (None, None),
         };
-        used.push(draft.n);
         went.push(draft);
         suggestions.push(json!({ "kind": proposed.kind, "about": about, "room": room, "text": draft.text, "draft": draft.n, "dropped": { "about": dropped } }));
     }

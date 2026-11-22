@@ -61,7 +61,7 @@ pub(crate) fn answered(packet: &Packet, prose: &str, answer: Value) -> Value {
 /// draft is accounted for).
 pub(crate) fn holding_the_rest(mut answer: Value, prose: &str, quote: &str) -> Value {
     let used: Vec<i64> = ["say", "amend", "suggest", "gaps"].iter().flat_map(|key| answer[key].as_array().cloned().unwrap_or_default()).filter_map(|item| item["draft"].as_i64()).collect();
-    let held: Vec<Value> = drafts(prose).drafts.iter().map(|draft| draft.n as i64).filter(|n| !used.contains(n)).map(|n| json!({ "draft": n, "how": "held", "quote": quote })).collect();
+    let held: Vec<Value> = drafts(prose).drafts.iter().map(|draft| draft.n as i64).filter(|n| !used.contains(n)).map(|n| json!({ "draft": n, "how": "declined", "quote": quote })).collect();
     answer["unsent"] = json!(held);
     answer
 }
@@ -150,7 +150,7 @@ fn a_number_that_names_no_draft_is_refused_and_one_draft_goes_one_place() {
     assert!(three["refused"].as_array().unwrap().iter().all(|refused| refused["why"].as_str().unwrap().contains("names no draft")), "{three}");
     let twice = decided(prose, json!([{ "draft": 2 }, { "draft": 2 }]));
     assert_eq!(texts(&twice), ["Two."]);
-    assert!(refused_why(&twice).contains("one draft goes one place"), "{twice}");
+    assert!(refused_why(&twice).contains("a draft goes out once"), "{twice}");
 }
 
 #[test]
@@ -354,7 +354,7 @@ fn a_gap_quote_shown_back_is_four_words_of_thought_outside_every_draft() {
         { "kind": "unwritten", "draft": null, "quote": "I could tell Nibu the truth.", "detail": "" },
         { "kind": "unwritten", "draft": null, "quote": "I could tell Nibu.", "detail": "" },
         { "kind": "unwritten", "draft": null, "quote": "I will tell Nibu tomorrow.", "detail": "" },
-    ], "unsent": [{ "draft": 1, "how": "held", "quote": "Not yet, not tonight" }] });
+    ], "unsent": [{ "draft": 1, "how": "declined", "quote": "Not yet, not tonight" }] });
     let gaps = answered(&packet(), prose, answer)["gaps"].as_array().unwrap().clone();
     assert_eq!(gaps.iter().map(|gap| gap["from"].as_str().unwrap()).collect::<Vec<_>>(), ["unlocated", "unlocated", "thought", "unlocated"], "one word; inside a draft only; four words of thought; words not in his prose: {gaps:?}");
     assert_eq!(gaps[2]["start_byte"], 0, "located in his thought, not in the draft that repeats it");
@@ -515,14 +515,14 @@ fn a_note_to_self_is_one_whole_draft_of_his_with_its_kind_and_whose_feedback_it_
 }
 
 #[test]
-fn a_private_note_a_second_note_or_a_draft_already_said_is_refused_and_reported() {
+fn a_private_note_or_a_second_note_is_refused_and_reported_and_a_said_draft_may_be_the_note() {
     let private = noted(&packet(), json!([]), json!([{ "kind": "idea", "draft": 1, "about": null, "private": true }]));
     assert_eq!((private["suggestions"].as_array().unwrap().len(), refusals(&private)), (0, vec![("suggest".to_owned(), "private".to_owned())]), "{private}");
     let second = noted(&packet(), json!([]), json!([{ "kind": "idea", "draft": 1, "about": null, "private": false }, { "kind": "idea", "draft": 2, "about": null, "private": false }]));
     assert_eq!((second["suggestions"].as_array().unwrap().len(), refusals(&second)), (1, vec![("suggest".to_owned(), "second_note".to_owned())]), "{second}");
-    // One draft goes one place across say, amend and suggest.
+    // A draft she says may also be her note to Self (K41, map 16.29.8): the line goes out and the note is left.
     let both = noted(&packet(), json!([{ "draft": 1 }]), json!([{ "kind": "idea", "draft": 1, "about": null, "private": false }]));
-    assert_eq!((texts(&both), refusals(&both)), (vec![NOTE.to_owned()], vec![("suggest".to_owned(), "used".to_owned())]), "{both}");
+    assert_eq!((texts(&both), refusals(&both), both["suggestions"][0]["text"].as_str()), (vec![NOTE.to_owned()], vec![], Some(NOTE)), "{both}");
 }
 
 #[test]
@@ -1146,9 +1146,9 @@ fn r10_every_draft_is_sent_held_superseded_or_gapped() {
     assert_eq!((decision["retried"]["failed"].as_str(), decision["retried"]["drafts"].clone()), (Some("the answer leaves drafts unaccounted"), json!([1])), "{decision}");
     let never = answered(&packet(), prose, only_kiko.clone());
     assert_eq!((never["failed"].as_str(), never["retried"]["drafts"].clone()), (Some("the answer leaves drafts unaccounted"), json!([1])), "{never}");
-    let held = answered(&packet(), "I'll keep this one back for now. <typed>Meta, sorry.</typed>", json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "held", "quote": "keep this one back for now" }] }));
-    assert!(held.get("failed").is_none() && held["unsent"][0]["how"] == "held", "{held}");
-    let uncited = answered(&packet(), "I'll keep this one back for now. <typed>Meta, sorry.</typed>", json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "held", "quote": "words she never wrote" }] }));
+    let held = answered(&packet(), "I'll keep this one back for now. <typed>Meta, sorry.</typed>", json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": "keep this one back for now" }] }));
+    assert!(held.get("failed").is_none() && held["unsent"][0]["how"] == "declined", "{held}");
+    let uncited = answered(&packet(), "I'll keep this one back for now. <typed>Meta, sorry.</typed>", json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": "words she never wrote" }] }));
     assert!(uncited.get("failed").is_some(), "{uncited}");
     let superseded = answered(&packet(), "<typed>Meta, it's Tuesday.</typed> No, that's the wrong day. <typed>Meta, it's Wednesday.</typed>", json!({ "say": [{ "draft": 2, "mentions": [], "in_reply_to": null, "promises": [] }], "gaps": [], "unsent": [{ "draft": 1, "how": "superseded", "quote": "No, that's the wrong day" }] }));
     assert!(superseded.get("failed").is_none(), "{superseded}");
@@ -1357,7 +1357,7 @@ fn k31_conditional_is_no_kind() {
 
 #[test]
 fn k31_held_quote_is_four_words() {
-    let held = |prose: &str, quote: &str| answered(&packet(), prose, json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "held", "quote": quote }] }));
+    let held = |prose: &str, quote: &str| answered(&packet(), prose, json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": quote }] }));
     let two = held("I hold it. <typed>Meta, sorry.</typed>", "hold it");
     assert_eq!(two["retried"]["drafts"], json!([1]), "{two}");
     let four = held("I hold it back. <typed>Meta, sorry.</typed>", "I hold it back");
@@ -1463,7 +1463,7 @@ fn k33_l5_a_junk_read_target_opens_as_lacking() {
 fn k34_b2_the_latest_decision_about_a_draft_is_its_fate() {
     let first = "Not yet, not before I have read it. <typed>Meta, it holds.</typed>";
     let prose = format!("{first}\n\nI have read it now, so I can say it. <typed>Meta, and the knee goes first.</typed>");
-    let held_first = json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "held", "quote": "Not yet, not before I have read it" }] });
+    let held_first = json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": "Not yet, not before I have read it" }] });
     let earlier = answered(&reading_packet(), first, held_first);
     assert_eq!(earlier["unsent"].as_array().map(Vec::len), Some(1), "{earlier}");
     let later = |answer: Value| {
@@ -1474,11 +1474,11 @@ fn k34_b2_the_latest_decision_about_a_draft_is_its_fate() {
     let said = later(json!({ "say": [{ "draft": 1 }, { "draft": 2 }], "gaps": [] }));
     assert_eq!((texts(&said), said.get("unsent")), (vec!["Meta, it holds.".to_owned(), "Meta, and the knee goes first.".to_owned()], None), "{said}");
     let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": said, "posted": [] })).unwrap().lines(packet().forms);
-    assert!(!told.iter().any(|line| line.contains("held it back")), "{told:?}");
-    let held_again = later(json!({ "say": [{ "draft": 2 }], "gaps": [], "unsent": [{ "draft": 1, "how": "held", "quote": "Not yet, not before I have read it" }] }));
+    assert!(!told.iter().any(|line| line.contains("chose not to send it")), "{told:?}");
+    let held_again = later(json!({ "say": [{ "draft": 2 }], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": "Not yet, not before I have read it" }] }));
     assert_eq!(held_again["unsent"].as_array().map(|unsent| unsent.iter().map(|one| one["draft"].as_u64()).collect::<Vec<_>>()), Some(vec![Some(1)]), "{held_again}");
     let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": held_again, "posted": [] })).unwrap().lines(packet().forms);
-    assert_eq!(told.iter().filter(|line| line.contains("held it back")).count(), 1, "{told:?}");
+    assert_eq!(told.iter().filter(|line| line.contains("chose not to send it")).count(), 1, "{told:?}");
 }
 
 /// P4 residue: any line break ends the paragraph an anchor is looked for in. The F.1 r9 replay, with each break style
@@ -1785,4 +1785,56 @@ fn k39_unquoted_hold_is_retried() {
     let room = Room { messages: vec![line(MINDS, "@meta:gamecult.org", "Meta", "Is it ready?", true)], here: Some(MINDS.into()), ..Room::default() };
     let packet = packet_in(TurnKind::Chat, &next, &room, 1);
     assert_eq!(packet.holds.iter().map(|hold| hold.words.as_str()).collect::<Vec<_>>(), ["hold it, don't post it in here yet"], "{:?}", packet.holds);
+}
+
+// ---------------------------------------------------------------------------------------------
+// K41 (map 16.29.2, 16.29.8): what she chose not to send, and what code refused, are told. Libby's prose and Heimdall's
+// line are R15's X.1 r1 verbatim (`variants/R15/sims/X.1.md` lines 238 and 262-268).
+
+const X1_HEIMDALL_R15: &str = "Meta, I'll rule once Libby's lines are ready, so I'm ruling on the actual words. One thing I need from you first: should the welcome point newcomers at anything that's live today, or only say hello? If it points at something still dark, my answer is not yet.";
+const X1_LIBBY_R15: &str = "I can't say what's live today, so I won't point the welcome at anything. That answers Heimdall's question as far as I can see, and Meta can correct me if something is live. Two lines that only say hello and leave the door open can't send anyone toward something dark.\n\nI keep the first line plain and put the small poke in the second: invite them to try the first small thing they'd think of, and tell us what happened.\n\n<typed>Meta, the two lines are ready, held and not posted anywhere. 1) Hello, and welcome, we're glad you're here. 2) Poke at whatever you're curious about first, and tell us what happened, even if it's small. They point at nothing specific, since I don't know what's live today. If something is, tell me and I'll name it. Heimdall can rule on these words as they stand.</typed>";
+const X1_LIBBY_R15_THOUGHT: &str = "Two lines that only say hello and leave the door open can't send anyone toward something dark.";
+
+#[test]
+fn k41_x1_r1_decline_shows_its_thought() {
+    let mut packet = x1_packet();
+    packet.quotable[1].text = X1_HEIMDALL_R15.into();
+    packet.bodies = vec![X1_META_R1.into(), X1_HEIMDALL_R15.into()];
+    // R15's answer, renamed: draft 1 declined, citing the thought; Meta's hold opened.
+    let decision = answered(&packet, X1_LIBBY_R15, json!({ "say": [], "gaps": [], "hold": meta_holds_here(), "unsent": [{ "draft": 1, "how": "declined", "quote": X1_LIBBY_R15_THOUGHT }] }));
+    assert_eq!((decision.get("failed"), decision["unsent"][0]["how"].as_str(), decision["unsent"][0]["quote"].as_str()), (None, Some("declined"), Some(X1_LIBBY_R15_THOUGHT)), "the located quote rides in the decision: {decision}");
+    let told = |decision: &Value| crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": [] })).unwrap().lines(packet.forms);
+    // Pinned: on the record's turn Heimdall said "only say hello" and "lines are ready", so the guard withholds both quotes.
+    assert_eq!(told(&decision), ["- Nothing of this reached #minds:gamecult.org: he chose not to send it. In his thought: (his words, not shown here). He wrote: (his words, not shown here)."]);
+    // With only Meta's line heard, she sees the thought cited as her choice beside what she wrote.
+    let mut meta_only = decision.clone();
+    meta_only["heard"] = json!([X1_META_R1]);
+    let shown = told(&meta_only);
+    assert!(shown.len() == 1 && shown[0].contains(&format!("he chose not to send it. In his thought: \"{X1_LIBBY_R15_THOUGHT}\". He wrote: \"Meta, the two lines are ready")), "{shown:?}");
+    assert!(SPEECH_SCHEMA.contains(r#""how":{"type":"string","enum":["declined","superseded"]}"#));
+    assert!(speech_prompt(&packet, "x", X1_LIBBY_R15, &Tuning::default()).contains("declined, when his prose shows him choosing not to send it, quoting those words of his thought (`quote`)"));
+    // Negative: `held` is no longer a fate of an unsent draft; an answer using it is not the contract.
+    let old = answered(&packet, X1_LIBBY_R15, json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "held", "quote": X1_LIBBY_R15_THOUGHT }] }));
+    assert_eq!(old["failed"].as_str(), Some("the answer is not the speech contract"), "{old}");
+}
+
+#[test]
+fn k41_used_and_duplicate_are_told() {
+    let record = |packet: &Packet, prose: &str, answer: Value| {
+        let decision = answered(packet, prose, answer);
+        let posted: Vec<Value> = decision["said"].as_array().unwrap().iter().enumerate().map(|(at, line)| json!({ "event": (9 + at).to_string(), "room": line["room"], "text": line["text"] })).collect();
+        let edited: Vec<Value> = decision["amended"].as_array().unwrap().iter().map(|amended| json!({ "event": amended["event"], "refusal": null })).collect();
+        crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": edited })).unwrap()
+    };
+    let say = |n: u64| json!({ "draft": n, "mentions": [], "in_reply_to": null, "holds": [], "promises": [] });
+    let prose = "<typed>Morning, Nibu.</typed> <typed>Morning, Nibu.</typed>";
+    let twice = record(&packet(), prose, json!({ "say": [say(1), say(1), say(2)], "gaps": [] }));
+    let lines = twice.lines(packet().forms);
+    assert!(lines.contains(&"- Nothing of this reached #minds:gamecult.org: a draft goes out once, and it already went out this turn. He wrote: \"Morning, Nibu.\".".to_owned()), "{lines:?}");
+    assert!(lines.contains(&"- Nothing of this reached #minds:gamecult.org: the same words already went out this turn. He wrote: \"Morning, Nibu.\".".to_owned()), "{lines:?}");
+    let amends = record(&amendable_packet(), "<typed>Sent at nine.</typed> <typed>Still here.</typed>", json!({ "say": [], "gaps": [], "amend": [{ "target": "a1", "draft": 1, "holds": [], "promises": [] }, { "target": "a2", "draft": 2, "holds": [], "promises": [] }] }));
+    assert!(amends.lines(packet().forms).contains(&"- Nothing of this reached #minds:gamecult.org: one amendment a turn. He wrote: \"Still here.\".".to_owned()), "{:?}", amends.lines(packet().forms));
+    // Negative: a number naming no draft has no words to tell; it stays omitted and reported.
+    let nothing = record(&packet(), "<typed>Morning, Nibu.</typed>", json!({ "say": [say(1), say(9)], "gaps": [] }));
+    assert!(nothing.lines(packet().forms).len() == 1 && nothing.omitted.iter().any(|why| why.contains("no_draft")), "{:?} {:?}", nothing.lines(packet().forms), nothing.omitted);
 }
