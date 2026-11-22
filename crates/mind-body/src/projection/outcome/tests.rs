@@ -408,7 +408,7 @@ fn k49_every_row_with_words_is_settled_by_its_room() {
         ("unfinished draft", decision(json!({ "unfinished": SENTINEL }))),
         ("unfinished draft", decision(json!({ "cut_by_cap": [SENTINEL] }))),
         ("declined draft", decision(json!({ "unsent": [{ "draft": 1, "how": "declined", "quote": "I keep it back", "words": SENTINEL }] }))),
-        ("held draft", decision(json!({ "refused": [{ "reason": "held", "text": SENTINEL, "draft": 1, "hold": { "who": "Meta" } }] }))),
+        ("held draft", decision(json!({ "refused": [{ "reason": "held", "text": SENTINEL, "draft": 1, "holds": [{ "who": "Meta" }] }] }))),
         ("unmade addition", decision(json!({ "refused": [{ "reason": "not_amendable", "text": SENTINEL, "draft": 1 }] }))),
     ];
     for (row, decision) in rows {
@@ -446,7 +446,7 @@ fn k49_reached_is_decided_once() {
 fn k45_a_broken_hold_is_told() {
     let text = "Hello, and welcome, we're glad you're here.";
     let record = |room: &str| json!({
-        "interpreter": { "room": MINDS, "said": [], "gaps": [], "amended": [], "refused": [{ "act": "say", "draft": 1, "reason": "held", "text": text, "hold": { "who": "Meta", "by_id": "@meta:gamecult.org", "id": "h1" } }] },
+        "interpreter": { "room": MINDS, "said": [], "gaps": [], "amended": [], "refused": [{ "act": "say", "draft": 1, "reason": "held", "text": text, "holds": [{ "who": "Meta", "by_id": "@meta:gamecult.org", "id": "h1" }] }] },
         "posted": [{ "event": "40", "room": room, "text": text }],
         "edited": [],
     });
@@ -467,7 +467,7 @@ fn k45_a_broken_hold_is_told() {
 /// K45: a `Held` refusal is always told, and two with the same text once.
 #[test]
 fn k45_a_held_refusal_is_never_omitted_and_told_once_by_its_text() {
-    let refused = |draft: u64, text: &str| json!({ "act": "say", "draft": draft, "reason": "held", "text": text, "hold": { "who": "Meta", "id": "q3" } });
+    let refused = |draft: u64, text: &str| json!({ "act": "say", "draft": draft, "reason": "held", "text": text, "holds": [{ "who": "Meta", "id": "q3" }] });
     let record = json!({ "interpreter": { "room": MINDS, "said": [], "gaps": [], "amended": [], "refused": [refused(1, "Same words."), refused(2, "Same words."), refused(3, "Other words.")] }, "posted": [], "edited": [] });
     let outcome = outcome_of(&record, &crate::projection::select::Names::none()).unwrap();
     assert_eq!(outcome.len(), 2, "{:?}", outcome.lines(packet().forms));
@@ -576,8 +576,8 @@ fn fixtures(s: &str, who: &Person) -> Vec<(Part, bool)> {
         }
     }
     out.push((Part::Declined { room: room(), text: w(), thought: w() }, true));
-    out.push((Part::HeldFor { room: room(), who: Some(who.clone()), text: w() }, false));
-    out.push((Part::HoldBroken { room: MINDS.into(), who: Some(who.clone()) }, false));
+    out.push((Part::HeldFor { room: room(), askers: vec![who.clone()], text: w() }, false));
+    out.push((Part::HoldBroken { room: MINDS.into(), askers: vec![who.clone()] }, false));
     for (request, shows) in [
         (ReadRequest::Web(format!("https://example.org/{s}")), true),
         (ReadRequest::Repo(format!("GameCult/Bifrost?q={s} plover")), true),
@@ -652,7 +652,7 @@ fn k53_every_part_names_by_who() {
         }
     }
     // A bonded person is named by her bond, whatever their display name says.
-    let bonded = Part::HoldBroken { room: MINDS.into(), who: Some(person(NAME, Some("Kestrel, the harbour pilot"))) };
+    let bonded = Part::HoldBroken { room: MINDS.into(), askers: vec![person(NAME, Some("Kestrel, the harbour pilot"))] };
     assert_eq!(bonded.event(crate::projection::select::forms(&json!({})), &[]), "- #minds:gamecult.org has words they wrote that Kestrel, the harbour pilot asked them to hold there.");
 }
 

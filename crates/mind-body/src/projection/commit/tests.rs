@@ -1064,7 +1064,7 @@ fn k51_carry_reads_the_decision_carry_and_nothing_else() {
     let carry = |hold: &str, text: &str| json!({ "hold": hold, "text": text });
     let mut record = hearing(&[], listed, json!([]));
     record["interpreter"]["carry"] = json!([carry("h1", "One."), carry("h1", "Two."), carry("h1", "One."), carry("h9", "Lost.")]);
-    record["interpreter"]["refused"] = json!([{ "act": "say", "draft": 1, "reason": "held", "text": "Refused only.", "hold": { "who": "Meta", "id": "h2" } }]);
+    record["interpreter"]["refused"] = json!([{ "act": "say", "draft": 1, "reason": "held", "text": "Refused only.", "holds": [{ "who": "Meta", "id": "h2" }] }]);
     let (after, applied) = apply(&state, &record, "x", "r1-t4", now());
     assert_eq!((after["holds"][0]["carries"].clone(), after["holds"][1].get("carries"), applied.held_unrecorded.clone(), applied.carries_full.len()), (json!(["One.", "Two."]), None, vec![carry("h9", "Lost.")], 0), "{after}");
 }

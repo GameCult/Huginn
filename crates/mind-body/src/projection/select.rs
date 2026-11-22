@@ -841,7 +841,8 @@ impl Names<'static> {
 
 /// A person as the Projector is told of them (K53, I16.7): who they are to her, in no more room than a name needs. Her own
 /// name for her; the bond's label for someone she is bound to, which is her state's text; for anyone else their display
-/// name cut to at most `WHO_WORDS` words and `WHO_BYTES` bytes, quoted and escaped, or "someone she does not know". Never
+/// name cut to at most `WHO_WORDS` words and `WHO_BYTES` bytes, quoted and escaped, then ", someone she does not know",
+/// or that alone when there is no display name (K56: a stranger wearing a bonded name is told apart). Never
 /// a Matrix id. Built by `who_of` alone, so no section or outcome row can name a person to the Projector with text a
 /// stranger chose without limit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -864,12 +865,13 @@ pub(crate) fn who_of(sender: &str, names: &Names) -> Who {
         return Who(clip(&one_line(&label), NAME_BYTES));
     }
     let display = names.room.messages.iter().chain(&names.room.tail).filter(|line| !sender.is_empty() && line.sender == sender && !line.display.trim().is_empty()).max_by_key(|line| line.at_ms).map(|line| name_cut(&line.display)).filter(|name| !name.is_empty());
+    let her = forms(names.state);
+    let stranger = format!("someone {} {} not know", her.subj, if her.s.is_empty() { "do" } else { "does" });
+    // A stranger is told as one whatever name they wear (K56): "Kiko", someone she does not know, never reads as the Kiko
+    // she is bound to.
     match display {
-        Some(name) => Who(spoken(&name)),
-        None => {
-            let her = forms(names.state);
-            Who(format!("someone {} {} not know", her.subj, if her.s.is_empty() { "do" } else { "does" }))
-        }
+        Some(name) => Who(format!("{}, {stranger}", spoken(&name))),
+        None => Who(stranger),
     }
 }
 

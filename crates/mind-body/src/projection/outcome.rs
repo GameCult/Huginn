@@ -277,13 +277,14 @@ enum Part {
     /// A draft she chose not to send (`unsent`, declined): it did not go out, and the thought the Interpreter cited as her
     /// choice is shown beside it, so a misread decline is a record she can see (map 16.26, 16.29.2).
     Declined { room: Option<String>, text: Words, thought: Words },
-    /// A draft code did not send because someone asked her to hold what it carries there (`Held`, map 16.28.5): who asked.
+    /// A draft code did not send because someone asked her to hold what it carries there (`Held`, map 16.28.5): each who
+    /// asked (K56).
     /// Their words are in her "Held for others" view, never here (map 16.29.3). `text` is her draft, kept only so that
     /// `settle` can check it against the receipts (K49); it is never rendered.
-    HeldFor { room: Option<String>, who: Option<Person>, text: Words },
+    HeldFor { room: Option<String>, askers: Vec<Person>, text: Words },
     /// Words of hers a receipt shows in a room a hold covers, from a draft code refused `Held` (K45): a broken hold, told
     /// so that a leak by any path is a record she sees, never an omission. Who asked; never the words.
-    HoldBroken { room: String, who: Option<Person> },
+    HoldBroken { room: String, askers: Vec<Person> },
     /// A read she performed (map 16.22.3): what, in code's words; never its content, which is in her view while the
     /// conversation lasts (K26), and no sentence about what she lacks.
     Read { what: ReadName },
@@ -378,7 +379,8 @@ pub(crate) fn outcome_of(record: &Value, names: &Names) -> Option<Outcome> {
             // A `Held` refusal is always told (K45), and rows with the same text once.
             (Ok(Refusal::Held), Some(text)) => {
                 if !outcome.parts.iter().any(|part| matches!(part, Part::HeldFor { room: at, text: told, .. } if *at == room && *told == text)) {
-                    outcome.parts.push(Part::HeldFor { room: room.clone(), who: person(&refusal["hold"]["who"], &refusal["hold"]["by_id"]), text });
+                    let askers = refusal["holds"].as_array().into_iter().flatten().filter_map(|hold| person(&hold["who"], &hold["by_id"])).collect();
+                    outcome.parts.push(Part::HeldFor { room: room.clone(), askers, text });
                 }
             }
             _ => outcome.omitted.push(format!("a refusal she is not told ({}): {}", refusal["reason"], refusal["why"])),
@@ -548,12 +550,22 @@ fn settle(outcome: &mut Outcome, receipts: &[Posted], record: &Value) {
             continue;
         };
         match part {
-            Part::HeldFor { who, .. } => {
+            Part::HeldFor { askers, .. } => {
                 outcome.hold_broken.push(format!("{room}: {text}"));
-                outcome.parts.push(Part::HoldBroken { room, who });
+                outcome.parts.push(Part::HoldBroken { room, askers });
             }
             part => outcome.omitted.push(format!("a {} of words a receipt shows reached {room}: {text}", part.row())),
         }
+    }
+}
+
+/// Each person in `people`, in this form, as one name: "A", "A and B", "A, B and C"; someone, when the record names no one.
+fn named(form: Form, people: &[Person]) -> String {
+    let names: Vec<String> = people.iter().map(|person| form.person(person)).collect();
+    match names.split_last() {
+        None => "someone".to_owned(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
     }
 }
 
@@ -635,7 +647,7 @@ impl Part {
             Self::Gap { kind: GapKind::MissingAffordance, .. } => "Nothing happened.".to_owned(),
             Self::NotAmended { refusal: None, room, .. } => format!("Nothing changed, and nothing reached {}:", place(room)),
             Self::NotAmended { refusal: Some(_), room, .. } => format!("Nothing changed in {}:", place(room)),
-            Self::HoldBroken { room, who: asker } => format!("{} has words {subj} wrote that {} asked {obj} to hold there.", capitalized(room), who(asker)),
+            Self::HoldBroken { room, askers } => format!("{} has words {subj} wrote that {} asked {obj} to hold there.", capitalized(room), named(form, askers)),
             Self::NoteRefused(Refusal::SecondNote) => "No second note was left:".to_owned(),
             Self::NoteRefused(_) => "No note was left:".to_owned(),
             Self::Failed => format!("Nothing reached the room, and nothing {subj} meant last time happened:"),
@@ -704,8 +716,7 @@ impl Part {
             Self::Unfinished { text, by_limit: false, .. } => format!(" the turn ended before {subj} finished writing it.{}", wrote(text)),
             Self::Unfinished { text, by_limit: true, .. } => format!(" the length limit cut it before {subj} finished writing it.{}", wrote(text)),
             Self::Declined { text, thought, .. } => format!(" {subj} chose not to send it.{}{}", shown(&Quote::Thought(thought.clone())), wrote(text)),
-            Self::HeldFor { who: Some(who), .. } => format!(" {} asked {obj} to hold it, and it was not sent.", form.person(who)),
-            Self::HeldFor { who: None, .. } => format!(" someone asked {obj} to hold it, and it was not sent."),
+            Self::HeldFor { askers, .. } => format!(" {} asked {obj} to hold it, and it was not sent.", named(form, askers)),
             Self::HoldBroken { .. } => String::new(),
             Self::NotAmended { refusal: None, added, .. } => format!(" the line {subj} meant to add to is not one {subj} can add to here.{}", wrote(added)),
             Self::NotAmended { refusal: Some(refusal), added, .. } => {

@@ -35,12 +35,11 @@ use super::read::{ReadRequest, answers, repo_name};
 pub(crate) const CLOSED_KEPT_DAYS: i64 = 7;
 /// How many reaffirmations, and how many reopenings, an entry keeps: the newest.
 const REAFFIRMED_KEPT: usize = 3;
-/// The most bytes of her own drafts one hold carries, all of them together (map 16.31.3, K51): about 8 drafts at
-/// `CARRY_BYTES`. Past it nothing new is carried and `carries_full` is reported: the oldest stay, since the text written
-/// right after the ask is the likeliest held thing.
+/// The most bytes of her own drafts one hold carries, all of them together (map 16.31.3, K51). Each draft is carried
+/// whole (K56): a clipped draft's tail would be no held text. Past it nothing new is carried and `carries_full` is
+/// reported: the oldest stay, since the text written right after the ask is the likeliest held thing. A draft longer
+/// than this alone, the first a hold carries, is carried clipped to it, and reported too.
 const CARRIES_BYTES: usize = 9600;
-/// The most bytes of one held draft a hold carries (K45).
-const CARRY_BYTES: usize = 1200;
 /// The fewest words a passage of her prose cited as evidence may be (section 4.1's `source_quote`).
 pub(crate) const PROSE_MIN_WORDS: usize = 4;
 
@@ -420,17 +419,34 @@ pub(crate) fn apply(state: &Value, record: &Value, prose: &str, key: &str, now: 
             applied.refused.push(json!({ "proposal": raw, "reason": reason }));
         }
     }
+    rehold(&mut state, &applied);
     carry_held(&mut state, record, &mut applied);
     block_on_failed_reads(&mut state, record, &mut applied);
     receive_reads(&mut state, record, key, now, &mut applied);
     (state, applied)
 }
 
+/// A hold this apply opened starts with what a hold it released had carried, when both are the same asker's over the same
+/// place (K56): an asker who lets a hold go and asks again in one wake asks for the same thing, and the texts held under
+/// the first are held under the second. The released hold keeps its own carries until it is pruned.
+fn rehold(state: &mut Value, applied: &Applied) {
+    for opened in &applied.held {
+        let Some(released) = applied.unheld.iter().find(|released| released["from"] == opened["from"] && released["room"] == opened["room"]) else {
+            continue;
+        };
+        let carried: Vec<Value> = released["carries"].as_array().cloned().unwrap_or_default();
+        if let Some(hold) = state.get_mut("holds").and_then(Value::as_array_mut).into_iter().flatten().find(|hold| hold["id"] == opened["id"]) {
+            hold["carries"] = json!(carried);
+        }
+    }
+}
+
 /// Each entry of the decision's `carry` (map 16.31.3, K51), written to its hold after the holds this apply opened: every
 /// draft she did not send while the hold was open, and nothing else decides it. The hold's handle is a hold listed to the
-/// Interpreter (`h1`), or the line an open hold opened from (`q3`). Each text is held to `CARRY_BYTES`, a duplicate is
-/// skipped, and past `CARRIES_BYTES` for the hold nothing new is carried and the entry is reported in `carries_full`. A
-/// handle no open hold answers carries nothing, and is reported. The decision proposes and the commit writes.
+/// Interpreter (`h1`), or the line an open hold opened from (`q3`). Each text is carried whole, a duplicate (the same
+/// text under `span::fold`) is skipped, and past `CARRIES_BYTES` for the hold nothing new is carried and the entry is
+/// reported in `carries_full`. A handle no open hold answers carries nothing, and is reported. The decision proposes and
+/// the commit writes.
 fn carry_held(state: &mut Value, record: &Value, applied: &mut Applied) {
     let decision = &record["interpreter"];
     for entry in decision["carry"].as_array().into_iter().flatten() {
@@ -447,20 +463,22 @@ fn carry_held(state: &mut Value, record: &Value, applied: &mut Applied) {
             applied.held_unrecorded.push(entry.clone());
             continue;
         };
-        let text = super::select::clip(text, CARRY_BYTES);
         if !hold["carries"].is_array() {
             hold["carries"] = json!([]);
         }
         let carries = hold["carries"].as_array_mut().expect("carries is an array");
-        if carries.iter().any(|carried| carried.as_str() == Some(text.as_str())) {
+        if carries.iter().filter_map(Value::as_str).any(|carried| span::fold_text(carried) == span::fold_text(text)) {
             continue;
         }
         let used: usize = carries.iter().filter_map(Value::as_str).map(str::len).sum();
-        if used + text.len() > CARRIES_BYTES {
-            applied.carries_full.push(entry.clone());
-        } else {
+        if used + text.len() <= CARRIES_BYTES {
             carries.push(json!(text));
+            continue;
         }
+        if carries.is_empty() {
+            carries.push(json!(super::select::clip(text, CARRIES_BYTES)));
+        }
+        applied.carries_full.push(entry.clone());
     }
 }
 

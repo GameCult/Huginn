@@ -370,7 +370,7 @@ pub(crate) fn heard_overlap(narration: &str, heard: &str) -> f64 {
 /// renders the moment and the Persona decides; a menu of choices is the Projector deciding. A lexical flag on a narrow
 /// form, reported as a metric, never a filter.
 pub(crate) fn offers_options(narration: &str) -> bool {
-    let lower = format!(" {} ", narration.chars().map(super::span::fold).collect::<String>().to_lowercase());
+    let lower = format!(" {} ", super::span::fold_text(narration).to_lowercase());
     ["i may ", "i could ", "i might ", "she may ", "she could ", "she might ", "nothing asks me", "nothing asks her", "or i could", "or she could"]
         .iter()
         .any(|form| lower.contains(&format!(" {form}")) || lower.contains(&format!(". {form}")) || lower.contains(&format!(", {form}")))

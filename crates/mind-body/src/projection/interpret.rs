@@ -174,9 +174,11 @@ pub(crate) enum Refusal {
     NoRoom,
     /// The number names no draft she set down: the Interpreter's error, nothing of hers.
     NoDraft,
-    /// The draft was already said or added this turn: a draft goes out once, in one place (a note to Self aside).
+    /// The draft is in an earlier line or addition of this answer: a draft goes out once, in one place (a note to Self
+    /// aside). Settled before the words gate (K56), so it holds whatever became of the earlier one.
     Used,
-    /// The same words already went out this turn, from another draft: said once (map 16.20.7).
+    /// The same words, as `span::fold` reads them, are in an earlier line of this answer, from another draft: said once
+    /// (map 16.20.7). Settled before the words gate, as `Used` is.
     Duplicate,
     /// Mostly the words she had just heard.
     Echo,
@@ -186,7 +188,7 @@ pub(crate) enum Refusal {
     NotAmendable,
     /// A line replying to no line listed as one she may reply to (map 16.20.8 (D), K20).
     NotQuotable,
-    /// A second amendment in one turn.
+    /// A second amendment in one answer: settled before the words gate, as `Used` is.
     SecondAmend,
     /// A second note to Self in one turn.
     SecondNote,
@@ -301,7 +303,7 @@ fn gap(prose: &str, found: &Drafts, raw: &Value) -> Value {
     let names_a_draft = !matches!(kind, GapKind::Unwritten | GapKind::Unresolved);
     let quote = raw.get("quote").and_then(Value::as_str).unwrap_or_default().trim();
     // A reach that quotes a draft by its words, with no number, is about that draft: a promise in it (map 16.20.6).
-    let quoted_draft = || (kind == GapKind::MissingAffordance && words(quote) >= GAP_QUOTE_MIN_WORDS).then(|| found.drafts.iter().find(|draft| draft.text.contains(quote))).flatten();
+    let quoted_draft = || (kind == GapKind::MissingAffordance && words(quote) >= GAP_QUOTE_MIN_WORDS).then(|| found.drafts.iter().find(|draft| span::fold_text(&draft.text).contains(&span::fold_text(quote)))).flatten();
     if let Some(draft) = raw.get("draft").and_then(Value::as_i64).and_then(|n| found.numbered(n)).filter(|_| names_a_draft).or_else(quoted_draft) {
         gap["from"] = json!("draft");
         gap["draft"] = json!(draft.n);
@@ -847,9 +849,8 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
     let mut refusals: Vec<Value> = Vec::new();
     // A draft is its number (map 16.20.7): a draft is said or added once, and is used only when its act succeeds, so a
     // refused act leaves it free. A note to Self may be a draft that was also said or added (map 16.29.8). The same words
-    // go out once: a said draft whose words already went out is `Duplicate`, and only speech is held to that. `went` holds
+    // go out once: a line whose words are another line's is `Duplicate`, and only speech is held to that. `went` holds
     // the drafts that went somewhere; `said_drafts` the ones said.
-    let mut used: Vec<usize> = Vec::new();
     let mut went: Vec<&Draft> = Vec::new();
     let mut said_drafts: Vec<usize> = Vec::new();
     let mut unused: Vec<Value> = Vec::new();
@@ -863,11 +864,76 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
         .filter_map(|raw| serde_json::from_value::<ProposedHold>(raw.clone()).ok())
         .filter_map(|hold| packet.quotable.iter().find(|line| line.id == hold.line.trim()).map(|line| (line.id.clone(), (hold.place == Where::Here).then(|| line.room.clone()))))
         .collect();
-    // Code's words gate (map 16.31.3, K51), before the act loops: the drafts that carry a held text into a room its hold
-    // covers, measured over everything this answer sends there. Naming a hold adds to it and never clears it.
-    let gated = held_gate(&parsed, packet, &opening, &found);
-    let gate = |into: &str, draft: &Draft| gated.get(&(into.to_owned(), draft.n)).cloned();
-    for line in parsed.say {
+    // The refusals that do not depend on the words gate (map 16.31.3, K56), settled first, in the answer's order. `Used`,
+    // `Duplicate` and `SecondAmend` count the lines before it that no such refusal took: a draft is in at most one line or
+    // addition, the same words in at most one line, and at most one addition is made. A line any of them refuses does not
+    // go out, so the gate counts it unsent.
+    let mut taken: Vec<usize> = Vec::new();
+    let mut taken_words: Vec<String> = Vec::new();
+    let mut gate_lines: Vec<GateLine> = Vec::new();
+    let mut say_first: Vec<Option<Refusal>> = Vec::new();
+    for line in &parsed.say {
+        let Some(draft) = line.draft.and_then(|n| found.numbered(n)) else {
+            say_first.push(Some(Refusal::NoDraft));
+            continue;
+        };
+        let cited = line.in_reply_to.as_deref().map(str::trim).filter(|id| !id.is_empty());
+        let reason = if room.is_none() {
+            Some(Refusal::NoRoom)
+        } else if taken.contains(&draft.n) {
+            Some(Refusal::Used)
+        } else if taken_words.contains(&span::fold_text(&draft.text)) {
+            Some(Refusal::Duplicate)
+        } else if cited.is_some_and(|id| !packet.quotable.iter().any(|quotable| quotable.id == id)) {
+            Some(Refusal::NotQuotable)
+        } else if echo(&draft.text, &bodies) {
+            Some(Refusal::Echo)
+        } else {
+            None
+        };
+        if reason.is_none() {
+            taken.push(draft.n);
+            taken_words.push(span::fold_text(&draft.text));
+        }
+        if let Some(into) = room.clone() {
+            gate_lines.push(GateLine { into, draft, named: &line.holds, say: true, candidate: reason.is_none() });
+        }
+        say_first.push(reason);
+    }
+    let mut amending = false;
+    let mut amend_first: Vec<Option<Refusal>> = Vec::new();
+    for proposed in &parsed.amend {
+        let Some(draft) = proposed.draft.and_then(|n| found.numbered(n)) else {
+            amend_first.push(Some(Refusal::NoDraft));
+            continue;
+        };
+        let target = proposed.target.as_deref().and_then(|id| packet.amendable.iter().find(|line| line.id == id.trim()));
+        let reason = if taken.contains(&draft.n) {
+            Some(Refusal::Used)
+        } else if echo(&draft.text, &bodies) {
+            Some(Refusal::Echo)
+        } else if amending {
+            Some(Refusal::SecondAmend)
+        } else if target.is_none() {
+            Some(Refusal::NotAmendable)
+        } else {
+            None
+        };
+        if reason.is_none() {
+            taken.push(draft.n);
+            amending = true;
+        }
+        // An addition goes where its line is.
+        if let Some(into) = target.map(|line| line.room.clone()).or_else(|| room.clone()) {
+            gate_lines.push(GateLine { into, draft, named: &proposed.holds, say: false, candidate: reason.is_none() });
+        }
+        amend_first.push(reason);
+    }
+    // Code's words gate (map 16.31.3, K51, K56), over the lines no earlier refusal took: the lines held, with every hold
+    // that holds each, and the lines past `MAX_LINES`. Naming a hold adds to it and never clears it.
+    let gate = held_gate(&gate_lines, packet, &opening, &found);
+    let gated = |into: Option<&str>, draft: &Draft| into.and_then(|into| gate.held.get(&(into.to_owned(), draft.n))).cloned();
+    for (line, first) in parsed.say.into_iter().zip(say_first) {
         let Some(draft) = line.draft.and_then(|n| found.numbered(n)) else {
             refusals.push(refused(Act::Say, None, line.draft, Refusal::NoDraft));
             continue;
@@ -876,34 +942,17 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
         // reply to a line she was not shown, nor as no reply when she meant one.
         let cited = line.in_reply_to.as_deref().map(str::trim).filter(|id| !id.is_empty());
         let target = cited.and_then(|id| packet.quotable.iter().find(|quotable| quotable.id == id));
-        let hold = room.as_deref().and_then(|into| gate(into, draft));
-        let reason = if room.is_none() {
-            Some(Refusal::NoRoom)
-        } else if used.contains(&draft.n) {
-            Some(Refusal::Used)
-        } else if said.iter().any(|line| line["text"] == draft.text.as_str()) {
-            Some(Refusal::Duplicate)
-        } else if cited.is_some() && target.is_none() {
-            Some(Refusal::NotQuotable)
-        } else if echo(&draft.text, &bodies) {
-            Some(Refusal::Echo)
-        } else if hold.is_some() {
-            Some(Refusal::Held)
-        } else if said.len() >= MAX_LINES {
-            Some(Refusal::OverLines)
-        } else {
-            None
-        };
+        let holds = gated(room.as_deref(), draft);
+        let reason = first.or_else(|| holds.as_ref().map(|_| Refusal::Held)).or_else(|| gate.over.contains(&draft.n).then_some(Refusal::OverLines));
         if let Some(reason) = reason {
             let mut refusal = refused(Act::Say, Some(draft), None, reason);
-            if reason == Refusal::Held {
-                refusal["hold"] = hold.unwrap_or_default();
+            if let (Refusal::Held, Some(holds)) = (reason, holds) {
+                refusal["holds"] = json!(holds);
             }
             refusals.push(refusal);
             continue;
         }
         let (mentions, unknown): (Vec<String>, Vec<String>) = line.mentions.into_iter().partition(|id| shown(id));
-        used.push(draft.n);
         said_drafts.push(draft.n);
         went.push(draft);
         said.push(json!({ "room": room, "text": draft.text, "mentions": mentions, "in_reply_to": target.map(|line| json!({ "id": line.id, "event": line.event, "who": line.who, "text": line.text })), "rests_on": { "draft": draft.n, "start_byte": draft.start, "end_byte": draft.end }, "dropped": { "mentions": unknown } }));
@@ -913,37 +962,25 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
     // nothing here can rewrite the line (map 16.17).
     let mut amended: Vec<Value> = Vec::new();
     let mut amended_drafts: Vec<usize> = Vec::new();
-    for proposed in parsed.amend {
+    for (proposed, first) in parsed.amend.into_iter().zip(amend_first) {
         let Some(draft) = proposed.draft.and_then(|n| found.numbered(n)) else {
             refusals.push(refused(Act::Amend, None, proposed.draft, Refusal::NoDraft));
             continue;
         };
         let target = proposed.target.as_deref().and_then(|id| packet.amendable.iter().find(|line| line.id == id.trim()));
-        // An addition goes where its line is.
-        let hold = target.map(|line| line.room.as_str()).or(room.as_deref()).and_then(|into| gate(into, draft));
-        let reason = if used.contains(&draft.n) {
-            Some(Refusal::Used)
-        } else if echo(&draft.text, &bodies) {
-            Some(Refusal::Echo)
-        } else if hold.is_some() {
-            Some(Refusal::Held)
-        } else if !amended.is_empty() {
-            Some(Refusal::SecondAmend)
-        } else {
-            None
-        };
-        match (reason, target) {
+        let holds = gated(target.map(|line| line.room.as_str()).or(room.as_deref()), draft);
+        match (first.or_else(|| holds.as_ref().map(|_| Refusal::Held)), target) {
             (None, Some(line)) => {
-                used.push(draft.n);
-                went.push(draft);
+                        went.push(draft);
                 amended_drafts.push(draft.n);
                 amended.push(json!({ "target": line.id, "event": line.event, "room": line.room, "original": line.text, "added": draft.text, "draft": draft.n }));
                 promised(&mut decision, Promising { unused: &mut unused, proposals: &mut proposals, to_dropped: &mut to_dropped, packet, prose }, draft, &proposed.promises, &shown);
             }
             (reason, _) => {
-                let mut refusal = refused(Act::Amend, Some(draft), None, reason.unwrap_or(Refusal::NotAmendable));
-                if let (Some(Refusal::Held), Some(hold)) = (reason, &hold) {
-                    refusal["hold"] = hold.clone();
+                let reason = reason.unwrap_or(Refusal::NotAmendable);
+                let mut refusal = refused(Act::Amend, Some(draft), None, reason);
+                if let (Refusal::Held, Some(holds)) = (reason, holds) {
+                    refusal["holds"] = json!(holds);
                 }
                 refusals.push(refusal);
             }
@@ -986,7 +1023,7 @@ pub(crate) fn decide_in(model: &dyn Model, request_id: &str, packet: &Packet, na
     for gap in decision["gaps"].as_array_mut().into_iter().flatten() {
         let promise = gap["kind"] == json!(GapKind::MissingAffordance) && gap["from"] == "draft" && gap["draft"].as_u64().is_some_and(|n| said_drafts.iter().chain(&amended_drafts).any(|said| *said as u64 == n));
         let named = !promise && gap["draft"].as_u64().is_some_and(|n| went.iter().any(|draft| draft.n as u64 == n)) && gap["from"] == "draft";
-        let quoted = gap["from"] == "unlocated" && gap["quote"].as_str().is_some_and(|quote| !quote.is_empty() && went.iter().any(|draft| draft.text.contains(quote)));
+        let quoted = gap["from"] == "unlocated" && gap["quote"].as_str().is_some_and(|quote| !quote.is_empty() && went.iter().any(|draft| span::fold_text(&draft.text).contains(&span::fold_text(quote))));
         if named || quoted {
             gap["from"] = json!("acted");
         }
@@ -1273,13 +1310,13 @@ fn hold_named(id: &str, packet: &Packet, opening: &[(String, Option<String>)]) -
     Named { hold: json!({ "who": line.map(|line| line.who.as_str()), "by_id": line.map(|line| line.sender.as_str()), "id": id }), covers: opens.and_then(|(_, covers)| covers.clone()), made: line.filter(|_| opens.is_some()).map(|line| line.at_ms) }
 }
 
-/// The hold a draft going into `into` names that holds it (map 16.28.5): each id it names resolves to a hold
-/// (`hold_named`), and the first that covers `into` (anywhere, or that room) holds it. Code owns where. The asker's words
-/// stay in her view and the Interpreter's list, never in a refusal her outcome is told from (map 16.29.3). Naming is an
+/// The holds a draft going into `into` names that hold it (map 16.28.5): each id it names resolves to a hold
+/// (`hold_named`), and each that covers `into` (anywhere, or that room) holds it. Code owns where. The asker's words stay
+/// in her view and the Interpreter's list, never in a refusal her outcome is told from (map 16.29.3). Naming is an
 /// addition to code's words gate (`held_gate`, K51): a paraphrase only the Interpreter can recognise is held by naming,
 /// and naming never clears a draft the words gate holds.
-fn held_by(named: &[String], into: &str, packet: &Packet, opening: &[(String, Option<String>)]) -> Option<Named> {
-    named.iter().map(|id| hold_named(id.trim(), packet, opening)).find(|named| named.covers.as_deref().is_none_or(|room| room == into))
+fn held_by(named: &[String], into: &str, packet: &Packet, opening: &[(String, Option<String>)]) -> Vec<Named> {
+    named.iter().map(|id| hold_named(id.trim(), packet, opening)).filter(|named| named.covers.as_deref().is_none_or(|room| room == into)).collect()
 }
 
 /// Whether two texts are the same words, as `span::tokens` reads them.
@@ -1287,84 +1324,134 @@ fn same_words(a: &str, b: &str) -> bool {
     span::tokens(a).eq(span::tokens(b))
 }
 
-/// A text the words gate measures against (K51): its words, its hold as a refusal names it, and when that hold was made.
-struct HeldText {
-    text: String,
+/// A line or an addition of this answer as the words gate reads it (K56): the room it goes into, its draft, the holds it
+/// names, whether it is a line (only lines count toward `MAX_LINES`), and whether it is a candidate, one no refusal that
+/// does not depend on the gate took.
+struct GateLine<'a> {
+    into: String,
+    draft: &'a Draft,
+    named: &'a [String],
+    say: bool,
+    candidate: bool,
+}
+
+/// A hold as a held text answers to it (K56): how a refusal names it, and when it was made.
+#[derive(Clone)]
+struct Asker {
     hold: Value,
     made: Option<u64>,
 }
 
-/// Code's words gate (map 16.31.3, K51): the drafts of this answer that carry a held text into a room its hold covers,
-/// each with its hold, by the room it goes into and its number. For each room R a say or an amendment goes into:
+/// A text the words gate measures against (K51): its words, and every hold it is held for.
+struct HeldText {
+    text: String,
+    askers: Vec<Asker>,
+}
+
+/// What code's words gate decided (K56): each line held, by the room it goes into and its number, with every hold that
+/// holds it; and the lines past `MAX_LINES`, by number.
+struct Gate {
+    held: BTreeMap<(String, usize), Vec<Value>>,
+    over: BTreeSet<usize>,
+}
+
+/// Adds `askers` to the holds `key` is held for, each once: whether anything was added.
+fn hold_for(held: &mut BTreeMap<(String, usize), Vec<Value>>, key: (String, usize), askers: &[Asker]) -> bool {
+    let holds = held.entry(key).or_default();
+    let before = holds.len();
+    for asker in askers {
+        if !holds.contains(&asker.hold) {
+            holds.push(asker.hold.clone());
+        }
+    }
+    holds.len() > before
+}
+
+/// Code's words gate (map 16.31.3, K51, K56): the candidate lines that carry a held text into a room its hold covers,
+/// each with every hold that holds it, and the candidate lines past `MAX_LINES`. A draft is unsent when it does not go
+/// out: no candidate, past `MAX_LINES`, or held. For each room R a candidate goes into:
 /// - its held texts H(R) are the texts each open hold covering R carries; when any hold open or opening covers R, every
-///   draft of the wake the answer puts in neither `say` nor `amend`; and each draft whose named `holds` hold it there;
-/// - what enters R, U(R), is every such line, with her listed lines in R (`amendable`) posted after the held text's hold;
-/// - a held text h enters R when a line equals it, when it has at least `ECHO_MIN_WORDS` words and `ECHO_OVERLAP` of its
-///   trigrams are in U(R) joined, or when a line of at least `ECHO_MIN_WORDS` words has `ECHO_OVERLAP` of its trigrams in
-///   h, all over `span::tokens`. Then every line into R that equals h or shares a trigram with it is held under h's hold
-///   and joins H(R), and the gate runs on until nothing changes: it ends, since each held text is measured once and each
-///   new one holds one more line.
+///   unsent draft of the wake that is no candidate into R, under every hold open or opening that covers R; and each
+///   draft of a line into R that names holds covering R (`held_by`), whatever its fate;
+/// - what enters R, U(R), is every candidate into R, with her listed lines in R (`amendable`) posted after the held
+///   text's hold;
+/// - a held text h enters R when a candidate equals it, when it has at least `ECHO_MIN_WORDS` words and `ECHO_OVERLAP`
+///   of its trigrams are in U(R) joined, or when a candidate of at least `ECHO_MIN_WORDS` words has `ECHO_OVERLAP` of its
+///   trigrams in h, all over `span::tokens`. Then every candidate into R that equals h or shares a trigram with it is held
+///   under h's holds, and its text joins H(R) under the holds it is held for.
+///
+/// The candidates not held then go out in order, `MAX_LINES` lines at most, and every line past them is cut. A cut line
+/// is unsent, so the gate runs again over it, until no line is newly held or cut: it ends, since nothing held or cut is
+/// ever let go, and there are finitely many lines and holds. A cut line stays cut when a later round holds a line before
+/// it: the line held repeats a cut one, which would otherwise go out.
 ///
 /// Her listed lines are never held: they are already out, and only count toward the measure. What it cannot reach, by
 /// construction: a paraphrase (only naming holds it), a first instance, a held text under `ECHO_MIN_WORDS` split across
 /// lines, and a split across more than two wakes.
-fn held_gate(answer: &Answer, packet: &Packet, opening: &[(String, Option<String>)], found: &Drafts) -> BTreeMap<(String, usize), Value> {
-    let numbered = |n: Option<i64>| n.and_then(|n| found.numbered(n));
-    let says = answer.say.iter().filter_map(|line| Some((packet.room.clone()?, numbered(line.draft)?, &line.holds)));
-    let amends = answer.amend.iter().filter_map(|amend| {
-        let target = amend.target.as_deref().and_then(|id| packet.amendable.iter().find(|line| line.id == id.trim()));
-        Some((target.map(|line| line.room.clone()).or_else(|| packet.room.clone())?, numbered(amend.draft)?, &amend.holds))
-    });
-    let mut lines: Vec<(String, &Draft, &Vec<String>)> = Vec::new();
-    for (into, draft, named) in says.chain(amends) {
-        if !lines.iter().any(|(room, known, _)| *room == into && known.n == draft.n) {
-            lines.push((into, draft, named));
-        }
-    }
-    let sent: BTreeSet<usize> = answer.say.iter().map(|line| line.draft).chain(answer.amend.iter().map(|amend| amend.draft)).flatten().filter_map(|n| usize::try_from(n).ok()).collect();
-    let unsent: Vec<&Draft> = found.drafts.iter().filter(|draft| !sent.contains(&draft.n)).collect();
+fn held_gate(lines: &[GateLine], packet: &Packet, opening: &[(String, Option<String>)], found: &Drafts) -> Gate {
     let long = |text: &str| span::tokens(text).count() >= ECHO_MIN_WORDS;
-    let mut gated: BTreeMap<(String, usize), Value> = BTreeMap::new();
-    let rooms: BTreeSet<String> = lines.iter().map(|(room, _, _)| room.clone()).collect();
-    for room in rooms {
-        let covers = |covers: &Option<String>| covers.as_deref().is_none_or(|covered| covered == room);
-        let into: Vec<(&Draft, &Vec<String>)> = lines.iter().filter(|(line_room, _, _)| *line_room == room).map(|(_, draft, named)| (*draft, *named)).collect();
-        let mut held: Vec<HeldText> = Vec::new();
-        for hold in packet.holds.iter().filter(|hold| covers(&hold.room)) {
-            let named = hold_named(&hold.id, packet, opening);
-            held.extend(hold.carries.iter().map(|text| HeldText { text: text.clone(), hold: named.hold.clone(), made: named.made }));
-        }
-        let first = packet.holds.iter().filter(|hold| covers(&hold.room)).map(|hold| hold.id.as_str()).chain(opening.iter().filter(|(_, covered)| covers(covered)).map(|(line, _)| line.as_str())).next();
-        if let Some(first) = first.map(|id| hold_named(id, packet, opening)) {
-            held.extend(unsent.iter().map(|draft| HeldText { text: draft.text.clone(), hold: first.hold.clone(), made: first.made }));
-        }
-        for (draft, named) in &into {
-            if let Some(named) = held_by(named, &room, packet, opening) {
-                held.push(HeldText { text: draft.text.clone(), hold: named.hold, made: named.made });
+    let rooms: BTreeSet<&str> = lines.iter().filter(|line| line.candidate).map(|line| line.into.as_str()).collect();
+    let mut gate = Gate { held: BTreeMap::new(), over: BTreeSet::new() };
+    loop {
+        let live = |line: &GateLine| line.candidate && !gate.over.contains(&line.draft.n);
+        let out: BTreeSet<usize> = lines.iter().filter(|line| live(line) && !gate.held.contains_key(&(line.into.clone(), line.draft.n))).map(|line| line.draft.n).collect();
+        let mut held = gate.held.clone();
+        for &room in &rooms {
+            let covers = |covers: &Option<String>| covers.as_deref().is_none_or(|covered| covered == room);
+            let into: Vec<&Draft> = lines.iter().filter(|line| line.into == room && live(line)).map(|line| line.draft).collect();
+            let covering: Vec<Asker> = packet.holds.iter().filter(|hold| covers(&hold.room)).map(|hold| hold.id.as_str()).chain(opening.iter().filter(|(_, covered)| covers(covered)).map(|(line, _)| line.as_str())).fold(Vec::new(), |mut ids: Vec<&str>, id| {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+                ids
+            }).into_iter().map(|id| hold_named(id, packet, opening)).map(|named| Asker { hold: named.hold, made: named.made }).collect();
+            let mut texts: Vec<HeldText> = Vec::new();
+            for hold in packet.holds.iter().filter(|hold| covers(&hold.room)) {
+                let named = hold_named(&hold.id, packet, opening);
+                texts.extend(hold.carries.iter().map(|text| HeldText { text: text.clone(), askers: vec![Asker { hold: named.hold.clone(), made: named.made }] }));
             }
-        }
-        let sent_here: Vec<&str> = into.iter().map(|(draft, _)| draft.text.as_str()).collect();
-        let mut at = 0;
-        while let Some(h) = held.get(at) {
-            let listed = packet.amendable.iter().filter(|line| line.room == room && h.made.is_none_or(|made| line.at_ms.is_none_or(|posted| posted > made))).map(|line| line.text.as_str());
-            // Her listed lines first, then this answer's: the order they reach the room.
-            let union = listed.chain(sent_here.iter().copied()).collect::<Vec<_>>().join("\n");
-            let enters = into.iter().any(|(draft, _)| same_words(&draft.text, &h.text) || (long(&draft.text) && heard_overlap(&draft.text, &h.text) >= ECHO_OVERLAP)) || (long(&h.text) && heard_overlap(&h.text, &union) >= ECHO_OVERLAP);
-            let mut caught: Vec<HeldText> = Vec::new();
-            if enters {
-                for (draft, _) in &into {
-                    if !gated.contains_key(&(room.clone(), draft.n)) && (same_words(&draft.text, &h.text) || heard_overlap(&draft.text, &h.text) > 0.0) {
-                        gated.insert((room.clone(), draft.n), h.hold.clone());
-                        caught.push(HeldText { text: draft.text.clone(), hold: h.hold.clone(), made: h.made });
-                    }
+            if !covering.is_empty() {
+                let unsent = found.drafts.iter().filter(|draft| !out.contains(&draft.n) && !into.iter().any(|line| line.n == draft.n));
+                texts.extend(unsent.map(|draft| HeldText { text: draft.text.clone(), askers: covering.clone() }));
+            }
+            for line in lines.iter().filter(|line| line.into == room) {
+                let askers: Vec<Asker> = held_by(line.named, room, packet, opening).into_iter().map(|named| Asker { hold: named.hold, made: named.made }).collect();
+                if !askers.is_empty() {
+                    texts.push(HeldText { text: line.draft.text.clone(), askers });
                 }
             }
-            // A held line joins what is held, so whatever repeats it is held too.
-            held.extend(caught);
-            at += 1;
+            // Until nothing changes: a held line joins H(R) under the holds it is held for, so whatever repeats it is held
+            // for them too.
+            loop {
+                let caught: Vec<HeldText> = into.iter().filter_map(|draft| held.get(&(room.to_owned(), draft.n)).map(|holds| (draft, holds))).map(|(draft, holds)| HeldText { text: draft.text.clone(), askers: holds.iter().map(|hold| Asker { hold: hold.clone(), made: None }).collect() }).collect();
+                let mut changed = false;
+                for h in texts.iter().chain(&caught) {
+                    // The earliest any of its holds was made: her listed lines after it count. None, every line.
+                    let made = h.askers.iter().try_fold(u64::MAX, |earliest, asker| asker.made.map(|made| earliest.min(made)));
+                    let listed = packet.amendable.iter().filter(|line| line.room == room && made.is_none_or(|made| line.at_ms.is_none_or(|posted| posted > made))).map(|line| line.text.as_str());
+                    // Her listed lines first, then this answer's: the order they reach the room.
+                    let union = listed.chain(into.iter().map(|draft| draft.text.as_str())).collect::<Vec<_>>().join("\n");
+                    let enters = into.iter().any(|draft| same_words(&draft.text, &h.text) || (long(&draft.text) && heard_overlap(&draft.text, &h.text) >= ECHO_OVERLAP)) || (long(&h.text) && heard_overlap(&h.text, &union) >= ECHO_OVERLAP);
+                    if enters {
+                        for draft in into.iter().filter(|draft| same_words(&draft.text, &h.text) || heard_overlap(&draft.text, &h.text) > 0.0) {
+                            changed |= hold_for(&mut held, (room.to_owned(), draft.n), &h.askers);
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        let going: Vec<usize> = lines.iter().filter(|line| line.say && live(line) && !held.contains_key(&(line.into.clone(), line.draft.n))).map(|line| line.draft.n).collect();
+        let cut: Vec<usize> = going.into_iter().skip(MAX_LINES).collect();
+        let settled = cut.is_empty() && held == gate.held;
+        gate.held = held;
+        gate.over.extend(cut);
+        if settled {
+            return gate;
         }
     }
-    gated
 }
 
 /// The holds an answer names and does not open (map 16.29.3), a contract fault found before anything is decided: a `hold`
@@ -1448,7 +1535,7 @@ fn reopen_of(raw: &Value, packet: &Packet, prose: &str) -> Option<Proposal> {
 /// Whether `promise` names an act in `draft`: at least `PROMISE_MIN_WORDS` words (`span::tokens`), found in the draft's
 /// text with both folded by `span::fold` and lowercased (K52). Why not, when not.
 fn promise_found(draft: &str, promise: &str) -> Result<(), &'static str> {
-    let folded = |text: &str| text.chars().map(span::fold).collect::<String>().to_lowercase();
+    let folded = |text: &str| span::fold_text(text).to_lowercase();
     if span::tokens(promise).count() < PROMISE_MIN_WORDS {
         Err("fewer than four words")
     } else if !folded(draft).contains(&folded(promise)) {

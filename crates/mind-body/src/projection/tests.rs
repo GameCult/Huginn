@@ -629,7 +629,7 @@ fn a_crowd_or_a_huge_label_never_squeezes_out_the_mood() {
     let packet = packet_of(TurnKind::Chat, &state(), &Room { messages, ..Room::default() }, &History::default(), 1);
     // Here and now takes the pronouns, then the conversation, then the names, within its own guard: in a crowd the
     // names give way, and the hour and the mood never do.
-    assert!(packet.context.contains("- mood") && packet.context.contains("- pronouns: \"Stranger 0\" \u{2014}"), "{}", packet.context);
+    assert!(packet.context.contains("- mood") && packet.context.contains("- pronouns: \"Stranger 0\", someone she does not know \u{2014}"), "{}", packet.context);
     within_guards(&packet, &Tuning::default());
     let mut huge = state();
     huge["affect"]["socialBonds"] = json!([{ "id": "bond-libby", "object": { "id": "libby", "kind": "person", "label": "L".repeat(3000) }, "relationshipKind": "k".repeat(3000), "status": "active", "summary": "s" }]);
@@ -1744,7 +1744,7 @@ fn every_person_the_packet_names_from_the_room_has_pronouns_and_an_unknown_one_i
     let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
     let line = packet.context.lines().find(|line| line.starts_with("- pronouns:")).unwrap_or_else(|| panic!("{}", packet.context));
     assert!(line.contains("Meta, the operator \u{2014} she/her") && line.contains("Kiko \u{2014} she/her"), "{line}");
-    assert!(line.contains("\"Stranger\" \u{2014} they/them") && !line.contains("elsewhere.example"), "a stranger by a name, never a Matrix id (K53): {line}");
+    assert!(line.contains("\"Stranger\", someone she does not know \u{2014} they/them") && !line.contains("elsewhere.example"), "a stranger by a name, never a Matrix id (K53): {line}");
     assert!(!line.contains("Eureka"), "her own pronouns are in her identity, not here: {line}");
 }
 
@@ -2275,7 +2275,7 @@ fn k21_whoever_turned_to_her_does_so_on_their_own_line() {
     let bond = packet.context.lines().find(|line| line.starts_with("- bond [bond-operator]")).unwrap_or_default();
     assert!(bond.ends_with(" Just now Meta, the operator turned to her, here."), "the bonded sender's own line: {}", packet.context);
     let also = packet.context.lines().find(|line| line.starts_with("- also here:")).unwrap_or_default();
-    assert!(also.contains("\"Deru\", who turned to her just now"), "the unbonded sender's own entry: {}", packet.context);
+    assert!(also.contains("\"Deru\", someone she does not know, who turned to her just now"), "the unbonded sender's own entry: {}", packet.context);
     assert!(!packet.context.contains("Kiko turned") && !packet.context.contains("Kiko, who turned") && !packet.context.contains("just now:"), "{}", packet.context);
 }
 
@@ -2502,8 +2502,8 @@ fn the_arrival_survives_a_busy_room() {
             let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
             within_guards(&packet, &tuning);
             let case = format!("{others} others, Deru {order}");
-            assert!(packet.context.contains("- also here: \"Deru\", who turned to her just now"), "{case}: {}", packet.context);
-            assert!(packet.context.contains("\n- the conversation: \"Deru\" has been talking with her"), "{case}: {}", packet.context);
+            assert!(packet.context.contains("- also here: \"Deru\", someone she does not know, who turned to her just now"), "{case}: {}", packet.context);
+            assert!(packet.context.contains("\n- the conversation: \"Deru\", someone she does not know has been talking with her"), "{case}: {}", packet.context);
             assert!(packet.context.contains("\n- pronouns: "), "{case}: the pronouns are clipped, not dropped: {}", packet.context);
         }
     }
@@ -2547,7 +2547,7 @@ fn k22_the_persona_reads_an_unbonded_senders_words_as_the_arrival() {
     assert_eq!(
         narrate::read_after(&packet),
         format!(
-            "Then she reads what \"Deru\" wrote to her, here, just now:\n\"Deru\" (@deru:gamecult.org), in #swarm:gamecult.org: \"Eureka, quick one\"\n\nThe room: {}",
+            "Then she reads what \"Deru\", someone she does not know wrote to her, here, just now:\n\"Deru\" (@deru:gamecult.org), in #swarm:gamecult.org: \"Eureka, quick one\"\n\nThe room: {}",
             packet.speaking
         )
     );
@@ -2559,7 +2559,7 @@ fn k22_the_persona_reads_an_unbonded_senders_words_as_the_arrival() {
 fn k22_the_bridge_names_who_and_where_as_the_arrival_does() {
     const SW: &str = "#swarm:gamecult.org";
     const LAB: &str = "#lab:gamecult.org";
-    for (sender, display, name, bonded) in [(OPERATOR, "Meta", "Meta, the operator".to_owned(), true), ("@deru:gamecult.org", "Deru", "\"Deru\"".to_owned(), false)] {
+    for (sender, display, name, bonded) in [(OPERATOR, "Meta", "Meta, the operator".to_owned(), true), ("@deru:gamecult.org", "Deru", "\"Deru\", someone she does not know".to_owned(), false)] {
         for (room, place) in [(SW, "here".to_owned()), (LAB, format!("in {LAB}"))] {
             let here = Room { messages: vec![message(room, sender, display, "Eureka, a word", 2, true)], here: Some(SW.into()), ..Room::default() };
             let packet = packet_of(TurnKind::Chat, &state(), &here, &History::default(), 1);
@@ -2590,7 +2590,7 @@ fn k22_each_sender_gets_a_bridge_of_their_own() {
     let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
     assert!(
         packet.bridged.starts_with(
-            "Then she reads what Meta, the operator wrote to her, here, just now:\nMeta, the operator, in #swarm:gamecult.org: \"Eureka, are you around?\"\nMeta, the operator, in #swarm:gamecult.org: \"Also the door.\"\n\nThen she reads what \"Deru\" wrote to her, here, just now:\n\"Deru\" (@deru:gamecult.org), in #swarm:gamecult.org: \"Eureka, quick one\""
+            "Then she reads what Meta, the operator wrote to her, here, just now:\nMeta, the operator, in #swarm:gamecult.org: \"Eureka, are you around?\"\nMeta, the operator, in #swarm:gamecult.org: \"Also the door.\"\n\nThen she reads what \"Deru\", someone she does not know wrote to her, here, just now:\n\"Deru\" (@deru:gamecult.org), in #swarm:gamecult.org: \"Eureka, quick one\""
         ),
         "{}",
         packet.bridged

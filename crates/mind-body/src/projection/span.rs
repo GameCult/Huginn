@@ -32,11 +32,17 @@ pub(crate) fn fold(c: char) -> char {
     }
 }
 
+/// `text` with every char folded (`fold`): how two texts are compared as the same words, or one found in another, with
+/// their case kept (K56).
+pub(crate) fn fold_text(text: &str) -> String {
+    text.chars().map(fold).collect()
+}
+
 /// The words of `text` as every comparison of her words with anyone's reads them (map 16.31.4, K52): folded,
 /// lowercased, split at every char that is neither alphanumeric nor `'`, the empty pieces dropped, so a curly
 /// apostrophe joins a word as a straight one does. The one word split for likeness: `narrate::words` counts length.
 pub(crate) fn tokens(text: &str) -> impl Iterator<Item = String> {
-    let folded: String = text.chars().map(fold).collect::<String>().to_lowercase();
+    let folded = fold_text(text).to_lowercase();
     folded.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).map(str::to_owned).collect::<Vec<_>>().into_iter()
 }
 
@@ -59,7 +65,7 @@ fn folded(text: &str) -> (String, Vec<usize>, Vec<usize>) {
 /// source's bytes. An empty quote locates nowhere.
 pub(crate) fn locate(source: &str, quote: &str) -> Option<Span> {
     let (source_folded, source_bytes, folded_bytes) = folded(source);
-    let quote: String = quote.chars().map(fold).collect();
+    let quote = fold_text(quote);
     let &first = quote.as_bytes().first()?;
     let mut boundaries: Vec<usize> = source_folded.split_word_bound_indices().map(|(byte, _)| byte).collect();
     boundaries.push(source_folded.len());
