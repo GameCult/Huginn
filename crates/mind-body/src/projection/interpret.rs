@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Affordance;
-use super::commit::{Evidence, How, Needs, Proposal};
+use super::commit::{Evidence, How, Needs, NeedsKind, Proposal};
 use super::read::{self, Asked, Kind, QUOTE_MIN_WORDS, ReadRequest, SPAN_MIN_WORDS};
 use super::narrate::{Model, heard_overlap, lived_stream, words};
 use super::select::{Forms, Packet, capitalized, named_pronouns, spoken, turn_words, voiced};
@@ -425,14 +425,6 @@ struct ProposedNeeds {
     kind: NeedsKind,
     #[serde(default)]
     read: Option<NeededRead>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum NeedsKind {
-    Words,
-    Read,
-    Lacking,
 }
 
 /// A read a promise needs, as the answer names it: a read's kind and target, with no quote.
