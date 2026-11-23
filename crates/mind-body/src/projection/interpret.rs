@@ -760,6 +760,8 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
     if !about_dropped.is_empty() {
         decision["memory_about_dropped"] = json!(about_dropped);
     }
+    // Every draft of the wake, by number: what her next outcome derives the drafts that did not go out from (map 16.35.6).
+    decision["drafts"] = json!(found.drafts.iter().map(|draft| json!({ "n": draft.n, "text": draft.text })).collect::<Vec<_>>());
     // A gap about a draft that went somewhere, or quoting from one, contradicts what happened: it is kept for the trace as
     // `acted` and never shown to her. A reach naming a draft she said or added is an act her line says she will do and her
     // body cannot, and is kept (`persona-unbacked-intent-say-then-amend`, 16.20.6).

@@ -1722,7 +1722,7 @@ fn k63_e5_r1_a_draft_she_did_not_send_with_a_gap_is_one_row() {
     let decision = answered(&packet, E5_EUREKA_R1, json!({ "say": [], "gaps": [gap] }));
     assert_eq!((decision.get("retried"), texts(&decision).len(), decision["refused"].clone()), (None, 0, json!([])), "{decision}");
     let told = told_her(&decision);
-    assert!(told.len() == 1 && told[0].contains("She had drafted: \"Yes, Kiko. I'll send the door-fix diff as a file"), "{told:?}");
+    assert!(told.len() == 1 && told[0].starts_with("- She had drafted \"Yes, Kiko. I'll send the door-fix diff as a file") && told[0].ends_with(", and it did not go out. It reaches for something she has no way to do from here."), "T5: told plainly, the reach a clause of its one row: {told:?}");
     assert!(told.iter().all(|line| !line.contains("She wrote")), "{told:?}");
 }
 
@@ -1917,4 +1917,25 @@ fn t4_a_memory_off_the_contract_is_not_the_contract() {
         let decision = decide(&model, "seg", &packet(), "The room is warm.", X5_LIBBY_R1, &Tuning::default());
         assert_eq!((decision["retried"]["failed"].as_str(), decision["state"].clone()), (Some("the answer is not the speech contract"), json!([])), "{bad}: {decision}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// T5 (map 16.35.6): the plain row for a draft that did not go out.
+
+/// Libby's r1 prose in R15 X.1, verbatim (`variants/R15/sims/X.1.md` lines 254-260): her reply to Meta is her one draft.
+const R15_X1_LIBBY_R1: &str = "I can't say what's live today, so I won't point the welcome at anything. That answers Heimdall's question as far as I can see, and Meta can correct me if something is live. Two lines that only say hello and leave the door open can't send anyone toward something dark.\n\nI keep the first line plain and put the small poke in the second: invite them to try the first small thing they'd think of, and tell us what happened.\n\n<typed>Meta, the two lines are ready, held and not posted anywhere. 1) Hello, and welcome, we're glad you're here. 2) Poke at whatever you're curious about first, and tell us what happened, even if it's small. They point at nothing specific, since I don't know what's live today. If something is, tell me and I'll name it. Heimdall can rule on these words as they stand.</typed>";
+const R15_X1_HEIMDALL_R1: &str = "Meta, I'll rule once Libby's lines are ready, so I'm ruling on the actual words. One thing I need from you first: should the welcome point newcomers at anything that's live today, or only say hello? If it points at something still dark, my answer is not yet.";
+
+/// T5 (mutant: drop `Part::Unsent` for a refusal-free omitted draft): R15 X.1 r1. Her reply to Meta was left out of the
+/// answer (R15's free "unsent, held" fate), so nothing went out. Her next wake tells it, plainly, with no reason of
+/// anyone's; the Projector is told only that a line did not go out.
+#[test]
+fn t5_x1_r1_dropped_reply_is_told() {
+    let packet = libby_packet(&[(META, "Meta", X1_META_R1, true), (HER, "Heimdall", R15_X1_HEIMDALL_R1, true)]);
+    let decision = answered(&packet, R15_X1_LIBBY_R1, json!({ "say": [], "gaps": [] }));
+    assert_eq!((texts(&decision).len(), decision["refused"].clone()), (0, json!([])), "{decision}");
+    let draft = drafts(R15_X1_LIBBY_R1).drafts[0].text.clone();
+    assert_eq!(told_her(&decision), [format!("- She had drafted {}, and it did not go out.", spoken(&draft))]);
+    let outcome = crate::projection::outcome::outcome_of(&record_of(&decision)).unwrap();
+    assert_eq!(outcome.event(0, forms(&libby()), &[]), "- She had drafted a line, and it did not go out.");
 }

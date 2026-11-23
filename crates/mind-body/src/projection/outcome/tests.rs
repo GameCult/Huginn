@@ -56,6 +56,8 @@ fn each_gap_is_told_by_its_kind_with_a_draft_as_written_and_a_thought_as_thought
         [
             "- Nothing happened. He reached for something he has no way to do from here, now or later, and it will not happen by itself. In his thought: \"I want to see the shape of that sound.\". That he wanted it is kept in his record; no one has taken it up.",
             "- Nothing reached #minds:gamecult.org. He meant to say something and wrote no words to send. In his thought: \"I'll tell Meta I'm fine, more or less.\".",
+            // T5: the draft no gap names did not go out, and is told plainly.
+            "- He had drafted \"Fine, you win.\", and it did not go out.",
         ]
     );
     assert!(lines.iter().all(|line| !line.contains("MODEL-DETAIL")), "the model's detail is never what he is told");
@@ -179,9 +181,10 @@ fn a_note_to_self_is_told_as_left_and_never_as_read() {
     let prose = "Then I stop for now. <typed>The kettle wants a softer attack.</typed> <typed>And the door.</typed>";
     let note = |suggest: Value| record(prose, json!({ "say": [], "gaps": [], "suggest": suggest }), &[]);
     let (left, _) = told(&note(json!([{ "kind": "idea", "draft": 1, "about": null, "private": false }])));
-    assert_eq!(left, ["- He left Self a note: \"The kettle wants a softer attack.\". It waits in Self's inbox until Self reads it; nothing tells him when, and nothing in it happens by itself."]);
+    // T5: the draft that was no note did not go out, and is told plainly.
+    assert_eq!(left, ["- He had drafted \"And the door.\", and it did not go out.", "- He left Self a note: \"The kettle wants a softer attack.\". It waits in Self's inbox until Self reads it; nothing tells him when, and nothing in it happens by itself."]);
     let (private, _) = told(&note(json!([{ "kind": "idea", "draft": 1, "about": null, "private": true }])));
-    assert_eq!(private, ["- No note was left: it carried something he may not pass on."]);
+    assert_eq!(private, ["- No note was left: it carried something he may not pass on.", "- He had drafted \"And the door.\", and it did not go out."]);
     let (second, _) = told(&note(json!([{ "kind": "idea", "draft": 1, "about": null, "private": false }, { "kind": "idea", "draft": 2, "about": null, "private": false }])));
     assert_eq!(second, ["- No second note was left: one a turn.", "- He left Self a note: \"The kettle wants a softer attack.\". It waits in Self's inbox until Self reads it; nothing tells him when, and nothing in it happens by itself."]);
 }
@@ -247,7 +250,8 @@ fn i16_10_every_lines_first_clause_is_what_its_receipt_says_reached_the_room() {
                 // "{Room} has" only on a receipt that a line went out or was added to.
                 let receipt = matches!(part, Part::Said { .. } | Part::SaidUnbacked { .. } | Part::Amended { .. });
                 assert_eq!(reached.starts_with("#minds:gamecult.org has"), receipt, "{form}: {part:?}: {reached}");
-                assert!(receipt || matches!(part, Part::NoteLeft(_)) || reached.starts_with("Nothing") || reached.starts_with("No "), "{form}: {part:?}: {reached}");
+                let unsent = matches!(part, Part::Unsent { .. }) && reached.ends_with(", and it did not go out.");
+                assert!(receipt || unsent || matches!(part, Part::NoteLeft(_)) || reached.starts_with("Nothing") || reached.starts_with("No "), "{form}: {part:?}: {reached}");
                 for claim in ["Nothing reached", "reached the room", "reached anyone", " has, from", " has a line", "now ending with", "now added to", "went out"] {
                     assert!(!rest.contains(claim), "{form}: {part:?}: only the first clause says what reached the room: {rest}");
                 }
@@ -374,12 +378,13 @@ fn k49_every_row_with_words_is_settled_by_its_room() {
         ("gap", decision(json!({ "gaps": [{ "kind": "elsewhere", "from": "draft", "draft": 1, "words": SENTINEL }] }))),
         ("unfinished draft", decision(json!({ "unfinished": SENTINEL }))),
         ("unfinished draft", decision(json!({ "cut_by_cap": [SENTINEL] }))),
+        ("draft that did not go out", decision(json!({ "drafts": [{ "n": 1, "text": SENTINEL }] }))),
         ("unmade addition", decision(json!({ "refused": [{ "reason": "not_amendable", "text": SENTINEL, "draft": 1 }] }))),
     ];
     for (row, decision) in rows {
         let at = |room: &str| outcome_of(&json!({ "interpreter": decision, "posted": [{ "event": "40", "room": room, "text": SENTINEL }], "edited": [] })).unwrap();
         let here = at(MINDS);
-        let not_reached = |outcome: &Outcome| outcome.lines(packet().forms).into_iter().filter(|line| line.starts_with("- Nothing")).count();
+        let not_reached = |outcome: &Outcome| outcome.lines(packet().forms).into_iter().filter(|line| line.starts_with("- Nothing") || line.ends_with(", and it did not go out.")).count();
         assert_eq!(not_reached(&here), 0, "{row}: {:?}", here.lines(packet().forms));
         assert!(here.omitted.iter().any(|why| why == &format!("a {row} of words a receipt shows reached {MINDS}: {SENTINEL}")), "{row}: {:?}", here.omitted);
         let elsewhere = at(SWARM);
@@ -408,6 +413,7 @@ fn variant(part: &Part) -> &'static str {
         Part::Refused { .. } => "refused",
         Part::Gap { .. } => "gap",
         Part::Unfinished { .. } => "unfinished",
+        Part::Unsent { .. } => "not_sent",
         Part::Amended { .. } => "amended",
         Part::NotAmended { .. } => "not_amended",
         Part::NoteLeft(_) => "note_left",
@@ -420,7 +426,7 @@ fn variant(part: &Part) -> &'static str {
     }
 }
 
-const VARIANTS: usize = 14;
+const VARIANTS: usize = 15;
 
 /// Every row kind, and every arm that renders a different sentence, with `s` in every text of a record it carries and in
 /// every read's target; and whether her told form shows those words (an echo, a held
@@ -445,6 +451,7 @@ fn fixtures(s: &str) -> Vec<(Part, bool)> {
     out.push((Part::Gap { kind: GapKind::Elsewhere, room: room(), quote: Quote::Wrote(w()), reach: true }, true));
     for by_limit in [false, true] {
         out.push((Part::Unfinished { room: room(), text: w(), by_limit }, true));
+        out.push((Part::Unsent { room: room(), text: w(), reach: by_limit }, true));
     }
     for unbacked in [false, true] {
         out.push((Part::Amended { room: MINDS.into(), added: w(), unbacked }, true));
@@ -573,4 +580,38 @@ fn k63_a_said_line_with_a_gap_keeps_both() {
     let said = json!({ "interpreter": { "room": MINDS, "said": [{ "room": MINDS, "text": text }], "refused": [], "gaps": [reach_on_1(text), { "kind": "missing_affordance", "from": "thought", "words": "I want to hear the kettle myself" }] }, "posted": [{ "event": "40", "room": MINDS, "text": text }] });
     let (lines, omitted) = told(&said);
     assert_eq!(lines, ["- Nothing happened. He reached for something he has no way to do from here, now or later, and it will not happen by itself. In his thought: \"I want to hear the kettle myself\". That he wanted it is kept in his record; no one has taken it up.".to_owned(), format!("- #minds:gamecult.org has, from him: \"{text}\". It promises something he has no way to do, now or later, and it will not happen by itself. The line stands as he wrote it; he can add to it.")], "{omitted:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// T5 (map 16.35.6, 16.35.12): a draft that did not go out is said plainly, derived by code from the drafts, with no label.
+
+/// K63's rule holds with the new row: a draft some other row tells (refused, gapped addressee or elsewhere, said, added
+/// to a line, left for Self) gets no row of its own; only the draft nothing tells does, once.
+#[test]
+fn t5_refused_draft_one_row() {
+    let prose = "<typed>One.</typed> <typed>Two.</typed> <typed>Three.</typed>";
+    let (over, _) = told(&record(prose, json!({ "say": [{ "draft": 1 }, { "draft": 2 }, { "draft": 3 }], "gaps": [] }), &["One.", "Two."]));
+    assert_eq!(over.len(), 3, "{over:?}");
+    assert!(!over.iter().any(|line| line.contains("did not go out")), "{over:?}");
+    let (lines, _) = told(&record(prose, json!({ "say": [{ "draft": 1 }], "gaps": [{ "kind": "addressee", "draft": 2, "quote": null, "detail": "" }], "suggest": [{ "kind": "idea", "draft": 1, "about": null, "private": false }] }), &["One."]));
+    let unsent: Vec<&String> = lines.iter().filter(|line| line.contains("did not go out")).collect();
+    assert_eq!(unsent, ["- He had drafted \"Three.\", and it did not go out."], "{lines:?}");
+    assert_eq!(lines.iter().filter(|line| line.contains("\"Two.\"")).count(), 1, "the addressee gap alone tells draft 2: {lines:?}");
+    let (echo, _) = told(&record("<typed>The economy is still the least-built part!</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [] }), &[]));
+    assert_eq!(echo.len(), 1, "the echo row alone: {echo:?}");
+    // A reach naming a draft that did not go out is a clause of its one row (R15 E.1 r1's gap-only answer, told plainly).
+    let (reach, _) = told(&record("<typed>I'll send the render tonight.</typed>", json!({ "say": [], "gaps": [{ "kind": "missing_affordance", "draft": 1, "quote": null, "detail": "" }] }), &[]));
+    assert_eq!(reach, ["- He had drafted \"I'll send the render tonight.\", and it did not go out. It reaches for something he has no way to do from here."]);
+}
+
+/// K46 holds with the new row: its event form carries none of her words, with or without the reach clause.
+#[test]
+fn t5_event_form_has_no_words() {
+    const S: &str = "ospreyledger";
+    let record = record(&format!("<typed>{S} at the door.</typed> <typed>And {S} again.</typed>"), json!({ "say": [], "gaps": [{ "kind": "missing_affordance", "draft": 2, "quote": null, "detail": "" }] }), &[]);
+    let outcome = outcome_of(&record).unwrap();
+    let her = packet().forms;
+    let events: Vec<String> = (0..outcome.len()).map(|at| outcome.event(at, her, &[])).collect();
+    assert_eq!(events, ["- He had drafted a line, and it did not go out.", "- He had drafted a line, and it did not go out. It reaches for something he has no way to do from here."]);
+    assert!(outcome.lines(her).iter().all(|line| line.contains(S)), "{:?}", outcome.lines(her));
 }

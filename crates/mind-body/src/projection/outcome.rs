@@ -23,6 +23,10 @@
 //! That holds by type (map 16.30.3, K46): every text of a record a row carries is `Words`, which only `Form::words` reads,
 //! and the event form reads none; a read is named to the Projector by a closed `EventPhrase`, never by its address or
 //! search words. No row names a person: what she promised, held or owes is not a row (map 16.35).
+//!
+//! Which of her drafts did not go out is derived here, from the decision's `drafts` and what became of each (map
+//! 16.35.6): a draft no act, refusal or addressee or elsewhere gap tells is told plainly as one that did not go out
+//! (`Part::Unsent`), with no reason of anyone's, and `settle` checks it against the receipts as every such row is.
 
 use serde_json::Value;
 
@@ -212,6 +216,10 @@ enum Part {
     Gap { kind: GapKind, room: Option<String>, quote: Quote, reach: bool },
     /// A draft she did not finish: the turn ended first, or the length limit cut it (`by_limit`, Soul's R6).
     Unfinished { room: Option<String>, text: Words, by_limit: bool },
+    /// A draft of hers that did not go out (map 16.35.6), derived by code: no receipt, refusal or addressee or elsewhere gap
+    /// tells it, it was neither said, added nor left for Self, and it is no unfinished draft. No label says why: she knows
+    /// her own reason. `reach` as on `Refused`.
+    Unsent { room: Option<String>, text: Words, reach: bool },
     /// An edited receipt with no refusal: her words were added after a line of hers; `unbacked` when a
     /// `missing_affordance` gap names the addition's draft (map 16.21).
     Amended { room: String, added: Words, unbacked: bool },
@@ -419,6 +427,22 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     for cut in decision["cut_by_cap"].as_array().into_iter().flatten().filter_map(words_of) {
         outcome.parts.push(Part::Unfinished { room: room.clone(), text: cut, by_limit: true });
     }
+    // Each draft of hers that did not go out and that no row above tells, said plainly (map 16.35.6): derived from the
+    // drafts and what became of each, never from a label. A draft said, added to a line, left for Self or refused is told by
+    // its own row or receipt; one an addressee or elsewhere gap names is told by the gap; words a receipt shows went out
+    // went out.
+    for draft in decision["drafts"].as_array().into_iter().flatten() {
+        let n = &draft["n"];
+        let Some(text) = words(&draft["text"]) else { continue };
+        let names = |key: &str, field: &dyn Fn(&Value) -> &Value| decision[key].as_array().into_iter().flatten().any(|item| field(item) == n);
+        let acted = names("said", &|line| &line["rests_on"]["draft"]) || names("amended", &|item| &item["draft"]) || names("suggestions", &|item| &item["draft"]) || names("refused", &|item| &item["draft"]);
+        let gapped = decision["gaps"].as_array().into_iter().flatten().any(|gap| gap["from"] == "draft" && gap["draft"] == *n && matches!(serde_json::from_value::<GapKind>(gap["kind"].clone()), Ok(GapKind::Addressee | GapKind::Elsewhere)));
+        if acted || gapped {
+            continue;
+        }
+        rows.push((n, outcome.parts.len()));
+        outcome.parts.push(Part::Unsent { room: room.clone(), text: Words::new(text), reach: false });
+    }
     // One draft, one row (K63): a reach naming a draft some row tells is a clause of that row; one whose draft no row tells is
     // its own row.
     for (draft, quote) in reaching {
@@ -470,14 +494,14 @@ impl Part {
     /// Whether a reach she cannot do names this row's draft (K63).
     fn reaches(&self) -> bool {
         match self {
-            Self::Refused { reach, .. } | Self::Gap { reach, .. } | Self::NotAmended { reach, .. } => *reach,
+            Self::Refused { reach, .. } | Self::Gap { reach, .. } | Self::NotAmended { reach, .. } | Self::Unsent { reach, .. } => *reach,
             _ => false,
         }
     }
 
     /// Tells this draft's row that a reach she cannot do names it (K63).
     fn add_reach(&mut self) {
-        if let Self::Refused { reach, .. } | Self::Gap { reach, .. } | Self::NotAmended { reach, .. } = self {
+        if let Self::Refused { reach, .. } | Self::Gap { reach, .. } | Self::NotAmended { reach, .. } | Self::Unsent { reach, .. } = self {
             *reach = true;
         }
     }
@@ -486,7 +510,7 @@ impl Part {
     /// receipts. None for a row that is a receipt, or that carries no words of hers.
     fn own_words(&self) -> Option<(Option<&str>, &Words)> {
         match self {
-            Self::Refused { room, text, .. } | Self::Unfinished { room, text, .. } => Some((room.as_deref(), text)),
+            Self::Refused { room, text, .. } | Self::Unfinished { room, text, .. } | Self::Unsent { room, text, .. } => Some((room.as_deref(), text)),
             Self::Gap { room, quote: Quote::Wrote(text), .. } => Some((room.as_deref(), text)),
             Self::NotAmended { room, added, .. } => Some((room.as_deref(), added)),
             _ => None,
@@ -499,6 +523,7 @@ impl Part {
             Self::Refused { .. } => "refused line",
             Self::Gap { .. } => "gap",
             Self::Unfinished { .. } => "unfinished draft",
+            Self::Unsent { .. } => "draft that did not go out",
             Self::NotAmended { .. } => "unmade addition",
             _ => "row",
         }
@@ -509,7 +534,7 @@ impl Part {
     fn rank(&self) -> u8 {
         match self {
             Self::Failed => 0,
-            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) | Self::ReadFailed { .. } | Self::ReadRefused { .. } => 1,
+            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::Unsent { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) | Self::ReadFailed { .. } | Self::ReadRefused { .. } => 1,
             Self::SaidUnbacked { .. } | Self::Amended { unbacked: true, .. } => 2,
             Self::Said { .. } | Self::Amended { .. } | Self::NoteLeft(_) | Self::Read { .. } => 3,
             Self::BrokeAfter { .. } => 4,
@@ -540,6 +565,11 @@ impl Part {
             Self::Refused { reason: Refusal::Echo, room, .. } | Self::Gap { kind: GapKind::Unwritten | GapKind::Unresolved, room, .. } => format!("Nothing reached {}.", place(room)),
             Self::Refused { reason: Refusal::NoRoom, .. } => "Nothing reached anyone.".to_owned(),
             Self::Refused { room, .. } | Self::Unfinished { room, .. } => format!("Nothing of this reached {}:", place(room)),
+            // A draft that did not go out, said plainly (map 16.35.6): code's fact, with no reason of anyone's.
+            Self::Unsent { text, .. } => match form.words(text) {
+                Some(quote) => format!("{cap_subj} had drafted {quote}, and it did not go out."),
+                None => format!("{cap_subj} had drafted a line, and it did not go out."),
+            },
             Self::Gap { kind: GapKind::Addressee | GapKind::Elsewhere, .. } => "Nothing reached anyone.".to_owned(),
             Self::Gap { kind: GapKind::MissingAffordance, .. } => "Nothing happened.".to_owned(),
             Self::NotAmended { refusal: None, room, .. } => format!("Nothing changed, and nothing reached {}:", place(room)),
@@ -578,6 +608,7 @@ impl Part {
         };
         match self {
             Self::Said { .. } => String::new(),
+            Self::Unsent { .. } => reach.clone(),
             Self::Amended { unbacked: false, .. } => " The rest of the line is as it was.".to_owned(),
             Self::Amended { unbacked: true, .. } => format!(" The rest of the line is as it was. What {subj} added promises something {subj} {has} no way to do, now or later, and it will not happen by itself."),
             Self::SaidUnbacked { .. } => format!(" It promises something {subj} {has} no way to do, now or later, and it will not happen by itself. The line stands as {subj} wrote it; {subj} can add to it."),
