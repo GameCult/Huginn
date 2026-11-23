@@ -64,7 +64,7 @@ fn r7_a_not_found_read_is_remembered_and_a_broken_one_is_not() {
     let missing = json!({ "ok": false, "failure": "not_found", "request": { "kind": "repo", "target": "GameCult/Bifrost?q=Consent  Receipt" }, "what": "a search" });
     let broken = json!({ "ok": false, "failure": "failed", "request": { "kind": "repo", "target": "GameCult/Lodur" }, "what": "GameCult/Lodur on the forge" });
     let exchange = exchange_of(&[turn(10, MINDS, &[], json!([missing, broken]), json!([]), json!([]))], MINDS, now(), her());
-    assert_eq!(exchange.tried, [Tried { key: "repo:gamecult/bifrost?q=consent receipt".into(), found: false, what: "a search".into(), at: exchange.tried[0].at }]);
+    assert_eq!(exchange.tried, [Tried { key: "repo:gamecult/bifrost?q=consent receipt".into(), found: false, what: "a search".into() }]);
 }
 
 /// Soul's R8: the reads refused in the conversation are carried, once each, as `kind target (why)`.

@@ -310,49 +310,17 @@ mod tests {
         assert_eq!(refused(put(&mut mind, unlabelled, None)), invalid("/embodiment/senses/0/label", "required"));
     }
 
-    /// Map 16.22.1: `commitments` is optional and closed. An open entry and a released one pass; an unknown key inside an
-    /// entry or inside its `closedBy`, and a status the record does not name, are refused at the door.
+    /// Map 16.35.9 (T1, T2): a hold and a promise are not her state. A put carrying either old field, even empty, is
+    /// is refused at the door. The names are assembled, so a scan for the old fields finds no writer of them.
     #[test]
-    fn commitments_are_optional_and_closed() {
-        let schema = schema_file();
-        let validator = jsonschema::draft7::new(&schema).unwrap();
-        let open = json!({
-            "id": "c-r1-t3-1", "to": "@meta:gamecult.org", "room": "#minds:gamecult.org", "event": "$e3", "madeAt": T1,
-            "words": "I'll send the render tonight.", "status": "blocked", "closedAt": null, "closedBy": null, "extensions": {}
-        });
-        let mut released = open.clone();
-        released["status"] = json!("released");
-        released["closedAt"] = json!(T1);
-        released["closedBy"] = json!({ "act": "released", "event": "$e9", "words": null });
-        let mut with = persona(INSTANCE, T1);
-        with["commitments"] = json!([open.clone(), released.clone()]);
-        assert!(validator.is_valid(&persona(INSTANCE, T1)) && validator.is_valid(&with));
-        let mut to_room = with.clone();
-        to_room["commitments"][0]["to"] = json!(null);
-        assert!(validator.is_valid(&to_room), "a promise to the room has no person");
-
-        let store = MemoryStore::new();
-        let mut mind = seeded_over(&store);
-        let mut stray = with.clone();
-        stray["commitments"][0]["deadline"] = json!("tonight");
-        assert_eq!(refused(put(&mut mind, stray, None)), invalid("/commitments/0/*", "additionalProperties"));
-        let mut stray_close = with.clone();
-        stray_close["commitments"][1]["closedBy"]["why"] = json!("she said so");
-        assert!(!validator.is_valid(&stray_close), "closedBy is closed too");
-        let mut unknown = with;
-        unknown["commitments"][0]["status"] = json!("forgotten");
-        assert!(!validator.is_valid(&unknown), "a status the record does not name is refused");
-    }
-
-    /// Map 16.35.9 (T1): a hold is not her state. A put carrying `holds`, even empty, is refused at the door.
-    #[test]
-    fn holds_are_not_her_state() {
-        let store = MemoryStore::new();
-        let mut mind = seeded_over(&store);
-        let mut with = persona(INSTANCE, T1);
-        // Assembled, so a scan for the old field finds no writer of it.
-        with[concat!("hol", "ds")] = json!([]);
-        assert_eq!(refused(put(&mut mind, with, None)), invalid("/*", "additionalProperties"));
+    fn holds_and_promises_are_not_her_state() {
+        for field in [concat!("hol", "ds"), concat!("commit", "ments")] {
+            let store = MemoryStore::new();
+            let mut mind = seeded_over(&store);
+            let mut with = persona(INSTANCE, T1);
+            with[field] = json!([]);
+            assert_eq!(refused(put(&mut mind, with, None)), invalid("/*", "additionalProperties"), "{field}");
+        }
     }
 
     #[test]

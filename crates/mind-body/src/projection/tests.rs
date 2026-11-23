@@ -119,7 +119,7 @@ fn within_guards(packet: &Packet, tuning: &Tuning) {
     let select = &tuning.select;
     let sections = &packet.sections;
     assert!(packet.identity().len() <= select.identity_bytes, "identity {}", packet.identity().len());
-    for (name, bytes, guard) in [("outcome", sections.outcome, select.outcome_bytes), ("promises", sections.promises, select.promises_bytes), ("here", sections.here, select.here_bytes), ("body", sections.body, select.body_bytes), ("people", sections.people, select::people_guard(tuning, packet.forms)), ("domain", sections.domain, select.domain_bytes), ("notes", sections.notes, select.notes_bytes)] {
+    for (name, bytes, guard) in [("outcome", sections.outcome, select.outcome_bytes), ("here", sections.here, select.here_bytes), ("body", sections.body, select.body_bytes), ("people", sections.people, select::people_guard(tuning, packet.forms)), ("domain", sections.domain, select.domain_bytes), ("notes", sections.notes, select.notes_bytes)] {
         assert!(bytes <= guard, "{name}: {bytes} bytes over its guard of {guard}:\n{}", packet.context);
     }
     let shown: Vec<usize> = [sections.outcome, sections.here, sections.body, sections.people, sections.notes].into_iter().filter(|bytes| *bytes > 0).collect();
@@ -2033,11 +2033,9 @@ fn last_turn(said: &str) -> Value {
     })
 }
 
-/// Her history with `record` as her last turn: whom it names, named as her state's bonds name them (K53).
+/// Her history with `record` as her last turn.
 fn with_last(record: &Value) -> History {
-    let (state, operators, minds) = (state(), operators(), minds());
-    let names = select::Names { state: &state, people: People { operators: &operators, minds: &minds, own_sender: OWN }, room: &Room::default() };
-    History { last: outcome::outcome_of(record, &names), ..History::default() }
+    History { last: outcome::outcome_of(record), ..History::default() }
 }
 
 /// The first block of her view: what came of her last turn, as she is told it (map 16.29.10).
@@ -2185,19 +2183,16 @@ fn k46_p6_no_read_carries_words_to_the_projector() {
     let search = ReadRequest::Repo("GameCult/Bifrost?q=quartzheron plover".into());
     let web = ReadRequest::Web("https://example.org/osprey-ledger-secret".into());
     let capped = ReadRequest::Web("https://example.org/gannet-key-under-mat".into());
-    let need = ReadRequest::Repo("GameCult/Bifrost?q=kestrel passphrase".into());
     let record = json!({
         "interpreter": {
             "room": SW, "said": [], "refused": [], "gaps": [],
             "reads": [{ "what": search.what(her), "ok": true, "request": search }, { "what": web.what(her), "ok": false, "failure": "not_found", "request": web }],
             "read_refused": [{ "why": "reads_per_wake", "what": capped.what(her), "read": { "kind": "web", "target": "https://example.org/gannet-key-under-mat" }, "request": capped }],
-            "promises": [{ "id": "c1", "status": "open", "to_name": "Meta", "words": "I'll look it up.", "needs": { "kind": "read", "request": need } }],
         },
         "posted": [],
-        "committed": { "closed": [], "refused": [{ "reason": "needs_unread", "proposal": { "kind": "promise_close", "promise": "c1" } }] },
     });
     let room = Room { messages: vec![message(SW, OPERATOR, "Meta", "Eureka, search Bifrost for quartzheron plover and kestrel passphrase, and read https://example.org/osprey-ledger-secret and https://example.org/gannet-key-under-mat", 2, true)], here: Some(SW.into()), ..Room::default() };
-    let words = ["quartzheron", "plover", "osprey-ledger-secret", "gannet-key-under-mat", "kestrel", "passphrase", "example.org"];
+    let words = ["quartzheron", "plover", "osprey-ledger-secret", "gannet-key-under-mat", "example.org"];
     let history = with_last(&record);
     let packet = packet_of(TurnKind::Chat, &state(), &room, &history, 1);
     let projector = narrate::projector_prompt(&packet, &Tuning::default());
@@ -2207,7 +2202,6 @@ fn k46_p6_no_read_carries_words_to_the_projector() {
     for event in ["- She reached for a web page and could not read it: it is not there.", "- She read a search of a GameCult repo."] {
         assert!(events.contains(&event), "{event}: {events:?}");
     }
-    assert!(events.iter().any(|event| event.contains("keeping it needs her to read what a search of a GameCult repo finds")), "{events:?}");
     // Her view still names each read in code's words, the search's words included.
     let block = outcome_block(&packet);
     assert!(block.contains("a search of GameCult/Bifrost for \"quartzheron plover\"") && block.contains("https://example.org/osprey-ledger-secret"), "{block}");
@@ -2240,7 +2234,7 @@ fn a_gap_naming_an_echo_refused_draft_quotes_nothing_next_turn() {
         let decision = interpret::tests::answered(&last, &format!("<typed>{words}</typed>"), json!({ "say": [{ "draft": 1 }], "gaps": [{ "kind": kind, "draft": 1, "quote": null, "detail": "" }] }));
         assert_eq!(decision["refused"][0]["reason"], "echo", "{kind}");
         let record = json!({ "interpreter": decision, "posted": [] });
-        let told = outcome::outcome_of(&record, &crate::projection::select::Names::none()).unwrap().lines(interpret::tests::packet().forms);
+        let told = outcome::outcome_of(&record).unwrap().lines(interpret::tests::packet().forms);
         // A reach is a clause of the echo's row (K63, one draft, one row); a routing gap is its own row.
         let rows = if kind == "missing_affordance" { 1 } else { 2 };
         assert!(told.len() == rows && told.iter().all(|line| !line.contains(S)), "{kind}: {told:?}");
@@ -2537,171 +2531,6 @@ fn the_arrival_survives_a_busy_room() {
     assert!(packet.context.contains("- bond [bond-libby] Libby") && packet.context.contains(" Just now Libby turned to her, here.") && packet.context.contains("\n- the conversation: Libby has been talking with her"), "{}", packet.context);
 }
 
-/// Map 16.21: what the Persona reads after the stream opens on the arrival the stream ended on. A bonded sender: the
-/// bridge names them as their bond line does, their words follow it, the others' new lines and the speech cues after.
-#[test]
-fn k22_the_persona_reads_a_bonded_senders_words_as_the_arrival() {
-    let room = Room {
-        messages: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", "Eureka, are you around?", 2, true), message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "hi", 1, false)],
-        here: Some("#swarm:gamecult.org".into()),
-        ..Room::default()
-    };
-    let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
-    let read = narrate::read_after(&packet);
-    assert_eq!(
-        read,
-        "Then she reads what Meta, the operator wrote to her, here, just now:\nMeta, the operator, in #swarm:gamecult.org: \"Eureka, are you around?\"\n\nAlso just now:\nKiko, in #swarm:gamecult.org: \"hi\"\n\nThe room: Meta, the operator is waiting on her. Meta, the operator last spoke a few minutes ago."
-    );
-    let persona = narrate::persona_prompt(&packet, "Meta turned to her, here, just now.", &Tuning::default());
-    assert!(persona.contains(&format!("Meta turned to her, here, just now.\n\n{read}")), "{persona}");
-    // The Interpreter's stream is as it was: no bridge.
-    let speech = interpret::speech_prompt(&packet, "Meta turned to her, here, just now.", "y", &Tuning::default());
-    assert!(!speech.contains("Then she reads") && speech.contains(&packet.heard), "{speech}");
-}
-
-/// An unbonded sender: the bridge names them as the also-here line does (K53's `Who`); their lines below name them as the
-/// Persona reads the room, display name and id.
-#[test]
-fn k22_the_persona_reads_an_unbonded_senders_words_as_the_arrival() {
-    let room = Room { messages: vec![message("#swarm:gamecult.org", "@deru:gamecult.org", "Deru", "Eureka, quick one", 2, true)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
-    let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
-    assert_eq!(
-        narrate::read_after(&packet),
-        format!(
-            "Then she reads what \"Deru\", someone she does not know wrote to her, here, just now:\n\"Deru\" (@deru:gamecult.org), in #swarm:gamecult.org: \"Eureka, quick one\"\n\nThe room: {}",
-            packet.speaking
-        )
-    );
-}
-
-/// The bridge's who and where are the arrival's: the same name and place as the act on the person's own line, for a
-/// bonded and an unbonded sender, here and in another room.
-#[test]
-fn k22_the_bridge_names_who_and_where_as_the_arrival_does() {
-    const SW: &str = "#swarm:gamecult.org";
-    const LAB: &str = "#lab:gamecult.org";
-    for (sender, display, name, bonded) in [(OPERATOR, "Meta", "Meta, the operator".to_owned(), true), ("@deru:gamecult.org", "Deru", "\"Deru\", someone she does not know".to_owned(), false)] {
-        for (room, place) in [(SW, "here".to_owned()), (LAB, format!("in {LAB}"))] {
-            let here = Room { messages: vec![message(room, sender, display, "Eureka, a word", 2, true)], here: Some(SW.into()), ..Room::default() };
-            let packet = packet_of(TurnKind::Chat, &state(), &here, &History::default(), 1);
-            let arrival = match (bonded, place.as_str()) {
-                (true, _) => format!(" Just now {name} turned to her, {place}."),
-                (false, "here") => format!("{name}, who turned to her just now"),
-                (false, _) => format!("{name}, who turned to her just now, {place}"),
-            };
-            assert!(packet.context.contains(&arrival), "{name} {place}: {}", packet.context);
-            assert!(packet.bridged.starts_with(&format!("Then she reads what {name} wrote to her, {place}, just now:\n")), "{name} {place}: {}", packet.bridged);
-        }
-    }
-}
-
-/// Two senders: one bridge each, in the order their first line came, each followed by that person's lines alone.
-#[test]
-fn k22_each_sender_gets_a_bridge_of_their_own() {
-    const SW: &str = "#swarm:gamecult.org";
-    let room = Room {
-        messages: vec![
-            message(SW, OPERATOR, "Meta", "Eureka, are you around?", 3, true),
-            message(SW, "@deru:gamecult.org", "Deru", "Eureka, quick one", 2, true),
-            message(SW, OPERATOR, "Meta", "Also the door.", 1, true),
-        ],
-        here: Some(SW.into()),
-        ..Room::default()
-    };
-    let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
-    assert!(
-        packet.bridged.starts_with(
-            "Then she reads what Meta, the operator wrote to her, here, just now:\nMeta, the operator, in #swarm:gamecult.org: \"Eureka, are you around?\"\nMeta, the operator, in #swarm:gamecult.org: \"Also the door.\"\n\nThen she reads what \"Deru\", someone she does not know wrote to her, here, just now:\n\"Deru\" (@deru:gamecult.org), in #swarm:gamecult.org: \"Eureka, quick one\""
-        ),
-        "{}",
-        packet.bridged
-    );
-    for line in packet.heard.lines() {
-        assert!(packet.bridged.contains(line), "every heard line is read: {line}");
-    }
-}
-
-/// No arrival, no bridge: a beat, and a chat turn no one turned to her, read as they did, the cues first.
-#[test]
-fn k22_a_turn_without_an_arrival_reads_as_it_did() {
-    let minds = Room { tail: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "", "lunch?", 90, false), message("#swarm:gamecult.org", "@kiko:gamecult.org", "", "later", 80, false)], ..Room::default() };
-    let beat = packet_of(TurnKind::Beat, &state(), &minds, &History::default(), 1);
-    assert!(beat.bridged.is_empty() && !beat.speaking.is_empty() && !beat.heard.is_empty());
-    assert_eq!(narrate::read_after(&beat), format!("The room: {}\n{}", beat.speaking, beat.heard));
-    let chatter = Room { messages: vec![message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "hi all", 1, false)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
-    let chat = packet_of(TurnKind::Chat, &state(), &chatter, &History::default(), 1);
-    assert!(chat.bridged.is_empty() && !chat.heard.is_empty(), "{}", chat.bridged);
-}
-
-/// The bridge in her pronouns (16.19.7).
-#[test]
-fn k22_the_bridge_is_in_her_pronouns() {
-    for (pronouns, bridge) in [
-        ("she/her", "Then she reads what Meta wrote to her, here, just now:"),
-        ("he/him", "Then he reads what Meta wrote to him, here, just now:"),
-        ("they/them", "Then they read what Meta wrote to them, here, just now:"),
-    ] {
-        assert_eq!(select::bridge(select::forms(&json!({ "presentation": { "pronouns": pronouns } })), "Meta", "here"), bridge);
-    }
-}
-
-/// Her state holding `entries` promises to Meta made two days ago, the first `blocked`, the rest open, and one kept.
-fn promising(entries: usize) -> Value {
-    let made = (now() - chrono::Duration::days(2)).to_rfc3339();
-    let mut with = state();
-    let mut list: Vec<Value> = (0..entries)
-        .map(|at| json!({ "id": format!("c-r1-t1-{at}"), "to": OPERATOR, "room": "#swarm:gamecult.org", "event": format!("{at}"), "madeAt": made, "words": format!("I'll send the render tonight, part {at}."), "status": if at == 0 { "blocked" } else { "open" }, "closedAt": null, "closedBy": null, "extensions": {} }))
-        .collect();
-    list.push(json!({ "id": "c-kept", "to": OPERATOR, "room": "#swarm:gamecult.org", "event": "9", "madeAt": made, "words": "KEPT-ONE", "status": "kept", "closedAt": made, "closedBy": { "act": "said", "event": "10", "words": "done" }, "extensions": {} }));
-    with["commitments"] = json!(list);
-    with
-}
-
-/// Map 16.22.1 as 16.23.1 moves it: her open promises are in her view, after the narration, every one whole with her own
-/// words, oldest first, in code's third person; a blocked one says she has no way to do it yet; a closed one is not shown.
-/// The Projector gets nothing of them. The Interpreter lists them all by id. Past `promises_bytes` none is dropped: every
-/// one is still shown, and the report says they overflowed (the coordinator's K25 rule).
-#[test]
-fn k22_her_open_promises_are_in_her_view_whole_and_the_interpreters_list() {
-    let packet = packet_of(TurnKind::Chat, &promising(1), &chat_room(), &History::default(), 1);
-    let line = "Her promises:\n- to Meta, the operator, Tuesday afternoon, in #swarm:gamecult.org, her promise: \"I'll send the render tonight, part 0.\". She has no way to do it yet.";
-    assert!(packet.in_view.starts_with(line) && !packet.in_view.contains("KEPT-ONE"), "{}", packet.in_view);
-    assert!(!packet.context.contains("open promises") && !narrate::projector_prompt(&packet, &Tuning::default()).contains("render tonight"), "the Projector gets nothing of them");
-    assert_eq!((packet.promises.len(), packet.promises[0].id.as_str(), packet.promises[0].entry.as_str()), (1, "c1", "c-r1-t1-0"));
-    let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &Tuning::default());
-    assert!(speech.contains("Her promises, open and closed in this conversation, as id \u{2014} to whom: words:\n- c1 \u{2014} to Meta, the operator (@meta:gamecult.org), which she has no way to do, made 2026-11-17 14:05 UTC in #swarm:gamecult.org: \"I'll send the render tonight, part 0.\""), "{speech}");
-    let persona = narrate::persona_prompt(&packet, "The room is warm.", &Tuning::default());
-    assert!(persona.contains(line) && !persona.contains("c1") && !persona.contains("c-r1-t1-0"), "in her view, with no id: {persona}");
-    // A beat shows them too: they are facts about her, not about the turn.
-    assert!(packet_of(TurnKind::Beat, &promising(1), &chat_room(), &History::default(), 1).in_view.contains("Her promises:"));
-    // Past the guard: every one shown, oldest first, none dropped, and the overflow reported.
-    let mut tight = Tuning::default();
-    tight.select.promises_bytes = 300;
-    let crowded = packet_tuned(TurnKind::Chat, &promising(12), &chat_room(), &History::default(), 1, &tight);
-    assert!((0..12).all(|at| crowded.in_view.contains(&format!("part {at}."))) && crowded.promises.len() == 12 && crowded.promises_over, "{}", crowded.in_view);
-    assert!(crowded.in_view.find("part 0.") < crowded.in_view.find("part 11."), "oldest first");
-    assert!(!crowded.in_view.contains("not shown") && !crowded.in_view.contains("made before"), "no count and no cut");
-}
-
-/// Map 16.22.1 and 16.22.7: a close is told once, in the outcome of the turn after it; a refused close says the promise
-/// stands and why.
-#[test]
-fn k22_a_closed_promise_is_told_once_in_the_next_outcome() {
-    let entry = |status: &str| json!({ "id": "c-r1-t1-1", "to": OPERATOR, "room": "#swarm:gamecult.org", "event": "7", "madeAt": "2026-11-19T10:00:00Z", "words": "I'll send the render tonight.", "status": status });
-    let listed = json!([{ "id": "c1", "entry": "c-r1-t1-1", "status": "blocked", "to": OPERATOR, "to_name": "Meta", "place": "in #swarm:gamecult.org", "made": "a day ago", "words": "I'll send the render tonight." }]);
-    let record = json!({ "interpreter": { "said": [], "refused": [], "gaps": [], "heard": [], "promises": listed }, "posted": [], "committed": {
-        "closed": [{ "entry": entry("released"), "how": "released", "to_name": "Meta", "by": "Meta" }],
-        "refused": [{ "proposal": { "kind": "promise_close", "promise": "c1", "how": "kept", "evidence": { "draft": 1 } }, "reason": "blocked_not_keepable" }]
-    } });
-    let told = outcome::outcome_of(&record, &crate::projection::select::Names::none()).unwrap().lines(select::forms(&state()));
-    assert_eq!(told, [
-        "- Her record still shows her promise to Meta, \"I'll send the render tonight.\", blocked: she has no way to do it, so it was not kept.",
-        "- Meta let her off her promise: \"I'll send the render tonight.\". It is closed.",
-    ]);
-    let withdrawn = json!({ "interpreter": { "said": [], "heard": [] }, "posted": [], "committed": { "closed": [{ "entry": entry("withdrawn"), "how": "withdrawn", "to_name": "Meta", "by": null }], "refused": [] } });
-    assert_eq!(outcome::outcome_of(&withdrawn, &crate::projection::select::Names::none()).unwrap().lines(select::forms(&state())), ["- Her promise to Meta, \"I'll send the render tonight.\", is closed: she withdrew it in #swarm:gamecult.org."]);
-}
-
 // ---------------------------------------------------------------------------------------------
 // K23: her domain (map 16.22.2).
 
@@ -2812,27 +2641,24 @@ fn k43_x1_r1_her_decline_is_hers_to_read() {
     }
 }
 
-/// K43 (map 16.29.10, 16.29.7's E.2 r6): her last turn's two lines and the promise she withdrew are in front of her
-/// verbatim, though Kiko's line this turn repeats runs of them; the R15 guard showed both lines as not shown, and she then
+/// K43 (map 16.29.10, 16.29.7's E.2 r6): her last turn's two lines are in front of her verbatim, though Kiko's line this turn repeats runs of them; the R15 guard showed both lines as not shown, and she then
 /// confessed to a line she never said. The record is in E.2 r5's shape, not its text.
 #[test]
 fn k43_e2_r6_her_own_lines_are_in_front_of_her() {
     const SW: &str = "#swarm:gamecult.org";
     const KIKO: &str = "@kiko:gamecult.org";
-    let (first, second, promise) = ("Kiko, I can't attach files from here, so the door-fix diff isn't coming as a file.", "Paste the door code here and I'll walk through the fix with you line by line.", "I'll send the door-fix diff as a file.");
-    let entry = json!({ "id": "c-r1-t1-1", "to": KIKO, "room": SW, "event": "7", "madeAt": "2026-11-19T10:00:00Z", "words": promise, "status": "withdrawn" });
+    let (first, second) = ("Kiko, I can't attach files from here, so the door-fix diff isn't coming as a file.", "Paste the door code here and I'll walk through the fix with you line by line.");
     let record = json!({
         "interpreter": { "room": SW, "said": [{ "room": SW, "text": first }, { "room": SW, "text": second }], "refused": [], "gaps": [] },
         "posted": [{ "event": "e1", "room": SW, "text": first }, { "event": "e2", "room": SW, "text": second }],
-        "committed": { "closed": [{ "entry": entry, "how": "withdrawn", "to_name": "Kiko", "by": null }], "refused": [] },
     });
     let kiko = "wait, the door-fix diff isn't coming as a file? ok, walk through the fix with you line by line works";
     assert!(shares_a_run(first, kiko) && shares_a_run(second, kiko));
     let room = Room { messages: vec![message(SW, KIKO, "Kiko", kiko, 2, true)], here: Some(SW.into()), ..Room::default() };
     let packet = packet_of(TurnKind::Chat, &state(), &room, &with_last(&record), 1);
     let spoken = select::spoken;
-    assert_eq!(outcome_block(&packet), format!("What came of her last turn:\n- {SW} has, from her: {}.\n- {SW} has, from her: {}.\n- Her promise to Kiko, {}, is closed: she withdrew it in {SW}.", spoken(first), spoken(second), spoken(promise)), "{}", packet.in_view);
-    assert_eq!(outcome_events(&packet), [format!("- {SW} has a line from her."), format!("- {SW} has a line from her."), format!("- Her promise to Kiko is closed: she withdrew it in {SW}.")], "{}", packet.context);
+    assert_eq!(outcome_block(&packet), format!("What came of her last turn:\n- {SW} has, from her: {}.\n- {SW} has, from her: {}.", spoken(first), spoken(second)), "{}", packet.in_view);
+    assert_eq!(outcome_events(&packet), [format!("- {SW} has a line from her."), format!("- {SW} has a line from her.")], "{}", packet.context);
     assert!(!narrate::projector_prompt(&packet, &Tuning::default()).contains("door-fix"));
 }
 
@@ -2859,87 +2685,28 @@ fn k43_no_quote_guard_is_left_in_projection() {
     assert!(read >= 10, "{read}");
 }
 
-/// B2, and 16.23.4: her own posted lines are never what she was sent, and her promises are in her view whole: not
-/// withheld for her own line in the room, nor for someone repeating them.
-#[test]
-fn b2_her_promise_words_are_never_withheld() {
-    let mut room = chat_room();
-    room.messages.push(message("#swarm:gamecult.org", OWN, "Eureka", "Meta, I'll send the render tonight, part 0.", 30, false));
-    let packet = packet_of(TurnKind::Chat, &promising(1), &room, &History::default(), 1);
-    assert!(packet.in_view.contains("her promise: \"I'll send the render tonight, part 0.\"."), "{}", packet.in_view);
-    assert!(!packet.bodies.iter().any(|body| body.contains("part 0")), "{:?}", packet.bodies);
-    let mut echoed = chat_room();
-    echoed.messages.push(message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "she said she'll send the render tonight, part 0.", 1, false));
-    let packet = packet_of(TurnKind::Chat, &promising(1), &echoed, &History::default(), 1);
-    assert!(packet.in_view.contains("her promise: \"I'll send the render tonight, part 0.\"."), "{}", packet.in_view);
-}
-
-/// K27 (map 16.24.2): her view shows a promise said again once, with its original words and each time she said it again.
-#[test]
-fn k27_her_view_shows_a_reaffirmed_promise_once() {
-    let mut with = promising(1);
-    with["commitments"][0]["reaffirmed"] = json!([{ "at": (now() - chrono::Duration::hours(3)).to_rfc3339(), "event": "11", "words": "I'll send the render tonight, promise." }]);
-    let packet = packet_of(TurnKind::Chat, &with, &chat_room(), &History::default(), 1);
-    assert!(packet.in_view.contains("her promise: \"I'll send the render tonight, part 0.\". Said again this morning: \"I'll send the render tonight, promise.\". She has no way to do it yet."), "{}", packet.in_view);
-    assert_eq!(packet.in_view.matches("render tonight, part 0").count(), 1);
-}
-
-/// K28 (map 16.24.3): a promise a read could not find is told in her view as one she looked for and could not find.
-#[test]
-fn k28_her_view_says_she_looked_and_could_not_find_it() {
-    let mut with = promising(1);
-    with["commitments"][0]["blockedBy"] = json!({ "act": "read", "n": 1, "what": "GameCult/Bifrost#89 on the forge" });
-    let packet = packet_of(TurnKind::Chat, &with, &chat_room(), &History::default(), 1);
-    assert!(packet.in_view.contains("\"I'll send the render tonight, part 0.\". She looked and could not find it."), "{}", packet.in_view);
-}
-
 /// Whether `text` holds a clock time: a digit, a colon, two digits ("15:10", "9:05").
 fn has_clock_time(text: &str) -> bool {
     text.as_bytes().windows(4).any(|w| w[0].is_ascii_digit() && w[1] == b':' && w[2].is_ascii_digit() && w[3].is_ascii_digit())
 }
 
-/// Soul's R7 timestamp ledger: nothing she reads carries a clock time, so she has none to recite. Her promises (made,
-/// said again), her domain's headings, the room's lines and the hour itself are coarse and relative; the Interpreter's
+/// Soul's R7 timestamp ledger: nothing she reads carries a clock time, so she has none to recite. Her domain's headings, the room's lines and the hour itself are coarse and relative; the Interpreter's
 /// prompt keeps the exact time.
 #[test]
 fn r7_no_clock_time_appears_anywhere_in_the_persona_prompt() {
     let tuning = Tuning::default();
-    let mut with = promising(2);
-    with["commitments"][1]["reaffirmed"] = json!([{ "at": (now() - chrono::Duration::minutes(40)).to_rfc3339(), "event": "11", "words": "Still on it." }]);
+    let with = state();
     let (operators, minds, history, room) = (operators(), minds(), History::default(), chat_room());
     let digest = nine();
     let inputs = Inputs { kind: TurnKind::Chat, state: &with, room: &room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed: 1, affordances: CAN, domain: Some(&digest), exchange: None };
     let packet = select(&inputs, &tuning);
     let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
-    assert!(persona.contains("Said again about half an hour ago: \"Still on it.\"") && persona.contains("New since she last looked (this morning):"), "{persona}");
+    assert!(persona.contains("New since she last looked (this morning):"), "{persona}");
     assert!(!has_clock_time(&persona), "{persona}");
     assert!(!has_clock_time(&narrate::projector_prompt(&packet, &tuning)), "nor in the narration she reads");
-    assert!(interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning).contains("made 2026-11-17 14:05 UTC"), "the Interpreter keeps the exact time");
     for (minutes, words) in [(0, "just now"), (5, "a few minutes ago"), (30, "about half an hour ago"), (60, "about an hour ago"), (120, "earlier this afternoon"), (300, "this morning"), (60 * 13, "last night"), (60 * 20, "yesterday evening"), (60 * 17, "late yesterday evening"), (60 * 24 * 3, "Monday afternoon"), (60 * 24 * 9, "10 November")] {
         assert_eq!(select::coarse(now() - chrono::Duration::minutes(minutes), now()), words, "{minutes} min before");
     }
-}
-
-/// Soul's R7: a promise closed in this conversation stays in her view, marked closed and how, while the conversation
-/// lasts; one closed before it began is gone. K36 (map 16.28.3): the Interpreter lists the closed one too, by id, with
-/// what closed it, so her words can reopen it.
-#[test]
-fn r7_a_promise_closed_in_this_conversation_stays_in_view_marked_closed() {
-    let tuning = Tuning::default();
-    let mut with = promising(1);
-    with["commitments"][1]["closedAt"] = json!((now() - chrono::Duration::minutes(5)).to_rfc3339());
-    with["commitments"].as_array_mut().unwrap().push(json!({ "id": "c-old", "to": OPERATOR, "room": "#swarm:gamecult.org", "event": "7", "madeAt": (now() - chrono::Duration::days(1)).to_rfc3339(), "words": "WITHDRAWN-LONG-AGO", "status": "withdrawn", "closedAt": (now() - chrono::Duration::hours(2)).to_rfc3339(), "closedBy": null, "extensions": {} }));
-    let (operators, minds, history, room) = (operators(), minds(), History::default(), chat_room());
-    let exchange = crate::projection::exchange::Exchange { since: Some(now() - chrono::Duration::minutes(20)), ..Default::default() };
-    let inputs = |exchange| Inputs { kind: TurnKind::Chat, state: &with, room: &room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed: 1, affordances: CAN, domain: None, exchange };
-    let packet = select(&inputs(Some(&exchange)), &tuning);
-    assert!(packet.in_view.contains("her promise: \"KEPT-ONE\". Closed: she kept it a few minutes ago."), "{}", packet.in_view);
-    assert!(!packet.in_view.contains("WITHDRAWN-LONG-AGO"), "closed before the conversation began: gone");
-    assert_eq!(packet.promises.iter().map(|promise| (promise.id.as_str(), promise.entry.as_str())).collect::<Vec<_>>(), [("c1", "c-r1-t1-0"), ("c2", "c-kept")], "the Interpreter lists what she sees");
-    let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning);
-    assert!(speech.contains("- c2 \u{2014} to Meta, the operator (@meta:gamecult.org), closed: kept 2026-11-19 14:00 UTC, by \"done\", made 2026-11-17 14:05 UTC in #swarm:gamecult.org: \"KEPT-ONE\""), "{speech}");
-    assert!(!speech.contains("WITHDRAWN-LONG-AGO"), "a close she cannot see is not listed");
-    assert!(!select(&inputs(None), &tuning).in_view.contains("KEPT-ONE"), "no conversation, no closed promise");
 }
 
 /// Soul's R8: no code frame that reaches the Persona says "plain" or "plainly": the speech form's "what her thought makes
@@ -2949,52 +2716,12 @@ fn r8_nothing_code_writes_for_the_persona_says_plain() {
     let tuning = Tuning::default();
     let form = narrate::persona_speech_form(&packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1));
     assert!(form.contains("not every draft goes out") && !form.to_lowercase().contains("plain"), "{form}");
-    let mut with = promising(1);
-    with["commitments"][0]["reaffirmed"] = json!([{ "at": now().to_rfc3339(), "event": "11", "words": "Still on it." }]);
+    let with = state();
     let (operators, minds, history, room) = (operators(), minds(), History::default(), chat_room());
     let digest = nine();
     let inputs = Inputs { kind: TurnKind::Chat, state: &with, room: &room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed: 1, affordances: CAN, domain: Some(&digest), exchange: None };
     let persona = narrate::persona_prompt(&select(&inputs, &tuning), "The room is warm.", &tuning);
     assert!(!persona.to_lowercase().contains("plain"), "{persona}");
-}
-
-/// K34 (map 16.27): her view names exactly what an open promise needs read, and says she read it only when her receipt
-/// answers that need: not for a search, not for a receipt of something else, not for a time that is no time.
-#[test]
-fn k34_her_view_shows_the_exact_need_and_whether_it_was_read() {
-    let view = |needs: Value, receipt: Option<(&str, &str)>| {
-        let mut with = promising(1);
-        with["commitments"][0]["status"] = json!("open");
-        with["commitments"][0]["needs"] = needs;
-        if let Some((at, of)) = receipt {
-            with["commitments"][0]["readAt"] = json!(at);
-            with["commitments"][0]["readId"] = json!("r1-t2-r1");
-            with["commitments"][0]["readOf"] = json!(of);
-        }
-        packet_of(TurnKind::Chat, &with, &chat_room(), &History::default(), 1).in_view
-    };
-    let pr = json!({ "kind": "read", "request": { "kind": "repo", "target": "GameCult/Bifrost#85" } });
-    let earlier = (now() - chrono::Duration::hours(3)).to_rfc3339();
-    assert!(view(pr.clone(), Some((&earlier, "repo:gamecult/bifrost#85"))).contains("It needs her to read GameCult/Bifrost#85 on the forge: she read it this morning."));
-    for receipt in [None, Some((earlier.as_str(), "repo:gamecult/bifrost")), Some(("yesterday", "repo:gamecult/bifrost#85"))] {
-        assert!(view(pr.clone(), receipt).contains("It needs her to read GameCult/Bifrost#85 on the forge, and she has not read it yet."), "{receipt:?}");
-    }
-    let search = json!({ "kind": "read", "request": { "kind": "repo", "target": "GameCult/Bifrost?q=passkey cooling" } });
-    let shown = view(search, Some((&earlier, "repo:gamecult/bifrost?q=cooling passkey")));
-    assert!(shown.contains("It needs her to read what a search of GameCult/Bifrost for \"passkey cooling\" finds, and she has not read that yet."), "{shown}");
-}
-
-/// K36 (map 16.28.3): a promise her own words reopened says why it is open again, in her words, and its old close and
-/// receipt are gone from her view.
-#[test]
-fn k36_her_view_says_why_it_is_open_again() {
-    let mut with = promising(1);
-    with["commitments"][0]["status"] = json!("blocked");
-    with["commitments"][0]["needs"] = json!({ "kind": "lacking" });
-    with["commitments"][0]["reopened"] = json!([{ "at": (now() - chrono::Duration::minutes(5)).to_rfc3339(), "words": "I read only the description, not the diff" }]);
-    let view = packet_of(TurnKind::Chat, &with, &chat_room(), &History::default(), 1).in_view;
-    let line = "- to Meta, the operator, Tuesday afternoon, in #swarm:gamecult.org, her promise: \"I'll send the render tonight, part 0.\". Reopened a few minutes ago: \"I read only the description, not the diff\". She has no way to do it yet.";
-    assert!(view.lines().any(|shown| shown == line), "{view}");
 }
 
 // ---------------------------------------------------------------------------------------------

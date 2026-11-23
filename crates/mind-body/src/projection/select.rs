@@ -35,7 +35,6 @@ use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::Affordance;
-use super::commit::Needs;
 use super::domain::{About, Digest, Item, floor_minute};
 use super::exchange::{self, Exchange};
 use super::outcome::Outcome;
@@ -334,22 +333,16 @@ pub(crate) struct Packet {
     pub clipped: Vec<String>,
     /// The lines of hers she may add to this turn, for the Interpreter alone (map 16.17).
     pub amendable: Vec<Amendable>,
-    /// The lines of others she may reply to this turn, for the Interpreter alone (map 16.20.8 (D), K20); a release of a
-    /// promise of hers cites one of them (16.22.7).
+    /// The lines of others she may reply to this turn, for the Interpreter alone (map 16.20.8 (D), K20).
     pub quotable: Vec<Quotable>,
-    /// Her promises the packet shows her, open and closed in this conversation, for the Interpreter's list (map 16.22.1,
-    /// 16.28.3).
-    pub promises: Vec<Promised>,
     /// The lines of her domain the packet shows her, for the Interpreter's view by id (map 16.22.2).
     pub domain: Vec<DomainLine>,
     /// The window the domain section shows and what it left out: the report's, never a model's.
     pub domain_shown: DomainShown,
     /// What is in front of her this moment besides the room (map 16.23.1, 16.29.10): what came of her last turn, her words
-    /// verbatim; her open promises; then her domain, rendered by code, whole and without ids, for the Persona after the
+    /// verbatim; her side of the conversation; then her domain, rendered by code, whole and without ids, for the Persona after the
     /// narration. Never the Projector's.
     pub in_view: String,
-    /// Her promises took more than `promises_bytes`: every one is still shown, and the report says so.
-    pub promises_over: bool,
     /// When the turn is, unix ms: when the lines she posts this turn were written.
     pub now_ms: u64,
     /// Her own Matrix id: her pronouns are not listed among the people named (`named_pronouns`).
@@ -381,35 +374,11 @@ pub(crate) struct Quotable {
     pub id: String,
     pub event: String,
     pub room: String,
-    /// Who said it, as the packet names them (`name_of`), and their Matrix id: a release is checked against it (16.22.7).
+    /// Who said it, as the packet names them (`name_of`), and their Matrix id.
     pub who: String,
     pub sender: String,
     pub at_ms: u64,
     pub text: String,
-}
-
-/// A promise of hers as this packet lists it (map 16.22.1, 16.28.3): for the Interpreter, by `id` (`c1`, `c2`), to propose a
-/// close or a reopen against; `entry` is the state's id, never shown to a model, and `status` what she was shown, which the commit
-/// checks the entry against (4.4).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct Promised {
-    pub id: String,
-    pub entry: String,
-    pub status: String,
-    /// Whom to: a Matrix id, none for the room; and as the packet names them.
-    pub to: Option<String>,
-    pub to_name: String,
-    /// Where she made it, as the packet says it ("in #minds:gamecult.org", "in a direct message"), and when: exact, for
-    /// the Interpreter; her view says it coarsely (`coarse`).
-    pub place: String,
-    pub made: DateTime<Utc>,
-    pub words: String,
-    /// What keeping it needs, as her state holds it (map 16.25.2): the Interpreter's list says it in code's words, and a
-    /// read target of an open one stays in front of her (`read::reach`).
-    pub needs: Option<Needs>,
-    /// The entry whole, as her state held it when the packet was built: the turn's starting copy, which the commit
-    /// compares the entry against, so an outside put wins on any field it changed (4.4, B6). Never shown to a model.
-    pub held: Value,
 }
 
 /// A line of her domain as this packet shows it (map 16.22.2): by `id` (`d1`, `d2`) in the Interpreter's view only, so a
@@ -804,16 +773,6 @@ pub(crate) struct Names<'a> {
 impl<'a> Inputs<'a> {
     pub(crate) fn names(&self) -> Names<'a> {
         Names { state: self.state, people: self.people, room: self.room }
-    }
-}
-
-#[cfg(test)]
-impl Names<'static> {
-    /// No state, no one and no room: a test's, for an outcome whose Projector form it does not read.
-    pub(crate) fn none() -> Self {
-        static STATE: Value = Value::Null;
-        static ROOM: Room = Room { messages: Vec::new(), tail: Vec::new(), here: None, last_heard: Vec::new(), direct: Vec::new(), own: Vec::new() };
-        Names { state: &STATE, people: People { operators: &[], minds: &[], own_sender: "" }, room: &ROOM }
     }
 }
 
@@ -1823,8 +1782,8 @@ fn body_lines(state: &Value, can: &[Affordance], her: Forms, body_bytes: usize) 
 // The packet.
 
 /// The sections of a packet's context, in the order they are rendered (map 16.5, I16.4). Each heading says what kind of
-/// text its lines are; the Projector's frame says once what the headings mean. Her open promises and her domain are not
-/// among them: they are in her view, after the narration, whole (`Packet::in_view`, map 16.23.1).
+/// text its lines are; the Projector's frame says once what the headings mean. Her side of the conversation and her domain
+/// are not among them: they are in her view, after the narration, whole (`Packet::in_view`, map 16.23.1).
 #[derive(Clone, Copy)]
 enum Section {
     /// What came of her last turn (`outcome`, map 16.16): first, so she meets it before anything else; its events only, no
@@ -1867,7 +1826,6 @@ fn guards(tuning: &Tuning, her: Forms) -> [usize; SECTIONS] {
     [select.outcome_bytes, select.here_bytes, select.body_bytes, people_guard(tuning, her), select.notes_bytes]
 }
 
-/// How long ago a promise was made, in words.
 /// A moment as she reads it (Soul's R7 timestamp ledger): coarse and relative, never a clock time, so nothing she reads
 /// gives her a time to recite. "just now", "a few minutes ago", "about half an hour ago", "about an hour ago", "earlier
 /// this afternoon", "this morning", "last night", "yesterday evening", "Thursday afternoon", "13 November". Exact times
@@ -1905,90 +1863,6 @@ fn part_of_day(at: DateTime<Utc>) -> &'static str {
         17..21 => "evening",
         _ => "night",
     }
-}
-
-/// Her promises in her view (map 16.22.1, 16.23.1): every `open` or `blocked` entry of her state's `commitments`, oldest
-/// first, whole, with her own words, never withheld and never dropped. A dropped promise is what produced the r6 denials,
-/// so past `promises_bytes` every one is still rendered and the overflow is reported. A promise closed in this
-/// conversation (K26's window) stays listed, marked closed and how, until the conversation ends (Soul's R7). The
-/// Interpreter lists every one she sees, by id, open and closed alike, so her words can reopen a close (map 16.28.3).
-fn open_promises(inputs: &Inputs, her: Forms) -> (Vec<Promised>, String) {
-    let open = |entry: &Value| matches!(text(entry, &["status"]), "open" | "blocked");
-    let conversation = inputs.exchange.and_then(|exchange| exchange.since);
-    let closed_in_it = |entry: &Value| {
-        matches!(text(entry, &["status"]), "kept" | "withdrawn" | "released")
-            && conversation.zip(DateTime::parse_from_rfc3339(text(entry, &["closedAt"])).ok()).is_some_and(|(since, at)| at.with_timezone(&Utc) >= since)
-    };
-    let mut entries: Vec<(DateTime<Utc>, &Value)> = items(inputs.state, &["commitments"])
-        .iter()
-        .filter(|entry| open(entry) || closed_in_it(entry))
-        .map(|entry| (DateTime::parse_from_rfc3339(text(entry, &["madeAt"])).map_or(inputs.now, |at| at.with_timezone(&Utc)), entry))
-        .collect();
-    entries.sort_by_key(|(at, _)| *at);
-    let shown: Vec<Promised> = entries
-        .iter()
-        .enumerate()
-        .map(|(at, (made, entry))| {
-            let to = entry.get("to").and_then(Value::as_str).map(str::to_owned);
-            let room = text(entry, &["room"]);
-            Promised {
-                id: format!("c{}", at + 1),
-                entry: text(entry, &["id"]).to_owned(),
-                status: text(entry, &["status"]).to_owned(),
-                to_name: to.as_deref().map_or_else(|| "the room".to_owned(), |to| sender_name(to, inputs)),
-                to,
-                place: if room_kind(inputs, room) == RoomKind::Direct { "in a direct message".to_owned() } else { format!("in {room}") },
-                made: *made,
-                words: text(entry, &["words"]).to_owned(),
-                needs: serde_json::from_value(entry["needs"].clone()).ok(),
-                held: (*entry).clone(),
-            }
-        })
-        .collect();
-    if shown.is_empty() {
-        return (Vec::new(), String::new());
-    }
-    let lines: Vec<String> = shown
-        .iter()
-        .map(|promise| {
-            // Closed in this conversation, and how.
-            let closed_at = || promise.held["closedAt"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map_or_else(String::new, |at| format!(" {}", coarse(at.with_timezone(&Utc), inputs.now)));
-            let closed = match promise.status.as_str() {
-                "kept" => format!(" Closed: {} kept it{}.", her.subj, closed_at()),
-                "withdrawn" => format!(" Closed: {} withdrew it{}.", her.subj, closed_at()),
-                "released" => format!(" Closed: {} released {} from it{}.", promise.to_name, her.obj, closed_at()),
-                _ => String::new(),
-            };
-            // Blocked by a read that found nothing (map 16.24.3), or by having no way to do it.
-            let blocked = match (promise.status.as_str(), promise.held["blockedBy"]["act"].as_str()) {
-                ("blocked", Some("read")) => format!(" {} looked and could not find it.", her.cap_subj),
-                ("blocked", _) => format!(" {} {} no way to do it yet.", her.cap_subj, her.has),
-                _ => String::new(),
-            };
-            // What an open promise needs read, exactly, and whether she has read that: her receipt on the entry (map 16.26,
-            // 16.27), or a read of this conversation that found it (K64). A search finds things and reads none, so a promise
-            // that needs one needs what it finds read. A read made before the promise keeps it by what she has (K64).
-            let read_here = |request: &crate::projection::read::ReadRequest| inputs.exchange.and_then(|exchange| exchange.tried.iter().find(|tried| tried.found && tried.key == request.normal())).map(|tried| tried.at);
-            let before = promise.held["readBefore"]["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.with_timezone(&Utc));
-            let reading = match (&promise.needs, promise.status.as_str(), before) {
-                (Some(Needs::Words), "open", Some(at)) => format!(" {} read it {}, before this promise; what {} {} keeps it.", her.cap_subj, coarse(at, inputs.now), her.subj, her.has),
-                (Some(Needs::Read { request }), "open", _) if request.search() => format!(" It needs {} to read what {} finds, and {} {} not read that yet.", her.obj, request.what(her), her.subj, her.has),
-                (Some(Needs::Read { request }), "open", _) => match crate::projection::commit::receipt(&promise.held).or_else(|| read_here(request)) {
-                    Some(at) => format!(" It needs {} to read {}: {} read it {}.", her.obj, request.what(her), her.subj, coarse(at, inputs.now)),
-                    None => format!(" It needs {} to read {}, and {} {} not read it yet.", her.obj, request.what(her), her.subj, her.has),
-                },
-                _ => String::new(),
-            };
-            // Each time she said it again, verbatim (map 16.24.2).
-            let when = |said: &Value| said["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map_or_else(|| "since".to_owned(), |at| coarse(at.with_timezone(&Utc), inputs.now));
-            let again: String = promise.held["reaffirmed"].as_array().into_iter().flatten().map(|said| format!(" Said again {}: {}.", when(said), spoken(said["words"].as_str().unwrap_or_default()))).collect();
-            // Each time her own words reopened it, verbatim, so she sees why it is open again (map 16.28.3).
-            let reopened: String = promise.held["reopened"].as_array().into_iter().flatten().map(|said| format!(" Reopened {}: {}.", when(said), spoken(said["words"].as_str().unwrap_or_default()))).collect();
-            format!("- to {}, {}, {}, {} promise: {}.{again}{reopened}{reading}{blocked}{closed}", promise.to_name, coarse(promise.made, inputs.now), promise.place, her.poss, spoken(&promise.words))
-        })
-        .collect();
-    let block = format!("{} promises:\n{}", capitalized(her.poss), lines.join("\n"));
-    (shown, block)
 }
 
 /// Her domain in her view (map 16.23.1, 16.23.3, 16.23.5): every item of the window, whole, newest first, under headings
@@ -2047,12 +1921,10 @@ pub(crate) fn people_guard(tuning: &Tuning, her: Forms) -> usize {
 const SECTIONS: usize = 5;
 
 /// The bytes each section of the context took as rendered, its heading included, and the sections whose guard refused a
-/// line: what `--select-only` reports. `promises` and `domain` are the bytes of those parts of her view (`in_view`), not
-/// of the context.
+/// line: what `--select-only` reports. `domain` is the bytes of that part of her view (`in_view`), not of the context.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct Sections {
     pub outcome: usize,
-    pub promises: usize,
     pub here: usize,
     pub body: usize,
     pub people: usize,
@@ -2117,7 +1989,7 @@ impl Context {
     fn sizes(&self) -> Sections {
         let bytes = |section: Section| self.used[section as usize].saturating_sub(1);
         let names = ["outcome", "here", "body", "people", "notes"];
-        Sections { outcome: bytes(Section::Outcome), promises: 0, here: bytes(Section::Here), body: bytes(Section::Body), people: bytes(Section::People), domain: 0, notes: bytes(Section::Notes), bound: names.into_iter().zip(self.bound).filter_map(|(name, bound)| bound.then_some(name)).collect() }
+        Sections { outcome: bytes(Section::Outcome), here: bytes(Section::Here), body: bytes(Section::Body), people: bytes(Section::People), domain: 0, notes: bytes(Section::Notes), bound: names.into_iter().zip(self.bound).filter_map(|(name, bound)| bound.then_some(name)).collect() }
     }
 }
 
@@ -2238,7 +2110,6 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         context.bound[Section::Outcome as usize] = events.bound || told.bound;
         unshown = told.unshown;
     }
-    let (promises, promises_view) = open_promises(inputs, her);
     let present_ids: BTreeSet<String> = present.iter().map(|(id, _)| id.clone()).collect();
     let bonds = items(inputs.state, &["affect", "socialBonds"]);
     context.force(Section::Here, format!("- now: {}, {}", inputs.now.format("%A %-d %B"), part_of_day(inputs.now)));
@@ -2365,17 +2236,15 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         .map(|(at, posted)| Amendable { id: format!("a{}", at + 1), event: posted.event.clone(), room: posted.room.clone(), text: posted.text.clone() })
         .collect();
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
-    // Her view (map 16.23.1, 16.29.10): what came of her last turn, then her promises, then her domain; the room follows
-    // them in what she reads (`narrate::read_after`).
-    let promises_over = promises_view.len() > tuning.select.promises_bytes;
-    // Her side of the conversation, between her promises and her domain (map 16.24.1).
+    // Her view (map 16.23.1, 16.29.10): what came of her last turn, then her side of the conversation (map 16.24.1), then
+    // her domain; the room follows them in what she reads (`narrate::read_after`).
     let exchange_view = inputs.exchange.map(|exchange| exchange::render(exchange, her, tuning.select.exchange_bytes, inputs.now)).unwrap_or_default();
     let already_read = inputs.exchange.map(|exchange| exchange.tried.clone()).unwrap_or_default();
     let refused_reads = inputs.exchange.map(|exchange| exchange.refused.clone()).unwrap_or_default();
-    let in_view = [outcome_view.as_str(), promises_view.as_str(), exchange_view.as_str(), domain_view.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let in_view = [outcome_view.as_str(), exchange_view.as_str(), domain_view.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
     let mut sections = context.sizes();
-    (sections.promises, sections.domain) = (promises_view.len(), domain_view.len());
+    sections.domain = domain_view.len();
     let now_ms = u64::try_from(inputs.now.timestamp_millis()).unwrap_or_default();
     let readers = here.filter(|room| room_kind(inputs, room) == RoomKind::Direct).map(|room| readers(inputs, room)).unwrap_or_default();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning).iter().map(|line| (name_of(line, inputs), line.sender.clone())).collect(), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), readers, bodies, private, clipped, amendable, quotable, promises, domain, domain_shown, in_view, promises_over, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, refused_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning).iter().map(|line| (name_of(line, inputs), line.sender.clone())).collect(), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), readers, bodies, private, clipped, amendable, quotable, domain, domain_shown, in_view, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, refused_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
 }

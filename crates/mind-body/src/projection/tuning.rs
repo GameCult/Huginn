@@ -32,9 +32,6 @@ const GUIDANCE: &str = "This person is a Mind of the GameCult swarm. {cap_subj} 
 pub(crate) const HERE_ROOM_MIN: usize = 256;
 /// The least `outcome_bytes` may be: the heading and the longest line without her words (a failed turn's) always fit.
 pub(crate) const OUTCOME_ROOM_MIN: usize = 256;
-/// The least `promises_bytes` may be: the heading and the line counting the promises not shown always fit, so none is
-/// dropped silently (I16.11).
-pub(crate) const PROMISES_ROOM_MIN: usize = 128;
 /// The most reads a wake may perform (map 16.22.3: tuning, at most 4).
 const READS_PER_WAKE_MAX: usize = 4;
 /// The least `domain_bytes` may be: the heading and the line counting the lines of her domain not shown always fit (I16.11).
@@ -137,9 +134,6 @@ pub struct SelectTuning {
     pub here_bytes: usize,
     /// What came of her last turn, in bytes, heading included: taken first, under its own guard (map 16.16).
     pub outcome_bytes: usize,
-    /// Her open promises in her view, in bytes, heading included (map 16.23): a measure, never a cut. Every open promise is
-    /// shown whole; past it the report says the promises overflowed.
-    pub promises_bytes: usize,
     /// Her domain in her view, in bytes, headings included (map 16.23.3): her main window on her domain, so generous, Soul's
     /// 3000 B log and a margin. A busier window does not crowd her view: it shrinks from its old end to what fits.
     pub domain_bytes: usize,
@@ -248,7 +242,6 @@ impl Default for SelectTuning {
             notes_bytes: 5120,
             here_bytes: 768,
             outcome_bytes: 1200,
-            promises_bytes: 2000,
             domain_bytes: 4000,
             exchange_bytes: 3000,
             stimulus_bytes: 1500,
@@ -333,7 +326,6 @@ impl Tuning {
             ("select.notes_bytes", select.notes_bytes),
             ("select.here_bytes", select.here_bytes),
             ("select.outcome_bytes", select.outcome_bytes),
-            ("select.promises_bytes", select.promises_bytes),
             ("select.domain_bytes", select.domain_bytes),
             ("select.exchange_bytes", select.exchange_bytes),
             ("select.stimulus_bytes", select.stimulus_bytes),
@@ -368,9 +360,6 @@ impl Tuning {
         }
         if select.outcome_bytes < OUTCOME_ROOM_MIN {
             bail!("select.outcome_bytes must be at least {OUTCOME_ROOM_MIN}, not {}: what came of her last turn always has room", select.outcome_bytes);
-        }
-        if select.promises_bytes < PROMISES_ROOM_MIN {
-            bail!("select.promises_bytes must be at least {PROMISES_ROOM_MIN}, not {}: the line counting the promises not shown always fits", select.promises_bytes);
         }
         let interpreter = &self.interpreter;
         if interpreter.reads_per_wake > READS_PER_WAKE_MAX {

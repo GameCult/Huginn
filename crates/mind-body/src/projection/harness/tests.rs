@@ -474,7 +474,7 @@ fn k24_her_wake_reads_by_intent_from_a_fixture_and_stops_at_the_cap() {
     assert!(report["packet"]["affordances"].as_array().unwrap().contains(&json!("read")));
     // Her next packet opens with what she read, without its content.
     let record = json!({ "interpreter": decision, "posted": [] });
-    let told = crate::projection::outcome::outcome_of(&record, &crate::projection::select::Names::none()).unwrap().lines(crate::projection::select::forms(&control()));
+    let told = crate::projection::outcome::outcome_of(&record).unwrap().lines(crate::projection::select::forms(&control()));
     assert!(told.contains(&"- He read GameCult/Lodur#12 on the forge.".to_owned()) && !told.join("
 ").contains("in front of him now"), "{told:?}");
     assert!(told.iter().any(|line| line == "- He reached for http://example.org/private and could not read it: it is private."), "{told:?}");
@@ -506,7 +506,7 @@ fn k24_a_failed_later_call_keeps_what_was_already_decided() {
         if prompt.contains("Earlier in his moment") {
             return "not the contract".into();
         }
-        json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [] }], "gaps": [], "read": { "kind": "repo", "target": "GameCult/Lodur#12", "quote": "I want to see what changed" } }).to_string()
+        json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null }], "gaps": [], "read": { "kind": "repo", "target": "GameCult/Lodur#12", "quote": "I want to see what changed" } }).to_string()
     });
     let report = wake_of(&fixture, &model);
     let decision = &report["renders"][0]["interpreter"];
@@ -541,7 +541,7 @@ fn k24_the_reply_after_a_read_gets_her_whole_budget_and_a_runaway_draft_is_cut_b
     assert_eq!(persona["words"].as_u64(), Some(words as u64), "her first segment whole; the runaway draft is not in her stream: {persona}");
     assert!(!persona["prose"].as_str().unwrap().contains("<typed>"), "no unclosed draft in her stream: {persona}");
     assert!(decision["cut_by_cap"][0].as_str().is_some_and(|text| text.starts_with("Deru, I opened it")), "{decision}");
-    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] }), &crate::projection::select::Names::none()).unwrap().lines(crate::projection::select::forms(&control()));
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] })).unwrap().lines(crate::projection::select::forms(&control()));
     assert!(told.iter().any(|line| line.contains("finished writing")), "she is told: {told:?}");
 }
 
@@ -577,7 +577,7 @@ reads_per_wake = 1
     let mut decision = report["renders"][0]["interpreter"].clone();
     assert_eq!(decision["read_refused"][0]["why"], "reads_per_wake", "{decision}");
     decision["read_refused"].as_array_mut().unwrap().push(json!({ "read": { "kind": "web", "target": "http://made.up/x", "quote": "x" }, "why": "web_address_not_in_front_of_her" }));
-    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] }), &crate::projection::select::Names::none()).unwrap().lines(crate::projection::select::forms(&control()));
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [] })).unwrap().lines(crate::projection::select::forms(&control()));
     assert!(told.contains(&"- He reached for GameCult/Lodur#13 on the forge and it was not read: he has read as much as one turn reads.".to_owned()), "{told:?}");
     assert!(told.contains(&"- He reached for something to read and it was not read: the address was not in front of him.".to_owned()) && !told.join("\n").contains("made.up"), "a model's target is never told: {told:?}");
 }
@@ -622,7 +622,7 @@ fn r6_no_draft_is_dropped_silently_at_the_cap() {
     let reply = format!("{after}<typed>Meta, later words.</typed>");
     let model = Scripted::new(move |_| reply.clone());
     let report = wake_of(&fixture, &model);
-    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": report["renders"][0]["interpreter"], "posted": [] }), &crate::projection::select::Names::none()).unwrap().lines(crate::projection::select::forms(&control()));
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": report["renders"][0]["interpreter"], "posted": [] })).unwrap().lines(crate::projection::select::forms(&control()));
     assert!(told.iter().any(|line| line.contains("the length limit cut it before he finished writing it") && line.contains("Meta, later words.")), "{told:?}");
 }
 
@@ -639,6 +639,6 @@ fn r7_the_cap_never_backs_off_into_a_closed_draft_and_tells_every_draft_it_cuts(
     let many: String = (1..=190).map(|n| format!("t{n} ")).collect();
     let cut = crate::projection::narrate::cap_prose(&format!("{many}<typed>First late one.</typed> and <typed>Second late one.</typed>"), words);
     assert_eq!(cut.cut_drafts, ["First late one.", "Second late one."]);
-    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": { "room": "#minds:gamecult.org", "said": [], "refused": [], "gaps": [], "heard": [], "cut_by_cap": cut.cut_drafts }, "posted": [] }), &crate::projection::select::Names::none()).unwrap().lines(crate::projection::select::forms(&control()));
+    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": { "room": "#minds:gamecult.org", "said": [], "refused": [], "gaps": [], "heard": [], "cut_by_cap": cut.cut_drafts }, "posted": [] })).unwrap().lines(crate::projection::select::forms(&control()));
     assert_eq!(told.iter().filter(|line| line.contains("the length limit cut it")).count(), 2, "{told:?}");
 }

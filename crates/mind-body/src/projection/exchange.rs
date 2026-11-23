@@ -59,14 +59,12 @@ pub(crate) struct Shown {
     pub(crate) text: String,
 }
 
-/// A read she made in this conversation: its normal form, whether it found anything, what it was in code's words, and when
-/// she made it (K64: a promise made after it is kept by what she has).
+/// A read she made in this conversation: its normal form, whether it found anything, and what it was in code's words.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Tried {
     pub(crate) key: String,
     pub(crate) found: bool,
     pub(crate) what: String,
-    pub(crate) at: DateTime<Utc>,
 }
 
 fn at_of(record: &Value) -> Option<DateTime<Utc>> {
@@ -118,7 +116,7 @@ pub(crate) fn exchange_of(records: &[Value], room: &str, now: DateTime<Utc>, her
             let found = read["ok"] == true;
             if found || read["failure"] == "not_found" {
                 exchange.tried.retain(|tried| tried.key != request.normal());
-                exchange.tried.push(Tried { key: request.normal(), found, what: read["what"].as_str().unwrap_or_default().to_owned(), at: *at });
+                exchange.tried.push(Tried { key: request.normal(), found, what: read["what"].as_str().unwrap_or_default().to_owned() });
             }
         }
         for read in decision["reads"].as_array().into_iter().flatten().filter(|read| read["ok"] == true) {

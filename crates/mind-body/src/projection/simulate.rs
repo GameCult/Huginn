@@ -20,9 +20,9 @@
 //! the relation by the replied line's event, as the mouth will live (Bifrost B3), and refuses one not in the line's room;
 //! every view after it shows the replied line, with who said it, above hers.
 //!
-//! Her state moves during a run only by the commit's applier (`commit::apply`, map 16.22.7), on each Mind's in-run copy,
-//! from her turn's record and its receipts: the proposals built so far (her open promises, K22) open, close and are
-//! removed as live C3c's commit will apply them; the rest of section 4.1 arrives with C3b. An explicit addressee (the Interpreter naming whom she speaks to) cannot be simulated
+//! Her state moves during a run only by the commit's applier (`commit::apply`, map 16.35.3), on each Mind's in-run copy,
+//! from her turn's record and its receipts, as live C3c's commit will apply them; no proposal kind is built until the
+//! memory rows (map 16.35.12, T4). An explicit addressee (the Interpreter naming whom she speaks to) cannot be simulated
 //! until then either: a spoken line addresses another persona only by the names in its text.
 
 use std::collections::BTreeMap;
@@ -521,7 +521,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
             }
             // The commit: her turn's proposals applied to her in-run state on the receipts above, as C3c's will be live, and
             // what it did kept in the record her next outcome reads.
-            let (state, applied) = commit::apply(&members[at].state, &record, render["persona"]["prose"].as_str().unwrap_or_default(), &format!("r{}-t{counter}", repeat + 1), now);
+            let (state, applied) = commit::apply(&members[at].state, &record);
             held_to_schema(&member.entry.name, &id, &state, &format!("r{}-t{counter}", repeat + 1))?;
             record["committed"] = json!(applied);
             last[at] = Some(record.clone());
@@ -690,12 +690,8 @@ fn metrics(members: &[Member], lines: &[Line], rounds_of: &[usize], causes: &[Op
         })
         .collect();
     let near_cap = interpreter_calls.iter().filter(|out| **out * 4 > u64::from(MAX_OUTPUT_TOKENS) * 3).count();
-    // The closes the commit applied, for the false-close rate's denominator (map 16.28.4): a blind reader judges each.
-    let committed = |key: &str| turns.iter().flat_map(|turn| turn["committed"][key].as_array().cloned().unwrap_or_default()).collect::<Vec<_>>();
-    let closed_how = |how: &str| committed("closed").iter().filter(|done| done["how"] == how).count();
     json!({
         "interpreter_calls": { "calls": interpreter_calls.len(), "over_three_quarters_of_cap": near_cap, "cap": MAX_OUTPUT_TOKENS },
-        "closes": { "kept": closed_how("kept"), "withdrawn": closed_how("withdrawn"), "reopened": committed("reopened").len() },
         "narration": narration,
         "personas": per,
         "turns": turns.len(),
@@ -747,67 +743,8 @@ fn transcript_line(line: &Value) -> String {
     format!("- r{} {} **{who}**{woke}: {}", line["round"], line["room"].as_str().unwrap_or_default(), one_line(line["says"].as_str().unwrap_or_default()))
 }
 
-/// What a turn did to her promises, as the report shows it (B4): the promises section her packet showed her, the
-/// state changes the Interpreter proposed, and what the commit opened and refused.
-fn promises_markdown(out: &mut String, turn: &Value) {
-    let view = turn["report"]["packet"]["in_view"].as_str().unwrap_or_default();
-    let section: Vec<&str> = view.lines().skip_while(|line| !line.ends_with(" promises:")).take_while(|line| line.ends_with(" promises:") || line.starts_with("- ")).collect();
-    if !section.is_empty() {
-        let _ = writeln!(out, "Promises, as her packet showed them:\n\n````text\n{}\n````\n", section.join("\n"));
-    }
-    let proposed = turn["report"]["renders"][0]["interpreter"]["state"].as_array().cloned().unwrap_or_default();
-    if !proposed.is_empty() {
-        let _ = writeln!(out, "State proposed:\n");
-        for proposal in &proposed {
-            let _ = writeln!(out, "- `{proposal}`");
-        }
-        out.push('\n');
-    }
-    // Every field of what the commit applied (map 16.25.7, Low 7): a close is never seen only in a later view.
-    let committed = &turn["committed"];
-    let list = |key: &str| committed[key].as_array().cloned().unwrap_or_default();
-    let (opened, closed, reaffirmed, blocked, read, reopened, refused) = (list("opened"), list("closed"), list("reaffirmed"), list("blocked"), list("read"), list("reopened"), list("refused"));
-    let pruned = committed["pruned"].as_u64().unwrap_or(0);
-    let id = |entry: &Value| entry["id"].as_str().unwrap_or_default().to_owned();
-    if [&opened, &closed, &reaffirmed, &blocked, &read, &reopened, &refused].iter().any(|items| !items.is_empty()) || pruned > 0 {
-        let _ = writeln!(out, "Committed:\n");
-        for entry in &opened {
-            let _ = writeln!(out, "- opened `{}` ({}, to {}): {}", id(entry), entry["status"].as_str().unwrap_or_default(), entry["to"].as_str().unwrap_or("the room"), entry["words"].as_str().unwrap_or_default());
-        }
-        for done in &closed {
-            let by = &done["entry"]["closedBy"];
-            // A release is by the person, whose words her state does not copy (Soul's R12 L7); her own act is by its words.
-            let _ = match done["how"].as_str() {
-                Some("released") => writeln!(out, "- closed {} released by {}", id(&done["entry"]), done["by"].as_str().unwrap_or_default()),
-                how => writeln!(out, "- closed {} {} by {}: \"{}\"", id(&done["entry"]), how.unwrap_or_default(), by["act"].as_str().unwrap_or_default(), by["words"].as_str().unwrap_or_default()),
-            };
-        }
-        for entry in &reaffirmed {
-            let again = entry["reaffirmed"].as_array().and_then(|said| said.last()).map_or("", |said| said["words"].as_str().unwrap_or_default());
-            let _ = writeln!(out, "- reaffirmed `{}`: \"{again}\"", id(entry));
-        }
-        for entry in &blocked {
-            let _ = writeln!(out, "- blocked `{}` by read {}: {}", id(entry), entry["blockedBy"]["n"], entry["blockedBy"]["what"].as_str().unwrap_or_default());
-        }
-        for entry in &read {
-            let _ = writeln!(out, "- read for `{}`: {}", id(entry), entry["readId"].as_str().unwrap_or_default());
-        }
-        for entry in &reopened {
-            let words = entry["reopened"].as_array().and_then(|said| said.last()).map_or("", |said| said["words"].as_str().unwrap_or_default());
-            let _ = writeln!(out, "- reopened {} ({}): \"{words}\"", id(entry), entry["status"].as_str().unwrap_or_default());
-        }
-        for one in &refused {
-            let _ = writeln!(out, "- refused ({}): `{}`", one["reason"].as_str().unwrap_or_default(), one["proposal"]);
-        }
-        if pruned > 0 {
-            let _ = writeln!(out, "- pruned {pruned} closed {}", if pruned == 1 { "entry" } else { "entries" });
-        }
-        out.push('\n');
-    }
-}
-
-/// The packet's flags, as the report shows them (Soul's R5): whether her promises overflowed their guard (all still
-/// shown), the window her domain view shows and what it left out, the context guards that bound, and what was clipped.
+/// The packet's flags, as the report shows them (Soul's R5): the window her domain view shows and what it left out, the
+/// context guards that bound, and what was clipped.
 fn flags_markdown(out: &mut String, turn: &Value) {
     let packet = &turn["report"]["packet"];
     let list = |value: &Value| value.as_array().map(|items| items.iter().map(|item| item.as_str().map_or_else(|| item.to_string(), str::to_owned)).collect::<Vec<_>>().join(", ")).filter(|text| !text.is_empty()).unwrap_or_else(|| "none".to_owned());
@@ -819,8 +756,7 @@ fn flags_markdown(out: &mut String, turn: &Value) {
     };
     let _ = writeln!(
         out,
-        "Packet flags: promises over their guard: {}; domain view: {domain}; guards bound: {}; clipped: {}\n",
-        if packet["promises_over"] == true { "yes (all shown)" } else { "no" },
+        "Packet flags: domain view: {domain}; guards bound: {}; clipped: {}\n",
         list(&packet["bound"]),
         list(&packet["clipped"]),
     );
@@ -854,7 +790,6 @@ fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: O
             metrics["turns"], wakes["addressed_by_human"], wakes["human"], wakes["addressed_by_mind"], wakes["mind"], wakes["beat"], metrics["failed"]
         );
         let _ = writeln!(out, "- Mind messages: {}; silence rate per woken turn: {}", metrics["mind_messages"], number(&metrics["silence_rate"]));
-        let _ = writeln!(out, "- closes: kept {}, withdrawn {}, reopened {}", metrics["closes"]["kept"], metrics["closes"]["withdrawn"], metrics["closes"]["reopened"]);
         let calls = &metrics["interpreter_calls"];
         let _ = writeln!(out, "- Interpreter calls: {}; over 75% of the cap ({} output tokens): {}", calls["calls"], calls["cap"], calls["over_three_quarters_of_cap"]);
         if let Some(rooms) = metrics["reply_chains"].as_object() {
@@ -919,7 +854,6 @@ fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: O
                 }
                 let _ = writeln!(out, "Stimulus:\n\n````text\n{}\n````\n", report["packet"]["stimulus"].as_str().unwrap_or_default());
                 turn_markdown(&mut out, &report["renders"][0]);
-                promises_markdown(&mut out, turn);
                 flags_markdown(&mut out, turn);
             }
             let _ = writeln!(out, "</details>\n");

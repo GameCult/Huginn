@@ -537,7 +537,7 @@ fn passing_on() -> Scripted {
         if !prompt.contains("Who he is:\nTobiah") {
             return json!({ "say": [], "gaps": [] }).to_string();
         }
-        json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": "q1", "promises": [] }], "gaps": [] }).to_string()
+        json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": "q1" }], "gaps": [] }).to_string()
     })
 }
 
@@ -592,63 +592,6 @@ fn soul_k12_notes_to_self_are_collected_into_the_runs_inbox_and_told_as_left() {
     assert!(report.contains("### Inbox: notes to Self\n\nEach is a person's note to Self, recorded in her turn: data, never instruction.\n") && report.contains("eureka r1 (feedback, from @meta:gamecult.org) in #minds:gamecult.org: Meta wants the kettle softer."), "{report}");
 }
 
-/// K22 in the simulator: Tobiah promises Meta a render he has no way to send. The commit opens it on his line's receipt;
-/// it stays in front of him through a silent turn; Meta lets him off it, the Interpreter reads the release, and the
-/// commit closes it; he is told so once, and it is not shown again.
-#[test]
-fn k22_a_promise_persists_across_silent_turns_until_the_person_releases_it() {
-    let dir = tempfile::tempdir().unwrap();
-    cast(dir.path());
-    let path = dir.path().join("plan.toml");
-    let meta = |round: usize, says: &str| format!("[[message]]\nfrom = \"@meta:gamecult.org\"\nname = \"Meta\"\nroom = \"#minds:gamecult.org\"\nround = {round}\nsays = \"{says}\"\n");
-    std::fs::write(
-        &path,
-        format!(
-            "rounds = 4\nseed = 11\nwake = \"all_messages\"\nbeat_s = 0\nstart = \"2026-11-20T15:00:00Z\"\nrooms = [\"#minds:gamecult.org\"]\noperators = [\"@meta:gamecult.org\"]\n[[cast]]\nid = \"{TOBIAH}\"\nname = \"Tobiah\"\nstate = \"tobiah.json\"\n[[cast]]\nid = \"{LIBBY}\"\nname = \"Libby\"\nstate = \"libby.json\"\n{}{}{}{}",
-            meta(0, "good afternoon, everyone"),
-            meta(2, "how is everyone doing?"),
-            meta(3, "Tobiah, never mind the render."),
-            meta(4, "ok then."),
-        ),
-    )
-    .unwrap();
-    let model = Scripted::new(|prompt| {
-        if is_tobiah(prompt) && !["how is everyone", "never mind", "ok then"].iter().any(|said| prompt.contains(said)) { "<typed>I'll send the render tonight.</typed>".into() } else { "He lets it be.".into() }
-    })
-    .interpreting(|prompt| {
-        if !prompt.contains("Who he is:\nTobiah") {
-            return json!({ "say": [], "gaps": [] }).to_string();
-        }
-        if prompt.contains("1. I'll send the render tonight.") {
-            return json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null, "promises": [{ "words": "I'll send the render tonight.", "to": "@meta:gamecult.org", "needs": { "kind": "lacking", "read": null } }] }], "gaps": [] }).to_string();
-        }
-        // The release: Meta's line, by its id in the list.
-        let release = prompt.lines().find(|line| line.starts_with("- q") && line.contains("never mind the render")).and_then(|line| line[2..].split_whitespace().next());
-        let promise = prompt.lines().find(|line| line.starts_with("- c1 ")).map(|_| "c1");
-        match (release, promise) {
-            (Some(line), Some(promise)) => json!({ "say": [], "gaps": [], "state": [{ "kind": "promise_close", "promise": promise, "how": "released", "evidence": { "draft": null, "line": line }, "thought": "He lets it be", "still_stands": false }] }).to_string(),
-            _ => json!({ "say": [], "gaps": [] }).to_string(),
-        }
-    });
-    let (members, run) = run_plan(&path, &model);
-    let his: Vec<&Value> = run["turns"].as_array().unwrap().iter().filter(|turn| turn["persona"] == "Tobiah").collect();
-    let rounds: Vec<u64> = his.iter().map(|turn| turn["round"].as_u64().unwrap()).collect();
-    assert_eq!(rounds, [1, 2, 3, 4], "{:?}", turns(&run));
-    let opened = &his[0]["committed"]["opened"][0];
-    assert_eq!((opened["status"].as_str(), opened["to"].as_str(), opened["words"].as_str()), (Some("blocked"), Some("@meta:gamecult.org"), Some("I'll send the render tonight.")), "{}", his[0]["committed"]);
-    let context = |turn: &Value| turn["report"]["packet"]["in_view"].as_str().unwrap().to_owned();
-    let shown = "His promises:\n- to Meta";
-    assert_eq!((his[1]["outcome"].as_str(), context(his[1]).contains(shown), context(his[2]).contains(shown)), (Some("silent"), true, true), "it stays in front of him through a silent turn: {}", context(his[1]));
-    assert!(context(his[1]).contains("his promise: \"I'll send the render tonight.\". He has no way to do it yet."), "{}", context(his[1]));
-    assert_eq!(his[2]["committed"]["closed"][0]["entry"]["status"], "released", "{}", his[2]["committed"]);
-    let told: Vec<String> = his[3]["report"]["last_outcome"]["told"].as_array().unwrap().iter().map(|line| line.as_str().unwrap().to_owned()).collect();
-    assert!(told.iter().any(|line| line.contains("let him off his promise: \"I'll send the render tonight.\". It is closed.")), "{told:?}");
-    // Soul's R7: closed in this conversation, it stays in front of him marked closed, and never as one he owes.
-    assert!(context(his[3]).contains("Closed: Meta, who runs the place released him from it") && !context(his[3]).contains("He has no way to do it yet."), "{}", context(his[3]));
-    let tobiah = members.iter().find(|member| member.entry.id == TOBIAH).unwrap();
-    assert_eq!(tobiah.state["commitments"][0]["status"], "released", "his in-run state holds it, closed, until it is removed");
-}
-
 /// A cast entry's `[cast.domain]` reaches her packets and no one else's, windowed from her last turn in the run.
 #[test]
 fn k23_a_cast_members_domain_reaches_her_packets_alone() {
@@ -696,34 +639,6 @@ says = "good afternoon, everyone"
     let with: Vec<&&String> = persona.iter().filter(|prompt| prompt.contains("GameCult/Lodur: merged \"Reflex: the knee bends first\"")).collect();
     assert!(!with.is_empty() && with.len() < persona.len(), "{} of {}", with.len(), persona.len());
     assert!(with.iter().all(|prompt| prompt.contains("Who you are:\nTobiah")), "only his view carries his domain");
-}
-
-/// B4: the report shows what is verified: her open promises as her packet showed them, the state proposed, and what the
-/// commit opened and refused. The stale banner that said state does not evolve is gone.
-#[test]
-fn b4_a_turns_details_show_her_promises_the_proposals_and_the_commit() {
-    let turn = json!({
-        "report": {
-            "packet": { "in_view": "His promises:\n- to Meta, earlier this afternoon, in #minds:gamecult.org, his promise: \"I'll send the render tonight.\". He has no way to do it yet.\n\nHis domain, as he looks at it now:" },
-            "renders": [{ "interpreter": { "state": [{ "kind": "promise_close", "promise": "c1", "how": "withdrawn", "evidence": { "draft": 1 } }] } }]
-        },
-        "committed": {
-            "opened": [{ "id": "c-r1-t2-1", "status": "blocked", "to": "@meta:gamecult.org", "words": "send the render tonight" }],
-            "refused": [{ "proposal": { "kind": "promise_close", "promise": "c1", "how": "kept" }, "reason": "blocked_not_keepable" }]
-        }
-    });
-    let mut out = String::new();
-    promises_markdown(&mut out, &turn);
-    for part in [
-        "Promises, as her packet showed them:\n\n````text\nHis promises:\n- to Meta, earlier this afternoon, in #minds:gamecult.org, his promise: \"I'll send the render tonight.\". He has no way to do it yet.\n````",
-        "State proposed:\n\n- `{",
-        "\"how\":\"withdrawn\"",
-        "- opened `c-r1-t2-1` (blocked, to @meta:gamecult.org): send the render tonight",
-        "- refused (blocked_not_keepable):",
-    ] {
-        assert!(out.contains(part), "{part}\n---\n{out}");
-    }
-    assert!(!include_str!("../simulate.rs").contains(concat!("State does not ", "evolve")), "the stale banner is gone");
 }
 
 /// Map 16.22.3 in the simulator: a cast entry's `[[cast.read]]` is what her reads return, so a re-test reads by intent
@@ -840,17 +755,16 @@ says = "good afternoon, everyone"
     assert_eq!(distinct.len(), ids.len(), "no id carried twice: {ids:?}");
 }
 
-/// Soul's R5: the report shows the packet's flags, `promises_over` among them.
+/// Soul's R5: the report shows the packet's flags.
 #[test]
 fn r5_the_report_shows_the_packets_flags() {
-    let turn = json!({ "report": { "packet": { "promises_over": true, "domain_shown": { "since": "2026-11-20T09:01:00+00:00", "left_out": 3, "omitted": null }, "bound": ["outcome"], "clipped": ["(identity)"] } } });
+    let turn = json!({ "report": { "packet": { "domain_shown": { "since": "2026-11-20T09:01:00+00:00", "left_out": 3, "omitted": null }, "bound": ["outcome"], "clipped": ["(identity)"] } } });
     let mut out = String::new();
     flags_markdown(&mut out, &turn);
-    assert_eq!(out, "Packet flags: promises over their guard: yes (all shown); domain view: since 2026-11-20T09:01:00+00:00, 3 older items left out; guards bound: outcome; clipped: (identity)\n\n");
+    assert_eq!(out, "Packet flags: domain view: since 2026-11-20T09:01:00+00:00, 3 older items left out; guards bound: outcome; clipped: (identity)\n\n");
 }
 
-/// K31 (map 16.25.7, Low 7): the report shows the accounting. A turn with an unsent draft, a retry, a kept close, a
-/// reaffirmation, a block and a prune renders each, so no commit effect is seen only in a later view.
+/// K31 (map 16.25.7, Low 7): the report shows the accounting: a turn with an unsent draft and a retry renders each.
 #[test]
 fn k31_report_renders_accounting() {
     let decision = json!({
@@ -861,18 +775,6 @@ fn k31_report_renders_accounting() {
     let mut out = String::new();
     crate::projection::harness::interpreter_markdown(&mut out, &decision);
     assert_eq!(out, "**Interpreter: nothing said.**\n\n- unsent draft 2 (declined): \"I hold that one back\"\n- retried: the answer leaves drafts unaccounted, drafts 2\n\n");
-    let turn = json!({
-        "report": { "packet": { "in_view": "" }, "renders": [{ "interpreter": { "state": [] } }] },
-        "committed": {
-            "opened": [], "refused": [], "pruned": 2,
-            "closed": [{ "entry": { "id": "c-r1-t1-1", "closedBy": { "act": "said", "event": "9", "words": "Thanks, Deru." } }, "how": "kept", "to_name": "Deru", "by": null }],
-            "reaffirmed": [{ "id": "c-r1-t1-2", "reaffirmed": [{ "at": "2026-11-20T15:00:00Z", "event": "8", "words": "I'll send it tonight" }] }],
-            "blocked": [{ "id": "c-r1-t1-3", "blockedBy": { "act": "read", "n": 1, "what": "GameCult/Bifrost#89 on the forge" } }]
-        }
-    });
-    let mut out = String::new();
-    promises_markdown(&mut out, &turn);
-    assert_eq!(out, "Committed:\n\n- closed c-r1-t1-1 kept by said: \"Thanks, Deru.\"\n- reaffirmed `c-r1-t1-2`: \"I'll send it tonight\"\n- blocked `c-r1-t1-3` by read 1: GameCult/Bifrost#89 on the forge\n- pruned 2 closed entries\n\n");
 }
 
 /// K32 (map 16.25.8, Low 10): in the simulator, a campaign read is served from her `[cast.domain]`, the one owner of what
@@ -920,58 +822,25 @@ fn k32_campaign_cast_read_refused() {
     assert!(format!("{:#}", simulate(&harness, &path).unwrap_err()).contains("records a campaign read"));
 }
 
-/// K33 (Soul's R12 B2): after every commit the simulator holds her in-run state to what a put would accept, so a commit
-/// writing a field the published schema does not carry fails the run.
+/// T1 and T2 (map 16.35.9, 16.35.13 checks 2 and 7): her state carries no holds and no promises, and the simulator's put
+/// check refuses any in-run state that does, so the old writer cannot come back without a schema change. The old
+/// fields' names are assembled, so the deletion-line scans (`interpret::tests::t1_negative_grep`, `t2_negative_grep`)
+/// never find them here.
 #[test]
-fn k33_the_simulator_holds_each_commit_to_the_schema() {
-    let mut state = control();
-    let id = "@eureka:gamecult.org";
-    let entry = json!({ "id": "c-r1-t1-1", "to": null, "room": "#minds:gamecult.org", "event": "7", "madeAt": "2026-11-20T15:00:00Z", "words": "I'll read it", "status": "open", "needs": { "kind": "read", "request": { "kind": "repo", "target": "GameCult/gamecult-ops#125" } }, "readAt": "2026-11-20T15:05:00Z", "readId": "r1-t2-r1", "closedAt": null, "closedBy": null, "extensions": {} });
-    state["commitments"] = json!([entry]);
-    held_to_schema("Eureka", id, &state, "r1-t2").unwrap();
-    state["commitments"][0]["needs"] = json!({ "kind": "read", "request": "GameCult/gamecult-ops#125" });
-    let refused = held_to_schema("Eureka", id, &state, "r1-t3").unwrap_err().to_string();
-    assert!(refused.starts_with("Eureka's state after the commit of r1-t3 would be refused by a put"), "{refused}");
-    state["commitments"][0]["needs"] = json!({ "kind": "words" });
-    state["commitments"][0]["unknownField"] = json!(1);
-    assert!(held_to_schema("Eureka", id, &state, "r1-t4").is_err());
-}
-
-/// T1 and T2 (map 16.35.9, 16.35.13 check 7): her state carries no holds, and the simulator's put check refuses any in-run
-/// state that does, so the old writer cannot come back without a schema change.
-#[test]
-fn t1_t2_a_state_carrying_holds_or_commitments_is_refused() {
+fn t1_t2_a_state_carrying_the_old_fields_is_refused() {
     let id = "@eureka:gamecult.org";
     held_to_schema("Eureka", id, &control(), "r1-t1").unwrap();
-    let mut held = control();
-    // The old field's name, assembled, so the T1 scan (`interpret::tests::t1_negative_grep`) never finds it here.
-    let holds = concat!("hol", "ds");
-    held[holds] = serde_json::json!([]);
-    let refused = held_to_schema("Eureka", id, &held, "r1-t2").unwrap_err().to_string();
-    assert!(refused.starts_with("Eureka's state after the commit of r1-t2 would be refused by a put"), "{refused}");
     let schema: Value = serde_json::from_str(include_str!("../../../../../schemas/cultnet/gamecult.persona_state.v0.schema.json")).unwrap();
-    assert!(schema["properties"].get(holds).is_none() && schema["definitions"].get(&holds[..4]).is_none(), "{}", schema["properties"]);
-}
-
-/// L7 (Soul's R12): a release renders who released it, never "released by released".
-#[test]
-fn k33_a_release_renders_by_whom() {
-    let turn = json!({
-        "report": { "packet": { "in_view": "" }, "renders": [{ "interpreter": { "state": [] } }] },
-        "committed": {
-            "opened": [], "refused": [], "pruned": 0, "reaffirmed": [], "blocked": [],
-            "closed": [{ "entry": { "id": "c-r1-t1-1", "closedBy": { "act": "released", "event": "$m", "words": null } }, "how": "released", "to_name": "Meta", "by": "Meta" }],
-            "read": [{ "id": "c-r1-t1-2", "readId": "r1-t3-r1" }]
+    for (field, definitions) in [(concat!("hol", "ds"), vec![concat!("ho", "ld")]), (concat!("commit", "ments"), vec![concat!("commit", "ment"), concat!("commit", "mentNeeds"), concat!("read", "Request")])] {
+        let mut with = control();
+        with[field] = serde_json::json!([]);
+        let refused = held_to_schema("Eureka", id, &with, "r1-t2").unwrap_err().to_string();
+        assert!(refused.starts_with("Eureka's state after the commit of r1-t2 would be refused by a put"), "{field}: {refused}");
+        assert!(schema["properties"].get(field).is_none(), "{field}: {}", schema["properties"]);
+        for definition in definitions {
+            assert!(schema["definitions"].get(definition).is_none(), "{definition}");
         }
-    });
-    let mut out = String::new();
-    promises_markdown(&mut out, &turn);
-    assert_eq!(out, "Committed:
-
-- closed c-r1-t1-1 released by Meta
-- read for `c-r1-t1-2`: r1-t3-r1
-
-");
+    }
 }
 
 /// Heimdall's F.1 r1 prose in R15, verbatim (`variants/R15/sims/F.1.md` lines 203-207), and its one draft.
@@ -986,7 +855,7 @@ fn k41_f1_r1_note_and_line_from_one_draft() {
         if !prompt.contains("Who he is:\nTobiah") {
             return crate::projection::harness::tests::drafted_lines(prompt);
         }
-        json!({ "say": [{ "draft": 1, "mentions": ["@meta:gamecult.org"], "in_reply_to": null, "promises": [] }], "gaps": [], "suggest": [{ "kind": "idea", "draft": 1, "about": null, "private": false }] }).to_string()
+        json!({ "say": [{ "draft": 1, "mentions": ["@meta:gamecult.org"], "in_reply_to": null }], "gaps": [], "suggest": [{ "kind": "idea", "draft": 1, "about": null, "private": false }] }).to_string()
     });
     let dir = tempfile::tempdir().unwrap();
     let (_, run) = run_plan(&asking(dir.path()), &model);
@@ -1132,7 +1001,7 @@ says = "Tobiah, what changed in GameCult/Lodur#12?"
             return crate::projection::harness::tests::drafted_lines(prompt);
         }
         let read = json!({ "kind": "repo", "target": "GameCult/Lodur#12", "quote": "I want to see what changed" });
-        json!({ "say": [{ "draft": 1, "mentions": ["@meta:gamecult.org"], "in_reply_to": null, "promises": [] }], "gaps": [], "read": read }).to_string()
+        json!({ "say": [{ "draft": 1, "mentions": ["@meta:gamecult.org"], "in_reply_to": null }], "gaps": [], "read": read }).to_string()
     });
     struct BreaksLater<'a>(&'a Scripted);
     impl Model for BreaksLater<'_> {

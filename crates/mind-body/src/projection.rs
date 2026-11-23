@@ -51,7 +51,7 @@ pub use select::TurnKind;
 pub use tuning::{TUNING_FILE, TUNING_ROOT};
 
 use narrate::{cap_prose, cap_words, distinct_2, field_names, heard_overlap, judge_prompt, judged, offers_options, persona_prompt, projector_prompt, word_budget, words};
-use select::{History, Inputs, Names, Packet, People, Replied, Room, RoomLine, select, turn_room};
+use select::{History, Inputs, Packet, People, Replied, Room, RoomLine, select, turn_room};
 
 /// The agent name on the connector's request ids.
 const AGENT: &str = "mind-persona";
@@ -337,7 +337,7 @@ fn packet_json(packet: &Packet) -> Value {
         "present": packet.present,
         "selected": packet.selected,
         // Each section's bytes under its own guard, and the sum the Projector is shown of her (map 16.19.4).
-        "bytes": { "identity": packet.identity().len(), "outcome": packet.sections.outcome, "promises": packet.sections.promises, "here": packet.sections.here, "body": packet.sections.body, "people": packet.sections.people, "domain": packet.sections.domain, "notes": packet.sections.notes, "total": packet.identity().len() + packet.context.len(), "stimulus": packet.stimulus.len(), "arrival": packet.arrival.len(), "heard": packet.heard.len() },
+        "bytes": { "identity": packet.identity().len(), "outcome": packet.sections.outcome, "here": packet.sections.here, "body": packet.sections.body, "people": packet.sections.people, "domain": packet.sections.domain, "notes": packet.sections.notes, "total": packet.identity().len() + packet.context.len(), "stimulus": packet.stimulus.len(), "arrival": packet.arrival.len(), "heard": packet.heard.len() },
         "bound": packet.sections.bound,
         "overflow": packet.overflow,
         "clipped": packet.clipped,
@@ -346,11 +346,9 @@ fn packet_json(packet: &Packet) -> Value {
         "affordances": packet.affordances,
         "amendable": packet.amendable,
         "quotable": packet.quotable,
-        "promises": packet.promises,
         "domain": packet.domain,
         "domain_shown": packet.domain_shown,
         "in_view": packet.in_view,
-        "promises_over": packet.promises_over,
         "context": packet.context,
         "stimulus": packet.stimulus,
         "arrival": packet.arrival,
@@ -567,10 +565,8 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
     };
     let people = People { operators: &request.operators, minds: &request.minds, own_sender: &request.own_sender };
     // Freshness, her own recent words and what came of her last turn come from trace v2, which the commit writes (C3c);
-    // until then only what the caller carried from earlier turns of its own. Whom her last turn's outcome names is named
-    // to the Projector from her bonds and this room's lines (K53).
-    let naming = Names { state: &state, people, room: &room };
-    let history = History { recent: request.recent.clone(), last: request.last_outcome.as_ref().and_then(|record| outcome::outcome_of(record, &naming)), ..History::default() };
+    // until then only what the caller carried from earlier turns of its own.
+    let history = History { recent: request.recent.clone(), last: request.last_outcome.as_ref().and_then(outcome::outcome_of), ..History::default() };
     let names = domain::Names::of(&state, &people, &request.instance);
     let (digest, domain_report) = read_domain(organs.domain, request.last_wake, now, &names);
     let inputs = Inputs { kind: request.kind, state: &state, room: &room, history: &history, observation: None, people, now, seed: request.seed, affordances: &[], domain: digest.as_ref(), exchange: None };

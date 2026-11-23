@@ -24,7 +24,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::Affordance;
-use super::commit::Needs;
 use super::domain::{About, ForgeGet, HttpForge};
 use super::select::{Forms, Packet, spoken};
 use crate::queue::{any_of, of_kind};
@@ -105,11 +104,6 @@ impl ReadRequest {
         }
     }
 
-    /// Whether this is a search (`GameCult/Name?q=words`): it finds things and reads none of them.
-    pub(crate) fn search(&self) -> bool {
-        matches!(self, Self::Repo(target) if target.contains("?q="))
-    }
-
     /// What she read, in code's words for her outcome and her bridge: never a model's words (a recall's query is the
     /// Interpreter's, so it is not repeated).
     pub(crate) fn what(&self, her: Forms) -> String {
@@ -129,15 +123,6 @@ impl ReadRequest {
             Self::Web(url) => Some(url.clone()),
         }
     }
-}
-
-/// Whether a read whose normal form is `read` reads what a need whose normal form is `need` asks for (map 16.27,
-/// 16.28.6): the same thing exactly (`ReadRequest::normal`). A search finds things and reads none of them, so a search
-/// answers no need, and a need for a search is answered by nothing until a reaffirmation names one thing in its repo. A
-/// repo's listing answers no need for a file, pull request or commit in it.
-pub(crate) fn answers(need: &str, read: &str) -> bool {
-    let searched = |key: &str| key.starts_with("repo:") && key.contains("?q=");
-    !searched(need) && !searched(read) && need == read
 }
 
 /// Why a read returned nothing, from code's table (map 16.22.3).
@@ -370,18 +355,12 @@ pub(crate) fn resolve(asked: &Asked, packet: &Packet, prose: &str, reached: &[St
 
 /// The one rule for what she can reach (map 16.25.5), at open and at read: a turn that can read, what she named resolved
 /// (`resolve`), and a repo only when it is named in front of her or in her domain. In front of her is her prose, her
-/// view, what reached her (`reached`), and the read targets of her open promises: a promise carries its address, so what
-/// was reachable when she made it stays reachable while it is open.
+/// view, and what reached her (`reached`).
 pub(crate) fn reach(asked: &Asked, packet: &Packet, prose: &str, reached: &[String]) -> Result<ReadRequest, &'static str> {
     if !packet.affordances.contains(&Affordance::Read) {
         return Err("no_read_here");
     }
-    let promised = packet.promises.iter().filter(|promise| promise.status == "open").filter_map(|promise| match &promise.needs {
-        Some(Needs::Read { request: ReadRequest::Repo(target) | ReadRequest::Web(target) }) => Some(target.clone()),
-        _ => None,
-    });
-    let reached: Vec<String> = reached.iter().cloned().chain(promised).collect();
-    let request = resolve(asked, packet, prose, &reached)?;
+    let request = resolve(asked, packet, prose, reached)?;
     if let ReadRequest::Repo(target) = &request {
         let domain = packet.domain.iter().map(|line| line.line.as_str());
         let in_front = [prose, packet.in_view.as_str()].into_iter().chain(reached.iter().map(String::as_str)).chain(domain);

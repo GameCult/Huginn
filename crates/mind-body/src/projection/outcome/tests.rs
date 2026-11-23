@@ -14,7 +14,7 @@ fn record(prose: &str, answer: Value, posted: &[&str]) -> Value {
 
 /// What Heimdall (he/him) is told of `record`, and what is omitted.
 fn told(record: &Value) -> (Vec<String>, Vec<String>) {
-    let outcome = outcome_of(record, &crate::projection::select::Names::none()).expect("a record");
+    let outcome = outcome_of(record).expect("a record");
     (outcome.lines(packet().forms), outcome.omitted)
 }
 
@@ -86,7 +86,7 @@ fn a_promise_in_a_said_line_with_no_matching_receipt_is_not_told_as_nothing_happ
     let promise = |posted: Value| json!({ "interpreter": { "heard": [], "room": MINDS, "said": [{ "room": MINDS, "text": text }], "refused": [], "gaps": [{ "kind": "missing_affordance", "from": "draft", "draft": 1, "words": text }] }, "posted": posted });
     let (lines, omitted) = told(&promise(json!([{ "event": "40", "room": MINDS, "text": "I'll send it tonight!" }])));
     assert_eq!(lines, ["- #minds:gamecult.org has, from him: \"I'll send it tonight!\"."], "the receipt alone");
-    assert!(omitted.len() == 2 && omitted[1].starts_with("a promise in a line said with no receipt"), "{omitted:?}");
+    assert!(omitted.len() == 2 && omitted[1].starts_with("a reach in a line said with no receipt"), "{omitted:?}");
     let (lines, omitted) = told(&promise(json!([])));
     assert!(lines.is_empty() && omitted.len() == 2, "{lines:?} {omitted:?}");
 }
@@ -114,9 +114,9 @@ fn a_record_that_failed_and_carries_receipts_is_malformed_told_nothing_and_repor
 
 #[test]
 fn a_chosen_silence_tells_him_nothing_and_no_record_is_no_outcome() {
-    let silent = outcome_of(&record("The quiet is fine. I let it be.", json!({ "say": [], "gaps": [] }), &[]), &crate::projection::select::Names::none()).unwrap();
+    let silent = outcome_of(&record("The quiet is fine. I let it be.", json!({ "say": [], "gaps": [] }), &[])).unwrap();
     assert_eq!((silent.len(), silent.omitted.len()), (0, 0));
-    assert_eq!(outcome_of(&Value::Null, &crate::projection::select::Names::none()), None);
+    assert_eq!(outcome_of(&Value::Null), None);
 }
 
 #[test]
@@ -128,7 +128,7 @@ fn a_line_said_with_no_receipt_is_not_told_as_said() {
 
 #[test]
 fn the_table_speaks_of_her_in_her_own_pronouns() {
-    let outcome = outcome_of(&record("<typed>Hi.</typed> <typed>There.</typed> <typed>Again.</typed>", json!({ "say": [{ "draft": 1 }, { "draft": 2 }, { "draft": 3 }], "gaps": [] }), &["Hi.", "There."]), &crate::projection::select::Names::none()).unwrap();
+    let outcome = outcome_of(&record("<typed>Hi.</typed> <typed>There.</typed> <typed>Again.</typed>", json!({ "say": [{ "draft": 1 }, { "draft": 2 }, { "draft": 3 }], "gaps": [] }), &["Hi.", "There."])).unwrap();
     for (pronouns, line) in [("she/her", "she had already sent two lines"), ("any", "they had already sent two lines")] {
         let her = crate::projection::select::forms(&json!({ "presentation": { "pronouns": pronouns } }));
         assert!(outcome.lines(her)[0].contains(line), "{pronouns}: {:?}", outcome.lines(her));
@@ -239,14 +239,14 @@ fn i16_10_every_lines_first_clause_is_what_its_receipt_says_reached_the_room() {
     let her = packet().forms;
     let mut rows = 0;
     for record in every_row() {
-        let outcome = outcome_of(&record, &crate::projection::select::Names::none()).unwrap();
+        let outcome = outcome_of(&record).unwrap();
         for part in &outcome.parts {
             for (form, rendered) in [("told", Form::Told(usize::MAX)), ("event", Form::Event(&[]))] {
                 let (reached, rest) = (part.reached(her, rendered), part.rest(her, rendered));
                 let line = if form == "told" { part.told(her, usize::MAX) } else { part.event(her, &[]) };
                 assert_eq!(line, format!("- {reached}{rest}"), "{form}: {part:?}");
                 // "{Room} has" only on a receipt that a line went out or was added to.
-                let receipt = matches!(part, Part::Said { .. } | Part::Promise { .. } | Part::Amended { .. });
+                let receipt = matches!(part, Part::Said { .. } | Part::SaidUnbacked { .. } | Part::Amended { .. });
                 assert_eq!(reached.starts_with("#minds:gamecult.org has"), receipt, "{form}: {part:?}: {reached}");
                 assert!(receipt || matches!(part, Part::NoteLeft(_)) || reached.starts_with("Nothing") || reached.starts_with("No "), "{form}: {part:?}: {reached}");
                 for claim in ["Nothing reached", "reached the room", "reached anyone", " has, from", " has a line", "now ending with", "now added to", "went out"] {
@@ -264,7 +264,7 @@ fn no_row_says_as_her_own_recorded_as_queued_or_landed() {
     for pronouns in ["she/her", "he/him", "any"] {
         let her = crate::projection::select::forms(&json!({ "presentation": { "pronouns": pronouns } }));
         for record in every_row() {
-            for line in outcome_of(&record, &crate::projection::select::Names::none()).unwrap().lines(her) {
+            for line in outcome_of(&record).unwrap().lines(her) {
                 for banned in ["as her own", "as his own", "as their own", "recorded as", "queue", "landed"] {
                     assert!(!line.contains(banned), "{pronouns}: {banned} in {line}");
                 }
@@ -294,34 +294,6 @@ fn k43_her_words_are_told_verbatim_whatever_the_record_heard() {
 // ---------------------------------------------------------------------------------------------
 // K33 (map 16.26): a refused close and a declined draft are told, by the fixed table.
 
-/// L1: each refused close she can correct is told as her record still showing the promise, and why; L4: a declined draft
-/// is told as not sent.
-#[test]
-fn k33_a_refused_close_and_a_declined_draft_are_told() {
-    let listed = json!([
-        { "id": "c1", "entry": "e1", "status": "open", "to": "@deru:gamecult.org", "to_name": "Deru", "words": "I'll read it properly.", "needs": { "kind": "read", "request": { "kind": "web", "target": "https://ccrma.stanford.edu/~jos/pasp/" } } },
-        { "id": "c2", "entry": "e2", "status": "open", "to": "@meta:gamecult.org", "to_name": "Meta", "words": "I'll look at #125.", "needs": null },
-    ]);
-    let refused = |promise: &str, reason: &str| json!({ "proposal": { "kind": "promise_close", "promise": promise, "how": "kept", "evidence": { "draft": 1 } }, "reason": reason });
-    let record = json!({
-        "interpreter": { "said": [], "refused": [], "gaps": [], "heard": [], "room": MINDS, "promises": listed, "unsent": [{ "draft": 2, "how": "declined", "quote": "I hold that one back", "words": "Deru, the waveguide part first." }, { "draft": 3, "how": "superseded", "quote": "later words", "words": "Deru, never mind." }] },
-        "posted": [],
-        "committed": { "closed": [], "refused": [refused("c1", "close_unquoted"), refused("c1", "needs_unread"), refused("c2", "needs_malformed"), refused("c2", "close_contradicted")] }
-    });
-    let (lines, omitted) = told(&record);
-    assert_eq!(
-        lines,
-        [
-            "- Nothing of this reached #minds:gamecult.org: he chose not to send it. In his thought: \"I hold that one back\". He had drafted: \"Deru, the waveguide part first.\".",
-            "- His record still shows his promise to Deru, \"I'll read it properly.\", open: no words of his own thought that turn, outside what he wrote to send, took the close up, so it was not closed.",
-            "- His record still shows his promise to Deru, \"I'll read it properly.\", open: keeping it needs him to read https://ccrma.stanford.edu/~jos/pasp/, and no read of it had come back to him before he wrote that line, so it was not kept.",
-            "- His record still shows his promise to Meta, \"I'll look at #125.\", open: what keeping it needs was never recorded plainly, so it cannot be kept; he can withdraw it.",
-            "- His record still shows his promise to Meta, \"I'll look at #125.\", open: his own thought held it as still owed, so it was not closed.",
-        ],
-        "{omitted:?}"
-    );
-}
-
 // ---------------------------------------------------------------------------------------------
 // K49 (map 16.30.6): "reached" is derived once, by `settle`, for every row kind with words.
 
@@ -337,12 +309,12 @@ fn posted_as_said(decision: &Value) -> Vec<Value> {
 #[test]
 fn k49_p4_a_gap_on_words_that_went_out_is_not_told() {
     let prose = "<typed>Morning, all of you.</typed> <typed>Morning, all of you.</typed>";
-    let decision = answered(&packet(), prose, json!({ "say": [{ "draft": 2, "mentions": [], "in_reply_to": null, "promises": [] }], "gaps": [{ "kind": "addressee", "draft": 1, "quote": null, "detail": "" }] }));
-    let outcome = outcome_of(&json!({ "interpreter": decision, "posted": posted_as_said(&decision), "edited": [] }), &crate::projection::select::Names::none()).unwrap();
+    let decision = answered(&packet(), prose, json!({ "say": [{ "draft": 2, "mentions": [], "in_reply_to": null }], "gaps": [{ "kind": "addressee", "draft": 1, "quote": null, "detail": "" }] }));
+    let outcome = outcome_of(&json!({ "interpreter": decision, "posted": posted_as_said(&decision), "edited": [] })).unwrap();
     assert_eq!(outcome.lines(packet().forms), ["- #minds:gamecult.org has, from him: \"Morning, all of you.\"."]);
     assert!(outcome.omitted.iter().any(|why| why == "a gap of words a receipt shows reached #minds:gamecult.org: Morning, all of you."), "{:?}", outcome.omitted);
     // Negative: with no receipt, the gap is told.
-    let unposted = outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": [] }), &crate::projection::select::Names::none()).unwrap().lines(packet().forms);
+    let unposted = outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": [] })).unwrap().lines(packet().forms);
     assert!(unposted.iter().any(|line| line.starts_with("- Nothing reached anyone.")), "{unposted:?}");
 }
 
@@ -361,22 +333,22 @@ fn declined_and_added(text: &str, edited: Value, posted: Value) -> Value {
 }
 
 fn declined_told(record: &Value) -> bool {
-    outcome_of(record, &crate::projection::select::Names::none()).unwrap().lines(packet().forms).iter().any(|line| line.contains("he chose not to send it"))
+    outcome_of(record).unwrap().lines(packet().forms).iter().any(|line| line.contains("he chose not to send it"))
 }
 
 /// Mutant k44-reached-ignores-addition: an addition the actuator made is a receipt that her words reached the room.
 #[test]
 fn k49_an_addition_receipt_counts_as_reached() {
     let record = declined_and_added("Sent at nine.", json!([{ "event": "$ev-1", "refusal": null }]), json!([]));
-    assert!(!declined_told(&record), "{:?}", outcome_of(&record, &crate::projection::select::Names::none()).unwrap().lines(packet().forms));
-    assert!(outcome_of(&record, &crate::projection::select::Names::none()).unwrap().omitted.iter().any(|why| why == "a declined draft of words a receipt shows reached #minds:gamecult.org: Sent at nine."));
+    assert!(!declined_told(&record), "{:?}", outcome_of(&record).unwrap().lines(packet().forms));
+    assert!(outcome_of(&record).unwrap().omitted.iter().any(|why| why == "a declined draft of words a receipt shows reached #minds:gamecult.org: Sent at nine."));
 }
 
 /// Mutant k44-reached-any-room: a line posted in another room is no receipt for this one.
 #[test]
 fn k49_a_receipt_in_another_room_does_not_count() {
     let elsewhere = declined_and_added("Sent at nine.", json!([]), json!([{ "event": "40", "room": SWARM, "text": "Sent at nine." }]));
-    assert!(declined_told(&elsewhere), "{:?}", outcome_of(&elsewhere, &crate::projection::select::Names::none()).unwrap().lines(packet().forms));
+    assert!(declined_told(&elsewhere), "{:?}", outcome_of(&elsewhere).unwrap().lines(packet().forms));
     let here = declined_and_added("Sent at nine.", json!([]), json!([{ "event": "40", "room": MINDS, "text": "Sent at nine." }]));
     assert!(!declined_told(&here), "the same receipt in #minds counts");
 }
@@ -386,7 +358,7 @@ fn k49_a_receipt_in_another_room_does_not_count() {
 fn k49_an_addition_the_actuator_refused_did_not_reach() {
     for edited in [json!([{ "event": "$ev-1", "refusal": "too_long" }]), json!([{ "event": "$ev-2", "refusal": null }]), json!([])] {
         let record = declined_and_added("Sent at nine.", edited.clone(), json!([]));
-        assert!(declined_told(&record), "{edited}: {:?}", outcome_of(&record, &crate::projection::select::Names::none()).unwrap().lines(packet().forms));
+        assert!(declined_told(&record), "{edited}: {:?}", outcome_of(&record).unwrap().lines(packet().forms));
     }
 }
 
@@ -411,7 +383,7 @@ fn k49_every_row_with_words_is_settled_by_its_room() {
         ("unmade addition", decision(json!({ "refused": [{ "reason": "not_amendable", "text": SENTINEL, "draft": 1 }] }))),
     ];
     for (row, decision) in rows {
-        let at = |room: &str| outcome_of(&json!({ "interpreter": decision, "posted": [{ "event": "40", "room": room, "text": SENTINEL }], "edited": [] }), &crate::projection::select::Names::none()).unwrap();
+        let at = |room: &str| outcome_of(&json!({ "interpreter": decision, "posted": [{ "event": "40", "room": room, "text": SENTINEL }], "edited": [] })).unwrap();
         let here = at(MINDS);
         let not_reached = |outcome: &Outcome| outcome.lines(packet().forms).into_iter().filter(|line| line.starts_with("- Nothing")).count();
         assert_eq!(not_reached(&here), 0, "{row}: {:?}", here.lines(packet().forms));
@@ -438,7 +410,7 @@ fn k49_reached_is_decided_once() {
 fn variant(part: &Part) -> &'static str {
     match part {
         Part::Said { .. } => "said",
-        Part::Promise { .. } => "promise",
+        Part::SaidUnbacked { .. } => "said_unbacked",
         Part::Refused { .. } => "refused",
         Part::Gap { .. } => "gap",
         Part::Unfinished { .. } => "unfinished",
@@ -448,9 +420,6 @@ fn variant(part: &Part) -> &'static str {
         Part::NoteRefused(_) => "note_refused",
         Part::Failed => "failed",
         Part::BrokeAfter { .. } => "broke_after",
-        Part::Closed { .. } => "closed",
-        Part::StillOpen { .. } => "still_open",
-        Part::NowUndone { .. } => "now_undone",
         Part::Declined { .. } => "declined",
         Part::Read { .. } => "read",
         Part::ReadFailed { .. } => "read_failed",
@@ -458,34 +427,17 @@ fn variant(part: &Part) -> &'static str {
     }
 }
 
-const VARIANTS: usize = 18;
-
-const STRANGER: &str = "@stranger:example.org";
-
-/// A person a row names (K53): the record's name, as `name_of` renders someone unbonded who spoke in the room under
-/// `display`; and `who_of` over that room, she bound to them when `label` is some.
-fn person(display: &str, label: Option<&str>) -> Person {
-    use crate::projection::select::{Names, People, Room, RoomLine, spoken, who_of};
-    let state = label.map_or_else(|| json!({}), |label| json!({ "affect": { "socialBonds": [{ "id": "bond-them", "status": "active", "object": { "id": STRANGER, "kind": "person", "label": label } }] } }));
-    let room = Room { messages: vec![RoomLine { room: MINDS.into(), sender: STRANGER.into(), display: display.into(), text: "hi".into(), ..RoomLine::default() }], ..Room::default() };
-    let names = Names { state: &state, people: People { operators: &[], minds: &[], own_sender: "@heimdall:gamecult.org" }, room: &room };
-    Person::new(format!("{} ({STRANGER})", spoken(display)), who_of(STRANGER, &names))
-}
-
-/// Meta, as a bonded person's label names them: no quote marks in the Projector's form.
-fn meta() -> Person {
-    person("Meta", Some("Meta"))
-}
+const VARIANTS: usize = 15;
 
 /// Every row kind, and every arm that renders a different sentence, with `s` in every text of a record it carries and in
-/// every read's target, and `who` in every person slot; and whether her told form shows those words (an echo, a held
+/// every read's target; and whether her told form shows those words (an echo, a held
 /// draft, a pull request or commit read and a read of her own mind show none, by design).
-fn fixtures(s: &str, who: &Person) -> Vec<(Part, bool)> {
+fn fixtures(s: &str) -> Vec<(Part, bool)> {
     let w = || Words::new(format!("{s} at the door"));
     let room = || Some(MINDS.to_owned());
     let web = || ReadName::of(&ReadRequest::Web(format!("https://example.org/{s}")));
     let search = || ReadName::of(&ReadRequest::Repo(format!("GameCult/Bifrost?q={s} plover")));
-    let mut out: Vec<(Part, bool)> = vec![(Part::Said { room: MINDS.into(), text: w() }, true), (Part::Promise { room: MINDS.into(), text: w() }, true)];
+    let mut out: Vec<(Part, bool)> = vec![(Part::Said { room: MINDS.into(), text: w() }, true), (Part::SaidUnbacked { room: MINDS.into(), text: w() }, true)];
     for reason in [Refusal::OverLines, Refusal::NoRoom, Refusal::NotQuotable, Refusal::SecondAmend] {
         out.push((Part::Refused { reason, room: room(), text: w(), reach: false }, true));
         out.push((Part::Refused { reason, room: room(), text: w(), reach: true }, true));
@@ -501,8 +453,8 @@ fn fixtures(s: &str, who: &Person) -> Vec<(Part, bool)> {
     for by_limit in [false, true] {
         out.push((Part::Unfinished { room: room(), text: w(), by_limit }, true));
     }
-    for promise in [false, true] {
-        out.push((Part::Amended { room: MINDS.into(), added: w(), promise }, true));
+    for unbacked in [false, true] {
+        out.push((Part::Amended { room: MINDS.into(), added: w(), unbacked }, true));
     }
     for refusal in [None, Some(EditRefusal::NotFound), Some(EditRefusal::NotHers), Some(EditRefusal::TooLong)] {
         out.push((Part::NotAmended { refusal, room: room(), added: w(), reach: false }, true));
@@ -512,29 +464,6 @@ fn fixtures(s: &str, who: &Person) -> Vec<(Part, bool)> {
     out.push((Part::NoteRefused(Refusal::SecondNote), false));
     out.push((Part::Failed, false));
     out.push((Part::BrokeAfter { room: room() }, false));
-    for how in [How::Kept, How::Withdrawn, How::Released] {
-        out.push((Part::Closed { how, to: Some(who.clone()), words: w(), room: MINDS.into(), by: Some(who.clone()) }, true));
-    }
-    for (reason, read) in [
-        (StateRefusal::DraftNotSent, None),
-        (StateRefusal::BlockedNotKeepable, None),
-        (StateRefusal::ReleaseNotByPromisee, None),
-        (StateRefusal::ReleaseBeforePromise, None),
-        (StateRefusal::CloseContradicted, None),
-        (StateRefusal::CloseUnquoted, None),
-        (StateRefusal::NeedsUnread, Some(search())),
-        (StateRefusal::NeedsUnread, Some(web())),
-        (StateRefusal::NeedsUnread, None),
-        (StateRefusal::NeedsMalformed, None),
-        (StateRefusal::NotWherePromised, None),
-        (StateRefusal::OutsidePutChanged, None),
-    ] {
-        for status in [Status::Open, Status::Blocked] {
-            out.push((Part::StillOpen { reason, to: Some(who.clone()), words: w(), status, read: read.clone() }, true));
-        }
-    }
-    out.push((Part::NowUndone { to: Some(who.clone()), words: w() }, true));
-    out.push((Part::NowUndone { to: None, words: w() }, true));
     out.push((Part::Declined { room: room(), text: w(), thought: w(), reach: false }, true));
     out.push((Part::Declined { room: room(), text: w(), thought: w(), reach: true }, true));
     for (request, shows) in [
@@ -563,7 +492,7 @@ fn fixtures(s: &str, who: &Person) -> Vec<(Part, bool)> {
 #[test]
 fn k46_every_part_has_an_event_without_its_words() {
     const S: &str = "ospreyledger";
-    let parts = fixtures(S, &meta());
+    let parts = fixtures(S);
     let kinds: std::collections::BTreeSet<&str> = parts.iter().map(|(part, _)| variant(part)).collect();
     assert_eq!(kinds.len(), VARIANTS, "fixtures lists every variant: {kinds:?}");
     for pronouns in ["she/her", "he/him", "any"] {
@@ -590,26 +519,6 @@ fn k46_every_part_has_an_event_without_its_words() {
     assert_eq!(read(ReadRequest::Campaign("a-campaign".into())).event(her, &domain), "- He read what was ruled lately in a-campaign.");
     assert_eq!(read(ReadRequest::Campaign("b-campaign".into())).event(her, &domain), "- He read what was ruled lately in a campaign.");
     assert_eq!(read(ReadRequest::Mind("the kettle".into())).event(her, &domain), "- He read his own mind.");
-}
-
-/// K53 (map 16.31.5): every person slot of every row names them to the Projector by `Who` alone. A stranger whose display
-/// name is a sentence is the first three of its words, quoted, and never its fourth or their Matrix id; her told form
-/// names them as the record does, whole.
-#[test]
-fn k53_every_part_names_by_who() {
-    const NAME: &str = "kestrel heron plover gannet skua";
-    let parts = fixtures("ospreyledger", &person(NAME, None));
-    let names_someone = |part: &Part| matches!(part, Part::Closed { .. } | Part::StillOpen { .. } | Part::NowUndone { to: Some(_), .. });
-    assert!(parts.iter().filter(|(part, _)| names_someone(part)).count() > 20, "the rows with a person slot are listed");
-    for pronouns in ["she/her", "he/him", "any"] {
-        let her = crate::projection::select::forms(&json!({ "presentation": { "pronouns": pronouns } }));
-        for (part, _) in &parts {
-            let (told, event) = (part.told(her, usize::MAX), part.event(her, &[]));
-            assert!(!event.contains("gannet") && !event.contains("skua") && !event.contains(STRANGER) && !event.contains("example.org"), "{pronouns}: {part:?}: {event}");
-            assert_eq!(event.contains("\"kestrel heron plover\""), names_someone(part), "{pronouns}: {event}");
-            assert_eq!(told.contains(&format!("\"{NAME}\" ({STRANGER})")), names_someone(part), "{pronouns}: {told}");
-        }
-    }
 }
 
 /// K46: `Words` has no `Display`, `AsRef<str>` or `Deref`, so no format string and no `&str` borrow reads one; only
