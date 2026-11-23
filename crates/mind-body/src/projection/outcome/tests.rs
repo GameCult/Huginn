@@ -50,13 +50,12 @@ fn each_gap_is_told_by_its_kind_with_a_draft_as_written_and_a_thought_as_thought
         { "kind": "unwritten", "draft": null, "quote": "I'll tell Meta I'm fine, more or less.", "detail": "" },
         { "kind": "elsewhere", "draft": null, "quote": "tell", "detail": "" },
     ]);
-    let (lines, omitted) = told(&record(prose, json!({ "say": [], "gaps": gaps, "unsent": [{ "draft": 1, "how": "declined", "quote": "If Kiko asks again" }] }), &[]));
+    let (lines, omitted) = told(&record(prose, json!({ "say": [], "gaps": gaps }), &[]));
     assert_eq!(
         lines,
         [
             "- Nothing happened. He reached for something he has no way to do from here, now or later, and it will not happen by itself. In his thought: \"I want to see the shape of that sound.\". That he wanted it is kept in his record; no one has taken it up.",
             "- Nothing reached #minds:gamecult.org. He meant to say something and wrote no words to send. In his thought: \"I'll tell Meta I'm fine, more or less.\".",
-            "- Nothing of this reached #minds:gamecult.org: he chose not to send it. In his thought: \"If Kiko asks again\". He had drafted: \"Fine, you win.\".",
         ]
     );
     assert!(lines.iter().all(|line| !line.contains("MODEL-DETAIL")), "the model's detail is never what he is told");
@@ -178,11 +177,11 @@ fn an_amendment_is_told_by_the_actuators_receipt() {
 #[test]
 fn a_note_to_self_is_told_as_left_and_never_as_read() {
     let prose = "Then I stop for now. <typed>The kettle wants a softer attack.</typed> <typed>And the door.</typed>";
-    let note = |suggest: Value| record(prose, crate::projection::interpret::tests::holding_the_rest(json!({ "say": [], "gaps": [], "suggest": suggest }), prose, "Then I stop for now"), &[]);
+    let note = |suggest: Value| record(prose, json!({ "say": [], "gaps": [], "suggest": suggest }), &[]);
     let (left, _) = told(&note(json!([{ "kind": "idea", "draft": 1, "about": null, "private": false }])));
-    assert_eq!(left, ["- Nothing of this reached #minds:gamecult.org: he chose not to send it. In his thought: \"Then I stop for now\". He had drafted: \"And the door.\".", "- He left Self a note: \"The kettle wants a softer attack.\". It waits in Self's inbox until Self reads it; nothing tells him when, and nothing in it happens by itself."]);
+    assert_eq!(left, ["- He left Self a note: \"The kettle wants a softer attack.\". It waits in Self's inbox until Self reads it; nothing tells him when, and nothing in it happens by itself."]);
     let (private, _) = told(&note(json!([{ "kind": "idea", "draft": 1, "about": null, "private": true }])));
-    assert_eq!(private, ["- No note was left: it carried something he may not pass on.", "- Nothing of this reached #minds:gamecult.org: he chose not to send it. In his thought: \"Then I stop for now\". He had drafted: \"And the door.\"."]);
+    assert_eq!(private, ["- No note was left: it carried something he may not pass on."]);
     let (second, _) = told(&note(json!([{ "kind": "idea", "draft": 1, "about": null, "private": false }, { "kind": "idea", "draft": 2, "about": null, "private": false }])));
     assert_eq!(second, ["- No second note was left: one a turn.", "- He left Self a note: \"The kettle wants a softer attack.\". It waits in Self's inbox until Self reads it; nothing tells him when, and nothing in it happens by itself."]);
 }
@@ -208,14 +207,14 @@ fn every_row() -> Vec<Value> {
     let mut broke = record("<typed>Hi Nibu.</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [] }), &["Hi Nibu."]);
     broke["broke_after"] = json!("commit");
     let prose = "Then I stop for now. <typed>The kettle wants a softer attack.</typed> <typed>And the door.</typed>";
-    let note = |suggest: Value| record(prose, crate::projection::interpret::tests::holding_the_rest(json!({ "say": [], "gaps": [], "suggest": suggest }), prose, "Then I stop for now"), &[]);
+    let note = |suggest: Value| record(prose, json!({ "say": [], "gaps": [], "suggest": suggest }), &[]);
     vec![
         record("<typed>The economy is still the least-built part!</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [] }), &[]),
         record("<typed>One.</typed> <typed>Two.</typed> <typed>Three.</typed>", json!({ "say": [{ "draft": 1 }, { "draft": 2 }, { "draft": 3 }], "gaps": [] }), &["One.", "Two."]),
         record("<typed>Passing it on.</typed>", json!({ "say": [{ "draft": 1, "in_reply_to": "q9" }], "gaps": [] }), &[]),
         record(
             "If Kiko asks again: <typed>Fine, you win.</typed> <typed>Tell her.</typed> <typed>Later, maybe.</typed> I want to see the shape of that sound. I'll tell Meta I'm fine, more or less. <typed>And then",
-            json!({ "say": [], "unsent": [{ "draft": 1, "how": "declined", "quote": "If Kiko asks again" }], "gaps": [
+            json!({ "say": [], "gaps": [
                 { "kind": "addressee", "draft": 2, "quote": null, "detail": "" },
                 { "kind": "elsewhere", "draft": 3, "quote": null, "detail": "" },
                 { "kind": "missing_affordance", "draft": null, "quote": "I want to see the shape of that sound.", "detail": "" },
@@ -292,9 +291,6 @@ fn k43_her_words_are_told_verbatim_whatever_the_record_heard() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// K33 (map 16.26): a refused close and a declined draft are told, by the fixed table.
-
-// ---------------------------------------------------------------------------------------------
 // K49 (map 16.30.6): "reached" is derived once, by `settle`, for every row kind with words.
 
 const SWARM: &str = "#swarm:gamecult.org";
@@ -318,47 +314,46 @@ fn k49_p4_a_gap_on_words_that_went_out_is_not_told() {
     assert!(unposted.iter().any(|line| line.starts_with("- Nothing reached anyone.")), "{unposted:?}");
 }
 
-/// A record whose decision declines `text` in #minds, with an amendment adding `text` there (event `$ev-1`), the
+/// A record whose decision leaves `text` unfinished in #minds, with an amendment adding `text` there (event `$ev-1`), the
 /// actuator's `edited` receipts, and the room's `posted` ones.
-fn declined_and_added(text: &str, edited: Value, posted: Value) -> Value {
+fn unfinished_and_added(text: &str, edited: Value, posted: Value) -> Value {
     json!({
         "interpreter": {
-            "room": MINDS, "said": [], "refused": [], "gaps": [],
+            "room": MINDS, "said": [], "refused": [], "gaps": [], "unfinished": text,
             "amended": [{ "room": MINDS, "target": "a1", "draft": 1, "event": "$ev-1", "added": text }],
-            "unsent": [{ "draft": 1, "how": "declined", "quote": "I keep it back", "words": text }],
         },
         "posted": posted,
         "edited": edited,
     })
 }
 
-fn declined_told(record: &Value) -> bool {
-    outcome_of(record).unwrap().lines(packet().forms).iter().any(|line| line.contains("he chose not to send it"))
+fn unfinished_told(record: &Value) -> bool {
+    outcome_of(record).unwrap().lines(packet().forms).iter().any(|line| line.contains("the turn ended before he finished writing it"))
 }
 
 /// Mutant k44-reached-ignores-addition: an addition the actuator made is a receipt that her words reached the room.
 #[test]
 fn k49_an_addition_receipt_counts_as_reached() {
-    let record = declined_and_added("Sent at nine.", json!([{ "event": "$ev-1", "refusal": null }]), json!([]));
-    assert!(!declined_told(&record), "{:?}", outcome_of(&record).unwrap().lines(packet().forms));
-    assert!(outcome_of(&record).unwrap().omitted.iter().any(|why| why == "a declined draft of words a receipt shows reached #minds:gamecult.org: Sent at nine."));
+    let record = unfinished_and_added("Sent at nine.", json!([{ "event": "$ev-1", "refusal": null }]), json!([]));
+    assert!(!unfinished_told(&record), "{:?}", outcome_of(&record).unwrap().lines(packet().forms));
+    assert!(outcome_of(&record).unwrap().omitted.iter().any(|why| why == "a unfinished draft of words a receipt shows reached #minds:gamecult.org: Sent at nine."));
 }
 
 /// Mutant k44-reached-any-room: a line posted in another room is no receipt for this one.
 #[test]
 fn k49_a_receipt_in_another_room_does_not_count() {
-    let elsewhere = declined_and_added("Sent at nine.", json!([]), json!([{ "event": "40", "room": SWARM, "text": "Sent at nine." }]));
-    assert!(declined_told(&elsewhere), "{:?}", outcome_of(&elsewhere).unwrap().lines(packet().forms));
-    let here = declined_and_added("Sent at nine.", json!([]), json!([{ "event": "40", "room": MINDS, "text": "Sent at nine." }]));
-    assert!(!declined_told(&here), "the same receipt in #minds counts");
+    let elsewhere = unfinished_and_added("Sent at nine.", json!([]), json!([{ "event": "40", "room": SWARM, "text": "Sent at nine." }]));
+    assert!(unfinished_told(&elsewhere), "{:?}", outcome_of(&elsewhere).unwrap().lines(packet().forms));
+    let here = unfinished_and_added("Sent at nine.", json!([]), json!([{ "event": "40", "room": MINDS, "text": "Sent at nine." }]));
+    assert!(!unfinished_told(&here), "the same receipt in #minds counts");
 }
 
 /// Mutant k44-reached-added-without-receipt: an addition the actuator refused, or never answered, did not reach the room.
 #[test]
 fn k49_an_addition_the_actuator_refused_did_not_reach() {
     for edited in [json!([{ "event": "$ev-1", "refusal": "too_long" }]), json!([{ "event": "$ev-2", "refusal": null }]), json!([])] {
-        let record = declined_and_added("Sent at nine.", edited.clone(), json!([]));
-        assert!(declined_told(&record), "{edited}: {:?}", outcome_of(&record).unwrap().lines(packet().forms));
+        let record = unfinished_and_added("Sent at nine.", edited.clone(), json!([]));
+        assert!(unfinished_told(&record), "{edited}: {:?}", outcome_of(&record).unwrap().lines(packet().forms));
     }
 }
 
@@ -368,7 +363,7 @@ fn k49_an_addition_the_actuator_refused_did_not_reach() {
 fn k49_every_row_with_words_is_settled_by_its_room() {
     const SENTINEL: &str = "Osprey ledger at nine.";
     let decision = |extra: Value| {
-        let mut decision = json!({ "room": MINDS, "said": [], "refused": [], "gaps": [], "amended": [], "unsent": [] });
+        let mut decision = json!({ "room": MINDS, "said": [], "refused": [], "gaps": [], "amended": [] });
         for (key, value) in extra.as_object().unwrap() {
             decision[key] = value.clone();
         }
@@ -379,7 +374,6 @@ fn k49_every_row_with_words_is_settled_by_its_room() {
         ("gap", decision(json!({ "gaps": [{ "kind": "elsewhere", "from": "draft", "draft": 1, "words": SENTINEL }] }))),
         ("unfinished draft", decision(json!({ "unfinished": SENTINEL }))),
         ("unfinished draft", decision(json!({ "cut_by_cap": [SENTINEL] }))),
-        ("declined draft", decision(json!({ "unsent": [{ "draft": 1, "how": "declined", "quote": "I keep it back", "words": SENTINEL }] }))),
         ("unmade addition", decision(json!({ "refused": [{ "reason": "not_amendable", "text": SENTINEL, "draft": 1 }] }))),
     ];
     for (row, decision) in rows {
@@ -420,14 +414,13 @@ fn variant(part: &Part) -> &'static str {
         Part::NoteRefused(_) => "note_refused",
         Part::Failed => "failed",
         Part::BrokeAfter { .. } => "broke_after",
-        Part::Declined { .. } => "declined",
         Part::Read { .. } => "read",
         Part::ReadFailed { .. } => "read_failed",
         Part::ReadRefused { .. } => "read_refused",
     }
 }
 
-const VARIANTS: usize = 15;
+const VARIANTS: usize = 14;
 
 /// Every row kind, and every arm that renders a different sentence, with `s` in every text of a record it carries and in
 /// every read's target; and whether her told form shows those words (an echo, a held
@@ -464,8 +457,6 @@ fn fixtures(s: &str) -> Vec<(Part, bool)> {
     out.push((Part::NoteRefused(Refusal::SecondNote), false));
     out.push((Part::Failed, false));
     out.push((Part::BrokeAfter { room: room() }, false));
-    out.push((Part::Declined { room: room(), text: w(), thought: w(), reach: false }, true));
-    out.push((Part::Declined { room: room(), text: w(), thought: w(), reach: true }, true));
     for (request, shows) in [
         (ReadRequest::Web(format!("https://example.org/{s}")), true),
         (ReadRequest::Repo(format!("GameCult/Bifrost?q={s} plover")), true),
@@ -562,25 +553,23 @@ fn k63_a_reach_is_a_clause_of_its_drafts_row() {
     let text = "I'll send the render tonight.";
     let clause = format!("It reaches for something he has no way to do from here. He had drafted: \"{text}\".");
     let refused = |reason: &str| json!({ "interpreter": { "room": MINDS, "said": [], "refused": [{ "act": "say", "draft": 1, "text": text, "reason": reason }], "gaps": [reach_on_1(text)] }, "posted": [] });
-    for (reason, row) in [("over_lines", "he had already sent two lines that turn."), ("undecided", "what was to become of it was never settled, so it was not sent."), ("not_quotable", "the line he meant to reply to is not one he can reply to here.")] {
+    for (reason, row) in [("over_lines", "he had already sent two lines that turn."), ("not_quotable", "the line he meant to reply to is not one he can reply to here.")] {
         let (lines, omitted) = told(&refused(reason));
         assert_eq!(lines, [format!("- Nothing of this reached #minds:gamecult.org: {row} {clause}")], "{reason}: {omitted:?}");
     }
     // An echo shows none either.
     assert_eq!(told(&refused("echo")).0, ["- Nothing reached #minds:gamecult.org. What he wrote was mostly the words he had just been sent, so none of it was sent. It reaches for something he has no way to do from here."]);
-    let declined = json!({ "interpreter": { "room": MINDS, "said": [], "refused": [], "gaps": [reach_on_1(text)], "unsent": [{ "draft": 1, "how": "declined", "words": text, "quote": "Not tonight after all" }] }, "posted": [] });
-    assert_eq!(told(&declined).0, [format!("- Nothing of this reached #minds:gamecult.org: he chose not to send it. In his thought: \"Not tonight after all\". {clause}")]);
     let elsewhere = json!({ "interpreter": { "room": MINDS, "said": [], "refused": [], "gaps": [reach_on_1(text), { "kind": "elsewhere", "from": "draft", "draft": 1, "words": text }] }, "posted": [] });
     assert_eq!(told(&elsewhere).0, [format!("- Nothing reached anyone. He meant this for another room or another time, and nothing carries it there; it arrives only if he sends it there. {clause}")]);
 }
 
-/// A reach naming a draft no row tells (superseded) is its own row, as one she had drafted; a reach naming a line that went
-/// out is a promise, unchanged; and a reach in her thought is its own row beside it.
+/// A reach naming a draft no row tells is its own row, as one she had drafted; a reach naming a line that went out is the
+/// say-then-amend row, unchanged; and a reach in her thought is its own row beside it.
 #[test]
 fn k63_a_said_line_with_a_gap_keeps_both() {
     let text = "Missed you too. I'll send the render tonight.";
-    let superseded = json!({ "interpreter": { "room": MINDS, "said": [], "refused": [], "gaps": [reach_on_1(text)], "unsent": [{ "draft": 1, "how": "superseded", "words": text, "quote": "Better to say it plainly" }] }, "posted": [] });
-    assert_eq!(told(&superseded).0, [format!("- Nothing happened. He reached for something he has no way to do from here, now or later, and it will not happen by itself. That he wanted it is kept in his record; no one has taken it up. He had drafted: \"{text}\".")]);
+    let unsaid = json!({ "interpreter": { "room": MINDS, "said": [], "refused": [], "gaps": [reach_on_1(text)] }, "posted": [] });
+    assert_eq!(told(&unsaid).0, [format!("- Nothing happened. He reached for something he has no way to do from here, now or later, and it will not happen by itself. That he wanted it is kept in his record; no one has taken it up. He had drafted: \"{text}\".")]);
     let said = json!({ "interpreter": { "room": MINDS, "said": [{ "room": MINDS, "text": text }], "refused": [], "gaps": [reach_on_1(text), { "kind": "missing_affordance", "from": "thought", "words": "I want to hear the kettle myself" }] }, "posted": [{ "event": "40", "room": MINDS, "text": text }] });
     let (lines, omitted) = told(&said);
     assert_eq!(lines, ["- Nothing happened. He reached for something he has no way to do from here, now or later, and it will not happen by itself. In his thought: \"I want to hear the kettle myself\". That he wanted it is kept in his record; no one has taken it up.".to_owned(), format!("- #minds:gamecult.org has, from him: \"{text}\". It promises something he has no way to do, now or later, and it will not happen by itself. The line stands as he wrote it; he can add to it.")], "{omitted:?}");

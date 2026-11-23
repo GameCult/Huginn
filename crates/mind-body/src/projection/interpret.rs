@@ -62,7 +62,7 @@ pub(crate) const SPEECH_OPENING: &str = "You decide what one person says aloud i
 
 /// The speech contract, sent as the schema turn's output schema (`--json-schema`): the drafts she sends now by number,
 /// and the gaps. The model writes no words of hers.
-pub(crate) const SPEECH_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["say","gaps","amend","suggest","read","unsent"],"properties":{"unsent":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","how","quote"],"properties":{"draft":{"type":"integer"},"how":{"type":"string","enum":["declined","superseded"]},"quote":{"type":"string"}}}},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target","quote"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"},"quote":{"type":"string"}}},"suggest":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","about","private"],"properties":{"kind":{"type":"string","enum":["feedback","idea"]},"draft":{"type":"integer","minimum":1},"about":{"type":["string","null"]},"private":{"type":"boolean"}}}},"amend":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["target","draft"],"properties":{"target":{"type":"string"},"draft":{"type":"integer","minimum":1}}}},"say":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","mentions","in_reply_to"],"properties":{"draft":{"type":"integer","minimum":1},"mentions":{"type":"array","items":{"type":"string"}},"in_reply_to":{"type":["string","null"]}}}},"gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","quote","detail"],"properties":{"kind":{"type":"string","enum":["addressee","elsewhere","missing_affordance","unwritten"]},"draft":{"type":["integer","null"]},"quote":{"type":["string","null"]},"detail":{"type":"string"}}}}}}"#;
+pub(crate) const SPEECH_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["say","gaps","amend","suggest","read"],"properties":{"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target","quote"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"},"quote":{"type":"string"}}},"suggest":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","about","private"],"properties":{"kind":{"type":"string","enum":["feedback","idea"]},"draft":{"type":"integer","minimum":1},"about":{"type":["string","null"]},"private":{"type":"boolean"}}}},"amend":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["target","draft"],"properties":{"target":{"type":"string"},"draft":{"type":"integer","minimum":1}}}},"say":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","mentions","in_reply_to"],"properties":{"draft":{"type":"integer","minimum":1},"mentions":{"type":"array","items":{"type":"string"}},"in_reply_to":{"type":["string","null"]}}}},"gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","quote","detail"],"properties":{"kind":{"type":"string","enum":["addressee","elsewhere","missing_affordance","unwritten"]},"draft":{"type":["integer","null"]},"quote":{"type":["string","null"]},"detail":{"type":"string"}}}}}}"#;
 
 /// The speech frame before the guidance: what to decide, from what, and the attribution rule. Code, not tuning (map
 /// 16.7), in her own pronouns (16.19.7). The tuning's `interpreter.guidance` (what counts as her choosing to send it
@@ -82,7 +82,7 @@ fn speech_frame_tail(her: Forms) -> String {
     format!(
         "{cap_subj} speak{s} only in this room. What {subj} know{s} privately is listed below as private: {subj} say{s} none of it here, and nothing that gives it away. A private matter may be said plainly only to the person it concerns, in a direct message with exactly that person; nothing listed is that here. Whether a draft fits who is listening is yours to judge.
 
-Answer with the speech contract's object. `say` lists the drafts {subj} send{s} now, each by its number, with the Matrix ids of anyone listed whom {subj} address{es} directly (`mentions`), the id of the line listed below that {subj} answer{s} or pass{es} on (`in_reply_to`, or null: the room shows that line, with who said it, above {poss} own words). `gaps` records what {subj} meant and did not send. `unsent` accounts for each of {poss} drafts this answer neither sends (in `say`, `amend` or `suggest`) nor records as an addressee or elsewhere gap: declined, when {poss} prose shows {obj} choosing not to send it, quoting those words of {poss} thought (`quote`); superseded, when a later draft or later prose of {poss} replaces it, quoting those later words. Every draft is accounted for: one left out fails the answer. A draft to someone who spoke to {obj} this turn is declined only when {poss} prose says {subj} choose{s} not to send it. `amend` adds to one of {poss} own lines listed below, at most one a turn, only when {poss} thought shows {obj} choosing to correct or add to that line: name the line by its id and the draft that is {poss} addition. The line stays as it was and the draft is added after it; {subj} never take{s} a word back. `suggest` leaves Self one note, at most one a turn, only when {poss} thought shows {obj} choosing to: name the draft that is the note, its kind (feedback when {subj} pass{es} on what someone listed said, with that person's Matrix id in `about`; idea when it is {poss} own, `about` null), and set `private` when it carries anything listed as private or gives it away; such a note is not left.
+Answer with the speech contract's object. `say` lists the drafts {subj} send{s} now, each by its number, with the Matrix ids of anyone listed whom {subj} address{es} directly (`mentions`), the id of the line listed below that {subj} answer{s} or pass{es} on (`in_reply_to`, or null: the room shows that line, with who said it, above {poss} own words). `gaps` records what {subj} meant and did not send. `amend` adds to one of {poss} own lines listed below, at most one a turn, only when {poss} thought shows {obj} choosing to correct or add to that line: name the line by its id and the draft that is {poss} addition. The line stays as it was and the draft is added after it; {subj} never take{s} a word back. `suggest` leaves Self one note, at most one a turn, only when {poss} thought shows {obj} choosing to: name the draft that is the note, its kind (feedback when {subj} pass{es} on what someone listed said, with that person's Matrix id in `about`; idea when it is {poss} own, `about` null), and set `private` when it carries anything listed as private or gives it away; such a note is not left.
 
 A draft is said whole or not at all, and only once. At most two drafts a turn. Record a gap instead of guessing: addressee when {subj} mean{s} to send a draft but whom to is unclear, elsewhere when {subj} mean{s} a draft for another room or another time; for these two, name the draft by number. missing_affordance when {subj} mean{s} to do something, now or later, that {poss} body cannot do (what {subj} can do here is listed below), whether {subj} said so in a draft or only thought it; name the draft when there is one. unwritten when {subj} mean{s} to say something now and wrote no draft of it. Holding back is no gap: when {poss} thought shows {obj} choosing to wait, to let something stand, to leave it for later or to say nothing, record nothing for it. Every other intent of {poss} that is not carried out has a kind: an intent to act is missing_affordance, an intent to say now with no draft is unwritten. When a gap names no draft, quote the words of {poss} thought that show it, at least four words, copied exactly.",
         es = if s.is_empty() { "" } else { "es" },
@@ -184,9 +184,6 @@ pub(crate) enum Refusal {
     SecondNote,
     /// A note to Self the Interpreter judged to carry something private.
     Private,
-    /// A draft the answer, asked again once, still accounted for nowhere (map 16.30.5, K48): its fate was never settled, so
-    /// it is not sent, and she is told; every other draft is decided as the answer says.
-    Undecided,
 }
 
 impl Refusal {
@@ -203,7 +200,6 @@ impl Refusal {
             Self::SecondAmend => "one amendment a turn",
             Self::SecondNote => "one note to Self a turn",
             Self::Private => "it carries something she may not pass on",
-            Self::Undecided => "what was to become of it was never settled",
         }
     }
 }
@@ -240,8 +236,7 @@ pub(crate) enum GapKind {
     /// She means a draft for another room or another time.
     Elsewhere,
     /// She means to do something, now or later, that no affordance of hers does (map 16.20.6): a reach in her thought, or a
-    /// reach in a draft she says. It accounts for no draft (map 16.29.2): her line posts as she meant it, and this
-    /// annotates it. A tool request in waiting (section 4.2).
+    /// reach in a draft she says. Her line posts as she meant it (map 16.29.2), and this annotates it. A tool request in waiting (section 4.2).
     MissingAffordance,
     /// She means to say something now and wrote no draft of it, so nothing went out. A choice to hold back (to wait, let
     /// something stand, leave it for later, say nothing) is no gap and is not recorded: like a chosen silence, she is told
@@ -275,8 +270,8 @@ impl GapKind {
 ///   names a draft she said is an act she says she will do and cannot, and is kept and shown (map 16.20.6).
 ///
 /// Every kind but `unwritten` may name a draft: an unwritten line is about words she did not set down, so it is always a
-/// passage of her thought, whatever draft the model names. A kind the contract does not name names no draft either, so it
-/// accounts for none (map 16.25.7). A reach (`missing_affordance`) names the draft that reaches for
+/// passage of her thought, whatever draft the model names. A kind the contract does not name names no draft either
+/// (map 16.25.7). A reach (`missing_affordance`) names the draft that reaches for
 /// it when there is one, a draft she says (map 16.20.6, 16.29.2), and otherwise quotes her thought; a reach that names no draft and
 /// quotes one (at least `GAP_QUOTE_MIN_WORDS` words, found in the draft's words) is about that draft, as if named.
 ///
@@ -315,8 +310,11 @@ fn gap(prose: &str, found: &Drafts, raw: &Value) -> Value {
 
 /// The answer's shape, decoded whole from the schema turn's structured output. `say` and `gaps` are required: an answer
 /// without them is not the contract, a failure and never a silence. `amend` and `suggest` read as none when
-/// left out: an answer without them proposes no such act.
+/// left out: an answer without them proposes no such act. No other field has an effect: a field the contract does not
+/// name, at the top or in a line, an addition or a note, makes the answer not the contract (map 16.35.3), so a deleted
+/// field such as `hold`, `state`, `promises` or `unsent` cannot come back as a silent no-op.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Answer {
     say: Vec<Proposed>,
     gaps: Vec<Value>,
@@ -328,65 +326,6 @@ struct Answer {
     /// contract is reported and the rest of the answer stands.
     #[serde(default)]
     read: Option<Value>,
-    /// The drafts not sent and not gapped, each declined by her own choice or superseded, citing her prose (Soul's R10).
-    #[serde(default)]
-    unsent: Vec<Unsent>,
-}
-
-/// A draft the answer neither sends nor gaps, and why, citing her prose.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct Unsent {
-    draft: i64,
-    how: UnsentHow,
-    quote: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum UnsentHow {
-    /// Her own choice not to send it, which her thought shows (map 16.29.2).
-    Declined,
-    /// A later draft or later prose of hers replaces it.
-    Superseded,
-}
-
-/// The drafts of her wake the answer leaves unaccounted (Soul's R10): not proposed in `say`, `amend` or `suggest`, not
-/// named by a resolved `addressee` or `elsewhere` gap (`gaps`, from `gap`: only one whose `from` is `draft`, so an
-/// `unwritten` or unresolved gap accounts for none, map 16.25.7, and a `missing_affordance` gap none either, 16.29.2), and not `unsent` with a quote of her prose of at least `GAP_QUOTE_MIN_WORDS` words
-/// that stands where it must (her thought for a held one, after the draft for a superseded one).
-fn unaccounted(answer: &Answer, gaps: &[Value], prose: &str, found: &Drafts) -> Vec<usize> {
-    let numbered = |n: Option<i64>| n.and_then(|n| usize::try_from(n).ok());
-    let mut accounted: BTreeSet<usize> = answer.say.iter().map(|line| numbered(line.draft)).chain(answer.amend.iter().map(|amend| numbered(amend.draft))).chain(answer.suggest.iter().map(|note| numbered(note.draft))).flatten().collect();
-    // Only a gap that says code cannot route the draft accounts for it (map 16.29.2): unclear to whom, or meant for another
-    // room or time. A reach she cannot do annotates a line that is said (`persona-unbacked-intent-say-then-amend`), and
-    // decides no draft's fate.
-    let routes = |gap: &&Value| gap["from"] == "draft" && (gap["kind"] == json!(GapKind::Addressee) || gap["kind"] == json!(GapKind::Elsewhere));
-    accounted.extend(gaps.iter().filter(routes).filter_map(|gap| gap["draft"].as_u64()).filter_map(|n| usize::try_from(n).ok()));
-    for unsent in &answer.unsent {
-        if let Some((draft, _)) = unsent_cited(unsent, prose, found) {
-            accounted.insert(draft.n);
-        }
-    }
-    found.drafts.iter().map(|draft| draft.n).filter(|n| !accounted.contains(n)).collect()
-}
-
-/// An `unsent` entry's draft and its quote located where it must stand, as her prose has it: her thought for a declined
-/// one, after the draft for a superseded one, at least `GAP_QUOTE_MIN_WORDS` words. None when it does not stand. The one
-/// locating of an unsent's quote: what accounts for the draft is what her outcome shows (map 16.29.8).
-fn unsent_cited<'a>(unsent: &Unsent, prose: &'a str, found: &'a Drafts) -> Option<(&'a Draft, &'a str)> {
-    let draft = found.numbered(unsent.draft)?;
-    let quote = unsent.quote.trim();
-    if words(quote) < GAP_QUOTE_MIN_WORDS {
-        return None;
-    }
-    let (start, end) = match unsent.how {
-        UnsentHow::Declined => found.thought(prose).into_iter().find_map(|(start, end)| span::locate(&prose[start..end], quote).map(|span| (start + span.start, start + span.end)))?,
-        UnsentHow::Superseded => {
-            let from = draft.end.min(prose.len());
-            span::locate(&prose[from..], quote).map(|span| (from + span.start, from + span.end))?
-        }
-    };
-    Some((draft, &prose[start..end]))
 }
 
 /// Where in her wake a decision falls (map 16.22.3): what was decided earlier this wake (none for her first segment),
@@ -404,6 +343,7 @@ pub(crate) struct Wake<'a> {
 /// A note to Self as the model proposes it: its kind, the draft that is the note, whose feedback it passes on (a Matrix
 /// id from the people listed, or none for her own idea), and whether it carries something private.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProposedNote {
     kind: NoteKind,
     #[serde(default)]
@@ -417,6 +357,7 @@ struct ProposedNote {
 
 /// An amendment as the model proposes it: the id of a line she may add to, and the draft that is her addition.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProposedAmend {
     #[serde(default)]
     target: Option<String>,
@@ -425,6 +366,7 @@ struct ProposedAmend {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Proposed {
     #[serde(default)]
     draft: Option<i64>,
@@ -543,34 +485,6 @@ fn echo(line: &str, bodies: &[String]) -> bool {
     long(line) && (heard_overlap(line, &bodies.join("\n")) >= ECHO_OVERLAP || bodies.iter().any(|body| long(body) && heard_overlap(body, line) >= ECHO_OVERLAP))
 }
 
-/// What an answer that parsed left undone (map 16.29.3, 16.30.5, 16.33.5): asked again once, each in a paragraph of code's
-/// words, and after the one retry each fails closed for what it guards.
-struct Faults {
-    /// Drafts accounted for nowhere (`unaccounted`): refused `Undecided`.
-    undecided: Vec<usize>,
-}
-
-impl Faults {
-    fn none(&self) -> bool {
-        self.undecided.is_empty()
-    }
-
-    /// The retry's report of this answer, and the paragraphs, one a fault, that name what it left undone.
-    fn retry(&self, raw: &str) -> (Value, String) {
-        let mut fault = json!({ "raw": raw });
-        let mut missed: Vec<String> = Vec::new();
-        if !self.undecided.is_empty() {
-            let list = self.undecided.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
-            missed.push(format!("An earlier answer to this left drafts {list} accounted for nowhere: each draft is in `say`, `amend` or `suggest`, a gap of kind addressee or elsewhere that names it, or `unsent`."));
-            fault["drafts"] = json!(self.undecided);
-        }
-        // The first fault named is the one the report gives.
-        let failed = [(!self.undecided.is_empty(), "the answer leaves drafts unaccounted")].into_iter().find(|(any, _)| *any).map(|(_, why)| why);
-        fault["failed"] = json!(failed);
-        (fault, missed.join("\n\n"))
-    }
-}
-
 /// One speech decision: the Interpreter's schema turn, then code's structural refusals of each line. The report carries the lines said,
 /// the lines refused with why, the mentions dropped, the gaps, an unfinished draft, and the call's usage. A failed call
 /// or an answer that is not the contract is a failure, never a silence.
@@ -581,11 +495,11 @@ pub(crate) fn decide(model: &dyn Model, segment_id: &str, packet: &Packet, narra
 /// One speech decision after the newest segment of her wake (`wake`), over the whole wake (Soul's R6): the Interpreter
 /// sees all of her prose and every draft, numbered across the wake, and decides afresh what becomes of each, so a draft
 /// written before a read that her later prose says is superseded or wrong is not sent, and a draft held earlier may be
-/// sent now. Earlier calls' acts and unsent drafts are not carried: every answer accounts for every draft of the wake
-/// (`unaccounted`), so the latest decision about a draft is its fate, and she is told it once (map 16.27). Their reads,
-/// refused reads and usage are carried. What she read joins what an echo is measured against, and `read` is the one read
-/// the newest segment reaches for, resolved, or none. Each attempt asks under its own id, `{segment_id}:{attempt}`: the
-/// retry is another prompt, and the connector refuses an id it saw with other bytes (`ReplayConflict`, Soul's R16).
+/// sent now. Earlier calls' acts are not carried: the latest decision about a draft is its fate, and she is told it once
+/// (map 16.27). Their reads, refused reads and usage are carried. What she read joins what an echo is measured against,
+/// and `read` is the one read the newest segment reaches for, resolved, or none. Each attempt asks under its own id,
+/// `{segment_id}:{attempt}`: the retry is another prompt, and the connector refuses an id it saw with other bytes
+/// (`ReplayConflict`, Soul's R16).
 pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, narration: &str, prose: &str, tuning: &Tuning, wake: Wake) -> Value {
     let found = drafts(prose);
     let segment = prose.get(wake.from..).unwrap_or_default();
@@ -593,18 +507,12 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
     // Every model call of this wake, once (map 16.25.7, Low 6): earlier segments' calls in order, then this segment's
     // attempts, each with its usage and whether its answer was refused and asked again (`retry`).
     let mut calls: Vec<Value> = wake.earlier.and_then(|earlier| earlier["calls"].as_array()).cloned().unwrap_or_default();
-    // An answer off the contract, or one that leaves a draft of hers unaccounted (Soul's R10), is asked again once, with
-    // one paragraph in code's words naming that answer's fault (Low 5). The gaps are resolved before the accounting (Low
-    // 3): a draft is accounted for by a gap only where the resolved gap names it. After the one retry every fault is per
-    // item and fails closed for that item (K48): a draft still accounted for nowhere is refused `Undecided`. The last answer that parsed stands (map 16.31.6, K54): when the retry is off
-    // the contract or its call fails, the first answer is decided with its faults, and `retried` reports how the retry
-    // failed. A turn fails only when no answer parsed: a model error on the first call, or no answer the contract.
+    // An answer off the contract is asked again once, with one paragraph in code's words naming why it is not the contract
+    // (Low 5); nothing else is retried (map 16.35.3). A turn fails when a call fails, or when no answer is the contract.
     let mut retried: Option<Value> = None;
     let mut asking = prompt.clone();
-    // An answer that parsed, with its resolved gaps and its faults.
-    let mut parsed_first: Option<(Answer, Vec<Value>, Faults)> = None;
     let mut attempt = 0usize;
-    let (parsed, gaps, faults) = loop {
+    let parsed = loop {
         let request_id = format!("{segment_id}:{attempt}");
         attempt += 1;
         let answer = match model.ask(&request_id, &tuning.interpreter.model, &asking, Some(SPEECH_SCHEMA)) {
@@ -613,74 +521,38 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
                 // A failed call names why, as the connector said it (K66): a turn cut at the output cap reads "the model's
                 // turn ended early: MaxOutputTokens".
                 calls.push(json!({ "usage": failed.usage, "retry": false, "failed": failed.reason }));
-                let mut fault = json!({ "failed": failed.reason });
-                if let Some(first) = parsed_first.take() {
-                    fault["retried"] = retried.take().unwrap_or_default();
-                    retried = Some(fault);
-                    break first;
-                }
-                fault["calls"] = json!(calls);
-                fault["retried"] = json!(retried);
-                return fault;
+                return json!({ "failed": failed.reason, "calls": calls, "retried": retried });
             }
         };
-        let (fault, missed) = match serde_json::from_str::<Answer>(&answer.text) {
+        match serde_json::from_str::<Answer>(&answer.text) {
             Ok(parsed) => {
-                let gaps: Vec<Value> = parsed.gaps.iter().map(|raw| gap(prose, &found, raw)).collect();
-                let faults = Faults { undecided: unaccounted(&parsed, &gaps, prose, &found) };
-                // A fault the retry did not mend fails closed for what it guards, never for the turn: each draft still
-                // unaccounted is undecided, every other draft is decided, and the faults are reported.
-                if retried.is_some() || faults.none() {
-                    calls.push(json!({ "usage": answer.usage, "retry": false }));
-                    break (parsed, gaps, faults);
-                }
-                let (fault, missed) = faults.retry(&answer.text);
-                parsed_first = Some((parsed, gaps, faults));
-                (fault, missed)
+                calls.push(json!({ "usage": answer.usage, "retry": false }));
+                break parsed;
             }
             Err(error) => {
                 let error = error.to_string();
                 let end = (0..=error.len().min(200)).rev().find(|at| error.is_char_boundary(*at)).unwrap_or(0);
-                let missed = format!("An earlier answer to this was not the speech contract: {}.", &error[..end]);
-                (json!({ "failed": "the answer is not the speech contract", "raw": answer.text }), missed)
-            }
-        };
-        if retried.is_some() {
-            calls.push(json!({ "usage": answer.usage, "retry": false }));
-            let mut fault = fault;
-            fault["retried"] = retried.take().unwrap_or_default();
-            // A failed retry is a report on the decision, not the decision: an earlier answer that parsed stands.
-            if let Some(first) = parsed_first.take() {
+                let fault = json!({ "failed": "the answer is not the speech contract", "raw": answer.text });
+                if let Some(first) = retried.take() {
+                    calls.push(json!({ "usage": answer.usage, "retry": false }));
+                    let mut fault = fault;
+                    fault["retried"] = first;
+                    fault["calls"] = json!(calls);
+                    return fault;
+                }
+                calls.push(json!({ "usage": answer.usage, "retry": true }));
                 retried = Some(fault);
-                break first;
+                asking = format!("{prompt}\n\nAn earlier answer to this was not the speech contract: {}.", &error[..end]);
             }
-            fault["calls"] = json!(calls);
-            return fault;
         }
-        calls.push(json!({ "usage": answer.usage, "retry": true }));
-        retried = Some(fault);
-        asking = format!("{prompt}\n\n{missed}");
     };
+    let gaps: Vec<Value> = parsed.gaps.iter().map(|raw| gap(prose, &found, raw)).collect();
     let earlier = |key: &str| wake.earlier.and_then(|earlier| earlier[key].as_array()).cloned().unwrap_or_default();
     // What she was sent and what she has read this wake: what an echo is measured against (map 16.22.3).
     let bodies: Vec<String> = packet.bodies.iter().cloned().chain(wake.read.iter().cloned()).collect();
     let mut decision = json!({ "said": [], "refused": [], "gaps": gaps, "calls": calls, "read": null, "at_ms": packet.now_ms });
     if let Some(retried) = retried {
         decision["retried"] = retried;
-    }
-    // Each unsent draft with its words and its quote as located in her prose, so her outcome can tell her a declined one
-    // did not go out, and the thought it cites (map 16.26, 16.29.8). This answer decided every draft of the wake, so an
-    // earlier segment's unsent drafts are not carried (map 16.27).
-    let unsent: Vec<Value> = parsed.unsent.iter().map(|one| {
-        let mut entry = json!(one);
-        if let Some((draft, quote)) = unsent_cited(one, prose, &found) {
-            entry["words"] = json!(draft.text);
-            entry["quote"] = json!(quote);
-        }
-        entry
-    }).collect();
-    if !unsent.is_empty() {
-        decision["unsent"] = json!(unsent);
     }
     if let Some(reads) = wake.earlier.map(|earlier| earlier["reads"].clone()).filter(Value::is_array) {
         decision["reads"] = reads;
@@ -822,13 +694,6 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
     decision["room"] = json!(room);
     decision["room_kind"] = json!(packet.room_kind);
     decision["said"] = json!(said);
-    // Each draft the retried answer still left unaccounted (K48): no act took it, so it is refused here, by itself.
-    for draft in faults.undecided.iter().filter_map(|n| found.drafts.iter().find(|draft| draft.n == *n)) {
-        refusals.push(json!({ "act": null, "draft": draft.n, "text": draft.text, "reason": Refusal::Undecided, "why": Refusal::Undecided.why() }));
-    }
-    if !faults.undecided.is_empty() {
-        decision["undecided"] = json!(faults.undecided);
-    }
     decision["refused"] = json!(refusals);
     decision
 }

@@ -2613,34 +2613,6 @@ fn shares_a_run(text: &str, other: &str) -> bool {
     tokens(text).windows(3).any(|run| theirs.contains(run))
 }
 
-/// K43 (map 16.29.10), R15's X.1 r1: Libby declined her one draft, citing her thought, and Heimdall's lines share runs
-/// with both ("only say hello", "lines are ready"). At her next wake, with Heimdall's line said again, her view carries
-/// the thought and the draft verbatim; the Projector gets the event and no run of either. This replaces Hands' pin in
-/// `k41_x1_r1_decline_shows_its_thought`.
-#[test]
-fn k43_x1_r1_her_decline_is_hers_to_read() {
-    use interpret::tests::{X1_HEIMDALL_R15, X1_LIBBY_R15, X1_LIBBY_R15_THOUGHT, X1_META_R1, x1_packet};
-    const MINDS: &str = "#minds:gamecult.org";
-    let mut last = x1_packet();
-    last.quotable[1].text = X1_HEIMDALL_R15.into();
-    last.bodies = vec![X1_META_R1.into(), X1_HEIMDALL_R15.into()];
-    let decision = interpret::tests::answered(&last, X1_LIBBY_R15, json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": X1_LIBBY_R15_THOUGHT }] }));
-    let draft = decision["unsent"][0]["words"].as_str().unwrap_or_else(|| panic!("{decision}")).to_owned();
-    assert!(shares_a_run(X1_LIBBY_R15_THOUGHT, X1_HEIMDALL_R15) && shares_a_run(&draft, X1_HEIMDALL_R15), "the R15 shape: the old guard withheld both");
-    let record = json!({ "interpreter": decision, "posted": [], "edited": [] });
-    let room = Room { messages: vec![message(MINDS, "@heimdall:gamecult.org", "Heimdall", X1_HEIMDALL_R15, 2, true)], here: Some(MINDS.into()), ..Room::default() };
-    let packet = packet_of(TurnKind::Chat, &state(), &room, &with_last(&record), 1);
-    // Golden: her view's outcome block and the Projector's outcome section.
-    assert_eq!(outcome_block(&packet), format!("What came of her last turn:\n- Nothing of this reached {MINDS}: she chose not to send it. In her thought: {}. She had drafted: {}.", select::spoken(X1_LIBBY_R15_THOUGHT), select::spoken(&draft)), "{}", packet.in_view);
-    assert_eq!(outcome_events(&packet), [format!("- Nothing of this reached {MINDS}: she chose not to send it.")], "{}", packet.context);
-    let projector = narrate::projector_prompt(&packet, &Tuning::default());
-    let section = packet.context.split("\nHere and now:\n").next().unwrap();
-    assert!(!shares_a_run(X1_LIBBY_R15_THOUGHT, section) && !shares_a_run(&draft, section), "{section}");
-    for words in ["only say hello", "lines are ready", "leave the door open", "Poke at whatever"] {
-        assert!(!projector.contains(words), "{words}: {projector}");
-    }
-}
-
 /// K43 (map 16.29.10, 16.29.7's E.2 r6): her last turn's two lines are in front of her verbatim, though Kiko's line this turn repeats runs of them; the R15 guard showed both lines as not shown, and she then
 /// confessed to a line she never said. The record is in E.2 r5's shape, not its text.
 #[test]

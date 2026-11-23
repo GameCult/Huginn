@@ -586,19 +586,14 @@ pub(crate) fn interpreter_markdown(out: &mut String, decision: &Value) {
     }
     for line in decision["refused"].as_array().into_iter().flatten() {
         let what = line["text"].as_str().map_or_else(|| format!("draft {}", line["draft"]), str::to_owned);
-        // An undecided draft (K48) was taken by no act: it is reported as a draft.
         let _ = writeln!(out, "- refused {} ({}): {what}", line["act"].as_str().unwrap_or("draft"), line["why"].as_str().unwrap_or_default());
     }
     for gap in decision["gaps"].as_array().into_iter().flatten() {
         let _ = writeln!(out, "- gap: {gap}");
     }
-    // How every draft was accounted for (map 16.25.7, Low 7): each one held or superseded, and an answer asked again.
-    for unsent in decision["unsent"].as_array().into_iter().flatten() {
-        let _ = writeln!(out, "- unsent draft {} ({}): \"{}\"", unsent["draft"], unsent["how"].as_str().unwrap_or_default(), unsent["quote"].as_str().unwrap_or_default());
-    }
+    // An answer asked again once, off the contract (map 16.35.3).
     if let Some(failed) = decision["retried"]["failed"].as_str() {
-        let drafts = decision["retried"]["drafts"].as_array().map(|drafts| drafts.iter().map(Value::to_string).collect::<Vec<_>>().join(", ")).map_or_else(String::new, |list| format!(", drafts {list}"));
-        let _ = writeln!(out, "- retried: {failed}{drafts}");
+        let _ = writeln!(out, "- retried: {failed}");
     }
     // Her reads this wake (map 16.22.3): what, why, and whether it returned; never the content, which her prose shows.
     for read in decision["reads"].as_array().into_iter().flatten() {

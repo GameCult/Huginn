@@ -764,17 +764,16 @@ fn r5_the_report_shows_the_packets_flags() {
     assert_eq!(out, "Packet flags: domain view: since 2026-11-20T09:01:00+00:00, 3 older items left out; guards bound: outcome; clipped: (identity)\n\n");
 }
 
-/// K31 (map 16.25.7, Low 7): the report shows the accounting: a turn with an unsent draft and a retry renders each.
+/// K31 (map 16.25.7, Low 7): the report shows a retry, off the contract (map 16.35.3).
 #[test]
 fn k31_report_renders_accounting() {
     let decision = json!({
         "said": [], "gaps": [],
-        "unsent": [{ "draft": 2, "how": "declined", "quote": "I hold that one back" }],
-        "retried": { "failed": "the answer leaves drafts unaccounted", "drafts": [2] }
+        "retried": { "failed": "the answer is not the speech contract" }
     });
     let mut out = String::new();
     crate::projection::harness::interpreter_markdown(&mut out, &decision);
-    assert_eq!(out, "**Interpreter: nothing said.**\n\n- unsent draft 2 (declined): \"I hold that one back\"\n- retried: the answer leaves drafts unaccounted, drafts 2\n\n");
+    assert_eq!(out, "**Interpreter: nothing said.**\n\n- retried: the answer is not the speech contract\n\n");
 }
 
 /// K32 (map 16.25.8, Low 10): in the simulator, a campaign read is served from her `[cast.domain]`, the one owner of what

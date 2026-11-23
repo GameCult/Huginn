@@ -224,9 +224,6 @@ enum Part {
     Failed,
     /// Receipts went out, and a later step of the turn broke (C3c's `broke_after`, 16.20.7).
     BrokeAfter { room: Option<String> },
-    /// A draft she chose not to send (`unsent`, declined): it did not go out, and the thought the Interpreter cited as her
-    /// choice is shown beside it, so a misread decline is a record she can see (map 16.26, 16.29.2).
-    Declined { room: Option<String>, text: Words, thought: Words, reach: bool },
     /// A read she performed (map 16.22.3): what, in code's words; never its content, which is in her view while the
     /// conversation lasts (K26), and no sentence about what she lacks.
     Read { what: ReadName },
@@ -313,7 +310,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
         // `Used` and `Duplicate` are the Interpreter naming one draft, or one draft's words, twice: they are not told, as
         // `NoDraft` is not (they fall to the last arm, and are reported).
         match (serde_json::from_value::<Refusal>(refusal["reason"].clone()), words_of(&refusal["text"])) {
-            (Ok(reason @ (Refusal::Echo | Refusal::OverLines | Refusal::NoRoom | Refusal::NotQuotable | Refusal::SecondAmend | Refusal::Undecided)), Some(text)) => {
+            (Ok(reason @ (Refusal::Echo | Refusal::OverLines | Refusal::NoRoom | Refusal::NotQuotable | Refusal::SecondAmend)), Some(text)) => {
                 rows.push((&refusal["draft"], at));
                 outcome.parts.push(Part::Refused { reason, room: room.clone(), text, reach: false });
             }
@@ -422,19 +419,8 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     for cut in decision["cut_by_cap"].as_array().into_iter().flatten().filter_map(words_of) {
         outcome.parts.push(Part::Unfinished { room: room.clone(), text: cut, by_limit: true });
     }
-    // Each draft she chose not to send, told as not sent with the thought cited as her choice (map 16.26, 16.29.8); a
-    // superseded one is not, since a later draft or later prose of hers stands in its place.
-    for unsent in decision["unsent"].as_array().into_iter().flatten().filter(|unsent| unsent["how"] == "declined") {
-        match (words_of(&unsent["words"]), words_of(&unsent["quote"])) {
-            (Some(text), Some(thought)) => {
-                rows.push((&unsent["draft"], outcome.parts.len()));
-                outcome.parts.push(Part::Declined { room: room.clone(), text, thought, reach: false });
-            }
-            _ => outcome.omitted.push(format!("a declined draft without its words or its thought: {unsent}")),
-        }
-    }
-    // One draft, one row (K63): a reach naming a draft some row tells is a clause of that row; one whose draft no row tells
-    // (a superseded draft) is its own row.
+    // One draft, one row (K63): a reach naming a draft some row tells is a clause of that row; one whose draft no row tells is
+    // its own row.
     for (draft, quote) in reaching {
         match rows.iter().find(|(told, _)| **told == *draft) {
             Some((_, at)) => outcome.parts[*at].add_reach(),
@@ -484,14 +470,14 @@ impl Part {
     /// Whether a reach she cannot do names this row's draft (K63).
     fn reaches(&self) -> bool {
         match self {
-            Self::Refused { reach, .. } | Self::Gap { reach, .. } | Self::NotAmended { reach, .. } | Self::Declined { reach, .. } => *reach,
+            Self::Refused { reach, .. } | Self::Gap { reach, .. } | Self::NotAmended { reach, .. } => *reach,
             _ => false,
         }
     }
 
     /// Tells this draft's row that a reach she cannot do names it (K63).
     fn add_reach(&mut self) {
-        if let Self::Refused { reach, .. } | Self::Gap { reach, .. } | Self::NotAmended { reach, .. } | Self::Declined { reach, .. } = self {
+        if let Self::Refused { reach, .. } | Self::Gap { reach, .. } | Self::NotAmended { reach, .. } = self {
             *reach = true;
         }
     }
@@ -500,7 +486,7 @@ impl Part {
     /// receipts. None for a row that is a receipt, or that carries no words of hers.
     fn own_words(&self) -> Option<(Option<&str>, &Words)> {
         match self {
-            Self::Refused { room, text, .. } | Self::Unfinished { room, text, .. } | Self::Declined { room, text, .. } => Some((room.as_deref(), text)),
+            Self::Refused { room, text, .. } | Self::Unfinished { room, text, .. } => Some((room.as_deref(), text)),
             Self::Gap { room, quote: Quote::Wrote(text), .. } => Some((room.as_deref(), text)),
             Self::NotAmended { room, added, .. } => Some((room.as_deref(), added)),
             _ => None,
@@ -513,7 +499,6 @@ impl Part {
             Self::Refused { .. } => "refused line",
             Self::Gap { .. } => "gap",
             Self::Unfinished { .. } => "unfinished draft",
-            Self::Declined { .. } => "declined draft",
             Self::NotAmended { .. } => "unmade addition",
             _ => "row",
         }
@@ -524,7 +509,7 @@ impl Part {
     fn rank(&self) -> u8 {
         match self {
             Self::Failed => 0,
-            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::Declined { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) | Self::ReadFailed { .. } | Self::ReadRefused { .. } => 1,
+            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) | Self::ReadFailed { .. } | Self::ReadRefused { .. } => 1,
             Self::SaidUnbacked { .. } | Self::Amended { unbacked: true, .. } => 2,
             Self::Said { .. } | Self::Amended { .. } | Self::NoteLeft(_) | Self::Read { .. } => 3,
             Self::BrokeAfter { .. } => 4,
@@ -554,7 +539,7 @@ impl Part {
             },
             Self::Refused { reason: Refusal::Echo, room, .. } | Self::Gap { kind: GapKind::Unwritten | GapKind::Unresolved, room, .. } => format!("Nothing reached {}.", place(room)),
             Self::Refused { reason: Refusal::NoRoom, .. } => "Nothing reached anyone.".to_owned(),
-            Self::Refused { room, .. } | Self::Unfinished { room, .. } | Self::Declined { room, .. } => format!("Nothing of this reached {}:", place(room)),
+            Self::Refused { room, .. } | Self::Unfinished { room, .. } => format!("Nothing of this reached {}:", place(room)),
             Self::Gap { kind: GapKind::Addressee | GapKind::Elsewhere, .. } => "Nothing reached anyone.".to_owned(),
             Self::Gap { kind: GapKind::MissingAffordance, .. } => "Nothing happened.".to_owned(),
             Self::NotAmended { refusal: None, room, .. } => format!("Nothing changed, and nothing reached {}:", place(room)),
@@ -602,8 +587,6 @@ impl Part {
             Self::Refused { reason: Refusal::NotQuotable, text, .. } => format!(" the line {subj} meant to reply to is not one {subj} can reply to here.{}", drafted(text)),
             // Code's own reason, as the report says it (map 16.29.8): her words did not reach where she meant them.
             Self::Refused { reason: Refusal::SecondAmend, text, .. } => format!(" {}.{}", Refusal::SecondAmend.why(), drafted(text)),
-            // A draft whose fate the Interpreter never settled (K48): code's words, then hers.
-            Self::Refused { reason: Refusal::Undecided, text, .. } => format!(" {}, so it was not sent.{}", Refusal::Undecided.why(), drafted(text)),
             Self::Refused { text, .. } => format!(" {subj} had already sent {} that turn.{}", lines_word(), drafted(text)),
             Self::Gap { kind: GapKind::Addressee, quote, .. } => after(format!("{cap_subj} meant to send this and it was unclear to whom"), quote),
             Self::Gap { kind: GapKind::Elsewhere, quote, .. } => after(format!("{cap_subj} meant this for another room or another time, and nothing carries it there; it arrives only if {subj} send{s} it there"), quote),
@@ -613,7 +596,6 @@ impl Part {
             Self::Gap { quote, .. } => format!(" {cap_subj} meant to say something and wrote no words to send.{}", shown(quote)),
             Self::Unfinished { text, by_limit: false, .. } => format!(" the turn ended before {subj} finished writing it.{}", drafted(text)),
             Self::Unfinished { text, by_limit: true, .. } => format!(" the length limit cut it before {subj} finished writing it.{}", drafted(text)),
-            Self::Declined { text, thought, .. } => format!(" {subj} chose not to send it.{}{}", shown(&Quote::Thought(thought.clone())), drafted(text)),
             Self::NotAmended { refusal: None, added, .. } => format!(" the line {subj} meant to add to is not one {subj} can add to here.{}", drafted(added)),
             Self::NotAmended { refusal: Some(refusal), added, .. } => {
                 let why = match refusal {

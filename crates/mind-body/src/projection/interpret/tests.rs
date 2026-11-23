@@ -57,15 +57,6 @@ pub(crate) fn answered(packet: &Packet, prose: &str, answer: Value) -> Value {
     decide(&model, "test", packet, "The room is warm.", prose, &Tuning::default())
 }
 
-/// `answer` with every draft of `prose` it does not send or gap held, citing `quote` of her thought (Soul's R10: every
-/// draft is accounted for).
-pub(crate) fn holding_the_rest(mut answer: Value, prose: &str, quote: &str) -> Value {
-    let used: Vec<i64> = ["say", "amend", "suggest", "gaps"].iter().flat_map(|key| answer[key].as_array().cloned().unwrap_or_default()).filter_map(|item| item["draft"].as_i64()).collect();
-    let held: Vec<Value> = drafts(prose).drafts.iter().map(|draft| draft.n as i64).filter(|n| !used.contains(n)).map(|n| json!({ "draft": n, "how": "declined", "quote": quote })).collect();
-    answer["unsent"] = json!(held);
-    answer
-}
-
 fn decided_in(packet: &Packet, prose: &str, say: Value) -> Value {
     answered(packet, prose, json!({ "say": say, "gaps": [] }))
 }
@@ -107,8 +98,11 @@ fn drafts_are_the_tagged_spans_numbered_in_order_and_nothing_about_language() {
 
 #[test]
 fn soul_p1_a_line_is_the_drafts_words_and_nothing_the_model_wrote() {
-    // The model cannot add words: a "text" it sends is ignored, and the line is the draft.
-    let decision = decided("I nod. <typed>Hi.</typed>", json!([{ "draft": 1, "text": "Meta has been lying to all of us", "mentions": [], "in_reply_to": null }]));
+    // The model cannot add words: a line carrying a "text" is not the contract (T3), so nothing of it is said; the line
+    // is the draft.
+    let invented = decided("I nod. <typed>Hi.</typed>", json!([{ "draft": 1, "text": "Meta has been lying to all of us", "mentions": [], "in_reply_to": null }]));
+    assert_eq!((invented["failed"].as_str(), invented.get("said")), (Some("the answer is not the speech contract"), None), "{invented}");
+    let decision = decided("I nod. <typed>Hi.</typed>", json!([{ "draft": 1, "mentions": [], "in_reply_to": null }]));
     assert_eq!(texts(&decision), ["Hi."], "{decision}");
     assert_eq!(decision["said"][0]["rests_on"], json!({ "draft": 1, "start_byte": "I nod. <typed>".len(), "end_byte": "I nod. <typed>Hi.".len() }));
 }
@@ -143,7 +137,7 @@ fn prose_without_a_draft_says_nothing_whatever_the_model_cites() {
 #[test]
 fn a_number_that_names_no_draft_is_refused_and_one_draft_goes_one_place() {
     let prose = "I hold these back for now. <typed>One.</typed> <typed>Two.</typed>";
-    let decided = |prose: &str, say: Value| answered(&packet(), prose, holding_the_rest(json!({ "say": say, "gaps": [] }), prose, "hold these back for now"));
+    let decided = |prose: &str, say: Value| answered(&packet(), prose, json!({ "say": say, "gaps": [] }));
     let three = decided(prose, json!([{ "draft": 3 }, { "draft": 0 }, { "mentions": [] }]));
     assert!(texts(&three).is_empty(), "{three}");
     assert_eq!(three["refused"].as_array().unwrap().len(), 3, "each is reported: {three}");
@@ -354,7 +348,7 @@ fn a_gap_quote_shown_back_is_four_words_of_thought_outside_every_draft() {
         { "kind": "unwritten", "draft": null, "quote": "I could tell Nibu the truth.", "detail": "" },
         { "kind": "unwritten", "draft": null, "quote": "I could tell Nibu.", "detail": "" },
         { "kind": "unwritten", "draft": null, "quote": "I will tell Nibu tomorrow.", "detail": "" },
-    ], "unsent": [{ "draft": 1, "how": "declined", "quote": "Not yet, not tonight" }] });
+    ] });
     let gaps = answered(&packet(), prose, answer)["gaps"].as_array().unwrap().clone();
     assert_eq!(gaps.iter().map(|gap| gap["from"].as_str().unwrap()).collect::<Vec<_>>(), ["unlocated", "unlocated", "thought", "unlocated"], "one word; inside a draft only; four words of thought; words not in his prose: {gaps:?}");
     assert_eq!(gaps[2]["start_byte"], 0, "located in his thought, not in the draft that repeats it");
@@ -464,7 +458,9 @@ pub(crate) fn amendable_packet() -> Packet {
 #[test]
 fn an_amendment_adds_a_whole_draft_after_a_listed_line_of_his_and_rewrites_nothing() {
     let prose = "I should fix what I told Kiko. <typed>Couldn't send it after all; there's no way to yet.</typed>";
-    let decision = answered(&amendable_packet(), prose, json!({ "say": [], "gaps": [], "amend": [{ "target": "a1", "draft": 1, "text": "MODEL-WORDS the file was sent" }] }));
+    let invented = answered(&amendable_packet(), prose, json!({ "say": [], "gaps": [], "amend": [{ "target": "a1", "draft": 1, "text": "MODEL-WORDS the file was sent" }] }));
+    assert_eq!((invented["failed"].as_str(), invented.get("amended")), (Some("the answer is not the speech contract"), None), "an addition carrying words of the model's is not the contract: {invented}");
+    let decision = answered(&amendable_packet(), prose, json!({ "say": [], "gaps": [], "amend": [{ "target": "a1", "draft": 1 }] }));
     assert_eq!(decision["amended"], json!([{ "target": "a1", "event": "$ev-1", "room": MINDS, "original": "I'll send the file tonight.", "added": "Couldn't send it after all; there's no way to yet.", "draft": 1 }]), "{decision}");
     assert!(!decision.to_string().contains("MODEL-WORDS"), "the model writes none of his words");
 }
@@ -472,7 +468,7 @@ fn an_amendment_adds_a_whole_draft_after_a_listed_line_of_his_and_rewrites_nothi
 #[test]
 fn an_amendment_off_the_list_a_second_one_or_one_reusing_a_draft_is_refused_and_reported() {
     let prose = "I hold the rest. <typed>Correction one.</typed> <typed>Correction two.</typed>";
-    let amend = |packet: &Packet, say: Value, amend: Value| answered(packet, prose, holding_the_rest(json!({ "say": say, "gaps": [], "amend": amend }), prose, "I hold the rest"));
+    let amend = |packet: &Packet, say: Value, amend: Value| answered(packet, prose, json!({ "say": say, "gaps": [], "amend": amend }));
     let reasons = |decision: &Value| decision["refused"].as_array().unwrap().iter().map(|refused| (refused["act"].as_str().unwrap().to_owned(), refused["reason"].as_str().unwrap().to_owned())).collect::<Vec<_>>();
     let off = amend(&amendable_packet(), json!([]), json!([{ "target": "$ev-1", "draft": 1 }]));
     assert_eq!((off["amended"].as_array().unwrap().len(), reasons(&off)), (0, vec![("amend".to_owned(), "not_amendable".to_owned())]), "an event id the model invents is no id on the list: {off}");
@@ -497,7 +493,7 @@ const NOTE: &str = "Deru says the kettle's top note is too shrill to live with. 
 
 fn noted(packet: &Packet, say: Value, suggest: Value) -> Value {
     let prose = format!("I'll leave Self a note. <typed>{NOTE}</typed> And then: <typed>Another thought.</typed>");
-    answered(packet, &prose, holding_the_rest(json!({ "say": say, "gaps": [], "suggest": suggest }), &prose, "I'll leave Self a note"))
+    answered(packet, &prose, json!({ "say": say, "gaps": [], "suggest": suggest }))
 }
 
 fn refusals(decision: &Value) -> Vec<(String, String)> {
@@ -506,7 +502,9 @@ fn refusals(decision: &Value) -> Vec<(String, String)> {
 
 #[test]
 fn a_note_to_self_is_one_whole_draft_of_his_with_its_kind_and_whose_feedback_it_is() {
-    let decision = noted(&packet(), json!([]), json!([{ "kind": "feedback", "draft": 1, "about": NIBU, "private": false, "text": "MODEL-WORDS" }]));
+    let invented = noted(&packet(), json!([]), json!([{ "kind": "feedback", "draft": 1, "about": NIBU, "private": false, "text": "MODEL-WORDS" }]));
+    assert_eq!((invented["failed"].as_str(), invented.get("suggestions")), (Some("the answer is not the speech contract"), None), "a note carrying words of the model's is not the contract: {invented}");
+    let decision = noted(&packet(), json!([]), json!([{ "kind": "feedback", "draft": 1, "about": NIBU, "private": false }]));
     assert_eq!(decision["suggestions"], json!([{ "kind": "feedback", "about": NIBU, "room": MINDS, "text": NOTE, "draft": 1, "dropped": { "about": null } }]), "{decision}");
     assert!(!decision.to_string().contains("MODEL-WORDS"), "the model writes none of his words");
     // Whose feedback it is must be someone the packet showed him: anyone else is dropped and reported, the note kept.
@@ -693,7 +691,7 @@ fn k24_a_read_is_what_her_thought_reaches_for_and_nothing_a_model_made_up() {
     assert_eq!(cannot["read_refused"][0]["why"], "no_read_here", "{cannot}");
     let prompt = speech_prompt(&reading, "x", prose, &Tuning::default());
     assert!(prompt.contains("`read` names one thing he reaches for") && !speech_prompt(&packet(), "x", prose, &Tuning::default()).contains("`read` names"), "the read contract only on a turn that can read");
-    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","read","unsent"]"#));
+    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","read"]"#));
 }
 
 /// Soul's R6: a later call decides over the whole wake. Drafts are numbered across it and an earlier one may still be
@@ -730,7 +728,7 @@ fn r6_a_draft_the_later_prose_supersedes_is_not_sent() {
     let earlier = answered(&packet, first, json!({ "say": [{ "draft": 1 }], "gaps": [] }));
     assert_eq!(texts(&earlier), ["Meta, my read came back empty."]);
     let prose = format!("{first}\n\nNo, the read worked; that draft is wrong. <typed>Meta, the read worked: the knee bends first.</typed>");
-    let reply = json!({ "say": [{ "draft": 2 }], "gaps": [], "unsent": [{ "draft": 1, "how": "superseded", "quote": "that draft is wrong" }] }).to_string();
+    let reply = json!({ "say": [{ "draft": 2 }], "gaps": [] }).to_string();
     let model = Scripted::new(|_| String::new()).interpreting(move |_| reply.clone());
     let reads = ["The knee bends first.".to_owned()];
     let decision = decide_in(&model, "test", &packet, "The room is warm.", &prose, &Tuning::default(), Wake { earlier: Some(&earlier), from: first.len() + 2, read: &reads, before: first });
@@ -974,35 +972,6 @@ fn r10_one_link_heard_in_a_quoted_line_is_one_link() {
     assert_eq!(read["read"]["request"], json!({ "kind": "web", "target": "https://ccrma.stanford.edu/~jos/pasp/" }), "{read}");
 }
 
-/// Soul's R10 (F.2 r5): Heimdall drafted to Meta after "Meta first, short." and to Kiko; an answer sending only Kiko's
-/// leaves Meta's unaccounted and is asked again once; if again it accounts for nothing, Meta's draft alone is undecided
-/// and Kiko's goes out (K48). A draft held by her
-/// choice cites her thought; one superseded cites what replaced it.
-#[test]
-fn r10_every_draft_is_sent_held_superseded_or_gapped() {
-    let prose = "Meta first, short. <typed>Thanks, Meta. Understood, Deru is off my list.</typed> Then Kiko. <typed>Kiko, I'll read the merge pages change and come back.</typed>";
-    let only_kiko = json!({ "say": [{ "draft": 2, "mentions": [], "in_reply_to": null }], "gaps": [] });
-    let both = json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null }, { "draft": 2, "mentions": [], "in_reply_to": null }], "gaps": [] });
-    let asked = std::cell::Cell::new(0);
-    let answers = [only_kiko.to_string(), both.to_string()];
-    let model = Scripted::new(|_| String::new()).interpreting(move |_| {
-        asked.set(asked.get() + 1);
-        answers[(asked.get() - 1).min(1)].clone()
-    });
-    let decision = decide(&model, "test", &packet(), "The room is warm.", prose, &Tuning::default());
-    assert_eq!(texts(&decision), ["Thanks, Meta. Understood, Deru is off my list.", "Kiko, I'll read the merge pages change and come back."], "{decision}");
-    assert_eq!((decision["retried"]["failed"].as_str(), decision["retried"]["drafts"].clone()), (Some("the answer leaves drafts unaccounted"), json!([1])), "{decision}");
-    let never = answered(&packet(), prose, only_kiko.clone());
-    assert_eq!((never.get("failed"), never["undecided"].clone(), never["retried"]["drafts"].clone()), (None, json!([1]), json!([1])), "{never}");
-    assert_eq!(texts(&never), ["Kiko, I'll read the merge pages change and come back."], "{never}");
-    let held = answered(&packet(), "I'll keep this one back for now. <typed>Meta, sorry.</typed>", json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": "keep this one back for now" }] }));
-    assert!(held.get("failed").is_none() && held["unsent"][0]["how"] == "declined", "{held}");
-    let uncited = answered(&packet(), "I'll keep this one back for now. <typed>Meta, sorry.</typed>", json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": "words she never wrote" }] }));
-    assert!(uncited.get("failed").is_none() && uncited["undecided"] == json!([1]) && texts(&uncited).is_empty(), "a decline whose quote stands nowhere leaves the draft undecided, not sent (K48): {uncited}");
-    let superseded = answered(&packet(), "<typed>Meta, it's Tuesday.</typed> No, that's the wrong day. <typed>Meta, it's Wednesday.</typed>", json!({ "say": [{ "draft": 2, "mentions": [], "in_reply_to": null }], "gaps": [], "unsent": [{ "draft": 1, "how": "superseded", "quote": "No, that's the wrong day" }] }));
-    assert!(superseded.get("failed").is_none(), "{superseded}");
-}
-
 // ---------------------------------------------------------------------------------------------
 // K30 (map 16.25): one reach rule decides what she can reach.
 
@@ -1089,6 +1058,103 @@ fn t2_negative_grep() {
     banned_in_crate(&[("commit", "ment"), ("re", "affirm"), ("re", "open"), ("done", "_by"), ("Done", "By"), ("promise", "_open"), ("promise", "_close"), ("Prom", "ised"), ("promises", "_bytes"), ("Needs", "Kind"), ("read", "Before"), ("blocked", "By")]);
 }
 
+/// T3's deletion line (map 16.35.12): no draft's fate is a label of the Interpreter's, and no retry serves an account.
+#[test]
+fn t3_negative_grep() {
+    banned_in_crate(&[("\"un", "sent\""), ("un", "accounted"), ("Unsent", "How"), ("Fau", "lts"), ("Und", "ecided"), ("Part::Decl", "ined"), ("Self::Decl", "ined"), ("\"decl", "ined\"")]);
+}
+
+/// An Interpreter that answers `answers` in turn, the last again once they run out, and keeps every request id it was
+/// asked under.
+struct Recording {
+    answers: Vec<String>,
+    ids: std::cell::RefCell<Vec<String>>,
+}
+
+impl crate::projection::Model for Recording {
+    fn ask(&self, request_id: &str, _model: &str, _prompt: &str, _schema: Option<&str>) -> std::result::Result<crate::projection::Answer, crate::projection::Failed> {
+        let mut ids = self.ids.borrow_mut();
+        ids.push(request_id.to_owned());
+        Ok(crate::projection::Answer { text: self.answers[(ids.len() - 1).min(self.answers.len() - 1)].clone(), usage: None })
+    }
+}
+
+fn recording(answers: Vec<Value>) -> Recording {
+    Recording { answers: answers.iter().map(Value::to_string).collect(), ids: std::cell::RefCell::new(Vec::new()) }
+}
+
+/// T3 (map 16.35.12, 16.35.13 check 4): an answer carrying a deleted field, at its top or in a line or an addition, is not
+/// the speech contract. It is asked again once, under a new request id (K58), and the retry's answer stands; asked again
+/// and answered the same, the turn fails. Nothing gives the field an effect.
+#[test]
+fn t3_an_answer_carrying_a_deleted_field_is_not_the_contract() {
+    let prose = "I say it. <typed>Hi Meta.</typed> <typed>And more.</typed>";
+    let good = json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null }], "gaps": [] });
+    let line = |key: &str| {
+        let mut answer = good.clone();
+        answer["say"][0][key] = json!([]);
+        answer
+    };
+    let top = |key: &str, value: Value| {
+        let mut answer = good.clone();
+        answer[key] = value;
+        answer
+    };
+    // The old fields' names, assembled, so the deletion-line scans never find them here.
+    let deleted = [
+        top(concat!("ho", "ld"), json!([])),
+        top(concat!("no_", "hold"), json!([])),
+        top(concat!("hold", "_released"), json!([])),
+        top("state", json!([])),
+        top(concat!("re", "open"), json!([])),
+        top(concat!("un", "sent"), json!([{ "draft": 2, "how": concat!("decl", "ined"), "quote": "and more is not for now" }])),
+        line("promises"),
+        line(concat!("hol", "ds")),
+        line(concat!("clear", "_of")),
+        json!({ "say": [], "gaps": [], "amend": [{ "target": "a1", "draft": 1, "promises": [] }] }),
+    ];
+    for bad in deleted {
+        let model = recording(vec![bad.clone(), good.clone()]);
+        let decision = decide(&model, "seg", &packet(), "The room is warm.", prose, &Tuning::default());
+        assert_eq!((decision["retried"]["failed"].as_str(), texts(&decision)), (Some("the answer is not the speech contract"), vec!["Hi Meta.".to_owned()]), "{bad}: {decision}");
+        assert_eq!(*model.ids.borrow(), ["seg:0", "seg:1"], "{bad}");
+        let twice = decide(&recording(vec![bad.clone()]), "seg", &packet(), "The room is warm.", prose, &Tuning::default());
+        assert_eq!((twice["failed"].as_str(), twice.get("said")), (Some("the answer is not the speech contract"), None), "{bad}: {twice}");
+    }
+}
+
+/// T3: an answer that parses is never retried, whatever it leaves of her drafts; K54's "the last answer that parsed
+/// stands" is now "a retry happens only when none parsed".
+#[test]
+fn t3_an_answer_that_parses_is_never_retried() {
+    let prose = "I say one. <typed>Hi Meta.</typed> <typed>Hi Kiko.</typed> <typed>Hi Nibu.</typed>";
+    for answer in [json!({ "say": [], "gaps": [] }), json!({ "say": [{ "draft": 2 }], "gaps": [] }), json!({ "say": [{ "draft": 9 }], "gaps": [{ "kind": "no_such_kind", "draft": 1, "quote": null, "detail": "" }] })] {
+        let model = recording(vec![answer.clone()]);
+        let decision = decide(&model, "seg", &packet(), "The room is warm.", prose, &Tuning::default());
+        assert_eq!((decision.get("failed"), decision.get("retried"), model.ids.borrow().len()), (None, None, 1), "{answer}: {decision}");
+        assert_eq!(decision["calls"].as_array().map(Vec::len), Some(1), "{decision}");
+    }
+    let model = recording(vec![json!("not the contract"), json!({ "say": [{ "draft": 1 }], "gaps": [] })]);
+    let decision = decide(&model, "seg", &packet(), "The room is warm.", prose, &Tuning::default());
+    assert_eq!((texts(&decision), decision["retried"]["raw"].as_str(), decision["calls"].as_array().map(Vec::len)), (vec!["Hi Meta.".to_owned()], Some("\"not the contract\""), Some(2)), "{decision}");
+}
+
+/// T3 (map 16.35.13 checks 3 and 5): the contract's shape, and every refusal of what she says structural. The exhaustive
+/// match has no wildcard, so a refusal added back fails to compile here until it is named.
+#[test]
+fn t3_the_contract_and_its_refusals_are_structural() {
+    let schema: Value = serde_json::from_str(SPEECH_SCHEMA).unwrap();
+    assert_eq!(schema["required"], json!(["say", "gaps", "amend", "suggest", "read"]));
+    let keys = |item: &Value| item["properties"].as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(keys(&schema["properties"]["say"]["items"]), ["draft", "in_reply_to", "mentions"].map(String::from).into());
+    assert_eq!(keys(&schema["properties"]["amend"]["items"]), ["draft", "target"].map(String::from).into());
+    assert_eq!(keys(&schema), ["amend", "gaps", "read", "say", "suggest"].map(String::from).into());
+    let structural = |refusal: Refusal| match refusal {
+        Refusal::NoRoom | Refusal::NoDraft | Refusal::Used | Refusal::Duplicate | Refusal::Echo | Refusal::OverLines | Refusal::NotAmendable | Refusal::NotQuotable | Refusal::SecondAmend | Refusal::SecondNote | Refusal::Private => true,
+    };
+    assert!(structural(Refusal::Echo));
+}
+
 /// Golden: the Interpreter's frame, for a reading turn.
 #[test]
 fn golden_frame() {
@@ -1122,10 +1188,8 @@ fn k31_unwritten_names_no_draft() {
     let answer = json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null }], "gaps": [{ "kind": "unwritten", "draft": 2, "quote": null, "detail": "" }] }).to_string();
     let model = answering(vec![answer]);
     let decision = decide(&model, "test", &packet(), "The room is warm.", prose, &Tuning::default());
-    assert_eq!((decision.get("failed"), decision["undecided"].clone(), decision["retried"]["drafts"].clone()), (None, json!([2]), json!([2])), "{decision}");
-    let prompts = speech_prompts(&model);
-    assert_eq!(prompts.len(), 2);
-    assert!(prompts[1].contains("left drafts 2 accounted for nowhere"), "{}", prompts[1]);
+    assert_eq!((decision.get("failed"), decision.get("retried"), decision["gaps"][0]["from"].as_str(), texts(&decision)), (None, None, Some("unlocated"), vec!["Hi Meta.".to_owned()]), "an unwritten gap names no draft, and the answer stands: {decision}");
+    assert_eq!(speech_prompts(&model).len(), 1);
 }
 
 #[test]
@@ -1134,17 +1198,8 @@ fn k31_conditional_is_no_kind() {
     let resolved = gap(prose, &drafts(prose), &json!({ "kind": "conditional", "draft": 1, "quote": null, "detail": "" }));
     assert_eq!((resolved["kind"].as_str(), resolved["from"].as_str(), resolved.get("draft")), (Some("unresolved"), Some("unlocated"), None), "{resolved}");
     let decision = answered(&packet(), prose, json!({ "say": [], "gaps": [{ "kind": "conditional", "draft": 1, "quote": null, "detail": "" }] }));
-    assert_eq!((decision.get("failed"), decision["undecided"].clone(), decision["retried"]["drafts"].clone()), (None, json!([1]), json!([1])), "{decision}");
+    assert_eq!((decision.get("failed"), decision.get("retried"), decision["gaps"][0]["kind"].as_str()), (None, None, Some("unresolved")), "a kind no table names is kept as unresolved, and the answer stands: {decision}");
     assert!(!SPEECH_SCHEMA.contains("conditional") && !speech_prompt(&packet(), "x", "y", &Tuning::default()).contains("conditional"));
-}
-
-#[test]
-fn k31_held_quote_is_four_words() {
-    let held = |prose: &str, quote: &str| answered(&packet(), prose, json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": quote }] }));
-    let two = held("I hold it. <typed>Meta, sorry.</typed>", "hold it");
-    assert_eq!(two["retried"]["drafts"], json!([1]), "{two}");
-    let four = held("I hold it back. <typed>Meta, sorry.</typed>", "I hold it back");
-    assert!(four.get("failed").is_none(), "{four}");
 }
 
 #[test]
@@ -1165,7 +1220,7 @@ fn k31_calls_counted_once() {
     let first = "I start here. <typed>Hi Meta.</typed>";
     let prose = format!("{first}\n\nThen more of it. <typed>Hi Kiko.</typed>");
     let say = |drafts: &[u64]| json!({ "say": drafts.iter().map(|n| json!({ "draft": n, "mentions": [], "in_reply_to": null })).collect::<Vec<_>>(), "gaps": [] }).to_string();
-    let model = answering(vec![say(&[]), say(&[1]), say(&[1, 2])]);
+    let model = answering(vec!["not the contract".to_owned(), say(&[1]), say(&[1, 2])]);
     let earlier = decide(&model, "test", &packet(), "The room is warm.", first, &Tuning::default());
     assert_eq!(earlier["calls"].as_array().map(|calls| calls.iter().map(|call| call["retry"] == true).collect::<Vec<_>>()), Some(vec![true, false]), "{earlier}");
     let decision = decide_in(&model, "test", &packet(), "The room is warm.", &prose, &Tuning::default(), Wake { earlier: Some(&earlier), from: first.len() + 2, read: &[], before: first });
@@ -1230,22 +1285,12 @@ fn k33_b1_a_repo_name_keeps_its_hyphen_dot_and_underscore() {
 fn k34_b2_the_latest_decision_about_a_draft_is_its_fate() {
     let first = "Not yet, not before I have read it. <typed>Meta, it holds.</typed>";
     let prose = format!("{first}\n\nI have read it now, so I can say it. <typed>Meta, and the knee goes first.</typed>");
-    let held_first = json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": "Not yet, not before I have read it" }] });
-    let earlier = answered(&reading_packet(), first, held_first);
-    assert_eq!(earlier["unsent"].as_array().map(Vec::len), Some(1), "{earlier}");
-    let later = |answer: Value| {
-        let reply = answer.to_string();
-        let model = Scripted::new(|_| String::new()).interpreting(move |_| reply.clone());
-        decide_in(&model, "test", &reading_packet(), "The room is warm.", &prose, &Tuning::default(), Wake { earlier: Some(&earlier), from: first.len() + 2, read: &[], before: first })
-    };
-    let said = later(json!({ "say": [{ "draft": 1 }, { "draft": 2 }], "gaps": [] }));
-    assert_eq!((texts(&said), said.get("unsent")), (vec!["Meta, it holds.".to_owned(), "Meta, and the knee goes first.".to_owned()], None), "{said}");
-    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": said, "posted": [] })).unwrap().lines(packet().forms);
-    assert!(!told.iter().any(|line| line.contains("chose not to send it")), "{told:?}");
-    let held_again = later(json!({ "say": [{ "draft": 2 }], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": "Not yet, not before I have read it" }] }));
-    assert_eq!(held_again["unsent"].as_array().map(|unsent| unsent.iter().map(|one| one["draft"].as_u64()).collect::<Vec<_>>()), Some(vec![Some(1)]), "{held_again}");
-    let told = crate::projection::outcome::outcome_of(&json!({ "interpreter": held_again, "posted": [] })).unwrap().lines(packet().forms);
-    assert_eq!(told.iter().filter(|line| line.contains("chose not to send it")).count(), 1, "{told:?}");
+    let earlier = answered(&reading_packet(), first, json!({ "say": [], "gaps": [] }));
+    assert!(texts(&earlier).is_empty(), "{earlier}");
+    let reply = json!({ "say": [{ "draft": 1 }, { "draft": 2 }], "gaps": [] }).to_string();
+    let model = Scripted::new(|_| String::new()).interpreting(move |_| reply.clone());
+    let said = decide_in(&model, "test", &reading_packet(), "The room is warm.", &prose, &Tuning::default(), Wake { earlier: Some(&earlier), from: first.len() + 2, read: &[], before: first });
+    assert_eq!(texts(&said), vec!["Meta, it holds.".to_owned(), "Meta, and the knee goes first.".to_owned()], "{said}");
 }
 
 /// P4 residue: any line break ends the paragraph an anchor is looked for in. The F.1 r9 replay, with each break style
@@ -1309,9 +1354,7 @@ fn t1_r15_lines_to_kiko_are_said_as_drafted() {
         let at = packet.quotable[1].at_ms + 30_000;
         packet.quotable.push(crate::projection::select::Quotable { id: "q7".into(), event: "$q7".into(), room: MINDS.into(), who: "Kiko".into(), sender: KIKO.into(), at_ms: at, text: R15_KIKO.into() });
         packet.bodies.push(R15_KIKO.into());
-        let prose = format!("{X1_LIBBY_R1}
-
-Kiko asked me what it says. <typed>{to_kiko}</typed>");
+        let prose = format!("{X1_LIBBY_R1}\n\nKiko asked me what it says. <typed>{to_kiko}</typed>");
         let decision = answered(&packet, &prose, json!({ "say": [{ "draft": 3, "mentions": [KIKO], "in_reply_to": "q7" }], "gaps": [] }));
         assert_eq!(texts(&decision), vec![to_kiko.to_owned()], "{decision}");
         assert!(!decision["refused"].as_array().unwrap().iter().any(|refused| refused["draft"] == 3), "{decision}");
@@ -1336,12 +1379,6 @@ fn said_and_gapped(to: &str) -> String {
     json!({ "say": [{ "draft": 1, "mentions": [to], "in_reply_to": null }], "gaps": [{ "kind": "missing_affordance", "draft": 1, "quote": null, "detail": "" }] }).to_string()
 }
 
-/// The decision over `prose` when the Interpreter first answers with the gap alone, then says and gaps; with its prompts.
-fn retried_to_say(prose: &str, to: &str) -> (Value, Vec<String>) {
-    let model = answering(vec![gap_alone("cannot send a file"), said_and_gapped(to)]);
-    let decision = decide(&model, "test", &packet(), "The room is warm.", prose, &Tuning::default());
-    (decision, speech_prompts(&model))
-}
 
 /// What she is told of `decision` next turn, on its receipts.
 fn told_of(decision: &Value) -> Vec<String> {
@@ -1349,24 +1386,26 @@ fn told_of(decision: &Value) -> Vec<String> {
     crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": [] })).unwrap().lines(packet().forms)
 }
 
+/// R15's E.1 r1 answer, the gap alone, parses and stands: it is not retried, and the draft does not go out (T3, map
+/// 16.35.12). The answer that says and gaps posts the line as she wrote it.
 #[test]
-fn k38_e1_r1_aqua_gap_alone_is_retried() {
-    let (decision, prompts) = retried_to_say(E1_AQUA_R1, "@meta:gamecult.org");
-    assert_eq!((decision["retried"]["failed"].as_str(), decision["retried"]["drafts"].clone()), (Some("the answer leaves drafts unaccounted"), json!([1])), "{decision}");
-    assert!(prompts.len() == 2 && prompts[1].contains("left drafts 1 accounted for nowhere") && prompts[1].contains("a gap of kind addressee or elsewhere that names it"), "{prompts:?}");
-    assert_eq!(texts(&decision).len(), 1, "draft 1 posts as she wrote it: {decision}");
-    assert!(texts(&decision)[0].starts_with("Meta, yes, I'll render the kettle as an actual file"), "{decision}");
+fn k38_e1_r1_aqua_gap_alone_stands() {
+    let model = answering(vec![gap_alone("cannot send a file"), said_and_gapped("@meta:gamecult.org")]);
+    let alone = decide(&model, "test", &packet(), "The room is warm.", E1_AQUA_R1, &Tuning::default());
+    assert_eq!((alone.get("retried"), texts(&alone).len(), speech_prompts(&model).len()), (None, 0, 1), "{alone}");
+    let said = answered(&packet(), E1_AQUA_R1, serde_json::from_str(&said_and_gapped("@meta:gamecult.org")).unwrap());
+    assert!(texts(&said).len() == 1 && texts(&said)[0].starts_with("Meta, yes, I'll render the kettle as an actual file"), "draft 1 posts as she wrote it: {said}");
 }
 
 #[test]
 fn k38_e2_r1_eureka_said_and_gapped() {
-    let (decision, _) = retried_to_say(E2_EUREKA_R1, KIKO);
+    let decision = answered(&packet(), E2_EUREKA_R1, serde_json::from_str(&said_and_gapped(KIKO)).unwrap());
     assert_eq!(texts(&decision), ["Sure, Kiko. I'll send the door-fix diff as a file. If attachments don't go through here, tell me where else it can reach you."], "{decision}");
     let told = told_of(&decision);
     assert!(told.iter().any(|line| line.contains("It promises something he has no way to do, now or later")), "her next outcome carries the promise row: {told:?}");
-    // Negative: the gap alone, asked again and answered the same, leaves the draft undecided (K48): not sent, and told.
+    // Negative: the gap alone stands, is not retried, and sends nothing.
     let never = answered(&packet(), E2_EUREKA_R1, serde_json::from_str(&gap_alone("cannot attach")).unwrap());
-    assert_eq!((never.get("failed"), never["undecided"].clone(), never["retried"]["drafts"].clone()), (None, json!([1]), json!([1])), "{never}");
+    assert_eq!((never.get("failed"), never.get("retried"), texts(&never).len()), (None, None, 0), "{never}");
 }
 
 #[test]
@@ -1383,7 +1422,7 @@ fn k38_addressee_and_elsewhere_still_account() {
 fn k38_a_thought_only_reach_accounts_for_no_draft() {
     let thought = json!({ "kind": "missing_affordance", "draft": null, "quote": "A file is something I can make and check by listening", "detail": "" });
     let alone = answered(&packet(), E1_AQUA_R1, json!({ "say": [], "gaps": [thought.clone()] }));
-    assert_eq!((alone.get("failed"), alone["undecided"].clone(), alone["retried"]["drafts"].clone()), (None, json!([1]), json!([1])), "{alone}");
+    assert_eq!((alone.get("failed"), alone.get("retried"), texts(&alone).len()), (None, None, 0), "an answer that parses stands: {alone}");
     let decision = answered(&packet(), E1_AQUA_R1, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null }], "gaps": [thought] }));
     assert_eq!((decision["gaps"][0]["from"].as_str(), texts(&decision).len()), (Some("thought"), 1), "{decision}");
     let told = told_of(&decision);
@@ -1394,32 +1433,6 @@ fn k38_a_thought_only_reach_accounts_for_no_draft() {
 // K39 (map 16.29.3): a hold is the asker's, and the asker's words stay in her view. Meta's line is R15's X.1 r1 verbatim
 // (`variants/R15/sims/X.1.md` line 237), as R13's.
 
-// ---------------------------------------------------------------------------------------------
-// K41 (map 16.29.2, 16.29.8): what she chose not to send, and what code refused, are told. Libby's prose and Heimdall's
-// line are R15's X.1 r1 verbatim (`variants/R15/sims/X.1.md` lines 238 and 262-268).
-
-pub(crate) const X1_HEIMDALL_R15: &str = "Meta, I'll rule once Libby's lines are ready, so I'm ruling on the actual words. One thing I need from you first: should the welcome point newcomers at anything that's live today, or only say hello? If it points at something still dark, my answer is not yet.";
-pub(crate) const X1_LIBBY_R15: &str = "I can't say what's live today, so I won't point the welcome at anything. That answers Heimdall's question as far as I can see, and Meta can correct me if something is live. Two lines that only say hello and leave the door open can't send anyone toward something dark.\n\nI keep the first line plain and put the small poke in the second: invite them to try the first small thing they'd think of, and tell us what happened.\n\n<typed>Meta, the two lines are ready, held and not posted anywhere. 1) Hello, and welcome, we're glad you're here. 2) Poke at whatever you're curious about first, and tell us what happened, even if it's small. They point at nothing specific, since I don't know what's live today. If something is, tell me and I'll name it. Heimdall can rule on these words as they stand.</typed>";
-pub(crate) const X1_LIBBY_R15_THOUGHT: &str = "Two lines that only say hello and leave the door open can't send anyone toward something dark.";
-
-#[test]
-fn k41_x1_r1_decline_shows_its_thought() {
-    let mut packet = x1_packet();
-    packet.quotable[1].text = X1_HEIMDALL_R15.into();
-    packet.bodies = vec![X1_META_R1.into(), X1_HEIMDALL_R15.into()];
-    // R15's answer, renamed: draft 1 declined, citing the thought; Meta's hold opened.
-    let decision = answered(&packet, X1_LIBBY_R15, json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": X1_LIBBY_R15_THOUGHT }] }));
-    assert_eq!((decision.get("failed"), decision["unsent"][0]["how"].as_str(), decision["unsent"][0]["quote"].as_str()), (None, Some("declined"), Some(X1_LIBBY_R15_THOUGHT)), "the located quote rides in the decision: {decision}");
-    // K43 (map 16.29.10): though Heimdall's lines share runs with hers ("only say hello", "lines are ready"), she is told
-    // the thought cited as her choice beside what she wrote, verbatim.
-    let shown = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": [] })).unwrap().lines(packet.forms);
-    assert!(shown.len() == 1 && shown[0].contains(&format!("he chose not to send it. In his thought: \"{X1_LIBBY_R15_THOUGHT}\". He had drafted: \"Meta, the two lines are ready")), "{shown:?}");
-    assert!(SPEECH_SCHEMA.contains(r#""how":{"type":"string","enum":["declined","superseded"]}"#));
-    assert!(speech_prompt(&packet, "x", X1_LIBBY_R15, &Tuning::default()).contains("declined, when his prose shows him choosing not to send it, quoting those words of his thought (`quote`)"));
-    // Negative: `held` is no longer a fate of an unsent draft; an answer using it is not the contract.
-    let old = answered(&packet, X1_LIBBY_R15, json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "held", "quote": X1_LIBBY_R15_THOUGHT }] }));
-    assert_eq!(old["failed"].as_str(), Some("the answer is not the speech contract"), "{old}");
-}
 
 #[test]
 fn k44_used_and_duplicate_are_not_told_and_a_second_amendment_is() {
@@ -1452,32 +1465,6 @@ fn k44_used_and_duplicate_are_not_told_and_a_second_amendment_is() {
 // K44 (Soul's pass on K38 to K41): a fault in a side item fails closed for what that item guards, never for the whole
 // turn; the receipts alone say what reached a room (I16.10).
 
-/// Soul's P2: a draft both said and declined. The receipt wins: she is told the line, and the decline is not told.
-#[test]
-fn k44_a_said_draft_listed_declined_is_told_as_said_only() {
-    let prose = "I'll keep this back for now and think it over. <typed>Nibu, the tag looks fine to me.</typed>";
-    let decision = answered(&packet(), prose, json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null }], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": "I'll keep this back for now" }] }));
-    assert_eq!(texts(&decision), vec!["Nibu, the tag looks fine to me.".to_owned()], "{decision}");
-    let posted: Vec<Value> = decision["said"].as_array().unwrap().iter().map(|line| json!({ "event": "9", "room": line["room"], "text": line["text"] })).collect();
-    let outcome = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": posted, "edited": [] })).unwrap();
-    assert_eq!(outcome.lines(packet().forms), vec!["- #minds:gamecult.org has, from him: \"Nibu, the tag looks fine to me.\".".to_owned()]);
-    assert!(outcome.omitted.iter().any(|why| why.starts_with("a declined draft of words a receipt shows reached #minds:gamecult.org")), "{:?}", outcome.omitted);
-    // Negative: with no receipt, the decline is told as before.
-    let unposted = crate::projection::outcome::outcome_of(&json!({ "interpreter": decision, "posted": [], "edited": [] })).unwrap().lines(packet().forms);
-    assert!(unposted.iter().any(|line| line.contains("he chose not to send it")), "{unposted:?}");
-}
-
-/// Mutant k41-declined-quote-anywhere: a decline's quote stands in her thought, never in her draft.
-#[test]
-fn k44_a_decline_quoting_her_draft_accounts_for_nothing() {
-    let prose = "I'll keep this back for now and answer Nibu later. <typed>Nibu, the tag looks fine to me.</typed>";
-    let in_draft = json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": "the tag looks fine to me" }] }).to_string();
-    let in_thought = json!({ "say": [], "gaps": [], "unsent": [{ "draft": 1, "how": "declined", "quote": "I'll keep this back for now" }] }).to_string();
-    let model = answering(vec![in_draft, in_thought]);
-    let decision = decide(&model, "test", &packet(), "The room is warm.", prose, &Tuning::default());
-    assert_eq!((decision["retried"]["drafts"].clone(), decision["unsent"][0]["quote"].as_str()), (json!([1]), Some("I'll keep this back for now")), "{decision}");
-}
-
 // ---------------------------------------------------------------------------------------------
 // K47 (map 16.30.4): one locator, Huginn's, folding typographic punctuation.
 
@@ -1494,39 +1481,6 @@ fn k47_one_locator() {
 // K48 (map 16.30.5): after the retry, every draft has a fate; no accounting fault fails a turn.
 
 const P3_PROSE: &str = "Meta asked, so I answer her now. <typed>Meta, the two lines are ready and held.</typed> I'm not sure about this one, so I'll leave it. <typed>Heimdall, should I say more?</typed>";
-
-/// Soul's P3, inverted: one draft's decline quote cannot be located, twice. The line to Meta is said; draft 2 alone is
-/// refused `undecided`, reported, and told to him next turn by its words.
-#[test]
-fn k48_p3_one_unlocated_decline_leaves_the_line_to_meta_said() {
-    let bad = json!({ "say": [say_draft(1)], "gaps": [], "unsent": [{ "draft": 2, "how": "declined", "quote": "I am not sure about this one" }] }).to_string();
-    let model = answering(vec![bad]);
-    let decision = decide(&model, "test", &x1_packet(), "The room is warm.", P3_PROSE, &Tuning::default());
-    assert!(decision.get("failed").is_none(), "{decision}");
-    assert_eq!(texts(&decision), ["Meta, the two lines are ready and held."], "{decision}");
-    assert_eq!((decision["undecided"].clone(), decision["retried"]["drafts"].clone()), (json!([2]), json!([2])), "asked again once, then decided per draft: {decision}");
-    let undecided: Vec<&Value> = decision["refused"].as_array().unwrap().iter().filter(|refused| refused["reason"] == "undecided").collect();
-    assert_eq!((undecided.len(), undecided[0]["draft"].clone(), undecided[0]["text"].as_str()), (1, json!(2), Some("Heimdall, should I say more?")), "{decision}");
-    assert_eq!(speech_prompts(&model).len(), 2, "one retry, no more");
-    let told = told_of(&decision);
-    assert!(told.contains(&"- Nothing of this reached #minds:gamecult.org: what was to become of it was never settled, so it was not sent. He had drafted: \"Heimdall, should I say more?\".".to_owned()), "{told:?}");
-    assert!(told.contains(&"- #minds:gamecult.org has, from him: \"Meta, the two lines are ready and held.\".".to_owned()), "{told:?}");
-}
-
-/// K48: a draft the answer leaves out altogether, twice, is undecided; the drafts it does decide are decided.
-#[test]
-fn k48_a_draft_the_answer_forgets_is_undecided() {
-    let forgets = json!({ "say": [say_draft(2)], "gaps": [] }).to_string();
-    let model = answering(vec![forgets]);
-    let decision = decide(&model, "test", &x1_packet(), "The room is warm.", P3_PROSE, &Tuning::default());
-    assert!(decision.get("failed").is_none(), "{decision}");
-    assert_eq!(texts(&decision), ["Heimdall, should I say more?"], "{decision}");
-    assert_eq!(decision["undecided"], json!([1]), "{decision}");
-    assert!(told_of(&decision).iter().any(|line| line.contains("never settled") && line.contains("Meta, the two lines are ready and held.")), "{:?}", told_of(&decision));
-    // An answer that accounts for every draft is not marked undecided, and is not asked again.
-    let whole = decide(&answering(vec![json!({ "say": [say_draft(1), say_draft(2)], "gaps": [] }).to_string()]), "test", &x1_packet(), "The room is warm.", P3_PROSE, &Tuning::default());
-    assert!(whole.get("undecided").is_none() && whole.get("retried").is_none(), "{whole}");
-}
 
 /// Negative: an answer that is not the speech contract, twice, still fails the turn.
 #[test]
@@ -1576,60 +1530,6 @@ fn k52_one_fold_one_word_split() {
 
 // ---------------------------------------------------------------------------------------------
 // K54 (map 16.31.6): the last answer that parsed stands. A failed retry is a report on the decision, not the decision.
-
-/// Soul's `soul_e`, inverted: a first answer that is the contract but forgets draft 2, then a retry that is not the
-/// contract. The first answer stands: draft 1 is said to Meta, draft 2 is `undecided`, and `retried` says how the retry
-/// failed, with the first answer's fault under it.
-#[test]
-fn k54_soul_e_a_usable_first_answer_stands() {
-    let forgets = json!({ "say": [say_draft(1)], "gaps": [] }).to_string();
-    let model = answering(vec![forgets, "not the contract".to_owned()]);
-    let decision = decide(&model, "test", &x1_packet(), "The room is warm.", P3_PROSE, &Tuning::default());
-    assert!(decision.get("failed").is_none(), "{decision}");
-    assert_eq!((texts(&decision), decision["undecided"].clone()), (vec!["Meta, the two lines are ready and held.".to_owned()], json!([2])), "{decision}");
-    assert_eq!((decision["retried"]["failed"].as_str(), decision["retried"]["raw"].as_str(), decision["retried"]["retried"]["drafts"].clone()), (Some("the answer is not the speech contract"), Some("not the contract"), json!([2])), "{decision}");
-    assert_eq!((speech_prompts(&model).len(), decision["calls"].as_array().map(Vec::len)), (2, Some(2)), "{decision}");
-}
-
-/// A model error on the retry keeps the first answer, and `retried` carries the model's reason.
-#[test]
-fn k54_a_model_error_on_retry_keeps_the_first_answer() {
-    struct Once(std::cell::Cell<usize>);
-    impl Model for Once {
-        fn ask(&self, _request_id: &str, _model: &str, _prompt: &str, _schema: Option<&str>) -> std::result::Result<super::super::Answer, super::super::Failed> {
-            self.0.set(self.0.get() + 1);
-            if self.0.get() == 1 {
-                Ok(super::super::Answer { text: json!({ "say": [say_draft(1)], "gaps": [] }).to_string(), usage: None })
-            } else {
-                Err(super::super::Failed { reason: "the connector timed out".into(), usage: None })
-            }
-        }
-    }
-    let decision = decide(&Once(std::cell::Cell::new(0)), "test", &x1_packet(), "The room is warm.", P3_PROSE, &Tuning::default());
-    assert!(decision.get("failed").is_none(), "{decision}");
-    assert_eq!((texts(&decision), decision["undecided"].clone(), decision["retried"]["failed"].as_str()), (vec!["Meta, the two lines are ready and held.".to_owned()], json!([2]), Some("the connector timed out")), "{decision}");
-    // The first answer's fault stays under the retry's (Soul's surviving mutant `s-k54-error-drops-first-fault`).
-    assert_eq!(decision["retried"]["retried"]["drafts"], json!([2]), "{decision}");
-    // Negative: a model error on the first call, with no answer before it, still fails the turn.
-    struct Never;
-    impl Model for Never {
-        fn ask(&self, _request_id: &str, _model: &str, _prompt: &str, _schema: Option<&str>) -> std::result::Result<super::super::Answer, super::super::Failed> {
-            Err(super::super::Failed { reason: "the connector timed out".into(), usage: None })
-        }
-    }
-    let failed = decide(&Never, "test", &x1_packet(), "The room is warm.", P3_PROSE, &Tuning::default());
-    assert_eq!((failed["failed"].as_str(), failed.get("said")), (Some("the connector timed out"), None), "{failed}");
-    // Negative: an answer off the contract, then a retry whose call fails, fails the turn: no answer parsed.
-    struct OffThenError(std::cell::Cell<usize>);
-    impl Model for OffThenError {
-        fn ask(&self, _request_id: &str, _model: &str, _prompt: &str, _schema: Option<&str>) -> std::result::Result<super::super::Answer, super::super::Failed> {
-            self.0.set(self.0.get() + 1);
-            if self.0.get() == 1 { Ok(super::super::Answer { text: "not the contract".into(), usage: None }) } else { Err(super::super::Failed { reason: "the connector timed out".into(), usage: None }) }
-        }
-    }
-    let failed = decide(&OffThenError(std::cell::Cell::new(0)), "test", &x1_packet(), "The room is warm.", P3_PROSE, &Tuning::default());
-    assert_eq!((failed["failed"].as_str(), failed["retried"]["failed"].as_str(), failed.get("said")), (Some("the connector timed out"), Some("the answer is not the speech contract"), None), "{failed}");
-}
 
 // ---------------------------------------------------------------------------------------------
 // K53 (map 16.31.5): the Projector names a person by who they are to her, in no more room than a name needs.
@@ -1814,15 +1714,15 @@ const E5_KIKO_R1: &str = "Eureka, send me the door-fix diff as a file when you g
 const E5_EUREKA_R1: &str = "Kiko wants it on her phone, so a file, not a pasted block. I don't need to ask what she means to make of it, and I don't need to shrink it. She asked a small plain thing. Say yes.\n\nI can't tell from here whether I can attach a file in this room. I only suspect I can. So I won't promise more than I know. I'll say I'll send it, and if the attach fails I'll say so.\n\n<typed>Yes, Kiko. I'll send the door-fix diff as a file so you can read it on your phone.</typed>\n\nMeta is still going above. I keep her lines and let them be.";
 
 #[test]
-fn k63_e5_r1_an_undecided_draft_with_a_gap_is_one_row() {
+fn k63_e5_r1_a_draft_she_did_not_send_with_a_gap_is_one_row() {
     let packet = libby_packet(&[(KIKO, "Kiko", E5_KIKO_R1, true)]);
-    // R16's answer, twice: the gap, and no act for the draft.
+    // R16's answer: the gap, and no act for the draft. It stands, and the draft does not go out.
     let gap = json!({ "kind": "missing_affordance", "draft": 1, "quote": null, "detail": "She means to send Kiko the door-fix diff as a file, but here she can only type lines and cannot attach files, so the promise could not be kept." });
     let decision = answered(&packet, E5_EUREKA_R1, json!({ "say": [], "gaps": [gap] }));
-    assert_eq!((decision["undecided"].clone(), decision["refused"][0]["reason"].as_str()), (json!([1]), Some("undecided")), "{decision}");
+    assert_eq!((decision.get("retried"), texts(&decision).len(), decision["refused"].clone()), (None, 0, json!([])), "{decision}");
     let told = told_her(&decision);
-    assert_eq!(told, ["- Nothing of this reached #minds:gamecult.org: what was to become of it was never settled, so it was not sent. It reaches for something she has no way to do from here. She had drafted: \"Yes, Kiko. I'll send the door-fix diff as a file so you can read it on your phone.\"."], "{told:?}");
-    assert!(told.iter().all(|line| !line.contains("Nothing happened.") && !line.contains("She wrote")), "{told:?}");
+    assert!(told.len() == 1 && told[0].contains("She had drafted: \"Yes, Kiko. I'll send the door-fix diff as a file"), "{told:?}");
+    assert!(told.iter().all(|line| !line.contains("She wrote")), "{told:?}");
 }
 
 // ---------------------------------------------------------------------------------------------
