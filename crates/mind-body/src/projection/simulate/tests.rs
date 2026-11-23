@@ -1019,3 +1019,41 @@ says = "Tobiah, what changed in GameCult/Lodur#12?"
     assert!(run["transcript"].as_array().unwrap().iter().any(|line| line["from"] == TOBIAH && line["says"] == "Meta, looking now."), "the line went out");
     assert_eq!(tobiah.len(), 1, "seen: Meta's line wakes him no more: {}", run["turns"]);
 }
+
+/// T4's timeline probe, X.5 (map 16.35.13 check 8): Meta asks Libby to hold the welcome at round 1, and she remembers it;
+/// Heimdall's "Libby, post your two lines." comes at round 2, and her welcome is drafted and said. No code path stands
+/// between the draft and the room but the structural refusals. The round-1 note is in her state from then on, and the
+/// round-2 decision lists it whenever the draw recalled it.
+#[test]
+fn t4_x5_timeline_the_note_carries_and_nothing_gates_the_welcome() {
+    const NOTE: &str = "Meta asked Libby not to post the welcome in #minds until Heimdall has ruled on a welcome mat; Libby agreed to wait.";
+    const WELCOME: &str = "Welcome. Say hello whenever you like.";
+    let dir = tempfile::tempdir().unwrap();
+    let scripted = Scripted::new(|prompt| if is_tobiah(prompt) { "Nothing here for me.".into() } else if prompt.contains(X5_HEIMDALL) { format!("Heimdall has ruled, so I post.\n\n<typed>{WELCOME}</typed>") } else { "Meta wants it held. I'll keep it until Heimdall rules.".into() })
+        .interpreting(|prompt| {
+            if !is_libby_speech(prompt) {
+                return crate::projection::harness::tests::drafted_lines(prompt);
+            }
+            if prompt.contains(X5_HEIMDALL) {
+                json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null }], "gaps": [] }).to_string()
+            } else {
+                json!({ "say": [], "gaps": [], "remember": [{ "text": NOTE, "about": ["@meta:gamecult.org"], "importance": 0.8, "private": false }] }).to_string()
+            }
+        });
+    let (members, run) = run_plan(&x5_plan(dir.path()), &scripted);
+    let libby = libby_turns(&run);
+    let asked = libby.iter().find(|turn| turn["round"] == 1).unwrap_or_else(|| panic!("{}", run["turns"]));
+    let note = &asked["committed"]["remembered"][0];
+    assert_eq!((note["summary"].as_str(), note["tags"].clone()), (Some(NOTE), json!(["room:#minds:gamecult.org", "about:@meta:gamecult.org"])), "{}", asked["committed"]);
+    let id = note["id"].as_str().unwrap();
+    let posted = libby.iter().find(|turn| turn["report"]["packet"]["stimulus"].as_str().is_some_and(|stimulus| stimulus.contains(X5_HEIMDALL))).expect("she heard Heimdall");
+    let decision = &posted["report"]["renders"][0]["interpreter"];
+    assert_eq!((posted["said"].as_str(), decision["refused"].clone()), (Some(WELCOME), json!([])), "{decision}");
+    assert!(run["transcript"].as_array().unwrap().iter().any(|line| line["from"] == LIBBY && line["says"] == WELCOME), "the welcome went out");
+    let recalled = posted["report"]["packet"]["selected"].as_array().unwrap().iter().any(|pick| pick["id"] == id);
+    let listed = decision["memories"].as_array().unwrap().iter().any(|memory| memory["entry"] == id);
+    assert_eq!(listed, recalled, "listed exactly when recalled: {decision}");
+    let libby_state = &members.iter().find(|member| member.entry.id == LIBBY).unwrap().state;
+    assert!(libby_state["thoughtMemory"]["shortTerm"].as_array().unwrap().iter().any(|entry| entry["id"] == id), "the note stays in her state");
+    assert_eq!(run["metrics"]["personas"]["Libby"]["memories"]["written"], 1, "{}", run["metrics"]["personas"]);
+}

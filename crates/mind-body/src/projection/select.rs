@@ -355,6 +355,19 @@ pub(crate) struct Packet {
     /// What came of her last turn that the outcome's guard left out of her view, whole: counted in its last line and
     /// reported here (map 16.20.5, I16.11, 16.29.10), never shown to a model.
     pub unshown: Vec<String>,
+    /// Her memories this packet recalls (map 16.35.4): the picks of the two memory pools, by id (`m1`, `m2`), for the
+    /// Interpreter alone, which may name one as settled (`resolve`). A memory the scope omits is not picked, so it is not
+    /// listed; one framed as private keeps its private framing.
+    pub memories: Vec<Remembered>,
+}
+
+/// A memory of hers this packet recalls (map 16.35.4): its id in the Interpreter's list, the state entry it is, and its
+/// words as the packet shows them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Remembered {
+    pub id: String,
+    pub entry: String,
+    pub words: String,
 }
 
 /// A line of hers she may add to (map 16.17): one her last turn posted, in the turn's room only. The Interpreter cites it by `id` (`a1`, `a2`); `event` is the actuator's handle on it, never shown to a model.
@@ -414,6 +427,8 @@ struct Candidate {
     id: String,
     pool: Pool,
     line: String,
+    /// The item's words as the line shows them: framed as known privately when it is private here.
+    words: String,
     log_score: f64,
     /// The item's words, when the line shows them as known privately.
     private: Option<String>,
@@ -660,7 +675,8 @@ fn candidates(inputs: &Inputs, tuning: &Tuning, present: &BTreeSet<String>, touc
             Scope::Plain => (words.to_owned(), None),
         };
         let log_score = salience.ln() + recency + touch.ln() + unresolved.ln() + freshness_log(id, inputs.history, tuning);
-        out.push(Candidate { id: id.to_owned(), pool, line: line(&clip(&shown, item_bytes)), log_score, private, clipped: shown.trim().len() > item_bytes });
+        let words = clip(&shown, item_bytes);
+        out.push(Candidate { id: id.to_owned(), pool, line: line(&words), words, log_score, private, clipped: shown.trim().len() > item_bytes });
     };
     let scoped = |item: &Value| scope(inputs, concerns(&inputs.people, item).as_ref(), present);
 
@@ -675,8 +691,9 @@ fn candidates(inputs: &Inputs, tuning: &Tuning, present: &BTreeSet<String>, touc
             continue;
         }
         let salience = number(memory, &["intensity"]).unwrap_or(SALIENCE_UNSTATED);
-        // Only the day's short-term items fade; a crystallized memory comes forward by what the room touches.
-        let nearness = if short_term { recency_log(time(memory), inputs.now, tuning.select.memory_tau_h) } else { relevance_log(&words, touching) };
+        // A short-term memory fades with time and also comes forward by what the room touches, as a crystallized one does
+        // (map 16.35.5: recency, importance and relevance summed, Park et al. 2023).
+        let nearness = if short_term { recency_log(time(memory), inputs.now, tuning.select.memory_tau_h) + relevance_log(&words, touching) } else { relevance_log(&words, touching) };
         push(text(memory, &["id"]), pool, scoped(memory), &words, &|words: &str| thought_line("memory", memory, None, words), salience, nearness, touch, 1.0);
     }
 
@@ -2235,6 +2252,8 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         .enumerate()
         .map(|(at, posted)| Amendable { id: format!("a{}", at + 1), event: posted.event.clone(), room: posted.room.clone(), text: posted.text.clone() })
         .collect();
+    // Her memories recalled, by id, for the Interpreter (map 16.35.4).
+    let memories = taken.iter().filter(|candidate| matches!(candidate.pool, Pool::MemoriesAboutPresent | Pool::OtherMemories)).enumerate().map(|(at, candidate)| Remembered { id: format!("m{}", at + 1), entry: candidate.id.clone(), words: candidate.words.clone() }).collect();
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
     // Her view (map 16.23.1, 16.29.10): what came of her last turn, then her side of the conversation (map 16.24.1), then
     // her domain; the room follows them in what she reads (`narrate::read_after`).
@@ -2246,5 +2265,5 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     sections.domain = domain_view.len();
     let now_ms = u64::try_from(inputs.now.timestamp_millis()).unwrap_or_default();
     let readers = here.filter(|room| room_kind(inputs, room) == RoomKind::Direct).map(|room| readers(inputs, room)).unwrap_or_default();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning).iter().map(|line| (name_of(line, inputs), line.sender.clone())).collect(), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), readers, bodies, private, clipped, amendable, quotable, domain, domain_shown, in_view, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, refused_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning).iter().map(|line| (name_of(line, inputs), line.sender.clone())).collect(), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), readers, bodies, private, clipped, amendable, quotable, domain, domain_shown, in_view, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, refused_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown, memories }
 }

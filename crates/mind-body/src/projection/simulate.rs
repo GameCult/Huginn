@@ -21,9 +21,8 @@
 //! every view after it shows the replied line, with who said it, above hers.
 //!
 //! Her state moves during a run only by the commit's applier (`commit::apply`, map 16.35.3), on each Mind's in-run copy,
-//! from her turn's record and its receipts, as live C3c's commit will apply them; no proposal kind is built until the
-//! memory rows (map 16.35.12, T4). An explicit addressee (the Interpreter naming whom she speaks to) cannot be simulated
-//! until then either: a spoken line addresses another persona only by the names in its text.
+//! from her turn's record and its receipts, as live C3c's commit will apply them: the memories she writes and settles
+//! (map 16.35.4). The report lists them per turn, and counts them per Mind with her short-term size at the run's end.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -521,7 +520,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
             }
             // The commit: her turn's proposals applied to her in-run state on the receipts above, as C3c's will be live, and
             // what it did kept in the record her next outcome reads.
-            let (state, applied) = commit::apply(&members[at].state, &record);
+            let (state, applied) = commit::apply(&members[at].state, &record, &format!("r{}-t{counter}", repeat + 1), now);
             held_to_schema(&member.entry.name, &id, &state, &format!("r{}-t{counter}", repeat + 1))?;
             record["committed"] = json!(applied);
             last[at] = Some(record.clone());
@@ -636,7 +635,16 @@ fn metrics(members: &[Member], lines: &[Line], rounds_of: &[usize], causes: &[Op
             }
         }
         let answered = spoke + silent;
-        per.insert(member.entry.name.clone(), json!({ "turns": mine.len(), "messages": spoke, "failed": failed, "silence_rate": if answered == 0 { Value::Null } else { json!(silent as f64 / answered as f64) }, "addressed": addressed }));
+        // Her memories (map 16.35.13): written and resolved by the commit, refused by code or by the commit, and her
+        // short-term size when the run ended.
+        let count = |turn: &&Value, key: &str| turn["committed"][key].as_array().map_or(0, Vec::len);
+        let memories = json!({
+            "written": mine.iter().map(|turn| count(turn, "remembered")).sum::<usize>(),
+            "resolved": mine.iter().map(|turn| count(turn, "resolved")).sum::<usize>(),
+            "refused": mine.iter().map(|turn| count(turn, "refused") + turn["report"]["renders"][0]["interpreter"]["memory_refused"].as_array().map_or(0, Vec::len)).sum::<usize>(),
+            "short_term_at_end": member.state["thoughtMemory"]["shortTerm"].as_array().map_or(0, Vec::len),
+        });
+        per.insert(member.entry.name.clone(), json!({ "turns": mine.len(), "messages": spoke, "failed": failed, "silence_rate": if answered == 0 { Value::Null } else { json!(silent as f64 / answered as f64) }, "addressed": addressed, "memories": memories }));
     }
     let half = rounds.div_ceil(2);
     let spoken_by = |keep: Keep| -> BTreeMap<String, String> {
@@ -743,6 +751,32 @@ fn transcript_line(line: &Value) -> String {
     format!("- r{} {} **{who}**{woke}: {}", line["round"], line["room"].as_str().unwrap_or_default(), one_line(line["says"].as_str().unwrap_or_default()))
 }
 
+/// Her memories of a turn, as the report shows them (map 16.35.8): the memories the Interpreter was listed, by id; what
+/// the commit wrote and settled; and what code or the commit refused, with why. Nothing when the turn touched none.
+fn memory_markdown(out: &mut String, decision: &Value, committed: &Value) {
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let (listed, written, settled) = (list(&decision["memories"]), list(&committed["remembered"]), list(&committed["resolved"]));
+    let refused: Vec<Value> = list(&decision["memory_refused"]).into_iter().chain(list(&committed["refused"])).collect();
+    if listed.is_empty() && written.is_empty() && settled.is_empty() && refused.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "Memories:\n");
+    for memory in &listed {
+        let _ = writeln!(out, "- listed {} (`{}`): {}", memory["id"].as_str().unwrap_or_default(), memory["entry"].as_str().unwrap_or_default(), one_line(memory["words"].as_str().unwrap_or_default()));
+    }
+    for entry in &written {
+        let _ = writeln!(out, "- remembered `{}` ({}): {}", entry["id"].as_str().unwrap_or_default(), entry["tags"].as_array().map(|tags| tags.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default(), one_line(entry["summary"].as_str().unwrap_or_default()));
+    }
+    for entry in &settled {
+        let _ = writeln!(out, "- resolved `{}`: {}", entry["id"].as_str().unwrap_or_default(), one_line(entry["summary"].as_str().unwrap_or_default()));
+    }
+    for refusal in &refused {
+        let what = refusal["text"].as_str().or_else(|| refusal["memory"].as_str()).map_or_else(|| refusal["proposal"].to_string(), one_line);
+        let _ = writeln!(out, "- refused ({}): {what}", refusal["reason"].as_str().unwrap_or_default());
+    }
+    out.push('\n');
+}
+
 /// The packet's flags, as the report shows them (Soul's R5): the window her domain view shows and what it left out, the
 /// context guards that bound, and what was clipped.
 fn flags_markdown(out: &mut String, turn: &Value) {
@@ -804,11 +838,12 @@ fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: O
         let _ = writeln!(out, "- work-talk share of Mind lines (heuristic): {}", number(&metrics["work_talk_share"]));
         let narration = &metrics["narration"];
         let _ = writeln!(out, "- narrations: {}; mean lexical overlap with what she heard {}; over {OVERLAP_FLAG}: {}; offering her options {}\n", narration["narrations"], number(&narration["mean_heard_overlap"]), narration["high_overlap"], narration["offers_options"]);
-        let _ = writeln!(out, "| persona | wakes | messages | failed | silence rate | addressed |\n|---|---|---|---|---|---|");
+        let _ = writeln!(out, "| persona | wakes | messages | failed | silence rate | addressed | memories written | resolved | refused | short-term at end |\n|---|---|---|---|---|---|---|---|---|---|");
         if let Some(personas) = metrics["personas"].as_object() {
             for (name, row) in personas {
                 let named = row["addressed"].as_object().map(|map| map.iter().map(|(who, count)| format!("{who} {count}")).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-                let _ = writeln!(out, "| {name} | {} | {} | {} | {} | {named} |", row["turns"], row["messages"], row["failed"], number(&row["silence_rate"]));
+                let memories = &row["memories"];
+                let _ = writeln!(out, "| {name} | {} | {} | {} | {} | {named} | {} | {} | {} | {} |", row["turns"], row["messages"], row["failed"], number(&row["silence_rate"]), memories["written"], memories["resolved"], memories["refused"], memories["short_term_at_end"]);
             }
         }
         let _ = writeln!(out, "\n### Wakes by round\n\n| round | addressed by a human | a human line | addressed by a Mind | a Mind's line | beat |\n|---|---|---|---|---|---|");
@@ -854,6 +889,7 @@ fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: O
                 }
                 let _ = writeln!(out, "Stimulus:\n\n````text\n{}\n````\n", report["packet"]["stimulus"].as_str().unwrap_or_default());
                 turn_markdown(&mut out, &report["renders"][0]);
+                memory_markdown(&mut out, &report["renders"][0]["interpreter"], &turn["committed"]);
                 flags_markdown(&mut out, turn);
             }
             let _ = writeln!(out, "</details>\n");

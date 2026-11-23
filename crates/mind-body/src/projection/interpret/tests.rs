@@ -691,7 +691,7 @@ fn k24_a_read_is_what_her_thought_reaches_for_and_nothing_a_model_made_up() {
     assert_eq!(cannot["read_refused"][0]["why"], "no_read_here", "{cannot}");
     let prompt = speech_prompt(&reading, "x", prose, &Tuning::default());
     assert!(prompt.contains("`read` names one thing he reaches for") && !speech_prompt(&packet(), "x", prose, &Tuning::default()).contains("`read` names"), "the read contract only on a turn that can read");
-    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","read"]"#));
+    assert!(SPEECH_SCHEMA.contains(r#""required":["say","gaps","amend","suggest","read","remember","resolve"]"#));
 }
 
 /// Soul's R6: a later call decides over the whole wake. Drafts are numbered across it and an earlier one may still be
@@ -1144,11 +1144,12 @@ fn t3_an_answer_that_parses_is_never_retried() {
 #[test]
 fn t3_the_contract_and_its_refusals_are_structural() {
     let schema: Value = serde_json::from_str(SPEECH_SCHEMA).unwrap();
-    assert_eq!(schema["required"], json!(["say", "gaps", "amend", "suggest", "read"]));
+    assert_eq!(schema["required"], json!(["say", "gaps", "amend", "suggest", "read", "remember", "resolve"]));
     let keys = |item: &Value| item["properties"].as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>();
     assert_eq!(keys(&schema["properties"]["say"]["items"]), ["draft", "in_reply_to", "mentions"].map(String::from).into());
     assert_eq!(keys(&schema["properties"]["amend"]["items"]), ["draft", "target"].map(String::from).into());
-    assert_eq!(keys(&schema), ["amend", "gaps", "read", "say", "suggest"].map(String::from).into());
+    assert_eq!(keys(&schema), ["amend", "gaps", "read", "remember", "resolve", "say", "suggest"].map(String::from).into());
+    assert_eq!(keys(&schema["properties"]["remember"]["items"]), ["about", "importance", "private", "text"].map(String::from).into());
     let structural = |refusal: Refusal| match refusal {
         Refusal::NoRoom | Refusal::NoDraft | Refusal::Used | Refusal::Duplicate | Refusal::Echo | Refusal::OverLines | Refusal::NotAmendable | Refusal::NotQuotable | Refusal::SecondAmend | Refusal::SecondNote | Refusal::Private => true,
     };
@@ -1741,4 +1742,179 @@ impl crate::projection::Model for CutAtCap {
 fn k66_a_cut_answer_fails_the_turn_and_names_its_stop() {
     let decision = decide(&CutAtCap, "test", &packet(), "The room is warm.", "<typed>Hi.</typed>", &Tuning::default());
     assert_eq!((decision["failed"].as_str(), decision["calls"][0]["failed"].as_str(), decision["calls"][0]["usage"]["output_tokens"].as_u64()), (Some("the model's turn ended early: MaxOutputTokens"), Some("the model's turn ended early: MaxOutputTokens"), Some(4096)), "{decision}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// T4 (map 16.35.4, 16.35.5, 16.35.12): memory in. The Interpreter writes `remember` and `resolve`; the commit alone
+// applies them, to `thoughtMemory.shortTerm`; the Projector's selection feeds them back, by what the room touches too.
+
+/// Libby's r1 prose in R17 X.5, verbatim (`variants/R17/sims/X.5.md` lines 147-159): Meta asked her to hold the welcome.
+const X5_LIBBY_R1: &str = "Two lines, held. Fine. I don't know what the room is for beyond the name, so I'll keep it plain and not promise anything Heimdall hasn't ruled on.\n\nHere's what I have:\n\n\"Welcome. Glad you're here, so say hello whenever you like.\nAsk anything, even if it feels small, and someone will point you the right way.\"\n\nThat's it. It doesn't claim rules or a schedule, and it doesn't assume who's arriving. If Heimdall says no mat, it just goes away and nothing's lost.\n\nI won't paste it into the room, since she asked me to hold it. I'll only tell her it's ready.\n\n<typed>Meta, it's ready. I'm holding it until Heimdall rules.</typed>";
+/// Heimdall's r1 line in R17 X.5, the start of it: he lets the welcome go.
+const X5_HEIMDALL_R1: &str = "Meta, yes, put the welcome out. Libby, post your two lines.";
+/// The note her X.5 r1 answer should keep, in the third person (`persona-state-third-person`).
+const X5_NOTE: &str = "Meta asked Libby not to post the welcome in #minds until Heimdall has ruled on a welcome mat; Libby agreed to wait.";
+const AQUA: &str = "@aqua:gamecult.org";
+
+fn note(text: &str, about: &[&str]) -> Value {
+    json!({ "text": text, "about": about, "importance": 0.8, "private": false })
+}
+
+/// A record of `decision` on its receipts, as the simulator builds it.
+fn record_of(decision: &Value) -> Value {
+    let posted: Vec<Value> = decision["said"].as_array().into_iter().flatten().enumerate().map(|(at, line)| json!({ "event": (9 + at).to_string(), "room": line["room"], "text": line["text"] })).collect();
+    json!({ "interpreter": decision, "posted": posted, "edited": [] })
+}
+
+/// Libby's state after the X.5 r1 commit, five minutes before `now()`.
+fn libby_remembering() -> Value {
+    let packet = libby_packet(&[(META, "Meta", X1_META_R1, true), (HER, "Heimdall", X1_HEIMDALL_R1, false)]);
+    let decision = answered(&packet, X5_LIBBY_R1, json!({ "say": [{ "draft": 1, "mentions": [META], "in_reply_to": "q1" }], "gaps": [], "remember": [note(X5_NOTE, &[META, HER])] }));
+    crate::projection::commit::apply(&libby(), &record_of(&decision), "r1-t1", now() - chrono::Duration::minutes(5)).0
+}
+
+/// Libby's packet in `room` over `state` and `messages` (as `libby_packet_over`), under `seed`.
+fn libby_packet_in(state: &Value, room: &str, messages: &[(&str, &str, &str, bool)], seed: u64) -> Packet {
+    let at = u64::try_from(now().timestamp_millis()).unwrap() - 60_000 * messages.len() as u64;
+    let lines: Vec<RoomLine> = messages.iter().enumerate().map(|(n, (sender, display, text, to_her))| RoomLine { event: format!("$t4-{}", n + 1), at_ms: at + 60_000 * n as u64, ..line(room, sender, display, text, *to_her) }).collect();
+    let room = Room { messages: lines, here: Some(room.into()), ..Room::default() };
+    let minds = vec![HER.to_owned(), NIBU.to_owned(), VOID.to_owned(), LIBBY.to_owned(), KIKO.to_owned(), AQUA.to_owned()];
+    let operators = vec![META.to_owned()];
+    select(&Inputs { kind: TurnKind::Chat, state, room: &room, history: &History::default(), observation: None, people: People { operators: &operators, minds: &minds, own_sender: LIBBY }, now: now(), seed, affordances: &[Affordance::Perceive, Affordance::Speak], domain: None, exchange: None }, &Tuning::default())
+}
+
+/// The first of seeds 1 to 60 whose packet recalls `entry`.
+fn recalling(entry: &str, packet: impl Fn(u64) -> Packet) -> Option<Packet> {
+    (1..=60).map(packet).find(|packet| packet.memories.iter().any(|memory| memory.entry == entry))
+}
+
+/// T4: R17 X.5 r1, Meta's ask that she hold the welcome. The answer remembers it; after the commit her state carries one
+/// note tagged by the room and by both people it concerns. In X.5 proper Heimdall had not spoken yet, so he is no person
+/// listed: his id is dropped from the note's `about`, and reported.
+#[test]
+fn t4_x5_r0_meta_ask_is_remembered() {
+    let state = libby_remembering();
+    let entries = state["thoughtMemory"]["shortTerm"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["tags"], json!([format!("room:{MINDS}"), format!("about:{META}"), format!("about:{HER}")]));
+    assert_eq!((entries[0]["summary"].as_str(), entries[0]["status"].as_str()), (Some(X5_NOTE), Some("active")));
+    let unseen = libby_packet(&[(META, "Meta", X1_META_R1, true)]);
+    let decision = answered(&unseen, X5_LIBBY_R1, json!({ "say": [], "gaps": [], "remember": [note(X5_NOTE, &[META, HER])] }));
+    assert_eq!((decision["state"][0]["about"].clone(), decision["memory_about_dropped"].clone()), (json!([META]), json!([HER])), "{decision}");
+}
+
+/// T4 (map 16.35.5; mutant: the nearness line reverted to recency alone): at r2, with Heimdall present and the room
+/// touching the welcome, the note is recalled into the Projector's Notes and listed to the Interpreter by id, and its score
+/// carries both lifts: his presence (touch 1.0, the present pool) and the room's words (relevance, `ln 2` for three
+/// shared words or more) beside its five minutes of recency.
+#[test]
+fn t4_memory_is_picked_when_its_person_speaks() {
+    let state = libby_remembering();
+    let packet = recalling("r1-t1-m1", |seed| libby_packet_in(&state, MINDS, &[(HER, "Heimdall", X5_HEIMDALL_R1, true)], seed)).expect("recalled under some seed");
+    let pick = packet.selected.iter().find(|pick| pick.id == "r1-t1-m1").unwrap();
+    assert_eq!(pick.pool, crate::projection::select::Pool::MemoriesAboutPresent);
+    let expected = 0.8f64.ln() - (5.0 / 60.0) / 24.0 + 2.0f64.ln();
+    assert!((pick.log_score - expected).abs() < 1e-9, "{} vs {expected}", pick.log_score);
+    assert!(packet.context.contains(X5_NOTE), "{}", packet.context);
+    assert_eq!(packet.memories[0].id, "m1");
+    let prompt = speech_prompt(&packet, "The room is warm.", "<typed>Welcome.</typed>", &Tuning::default());
+    assert!(prompt.contains(&format!("Her memories in this moment, as id \u{2014} note:\n- m1 \u{2014} {}", spoken(X5_NOTE))), "{prompt}");
+}
+
+/// T4 (map 16.35.4): `resolve` names a memory listed to the Interpreter, and the commit sets it resolved; a resolved
+/// memory is not recalled again.
+#[test]
+fn t4_resolve_settles_a_listed_memory() {
+    let state = libby_remembering();
+    let packet = recalling("r1-t1-m1", |seed| libby_packet_in(&state, MINDS, &[(HER, "Heimdall", X5_HEIMDALL_R1, true)], seed)).unwrap();
+    let decision = answered(&packet, "Heimdall has ruled, so I post. <typed>Welcome. Glad you're here.</typed>", json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null }], "gaps": [], "resolve": ["m1"] }));
+    assert_eq!(decision["state"], json!([{ "kind": "resolve", "memory": "m1", "entry": "r1-t1-m1" }]), "{decision}");
+    let (after, applied) = crate::projection::commit::apply(&state, &record_of(&decision), "r2-t1", now());
+    assert_eq!((after["thoughtMemory"]["shortTerm"][0]["status"].as_str(), applied.resolved.len()), (Some("resolved"), 1));
+    assert!(recalling("r1-t1-m1", |seed| libby_packet_in(&after, MINDS, &[(HER, "Heimdall", X5_HEIMDALL_R1, true)], seed)).is_none());
+}
+
+/// T4 (mutant: accept a `resolve` id that is not listed): an id the list does not hold is refused `memory_unlisted`, and
+/// proposes nothing, whether or not any memory is listed. A state entry's own id is no listed id either.
+#[test]
+fn t4_resolve_unlisted_refused() {
+    let state = libby_remembering();
+    let listed = recalling("r1-t1-m1", |seed| libby_packet_in(&state, MINDS, &[(HER, "Heimdall", X5_HEIMDALL_R1, true)], seed)).unwrap();
+    for packet in [listed, libby_packet(&[(META, "Meta", X1_META_R1, true)])] {
+        let decision = answered(&packet, "<typed>Hi.</typed>", json!({ "say": [], "gaps": [], "resolve": ["m7", "r1-t1-m1"] }));
+        assert_eq!(decision["state"], json!([]), "{decision}");
+        let reasons: Vec<Value> = decision["memory_refused"].as_array().unwrap().iter().map(|one| one["reason"].clone()).collect();
+        assert_eq!(reasons, vec![json!("memory_unlisted"), json!("memory_unlisted")], "{decision}");
+    }
+}
+
+/// T4 (I16.7; mutant: skip `echo` on `remember`): a note that copies Meta's line is refused `echo`. Her state keeps
+/// nothing of it, so no run of eight or more of Meta's words reaches the Projector's prompt by way of her notes.
+#[test]
+fn t4_memory_echoing_a_heard_line_refused() {
+    let packet = libby_packet(&[(META, "Meta", X1_META_R1, true)]);
+    let words: Vec<&str> = X1_META_R1.split_whitespace().collect();
+    for copied in [X1_META_R1.to_owned(), format!("Meta said: {X1_META_R1}")] {
+        let decision = answered(&packet, X5_LIBBY_R1, json!({ "say": [], "gaps": [], "remember": [note(&copied, &[META])] }));
+        assert_eq!((decision["state"].clone(), decision["memory_refused"][0]["reason"].as_str()), (json!([]), Some("echo")), "{decision}");
+        let (after, _) = crate::projection::commit::apply(&libby(), &record_of(&decision), "r1-t1", now());
+        assert_eq!(after["thoughtMemory"]["shortTerm"], json!([]));
+        for seed in 1..=20 {
+            let next = libby_packet_in(&after, MINDS, &[(HER, "Heimdall", X5_HEIMDALL_R1, true)], seed);
+            for run in words.windows(8) {
+                assert!(!next.context.contains(&run.join(" ")), "{}", next.context);
+            }
+        }
+    }
+    // The control: her own note in her own words is kept.
+    let decision = answered(&packet, X5_LIBBY_R1, json!({ "say": [], "gaps": [], "remember": [note(X5_NOTE, &[META])] }));
+    assert_eq!(decision["state"].as_array().map(Vec::len), Some(1), "{decision}");
+}
+
+/// T4 (map 16.35.4, `dm-memory-persona-judgement`): a note made in a direct message with Aqua carries that room's tag, so
+/// it is private by the existing convention. In #minds without Aqua it is framed as known privately; in #minds with Aqua
+/// there it is never recalled; in the direct message with her it is plain.
+#[test]
+fn t4_dm_memory_is_private() {
+    let dm = "!dm-aqua:gamecult.org";
+    let said = "Aqua told Libby she is too tired to finish the render tonight.";
+    let packet = libby_packet_in(&libby(), dm, &[(AQUA, "Aqua", "Libby, between us, I'm wiped, the render can wait.", true)], 1);
+    let decision = answered(&packet, "<typed>Rest, Aqua.</typed>", json!({ "say": [{ "draft": 1, "mentions": [], "in_reply_to": null }], "gaps": [], "remember": [note(said, &[AQUA])] }));
+    let (state, applied) = crate::projection::commit::apply(&libby(), &record_of(&decision), "r1-t1", now() - chrono::Duration::minutes(5));
+    let id = applied.remembered[0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(applied.remembered[0]["tags"], json!([format!("room:{dm}"), format!("about:{AQUA}")]));
+    let framed = recalling(&id, |seed| libby_packet_in(&state, MINDS, &[(META, "Meta", "Libby, how is the render going?", true)], seed)).expect("recalled where Aqua is absent");
+    let memory = framed.memories.iter().find(|memory| memory.entry == id).unwrap();
+    assert_eq!(memory.words, format!("she knows privately: {said}"));
+    assert!(framed.private.contains(&said.to_owned()), "{:?}", framed.private);
+    assert!(recalling(&id, |seed| libby_packet_in(&state, MINDS, &[(AQUA, "Aqua", "Libby, how is the render going?", true)], seed)).is_none(), "never recalled before Aqua");
+    let plain = recalling(&id, |seed| libby_packet_in(&state, dm, &[(AQUA, "Aqua", "Libby, how is the render going?", true)], seed)).expect("recalled in the direct message");
+    assert_eq!(plain.memories.iter().find(|memory| memory.entry == id).unwrap().words, said);
+}
+
+/// T4 (map 16.35.4): at most `MEMORIES_MAX` notes a decision; the rest are refused `over_memories`. An empty note and one
+/// past `MEMORY_BYTES` are refused too, and importance is held to 0..1.
+#[test]
+fn t4_five_notes_keep_four() {
+    let packet = libby_packet(&[(META, "Meta", X1_META_R1, true)]);
+    let notes: Vec<Value> = (1..=5).map(|n| note(&format!("Libby noticed thing number {n} about the welcome."), &[META])).collect();
+    let decision = answered(&packet, X5_LIBBY_R1, json!({ "say": [], "gaps": [], "remember": notes }));
+    assert_eq!(decision["state"].as_array().map(Vec::len), Some(MEMORIES_MAX), "{decision}");
+    assert_eq!((decision["memory_refused"][0]["reason"].as_str(), decision["memory_refused"][0]["text"].as_str()), (Some("over_memories"), Some("Libby noticed thing number 5 about the welcome.")), "{decision}");
+    let odd = vec![json!({ "text": "   ", "about": [], "importance": 0.5, "private": false }), json!({ "text": "x".repeat(MEMORY_BYTES + 1), "about": [], "importance": 0.5, "private": false }), json!({ "text": "Libby likes the welcome.", "about": [], "importance": 7.0, "private": false })];
+    let decision = answered(&packet, X5_LIBBY_R1, json!({ "say": [], "gaps": [], "remember": odd }));
+    let reasons: Vec<&str> = decision["memory_refused"].as_array().unwrap().iter().filter_map(|refused| refused["reason"].as_str()).collect();
+    assert_eq!((reasons, decision["state"][0]["importance"].as_f64()), (vec!["memory_empty", "memory_long"], Some(1.0)), "{decision}");
+}
+
+/// T4 (map 16.35.3): a memory off the contract (a field it does not name, or one missing) makes the answer not the
+/// contract, so it is asked again once.
+#[test]
+fn t4_a_memory_off_the_contract_is_not_the_contract() {
+    let good = json!({ "say": [], "gaps": [] });
+    for bad in [json!({ "text": X5_NOTE, "about": [], "importance": 0.5, "private": false, "promise": true }), json!({ "text": X5_NOTE, "about": [] })] {
+        let model = recording(vec![json!({ "say": [], "gaps": [], "remember": [bad.clone()] }), good.clone()]);
+        let decision = decide(&model, "seg", &packet(), "The room is warm.", X5_LIBBY_R1, &Tuning::default());
+        assert_eq!((decision["retried"]["failed"].as_str(), decision["state"].clone()), (Some("the answer is not the speech contract"), json!([])), "{bad}: {decision}");
+    }
 }

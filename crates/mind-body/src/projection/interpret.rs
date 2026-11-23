@@ -24,7 +24,10 @@
 //! Every refusal and drop is reported. Every gap is typed (`GapKind`) and shown to her later (K9) only as what it is: a
 //! draft by number, or a located passage of her thought (`gap`). What she says she will do lives only in her own words
 //! and in what she chooses to remember: no code here derives a promise or a hold from a line (map 16.35, ruling
-//! `persona-memory-not-machinery`). Nothing here writes her state. The prompt tells the Interpreter what she can do this turn
+//! `persona-memory-not-machinery`). The same answer says what she would want to still know (`remember`: third-person
+//! notes, each refused when empty, over `MEMORY_BYTES`, an echo, or past `MEMORIES_MAX`) and which of her memories listed to
+//! it this moment settles (`resolve`, by id from `Packet::memories`); they ride in the decision as proposals under
+//! `state`, which the commit alone applies (`commit::apply`). Nothing here writes her state. The prompt tells the Interpreter what she can do this turn
 //! (`select::turn_words`), so a reach past it is a `missing_affordance` gap. Nothing here posts: the commit (C3c) will.
 //!
 //! The same answer may add a draft after a line of hers listed as one she may add to (`amend`, map 16.17; the actuator
@@ -52,6 +55,10 @@ const ECHO_OVERLAP: f64 = 0.8;
 /// The fewest words a passage of her thought shown back to her may be: a shorter quote ("tell") says nothing of what
 /// she meant, and is kept as unlocated.
 const GAP_QUOTE_MIN_WORDS: usize = 4;
+/// The longest memory, in bytes, once trimmed (map 16.35.4).
+pub(crate) const MEMORY_BYTES: usize = 600;
+/// The most memories one decision writes (map 16.35.4).
+pub(crate) const MEMORIES_MAX: usize = 4;
 
 /// The marks of a draft: two literal tokens no natural prose holds (map 16.19.1).
 pub(crate) const DRAFT_OPEN: &str = "<typed>";
@@ -62,7 +69,7 @@ pub(crate) const SPEECH_OPENING: &str = "You decide what one person says aloud i
 
 /// The speech contract, sent as the schema turn's output schema (`--json-schema`): the drafts she sends now by number,
 /// and the gaps. The model writes no words of hers.
-pub(crate) const SPEECH_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["say","gaps","amend","suggest","read"],"properties":{"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target","quote"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"},"quote":{"type":"string"}}},"suggest":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","about","private"],"properties":{"kind":{"type":"string","enum":["feedback","idea"]},"draft":{"type":"integer","minimum":1},"about":{"type":["string","null"]},"private":{"type":"boolean"}}}},"amend":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["target","draft"],"properties":{"target":{"type":"string"},"draft":{"type":"integer","minimum":1}}}},"say":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","mentions","in_reply_to"],"properties":{"draft":{"type":"integer","minimum":1},"mentions":{"type":"array","items":{"type":"string"}},"in_reply_to":{"type":["string","null"]}}}},"gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","quote","detail"],"properties":{"kind":{"type":"string","enum":["addressee","elsewhere","missing_affordance","unwritten"]},"draft":{"type":["integer","null"]},"quote":{"type":["string","null"]},"detail":{"type":"string"}}}}}}"#;
+pub(crate) const SPEECH_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["say","gaps","amend","suggest","read","remember","resolve"],"properties":{"remember":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["text","about","importance","private"],"properties":{"text":{"type":"string"},"about":{"type":"array","items":{"type":"string"}},"importance":{"type":"number","minimum":0,"maximum":1},"private":{"type":"boolean"}}}},"resolve":{"type":"array","items":{"type":"string"}},"read":{"type":["object","null"],"additionalProperties":false,"required":["kind","target","quote"],"properties":{"kind":{"type":"string","enum":["domain","mind","repo","web"]},"target":{"type":"string"},"quote":{"type":"string"}}},"suggest":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","about","private"],"properties":{"kind":{"type":"string","enum":["feedback","idea"]},"draft":{"type":"integer","minimum":1},"about":{"type":["string","null"]},"private":{"type":"boolean"}}}},"amend":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["target","draft"],"properties":{"target":{"type":"string"},"draft":{"type":"integer","minimum":1}}}},"say":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["draft","mentions","in_reply_to"],"properties":{"draft":{"type":"integer","minimum":1},"mentions":{"type":"array","items":{"type":"string"}},"in_reply_to":{"type":["string","null"]}}}},"gaps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","draft","quote","detail"],"properties":{"kind":{"type":"string","enum":["addressee","elsewhere","missing_affordance","unwritten"]},"draft":{"type":["integer","null"]},"quote":{"type":["string","null"]},"detail":{"type":"string"}}}}}}"#;
 
 /// The speech frame before the guidance: what to decide, from what, and the attribution rule. Code, not tuning (map
 /// 16.7), in her own pronouns (16.19.7). The tuning's `interpreter.guidance` (what counts as her choosing to send it
@@ -82,7 +89,7 @@ fn speech_frame_tail(her: Forms) -> String {
     format!(
         "{cap_subj} speak{s} only in this room. What {subj} know{s} privately is listed below as private: {subj} say{s} none of it here, and nothing that gives it away. A private matter may be said plainly only to the person it concerns, in a direct message with exactly that person; nothing listed is that here. Whether a draft fits who is listening is yours to judge.
 
-Answer with the speech contract's object. `say` lists the drafts {subj} send{s} now, each by its number, with the Matrix ids of anyone listed whom {subj} address{es} directly (`mentions`), the id of the line listed below that {subj} answer{s} or pass{es} on (`in_reply_to`, or null: the room shows that line, with who said it, above {poss} own words). `gaps` records what {subj} meant and did not send. `amend` adds to one of {poss} own lines listed below, at most one a turn, only when {poss} thought shows {obj} choosing to correct or add to that line: name the line by its id and the draft that is {poss} addition. The line stays as it was and the draft is added after it; {subj} never take{s} a word back. `suggest` leaves Self one note, at most one a turn, only when {poss} thought shows {obj} choosing to: name the draft that is the note, its kind (feedback when {subj} pass{es} on what someone listed said, with that person's Matrix id in `about`; idea when it is {poss} own, `about` null), and set `private` when it carries anything listed as private or gives it away; such a note is not left.
+Answer with the speech contract's object. `say` lists the drafts {subj} send{s} now, each by its number, with the Matrix ids of anyone listed whom {subj} address{es} directly (`mentions`), and the id of the line listed below that {subj} answer{s} or pass{es} on (`in_reply_to`, or null: the room shows that line, with who said it, above {poss} own words). `gaps` records what {subj} meant and did not send. `amend` adds to one of {poss} own lines listed below, at most one a turn, only when {poss} thought shows {obj} choosing to correct or add to that line: name the line by its id and the draft that is {poss} addition. The line stays as it was and the draft is added after it; {subj} never take{s} a word back. `suggest` leaves Self one note, at most one a turn, only when {poss} thought shows {obj} choosing to: name the draft that is the note, its kind (feedback when {subj} pass{es} on what someone listed said, with that person's Matrix id in `about`; idea when it is {poss} own, `about` null), and set `private` when it carries anything listed as private or gives it away; such a note is not left. `remember` keeps what {subj} would want to still know when this conversation is gone, from this moment: what {subj} tell{s} someone {subj} will do or will not do, what someone asks of {obj}, what {subj} find{s} out, decide{s} or come{s} to feel about someone. Each is one note about {obj} in the third person, in plain words of its own and never a copy of anyone's line, saying who and where (`text`), with the Matrix ids of the people listed whom it concerns (`about`), how much it matters to {obj} from 0 to 1 (`importance`), and `private` when it carries anything listed as private. Remember only what {poss} prose and what reached {obj} show; at most four notes, and none when nothing here is worth keeping. `resolve` names each of {poss} memories listed below that this moment settles: what it says {subj} would do is done, or it no longer holds.
 
 A draft is said whole or not at all, and only once. At most two drafts a turn. Record a gap instead of guessing: addressee when {subj} mean{s} to send a draft but whom to is unclear, elsewhere when {subj} mean{s} a draft for another room or another time; for these two, name the draft by number. missing_affordance when {subj} mean{s} to do something, now or later, that {poss} body cannot do (what {subj} can do here is listed below), whether {subj} said so in a draft or only thought it; name the draft when there is one. unwritten when {subj} mean{s} to say something now and wrote no draft of it. Holding back is no gap: when {poss} thought shows {obj} choosing to wait, to let something stand, to leave it for later or to say nothing, record nothing for it. Every other intent of {poss} that is not carried out has a kind: an intent to act is missing_affordance, an intent to say now with no draft is unwritten. When a gap names no draft, quote the words of {poss} thought that show it, at least four words, copied exactly.",
         es = if s.is_empty() { "" } else { "es" },
@@ -326,6 +333,40 @@ struct Answer {
     /// contract is reported and the rest of the answer stands.
     #[serde(default)]
     read: Option<Value>,
+    /// What she would want to still know when this conversation is gone (map 16.35.4); none when left out.
+    #[serde(default)]
+    remember: Vec<ProposedMemory>,
+    /// The ids of her memories listed to the Interpreter that this moment settles (`Packet::memories`).
+    #[serde(default)]
+    resolve: Vec<String>,
+}
+
+/// A memory as the model proposes it (map 16.35.4): a third-person note in plain words, the people listed whom it
+/// concerns, how much it matters to her, and whether it carries something private. Every field is the contract's.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposedMemory {
+    text: String,
+    about: Vec<String>,
+    importance: f64,
+    private: bool,
+}
+
+/// Why code refused a memory or a settling of one (map 16.35.4): reported, never told to her.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MemoryRefusal {
+    /// Nothing left once trimmed.
+    MemoryEmpty,
+    /// Over `MEMORY_BYTES`.
+    MemoryLong,
+    /// Mostly the words of a line she was shown or read (`echo`): no one's line reaches the Projector by way of her state
+    /// (I16.7).
+    Echo,
+    /// Past `MEMORIES_MAX` in one decision.
+    OverMemories,
+    /// A `resolve` id that names no memory listed to the Interpreter.
+    MemoryUnlisted,
 }
 
 /// Where in her wake a decision falls (map 16.22.3): what was decided earlier this wake (none for her first segment),
@@ -414,6 +455,11 @@ pub(crate) fn speech_prompt_in(packet: &Packet, narration: &str, prose: &str, tu
         let lines: String = packet.domain.iter().map(|moved| format!("- {} \u{2014} {}\n", moved.id, moved.line.trim_start_matches("- "))).collect();
         format!("What moved in {} domain lately, as id \u{2014} line (news of {} part of the coop, none of it work {} owe{}):\n{lines}\n", her.poss, her.poss, her.subj, her.s)
     };
+    // Her memories this packet recalls, by id, so `resolve` can name one (map 16.35.4).
+    let mut memories: String = packet.memories.iter().map(|memory| format!("- {} \u{2014} {}\n", memory.id, spoken(&memory.words))).collect();
+    if memories.is_empty() {
+        memories.push_str("- none\n");
+    }
     let mut numbered: String = found.drafts.iter().map(|draft| format!("{}. {}\n", draft.n, draft.text)).collect();
     if numbered.is_empty() {
         numbered.push_str("- none\n");
@@ -452,7 +498,7 @@ pub(crate) fn speech_prompt_in(packet: &Packet, narration: &str, prose: &str, tu
     let named = named_pronouns(&format!("{before}\n{prose}"), tuning, &packet.own_sender);
     let people = if named.is_empty() { people } else { format!("{people}Pronouns of the people {} prose names:\n{}\n", her.poss, named.iter().map(|line| format!("- {line}\n")).collect::<String>()) };
     format!(
-        "{}\n\n{guidance}{}\n\nWho {} {}:\n{}\n\nWhat {} can do here:\n{}.\n\nThe room: {} ({}).\n{conversation}Who is in it, as label \u{2014} Matrix id:\n{people}\nWhat {} know{} privately, none of it to be said here:\n{private}\nLines in this room {} may reply to, as id \u{2014} who: line:\n{quotable}\n{poss} own lines in this room that {} may add to, as id \u{2014} line:\n{amendable}\n{domain}What reached {}:\n{}\n\n{poss} lived moment:\n{}\n\n{before}{poss} prose:\n{prose}\n\n{poss} drafts, by number:\n{numbered}",
+        "{}\n\n{guidance}{}\n\nWho {} {}:\n{}\n\nWhat {} can do here:\n{}.\n\nThe room: {} ({}).\n{conversation}Who is in it, as label \u{2014} Matrix id:\n{people}\nWhat {} know{} privately, none of it to be said here:\n{private}\nLines in this room {} may reply to, as id \u{2014} who: line:\n{quotable}\n{poss} own lines in this room that {} may add to, as id \u{2014} line:\n{amendable}\n{domain}{poss} memories in this moment, as id \u{2014} note:\n{memories}\nWhat reached {}:\n{}\n\n{poss} lived moment:\n{}\n\n{before}{poss} prose:\n{prose}\n\n{poss} drafts, by number:\n{numbered}",
         speech_frame_head(her),
         tail,
         her.subj,
@@ -664,6 +710,55 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
         };
         went.push(draft);
         suggestions.push(json!({ "kind": proposed.kind, "about": about, "room": room, "text": draft.text, "draft": draft.n, "dropped": { "about": dropped } }));
+    }
+    // What she remembers of this moment, and which of her listed memories it settles (map 16.35.4): proposals the commit
+    // applies (`commit::apply`), each held to code's structural checks. A memory carries no one's line: one that echoes
+    // what she was shown or read is refused, so no heard words reach the Projector by way of her state (I16.7).
+    let mut proposals: Vec<Value> = Vec::new();
+    let mut memory_refused: Vec<Value> = Vec::new();
+    let mut about_dropped: Vec<String> = Vec::new();
+    let mut remembered = 0usize;
+    for proposed in parsed.remember {
+        let text = proposed.text.trim();
+        let reason = if text.is_empty() {
+            Some(MemoryRefusal::MemoryEmpty)
+        } else if text.len() > MEMORY_BYTES {
+            Some(MemoryRefusal::MemoryLong)
+        } else if echo(text, &bodies) {
+            Some(MemoryRefusal::Echo)
+        } else if remembered >= MEMORIES_MAX {
+            Some(MemoryRefusal::OverMemories)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            memory_refused.push(json!({ "act": "remember", "text": text, "reason": reason }));
+            continue;
+        }
+        remembered += 1;
+        let (about, unknown): (Vec<String>, Vec<String>) = proposed.about.into_iter().partition(|id| shown(id));
+        about_dropped.extend(unknown);
+        proposals.push(json!({ "kind": "remember", "text": text, "about": about, "importance": proposed.importance.clamp(0.0, 1.0), "private": proposed.private, "room": room }));
+    }
+    let mut settled: Vec<&str> = Vec::new();
+    for id in &parsed.resolve {
+        let id = id.trim();
+        match packet.memories.iter().find(|memory| memory.id == id) {
+            Some(memory) if !settled.contains(&id) => {
+                settled.push(id);
+                proposals.push(json!({ "kind": "resolve", "memory": memory.id, "entry": memory.entry }));
+            }
+            Some(_) => {}
+            None => memory_refused.push(json!({ "act": "resolve", "memory": id, "reason": MemoryRefusal::MemoryUnlisted })),
+        }
+    }
+    decision["state"] = json!(proposals);
+    decision["memories"] = json!(packet.memories);
+    if !memory_refused.is_empty() {
+        decision["memory_refused"] = json!(memory_refused);
+    }
+    if !about_dropped.is_empty() {
+        decision["memory_about_dropped"] = json!(about_dropped);
     }
     // A gap about a draft that went somewhere, or quoting from one, contradicts what happened: it is kept for the trace as
     // `acted` and never shown to her. A reach naming a draft she said or added is an act her line says she will do and her

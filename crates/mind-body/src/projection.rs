@@ -346,6 +346,7 @@ fn packet_json(packet: &Packet) -> Value {
         "affordances": packet.affordances,
         "amendable": packet.amendable,
         "quotable": packet.quotable,
+        "memories": packet.memories,
         "domain": packet.domain,
         "domain_shown": packet.domain_shown,
         "in_view": packet.in_view,
