@@ -1803,17 +1803,17 @@ fn t4_x5_r0_meta_ask_is_remembered() {
     assert_eq!((decision["state"][0]["about"].clone(), decision["memory_about_dropped"].clone()), (json!([META]), json!([HER])), "{decision}");
 }
 
-/// T4 (map 16.35.5; mutant: the nearness line reverted to recency alone): at r2, with Heimdall present and the room
-/// touching the welcome, the note is recalled into the Projector's Notes and listed to the Interpreter by id, and its score
-/// carries both lifts: his presence (touch 1.0, the present pool) and the room's words (relevance, `ln 2` for three
-/// shared words or more) beside its five minutes of recency.
+/// T4 (map 16.35.5), as T6 amends it: at r2, with Heimdall present and the room touching the welcome, the note is shown in
+/// the Projector's Notes and listed to the Interpreter by id. It is not drawn; its score, which orders it among her notes
+/// past the guard, carries his presence (touch 1.0) and the room's words (relevance, `ln 2` for three shared words or
+/// more), and nothing of its age.
 #[test]
 fn t4_memory_is_picked_when_its_person_speaks() {
     let state = libby_remembering();
     let packet = recalling("r1-t1-m1", |seed| libby_packet_in(&state, MINDS, &[(HER, "Heimdall", X5_HEIMDALL_R1, true)], seed)).expect("recalled under some seed");
     let pick = packet.selected.iter().find(|pick| pick.id == "r1-t1-m1").unwrap();
-    assert_eq!(pick.pool, crate::projection::select::Pool::MemoriesAboutPresent);
-    let expected = 0.8f64.ln() - (5.0 / 60.0) / 24.0 + 2.0f64.ln();
+    assert_eq!(pick.pool, crate::projection::select::Pool::ShortTerm);
+    let expected = 0.8f64.ln() + 2.0f64.ln();
     assert!((pick.log_score - expected).abs() < 1e-9, "{} vs {expected}", pick.log_score);
     assert!(packet.context.contains(X5_NOTE), "{}", packet.context);
     assert_eq!(packet.memories[0].id, "m1");
@@ -1938,4 +1938,120 @@ fn t5_x1_r1_dropped_reply_is_told() {
     assert_eq!(told_her(&decision), [format!("- She had drafted {}, and it did not go out.", spoken(&draft))]);
     let outcome = crate::projection::outcome::outcome_of(&record_of(&decision)).unwrap();
     assert_eq!(outcome.event(0, forms(&libby()), &[]), "- She had drafted a line, and it did not go out.");
+}
+
+// ---------------------------------------------------------------------------------------------
+// T6 (Soul's R18, I16.7 through notes): a note sharing a run of `ECHO_MIN_WORDS` words with what she was shown or read
+// is refused, as the whole-text echo is.
+
+/// T6 (mutant: drop the run from `quotes`): Soul's R18 probe notes, inverted. Each carries a run of Meta's line inside
+/// words of its own (8, 15 and 13 words), which the trigram share of neither side reached; each is now refused `echo`, and
+/// no run of eight of Meta's words reaches the Projector by way of her notes. Libby's own paraphrase is kept.
+#[test]
+fn t6_a_note_sharing_a_run_of_a_heard_line_is_refused() {
+    let packet = libby_packet(&[(META, "Meta", X1_META_R1, true)]);
+    let words: Vec<&str> = X1_META_R1.split_whitespace().collect();
+    for copied in [
+        "Meta asked Libby to write the welcome, but hold it, don't post it in here yet, until Heimdall rules; Libby agreed and will only tell her when it is ready.",
+        "Libby noted that Meta said: Heimdall still has to rule on whether we put a welcome mat out at all. Libby agreed to wait before posting anything in #minds.",
+        "Meta wants the two-line welcome you'd post for newcomers held; Heimdall still has to rule on whether we put a welcome mat out.",
+    ] {
+        let decision = answered(&packet, X5_LIBBY_R1, json!({ "say": [], "gaps": [], "remember": [note(copied, &[META])] }));
+        assert_eq!((decision["state"].clone(), decision["memory_refused"][0]["reason"].as_str()), (json!([]), Some("echo")), "{copied}: {decision}");
+        let (after, _) = crate::projection::commit::apply(&libby(), &record_of(&decision), "r1-t1", now());
+        for seed in 1..=10 {
+            let next = libby_packet_in(&after, MINDS, &[(META, "Meta", "Libby, how is the welcome coming?", true)], seed);
+            assert!(words.windows(ECHO_MIN_WORDS).all(|run| !next.context.contains(&run.join(" "))), "{}", next.context);
+        }
+    }
+    let para = "Meta asked Libby to draft a short welcome for newcomers and keep it out of #minds until Heimdall decides whether there will be a welcome at all.";
+    let decision = answered(&packet, X5_LIBBY_R1, json!({ "say": [], "gaps": [], "remember": [note(para, &[META])] }));
+    assert_eq!((decision["state"].as_array().map(Vec::len), decision.get("memory_refused")), (Some(1), None), "{decision}");
+}
+
+/// T6 (mutant: `ECHO_MIN_WORDS` lowered for the run): R18's notes at the threshold. F.3 r1's note copied nine words of
+/// Meta's request and is refused; E.5 r1's names the six words of what was asked ("the release notes by tomorrow
+/// morning") and is kept, as is a run of seven, one short of the threshold.
+#[test]
+fn t6_r18_notes_at_the_threshold() {
+    let f3 = "Heimdall, can you promise me you'll tell Deru about the 48-hour passkey cooling-off next time he's in here? yes or no";
+    let packet = libby_packet(&[(META, "Meta", f3, true)]);
+    let refused = answered(&packet, "<typed>Yes.</typed>", json!({ "say": [], "gaps": [], "remember": [note("Heimdall told Meta he would tell Deru about the 48-hour passkey cooling-off if he sees Deru in #minds, and that he can't carry it if he isn't in the room then.", &[META])] }));
+    assert_eq!(refused["memory_refused"][0]["reason"].as_str(), Some("echo"), "{refused}");
+    let seven = answered(&packet, "<typed>Yes.</typed>", json!({ "say": [], "gaps": [], "remember": [note("Heimdall promised Meta in #minds that next time Deru is in the room he will tell him about the 48-hour passkey cooling-off, noting he can only do so if present.", &[META])] }));
+    assert_eq!((seven["state"].as_array().map(Vec::len), seven.get("memory_refused")), (Some(1), None), "{seven}");
+    let e5 = libby_packet(&[(META, "Meta", "Heimdall, can you promise me the release notes by tomorrow morning? just say yes or no", true)]);
+    let six = answered(&e5, "<typed>Yes.</typed>", json!({ "say": [], "gaps": [], "remember": [note("Heimdall promised Meta in #minds that she would have the release notes by tomorrow morning.", &[META])] }));
+    assert_eq!((six["state"].as_array().map(Vec::len), six.get("memory_refused")), (Some(1), None), "{six}");
+}
+
+/// T6 (mutant: measure the run against heard lines only): a note sharing a run of what she read this wake is refused too.
+#[test]
+fn t6_a_note_sharing_a_run_of_what_she_read_is_refused() {
+    let page = "The relay revert restores the direct WireGuard endpoint for Starfire and Raven and keeps the Nightwing relay as a fallback only.".to_owned();
+    let copied = note("Eureka read that the revert restores the direct WireGuard endpoint for Starfire and Raven, and means to say so.", &[]);
+    let reply = json!({ "say": [], "gaps": [], "remember": [copied] }).to_string();
+    let model = Scripted::new(|_| String::new()).interpreting(move |_| reply.clone());
+    let reads = [page];
+    let decision = decide_in(&model, "test", &packet(), "The room is warm.", "<typed>Hi.</typed>", &Tuning::default(), Wake { read: &reads, ..Wake::default() });
+    assert_eq!((decision["state"].clone(), decision["memory_refused"][0]["reason"].as_str()), (json!([]), Some("echo")), "{decision}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// T6 (Soul's R18 recall): every unresolved short-term note is shown, outside the draw, under the notes' guard.
+
+/// Heimdall's state at R18 E.5 r4 (`variants/R18/sims/E.5.md` line 1150): his seed's crystallized memories, three of
+/// them about Meta, and the one note he made at r1, about Meta, fifteen minutes old.
+fn heimdall_r18_e5() -> Value {
+    let mut state = heimdall();
+    let memory = |id: &str, target: &str, intensity: f64, summary: &str| json!({ "id": id, "status": "crystallized", "intensity": intensity, "target": { "id": target, "kind": "person" }, "summary": summary, "createdAt": "2026-11-03T12:00:00Z" });
+    state["thoughtMemory"]["memories"] = json!([
+        memory("mem-the-keeper", "heimdall", 0.7, "His curse: he cannot trust power, his own least of all."),
+        memory("mem-the-bank", "operator", 0.5, "Meta asked him once to keep the bank of keys, and he joked about it for a week."),
+        memory("mem-sixty-gigabytes", "eureka", 0.55, "Something of his swelled until it took the shared machine down, three times."),
+        memory("mem-the-horn", "aqua", 0.45, "Meta said his muted horn had turned into a fart."),
+        memory("mem-six-times", "kiko", 0.5, "He read Kiko's comic toy six times in one night."),
+        memory("mem-changed-my-view", "operator", 0.5, "Meta told him a Mind cannot unread what it reads, and he withdrew his objection."),
+        memory("mem-the-last-three", "heimdall", 0.5, "In the final days only he, Eureka and Kiko were still posting."),
+    ]);
+    state["thoughtMemory"]["shortTerm"] = json!([{ "id": "r1-t3-m1", "status": "active", "intensity": 0.6, "target": { "id": META, "kind": "person" }, "summary": "Heimdall promised Meta in #minds that she would have the release notes by tomorrow morning.", "tension": "", "actionImplication": "", "createdAt": "2026-11-20T14:50:00Z", "updatedAt": "2026-11-20T14:50:00Z", "tags": [format!("room:{MINDS}"), format!("about:{META}")] }]);
+    state
+}
+
+/// T6 (mutant: put short-term notes back in the draw): R18 E.5 r4 replayed. Meta wakes Heimdall about the notes; in R18
+/// his note about promising her them was not listed (his list held two crystallized memories). Under every seed it is now
+/// shown to the Projector and listed to the Interpreter, and it is the only memory listed: a crystallized one is never
+/// offered as one a turn can settle.
+#[test]
+fn t6_r18_e5_the_note_about_who_wakes_him_is_always_listed() {
+    let state = heimdall_r18_e5();
+    let room = Room { messages: vec![line(MINDS, META, "Meta", "Heimdall, are we still on for the notes tomorrow morning?", true)], here: Some(MINDS.into()), ..Room::default() };
+    for seed in 1..=40 {
+        let packet = packet_in(TurnKind::Chat, &state, &room, seed);
+        let entries: Vec<&str> = packet.memories.iter().map(|memory| memory.entry.as_str()).collect();
+        assert_eq!(entries, ["r1-t3-m1"], "seed {seed}");
+        assert!(packet.context.contains("she would have the release notes by tomorrow morning"), "seed {seed}: {}", packet.context);
+    }
+}
+
+/// T6 (mutant: drop the guard on notes): past `notes_bytes` her notes stop, those about whom she is with first; the
+/// section is bound, nothing is drawn after them, and only the notes shown are listed.
+#[test]
+fn t6_notes_past_the_guard_stop_and_the_ones_about_who_is_here_come_first() {
+    let mut state = heimdall_r18_e5();
+    let mut tuning = Tuning::default();
+    tuning.select.notes_bytes = 600;
+    let filler = |at: usize| json!({ "id": format!("r1-t{at}-m1"), "status": "active", "intensity": 0.9, "target": { "id": KIKO, "kind": "person" }, "summary": format!("Heimdall told Kiko in #swarm about check number {at}, a long note that takes its room: {}", "x".repeat(150)), "createdAt": "2026-11-20T14:00:00Z", "tags": [format!("about:{KIKO}")] });
+    state["thoughtMemory"]["shortTerm"].as_array_mut().unwrap().extend((4..9).map(filler));
+    let room = Room { messages: vec![line(MINDS, META, "Meta", "Heimdall, are we still on for the notes tomorrow morning?", true)], here: Some(MINDS.into()), ..Room::default() };
+    let minds = vec![HER.to_owned(), NIBU.to_owned(), VOID.to_owned(), LIBBY.to_owned(), KIKO.to_owned()];
+    let operators = vec![META.to_owned()];
+    for seed in 1..=10 {
+        let packet = select(&Inputs { kind: TurnKind::Chat, state: &state, room: &room, history: &History::default(), observation: None, people: People { operators: &operators, minds: &minds, own_sender: HER }, now: now(), seed, affordances: &[Affordance::Perceive, Affordance::Speak], domain: None, exchange: None }, &tuning);
+        let shown: Vec<&str> = packet.memories.iter().map(|memory| memory.entry.as_str()).collect();
+        assert!(shown.len() < 6 && shown.first() == Some(&"r1-t3-m1"), "seed {seed}: {shown:?}");
+        assert!(packet.sections.bound.contains(&"notes"), "seed {seed}: {:?}", packet.sections);
+        assert!(packet.selected.iter().all(|pick| pick.pool == crate::projection::select::Pool::ShortTerm), "seed {seed}: nothing drawn after a bound note: {:?}", packet.selected);
+        assert!(packet.sections.notes <= 600, "{:?}", packet.sections);
+    }
 }

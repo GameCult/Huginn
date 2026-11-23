@@ -121,7 +121,8 @@ pub(crate) fn apply(state: &Value, record: &Value, key: &str, now: DateTime<Utc>
     (state, applied)
 }
 
-/// Her short-term memories, as the one list a turn writes: made when her state has none.
+/// Her short-term memories, as the one list a turn writes: made when her state has none. A `thoughtMemory` made here
+/// carries `memories` and `incubation` empty beside it, since the persona-state schema requires all three.
 fn short_term(state: &mut Value) -> &mut Vec<Value> {
     if !state["thoughtMemory"].is_object() {
         state["thoughtMemory"] = json!({ "shortTerm": [], "memories": [], "incubation": [] });

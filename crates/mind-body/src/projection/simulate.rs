@@ -484,7 +484,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
                     Some(event) => match replied(&lines, event, &room) {
                         Some(at) => Some(at),
                         None => {
-                            refused_sends.push(json!({ "text": says, "in_reply_to": event, "refusal": "reply_target_not_in_room" }));
+                            refused_sends.push(json!({ "room": room, "text": says, "in_reply_to": event, "refusal": "reply_target_not_in_room" }));
                             continue;
                         }
                     },

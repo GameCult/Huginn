@@ -25,7 +25,8 @@
 //! draft by number, or a located passage of her thought (`gap`). What she says she will do lives only in her own words
 //! and in what she chooses to remember: no code here derives a promise or a hold from a line (map 16.35, ruling
 //! `persona-memory-not-machinery`). The same answer says what she would want to still know (`remember`: third-person
-//! notes, each refused when empty, over `MEMORY_BYTES`, an echo, or past `MEMORIES_MAX`) and which of her memories listed to
+//! notes, each refused when empty, over `MEMORY_BYTES`, an echo or sharing a run of `ECHO_MIN_WORDS` words with what she
+//! was shown or read (`quotes`), or past `MEMORIES_MAX`) and which of her memories listed to
 //! it this moment settles (`resolve`, by id from `Packet::memories`); they ride in the decision as proposals under
 //! `state`, which the commit alone applies (`commit::apply`). Nothing here writes her state. The prompt tells the Interpreter what she can do this turn
 //! (`select::turn_words`), so a reach past it is a `missing_affordance` gap. Nothing here posts: the commit (C3c) will.
@@ -360,8 +361,8 @@ pub(crate) enum MemoryRefusal {
     MemoryEmpty,
     /// Over `MEMORY_BYTES`.
     MemoryLong,
-    /// Mostly the words of a line she was shown or read (`echo`): no one's line reaches the Projector by way of her state
-    /// (I16.7).
+    /// Mostly the words of a line she was shown or read (`echo`), or a run of at least `ECHO_MIN_WORDS` of one's words in
+    /// a row (`quotes`): no one's line reaches the Projector by way of her state (I16.7).
     Echo,
     /// Past `MEMORIES_MAX` in one decision.
     OverMemories,
@@ -529,6 +530,18 @@ pub(crate) fn speech_prompt_in(packet: &Packet, narration: &str, prose: &str, tu
 fn echo(line: &str, bodies: &[String]) -> bool {
     let long = |text: &str| span::tokens(text).count() >= ECHO_MIN_WORDS;
     long(line) && (heard_overlap(line, &bodies.join("\n")) >= ECHO_OVERLAP || bodies.iter().any(|body| long(body) && heard_overlap(body, line) >= ECHO_OVERLAP))
+}
+
+/// Whether a note carries someone's words (I16.7, T6): an echo of what she was shown or read (`echo`), or a run of at least
+/// `ECHO_MIN_WORDS` consecutive words, over `span::tokens`, shared with any one line she was shown or text she read this
+/// wake, which a lead-in and words of her own around it hide from the trigram share. R18's notes set the length: every
+/// shorter run in them names the thing asked for ("the release notes by tomorrow morning", a link's title), which a true
+/// note must name; the one run of eight or more copied Meta's request whole ("tell Deru about the 48-hour passkey
+/// cooling-off"). What it gives up: a note that names a long title verbatim is refused whole and kept by no one.
+fn quotes(note: &str, bodies: &[String]) -> bool {
+    let words: Vec<String> = span::tokens(note).collect();
+    let runs: BTreeSet<&[String]> = words.windows(ECHO_MIN_WORDS).collect();
+    echo(note, bodies) || (!runs.is_empty() && bodies.iter().any(|body| span::tokens(body).collect::<Vec<_>>().windows(ECHO_MIN_WORDS).any(|run| runs.contains(run))))
 }
 
 /// One speech decision: the Interpreter's schema turn, then code's structural refusals of each line. The report carries the lines said,
@@ -713,7 +726,8 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
     }
     // What she remembers of this moment, and which of her listed memories it settles (map 16.35.4): proposals the commit
     // applies (`commit::apply`), each held to code's structural checks. A memory carries no one's line: one that echoes
-    // what she was shown or read is refused, so no heard words reach the Projector by way of her state (I16.7).
+    // what she was shown or read, or quotes a run of it, is refused, so no heard words reach the Projector by way of her
+    // state (I16.7).
     let mut proposals: Vec<Value> = Vec::new();
     let mut memory_refused: Vec<Value> = Vec::new();
     let mut about_dropped: Vec<String> = Vec::new();
@@ -724,7 +738,7 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
             Some(MemoryRefusal::MemoryEmpty)
         } else if text.len() > MEMORY_BYTES {
             Some(MemoryRefusal::MemoryLong)
-        } else if echo(text, &bodies) {
+        } else if quotes(text, &bodies) {
             Some(MemoryRefusal::Echo)
         } else if remembered >= MEMORIES_MAX {
             Some(MemoryRefusal::OverMemories)

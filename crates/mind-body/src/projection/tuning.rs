@@ -154,8 +154,6 @@ pub struct SelectTuning {
     pub item_bytes: usize,
     /// Her body section (map 16.6): its heading, her senses and actuators and the turn line, which always fits.
     pub body_bytes: usize,
-    /// The recency time constant of her memories and short-term items, in hours.
-    pub memory_tau_h: f64,
     /// freshness = base ^ (times shown in the last `freshness_window` projections); 0 never repeats an item in the window.
     pub freshness_base: f64,
     pub freshness_window: usize,
@@ -251,7 +249,6 @@ impl Default for SelectTuning {
             bond_summary_bytes: 600,
             item_bytes: 700,
             body_bytes: 1024,
-            memory_tau_h: 24.0,
             freshness_base: 0.5,
             freshness_window: 5,
             people_full: 2,
@@ -301,7 +298,6 @@ impl Tuning {
             bail!("select.caps are all 0: a packet could hold nothing of her");
         }
         positive("select.inclusion_score", select.inclusion_score)?;
-        positive("select.memory_tau_h", select.memory_tau_h)?;
         if !(select.freshness_base.is_finite() && (0.0..=1.0).contains(&select.freshness_base)) {
             bail!("select.freshness_base must be from 0 to 1, not {}", select.freshness_base);
         }

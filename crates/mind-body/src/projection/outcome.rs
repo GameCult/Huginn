@@ -4,7 +4,8 @@
 //!
 //! `outcome_of` derives it from one turn's record, and nothing else writes it: no persona-state field, no file. The
 //! record is one of two shapes, never both (map 16.20.7): the Interpreter's decision unchanged under `interpreter`, with
-//! the actuator's receipts beside it (`posted`, each line that went out as `{event, room, text}`; `edited`) and
+//! the actuator's receipts beside it (`posted`, each line that went out as `{event, room, text}`; `edited`;
+//! `refused_sends`, each said line the actuator refused, as `{room, text, refusal}`) and
 //! `broke_after` when a later step broke; or `failed` alone, when the turn sent nothing and broke off. The simulator
 //! builds it from a turn's report and the lines its room appended; live, it is the C3c commit's trace record, which must
 //! carry that shape.
@@ -26,7 +27,8 @@
 //!
 //! Which of her drafts did not go out is derived here, from the decision's `drafts` and what became of each (map
 //! 16.35.6): a draft no act, refusal or addressee or elsewhere gap tells is told plainly as one that did not go out
-//! (`Part::Unsent`), with no reason of anyone's, and `settle` checks it against the receipts as every such row is.
+//! (`Part::Unsent`), with no reason of anyone's, and `settle` checks it against the receipts as every such row is. A said
+//! line the actuator refused is told by the same row (T6).
 
 use serde_json::Value;
 
@@ -217,8 +219,8 @@ enum Part {
     /// A draft she did not finish: the turn ended first, or the length limit cut it (`by_limit`, Soul's R6).
     Unfinished { room: Option<String>, text: Words, by_limit: bool },
     /// A draft of hers that did not go out (map 16.35.6), derived by code: no receipt, refusal or addressee or elsewhere gap
-    /// tells it, it was neither said, added nor left for Self, and it is no unfinished draft. No label says why: she knows
-    /// her own reason. `reach` as on `Refused`.
+    /// tells it, it was neither said, added nor left for Self, and it is no unfinished draft; or a line she said that the
+    /// actuator refused (`refused_sends`, T6). No label says why: she knows her own reason. `reach` as on `Refused`.
     Unsent { room: Option<String>, text: Words, reach: bool },
     /// An edited receipt with no refusal: her words were added after a line of hers; `unbacked` when a
     /// `missing_affordance` gap names the addition's draft (map 16.21).
@@ -305,14 +307,22 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
         let at_ms = receipt["at_ms"].as_u64().or_else(|| decision["at_ms"].as_u64());
         receipts.push(Posted { event, room, text, at_ms });
     }
-    for line in decision["said"].as_array().into_iter().flatten() {
-        let went = receipts.iter().any(|posted| Some(posted.room.as_str()) == line["room"].as_str() && Some(posted.text.as_str()) == line["text"].as_str());
-        if !went {
-            outcome.omitted.push(format!("a line said with no receipt that it went out: {}", line["text"]));
-        }
-    }
     // The row that tells each draft that did not go out, by its number (K63): a reach naming the draft is a clause of it.
     let mut rows: Vec<(&Value, usize)> = Vec::new();
+    // A said line is told by its receipt; one the actuator refused (T6) by the row of a line that did not go out, which
+    // `settle` holds to the receipts; one with neither is not told, and reported.
+    let refused_send = |line: &Value| record["refused_sends"].as_array().into_iter().flatten().any(|refused| refused["room"] == line["room"] && refused["text"] == line["text"]);
+    for line in decision["said"].as_array().into_iter().flatten() {
+        let went = receipts.iter().any(|posted| Some(posted.room.as_str()) == line["room"].as_str() && Some(posted.text.as_str()) == line["text"].as_str());
+        match (went, words_of(&line["text"])) {
+            (true, _) => {}
+            (false, Some(text)) if refused_send(line) => {
+                rows.push((&line["rests_on"]["draft"], outcome.parts.len()));
+                outcome.parts.push(Part::Unsent { room: words(&line["room"]), text, reach: false });
+            }
+            (false, _) => outcome.omitted.push(format!("a line said with no receipt that it went out: {}", line["text"])),
+        }
+    }
     for refusal in decision["refused"].as_array().into_iter().flatten() {
         let at = outcome.parts.len();
         // `Used` and `Duplicate` are the Interpreter naming one draft, or one draft's words, twice: they are not told, as
@@ -378,7 +388,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
         };
         // A reach in a line the decision said and no receipt shows went out: whether it reached the room is unknown, so
         // she is told neither that nothing happened nor that it did (I16.10), as the line itself is not told.
-        let unreceipted = |text: &str| decision["said"].as_array().into_iter().flatten().any(|line| line["text"].as_str() == Some(text));
+        let unreceipted = |text: &str| decision["said"].as_array().into_iter().flatten().any(|line| line["text"].as_str() == Some(text) && !refused_send(line));
         match (quote, sent) {
             (_, Some(at)) => {
                 unbacked.push(at);

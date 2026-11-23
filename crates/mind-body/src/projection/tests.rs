@@ -478,8 +478,8 @@ fn an_item_shown_five_times_in_a_row_drops_out() {
 
 #[test]
 fn an_item_scoring_minus_twenty_one_almost_never_appears() {
-    // A short-term item three weeks old against a 24-hour time constant: recency alone is about exp(-21).
-    let state = json!({ "publicName": "Eureka", "thoughtMemory": { "shortTerm": [{ "id": "ancient", "summary": "Long ago.", "createdAt": hours_ago(21 * 24) }] } });
+    // A crystallized memory of salience e^-20 that nothing touches: its score is about e^-21.
+    let state = json!({ "publicName": "Eureka", "thoughtMemory": { "memories": [{ "id": "ancient", "summary": "Long ago.", "status": "crystallized", "intensity": (-20.0f64).exp() }] } });
     let packet = packet_of(TurnKind::Beat, &state, &Room::default(), &History::default(), 1);
     assert!(packet.selected.is_empty() || packet.selected[0].log_score < -20.0);
     let shown = (1..=500).filter(|seed| !packet_of(TurnKind::Beat, &state, &Room::default(), &History::default(), *seed).selected.is_empty()).count();
@@ -1385,10 +1385,11 @@ fn a_crystallized_memory_weeks_old_still_surfaces() {
     old["thoughtMemory"]["memories"] = json!([{ "id": "old-one", "summary": "The first deploy that held.", "createdAt": hours_ago(19 * 24), "status": "crystallized" }]);
     let shown = (1..=200).filter(|seed| ids(&packet_of(TurnKind::Beat, &old, &Room::default(), &History::default(), *seed)).contains(&"old-one".to_owned())).count();
     assert!(shown >= 30, "a 19-day-old crystallized memory appears at a reasonable rate: {shown}/200");
+    // T6: an unresolved short-term note is shown on every wake, however old: it is not drawn.
     let mut short = state();
     short["thoughtMemory"] = json!({ "shortTerm": [{ "id": "old-day", "summary": "The first deploy that held.", "createdAt": hours_ago(19 * 24) }] });
     let shown = (1..=200).filter(|seed| ids(&packet_of(TurnKind::Beat, &short, &Room::default(), &History::default(), *seed)).contains(&"old-day".to_owned())).count();
-    assert_eq!(shown, 0, "a short-term item that old has faded");
+    assert_eq!(shown, 200, "an unresolved note is shown every time");
 }
 
 #[test]
@@ -1408,7 +1409,7 @@ fn the_lens_is_drawn_only_from_what_the_packet_holds() {
         let holds = |pools: &[Pool]| packet.selected.iter().any(|pick| pools.contains(&pick.pool));
         match &packet.lens {
             Lens::UnresolvedWant => assert!(holds(&[Pool::Needs, Pool::Incubation]), "seed {seed}"),
-            Lens::MemorySurfacing => assert!(holds(&[Pool::MemoriesAboutPresent, Pool::OtherMemories]), "seed {seed}"),
+            Lens::MemorySurfacing => assert!(holds(&[Pool::ShortTerm, Pool::MemoriesAboutPresent, Pool::OtherMemories]), "seed {seed}"),
             Lens::Wondering => assert!(holds(&[Pool::Incubation]), "seed {seed}"),
             Lens::PersonPresent(_) | Lens::BodyAndHour => {}
         }
@@ -1532,8 +1533,6 @@ fn every_range_is_validated_on_its_own() {
         let fault = format!("{:#}", tuning.validate().unwrap_err());
         assert!(fault.contains(knob), "{knob}: {fault}");
     };
-    refused(&|t| t.select.memory_tau_h = 0.0, "select.memory_tau_h");
-    refused(&|t| t.select.memory_tau_h = f64::NAN, "select.memory_tau_h");
     refused(&|t| t.select.here_bytes = tuning::HERE_ROOM_MIN - 1, "select.here_bytes");
     refused(&|t| t.select.body_bytes = tuning::BODY_ROOM_MIN - 1, "select.body_bytes");
     refused(&|t| t.select.outcome_bytes = tuning::OUTCOME_ROOM_MIN - 1, "select.outcome_bytes");

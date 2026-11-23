@@ -615,3 +615,32 @@ fn t5_event_form_has_no_words() {
     assert_eq!(events, ["- He had drafted a line, and it did not go out.", "- He had drafted a line, and it did not go out. It reaches for something he has no way to do from here."]);
     assert!(outcome.lines(her).iter().all(|line| line.contains(S)), "{:?}", outcome.lines(her));
 }
+
+/// T6 (mutant: leave a refused send untold): a line she said that the actuator refused (`refused_sends`) is told as a line
+/// that did not go out, her words in her view and none in the Projector's event; a reach naming its draft is a clause of
+/// that one row. A said line with neither a receipt nor a refusal is still not told.
+#[test]
+fn t6_a_refused_send_is_told_as_not_gone_out() {
+    let text = "I'll send the render tonight.";
+    let refused = |posted: Value, gaps: Value| {
+        let mut record = record(&format!("<typed>{text}</typed>"), json!({ "say": [{ "draft": 1 }], "gaps": gaps }), &[]);
+        record["posted"] = posted;
+        record["refused_sends"] = json!([{ "room": MINDS, "text": text, "in_reply_to": "$gone", "refusal": "reply_target_not_in_room" }]);
+        record
+    };
+    let (lines, omitted) = told(&refused(json!([]), json!([])));
+    assert_eq!(lines, [format!("- He had drafted {}, and it did not go out.", crate::projection::select::spoken(text))], "{omitted:?}");
+    assert!(omitted.is_empty(), "{omitted:?}");
+    let outcome = outcome_of(&refused(json!([]), json!([]))).unwrap();
+    assert_eq!(outcome.event(0, packet().forms, &[]), "- He had drafted a line, and it did not go out.");
+    let (reach, _) = told(&refused(json!([]), json!([{ "kind": "missing_affordance", "draft": 1, "quote": null, "detail": "" }])));
+    assert_eq!(reach, [format!("- He had drafted {}, and it did not go out. It reaches for something he has no way to do from here.", crate::projection::select::spoken(text))]);
+    // The receipt decides what reached the room: a line with one is told as the room having it, whatever else says not.
+    let (lines, _) = told(&refused(json!([{ "event": "40", "room": MINDS, "text": text }]), json!([])));
+    assert!(lines.iter().all(|line| !line.contains("did not go out")), "{lines:?}");
+    // Mutant (match a refused send by text alone): a refusal in another room tells nothing here.
+    let mut elsewhere = refused(json!([]), json!([]));
+    elsewhere["refused_sends"][0]["room"] = json!("#elsewhere:gamecult.org");
+    let (lines, omitted) = told(&elsewhere);
+    assert!(lines.is_empty() && omitted[0].contains("no receipt"), "{lines:?} {omitted:?}");
+}

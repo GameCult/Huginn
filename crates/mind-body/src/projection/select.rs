@@ -10,12 +10,13 @@
 //! present (ending, for whoever turned to her this turn, with that act: `turned_to_her`), who has been talking to whom (`conversation`; its speech cues are the
 //! Persona's and the Interpreter's, never the Projector's), and the stimulus. The rest comes from her
 //! state's pools. The context is rendered in headed sections (`Section`), each saying what kind of text its lines are,
-//! and every anchored thought by one renderer (`thought_line`). Each candidate is ordered by
+//! and every anchored thought by one renderer (`thought_line`). Her unresolved short-term notes are not drawn: every one
+//! is shown first, under the notes' guard (`Pool::ShortTerm`, T6). Each other candidate is ordered by
 //! `log(score) / T` plus Gumbel noise and included with probability `1 - exp(-score / inclusion_score)`, where
-//! `score = salience × recency × touch × relevance × unresolved × freshness`; then each pool's cap and the notes'
+//! `score = salience × touch × relevance × unresolved × freshness`; then each pool's cap and the notes'
 //! guard (`notes_bytes`, one guard per section, map 16.19.4) bound what is kept. A cap is a maximum, never a target: a pool with fewer candidates than its cap still
-//! rotates. Recency decays only the short-term items: a crystallized memory, a value or a stance is as near as it ever
-//! was, and comes forward by what the room is touching (`relevance`, a lexical overlap with the stimulus).
+//! rotates. Nothing drawn decays with age: a crystallized memory, a value or a stance is as near as it ever was, and
+//! comes forward by what the room is touching (`relevance`, a lexical overlap with the stimulus).
 //!
 //! Who a message is to is `address::is_for`'s, the rule the heartbeat woke her by, and nothing else here. People are
 //! keyed by their full Matrix id; only the operator and the Minds of the swarm are keyed by the names their bonds use,
@@ -253,6 +254,8 @@ impl Lens {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Pool {
+    /// Her unresolved short-term notes: never drawn, every one shown first under the notes' guard (T6).
+    ShortTerm,
     MemoriesAboutPresent,
     OtherMemories,
     Needs,
@@ -355,9 +358,9 @@ pub(crate) struct Packet {
     /// What came of her last turn that the outcome's guard left out of her view, whole: counted in its last line and
     /// reported here (map 16.20.5, I16.11, 16.29.10), never shown to a model.
     pub unshown: Vec<String>,
-    /// Her memories this packet recalls (map 16.35.4): the picks of the two memory pools, by id (`m1`, `m2`), for the
-    /// Interpreter alone, which may name one as settled (`resolve`). A memory the scope omits is not picked, so it is not
-    /// listed; one framed as private keeps its private framing.
+    /// Her short-term notes this packet shows (map 16.35.4, T6), by id (`m1`, `m2`), for the Interpreter alone, which may
+    /// name one as settled (`resolve`); a crystallized memory is never listed, since no turn settles one. A note the scope
+    /// omits or the notes' guard leaves out is not shown, so it is not listed; one framed as private keeps its framing.
     pub memories: Vec<Remembered>,
 }
 
@@ -618,7 +621,7 @@ fn draw_lens(weights: &LensWeights, present: &[Who], candidates: &[Candidate], d
         (weights.body_and_hour, Lens::BodyAndHour),
         (if present.is_empty() { 0.0 } else { weights.person_present }, Lens::PersonPresent(present.first().map(Who::to_string).unwrap_or_default())),
         (if has(&[Pool::Needs, Pool::Incubation]) { weights.unresolved_want } else { 0.0 }, Lens::UnresolvedWant),
-        (if has(&[Pool::MemoriesAboutPresent, Pool::OtherMemories]) { weights.memory_surfacing } else { 0.0 }, Lens::MemorySurfacing),
+        (if has(&[Pool::ShortTerm, Pool::MemoriesAboutPresent, Pool::OtherMemories]) { weights.memory_surfacing } else { 0.0 }, Lens::MemorySurfacing),
         (if has(&[Pool::Incubation]) { weights.wondering } else { 0.0 }, Lens::Wondering),
     ];
     let total: f64 = options.iter().map(|(weight, _)| weight.max(0.0)).sum();
@@ -644,10 +647,6 @@ fn freshness_log(id: &str, history: &History, tuning: &Tuning) -> f64 {
     if shown == 0 { 0.0 } else { tuning.select.freshness_base.powi(i32::try_from(shown).unwrap_or(i32::MAX)).ln() }
 }
 
-fn recency_log(at: Option<DateTime<Utc>>, now: DateTime<Utc>, tau_h: f64) -> f64 {
-    at.map_or(0.0, |at| -((now - at).num_seconds().max(0) as f64 / 3600.0) / tau_h)
-}
-
 fn in_room(item: &Value, here: Option<&str>) -> bool {
     here.is_some_and(|here| items(item, &["tags"]).iter().filter_map(Value::as_str).any(|tag| tag.strip_prefix("room:") == Some(here)))
 }
@@ -665,7 +664,7 @@ fn candidates(inputs: &Inputs, tuning: &Tuning, present: &BTreeSet<String>, touc
     let mut out = Vec::new();
     // Every item passes `scope` here: left out, its words shown as known privately, or as written; then its words are
     // held to `item_bytes`, here and nowhere else. `line` renders the item around its words.
-    let mut push = |id: &str, pool: Pool, scope: Scope, words: &str, line: &dyn Fn(&str) -> String, salience: f64, recency: f64, touch: f64, unresolved: f64| {
+    let mut push = |id: &str, pool: Pool, scope: Scope, words: &str, line: &dyn Fn(&str) -> String, salience: f64, relevance: f64, touch: f64, unresolved: f64| {
         if id.is_empty() || salience <= 0.0 {
             return;
         }
@@ -674,7 +673,9 @@ fn candidates(inputs: &Inputs, tuning: &Tuning, present: &BTreeSet<String>, touc
             Scope::Framed => (format!("{} knows privately: {words}", her.subj), Some(one_line(words))),
             Scope::Plain => (words.to_owned(), None),
         };
-        let log_score = salience.ln() + recency + touch.ln() + unresolved.ln() + freshness_log(id, inputs.history, tuning);
+        // A short-term note is never drawn, so how often it was shown says nothing of it.
+        let fresh = if pool == Pool::ShortTerm { 0.0 } else { freshness_log(id, inputs.history, tuning) };
+        let log_score = salience.ln() + relevance + touch.ln() + unresolved.ln() + fresh;
         let words = clip(&shown, item_bytes);
         out.push(Candidate { id: id.to_owned(), pool, line: line(&words), words, log_score, private, clipped: shown.trim().len() > item_bytes });
     };
@@ -684,17 +685,20 @@ fn candidates(inputs: &Inputs, tuning: &Tuning, present: &BTreeSet<String>, touc
     let memories = crystallized.chain(items(state, &["thoughtMemory", "shortTerm"]).iter().map(|memory| (memory, true)));
     for (memory, short_term) in memories.filter(|(memory, _)| live(memory)) {
         let about = about_present(&inputs.people, memory, present);
-        let pool = if about { Pool::MemoriesAboutPresent } else { Pool::OtherMemories };
+        let pool = match (short_term, about) {
+            (true, _) => Pool::ShortTerm,
+            (false, true) => Pool::MemoriesAboutPresent,
+            (false, false) => Pool::OtherMemories,
+        };
         let touch = if about { TOUCH_PRESENT } else if in_room(memory, here) { TOUCH_ROOM } else { TOUCH_ELSE };
         let words = thought_words(memory);
         if words.is_empty() {
             continue;
         }
         let salience = number(memory, &["intensity"]).unwrap_or(SALIENCE_UNSTATED);
-        // A short-term memory fades with time and also comes forward by what the room touches, as a crystallized one does
-        // (map 16.35.5: recency, importance and relevance summed, Park et al. 2023).
-        let nearness = if short_term { recency_log(time(memory), inputs.now, tuning.select.memory_tau_h) + relevance_log(&words, touching) } else { relevance_log(&words, touching) };
-        push(text(memory, &["id"]), pool, scoped(memory), &words, &|words: &str| thought_line("memory", memory, None, words), salience, nearness, touch, 1.0);
+        // A memory comes forward by what the room touches. A short-term note's score only orders it among her notes past
+        // the guard (T6): who it is about, how much it matters and what the room touches, never its age.
+        push(text(memory, &["id"]), pool, scoped(memory), &words, &|words: &str| thought_line("memory", memory, None, words), salience, relevance_log(&words, touching), touch, 1.0);
     }
 
     for need in items(state, &["affect", "needs"]).iter().filter(|need| live(need)) {
@@ -766,6 +770,8 @@ fn thought_line(kind: &str, item: &Value, movement: Option<&str>, words: &str) -
 fn cap_of(pool: Pool, tuning: &Tuning) -> usize {
     let caps = &tuning.select.caps;
     match pool {
+        // No cap: her notes are not drawn, and only the notes' guard holds them (T6).
+        Pool::ShortTerm => usize::MAX,
         Pool::MemoriesAboutPresent => caps.memories_about_present,
         Pool::OtherMemories => caps.other_memories,
         Pool::Needs => caps.needs,
@@ -2208,7 +2214,20 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
 
     // What the room is touching: the content words of what was said there, and of a follow-up's finding.
     let touching: BTreeSet<String> = inputs.room.messages.iter().chain(&inputs.room.tail).map(|line| line.text.as_str()).chain(inputs.observation).flat_map(content_words).collect();
-    let pool = candidates(inputs, tuning, &present_ids, &touching);
+    let (mut noted, pool): (Vec<Candidate>, Vec<Candidate>) = candidates(inputs, tuning, &present_ids, &touching).into_iter().partition(|candidate| candidate.pool == Pool::ShortTerm);
+    // Her unresolved short-term notes, every one, before the draw and outside it (T6: drawn, a note about the person
+    // waking her was listed on 17 of 38 such wakes in R18), each whole as every item is, under the notes' guard. Past
+    // the guard the rest are left out of this wake and the notes section is bound: the notes least about who is here,
+    // least important and least touched by the room go first, and nothing is drawn after them.
+    noted.sort_by(|a, b| b.log_score.total_cmp(&a.log_score));
+    let mut taken: Vec<Candidate> = Vec::new();
+    let mut fits = true;
+    for candidate in noted {
+        fits = fits && context.push(Section::Notes, candidate.line.clone());
+        if fits {
+            taken.push(candidate);
+        }
+    }
     // Gumbel-top-k over log(score)/T orders the candidates as sampling without replacement from the softmax would; each
     // is then included with a probability its score sets, so a cap is a maximum, never a target.
     let temperature = tuning.select.temperature;
@@ -2222,8 +2241,7 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         .collect();
     keyed.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-    let mut taken: Vec<Candidate> = Vec::new();
-    for (_, include, candidate) in keyed {
+    for (_, include, candidate) in keyed.into_iter().filter(|_| fits) {
         if !include || taken.iter().filter(|kept| kept.pool == candidate.pool).count() >= cap_of(candidate.pool, tuning) {
             continue;
         }
@@ -2252,8 +2270,9 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         .enumerate()
         .map(|(at, posted)| Amendable { id: format!("a{}", at + 1), event: posted.event.clone(), room: posted.room.clone(), text: posted.text.clone() })
         .collect();
-    // Her memories recalled, by id, for the Interpreter (map 16.35.4).
-    let memories = taken.iter().filter(|candidate| matches!(candidate.pool, Pool::MemoriesAboutPresent | Pool::OtherMemories)).enumerate().map(|(at, candidate)| Remembered { id: format!("m{}", at + 1), entry: candidate.id.clone(), words: candidate.words.clone() }).collect();
+    // Her short-term notes shown, by id, for the Interpreter (map 16.35.4): the only memories a turn can settle, so a
+    // crystallized memory is never offered as one (T6).
+    let memories = taken.iter().filter(|candidate| candidate.pool == Pool::ShortTerm).enumerate().map(|(at, candidate)| Remembered { id: format!("m{}", at + 1), entry: candidate.id.clone(), words: candidate.words.clone() }).collect();
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
     // Her view (map 16.23.1, 16.29.10): what came of her last turn, then her side of the conversation (map 16.24.1), then
     // her domain; the room follows them in what she reads (`narrate::read_after`).
