@@ -942,7 +942,7 @@ impl PersonaSource for Stored {
 }
 
 fn request(dir: &std::path::Path, renders: Option<usize>, judge_against: Option<Value>) -> Request {
-    Request { instance: INSTANCE.into(), kind: TurnKind::Chat, state: None, room: Some("#swarm:gamecult.org".into()), seed: 5, renders, judge_against, operators: operators(), minds: minds(), own_sender: OWN.into(), tuning: dir.join(TUNING_FILE), through: Through::Projector, last_heard: vec![], recent: vec![], own_rooms: vec![], last_outcome: None, last_wake: None, records: vec![] }
+    Request { instance: INSTANCE.into(), kind: TurnKind::Chat, state: None, room: Some("#swarm:gamecult.org".into()), seed: 5, renders, judge_against, operators: operators(), minds: minds(), own_sender: OWN.into(), tuning: dir.join(TUNING_FILE), through: Through::Projector, last_heard: vec![], recent: vec![], own_rooms: vec![], woken_for: vec![], last_outcome: None, last_wake: None, records: vec![] }
 }
 
 /// A human's line in her own room is to her (the humans_pace ruling: it always wakes her), with no name and no tag: the arrival
@@ -966,6 +966,29 @@ fn a_humans_line_in_her_own_room_is_to_her() {
         let other = packet(chat, own_rooms);
         assert!(!other["context"].as_str().unwrap().contains("turned to her") && !other["speaking"].as_str().unwrap_or_default().contains("waiting on her"), "{other}");
     }
+}
+
+/// A member's open hello in a public room wakes one Mind, the pick; the line is said to her, as a line in her own room is, so she
+/// knows she was picked to answer. A Mind who was not woken for it meets it among the others, and a Mind's line is never to her
+/// by this route.
+#[test]
+fn a_line_the_heartbeat_woke_her_for_is_to_her_and_one_it_did_not_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let stored = Stored(state());
+    let general = "#general:gamecult.org";
+    let mouth = |sender: &str| ReadOnlyMouth { pending: ChatPending { persona: "eureka".into(), deliveries: vec![delivery(1, general, sender, "Newcomer", "hello everyone!", &[])], tail: Some(vec![]), tail_gaps: vec![] }, reads: Cell::new(0) };
+    let packet = |chat: &ReadOnlyMouth, woken_for: Vec<String>| {
+        let organs = Organs { persona: Some(&stored), chat: Some(chat), addressing: None, model: None, domain: None, reads: None };
+        project(&organs, &Request { room: Some(general.into()), woken_for, ..request(dir.path(), None, None) }, now()).unwrap()["packet"].clone()
+    };
+    let hello = mouth("@newcomer:gamecult.org");
+    let picked = packet(&hello, vec!["$e1".into()]);
+    assert!(picked["context"].as_str().unwrap().contains("turned to her"), "{picked}");
+    assert!(picked["speaking"].as_str().unwrap().contains("is waiting on her"), "{picked}");
+    let not_picked = packet(&hello, vec![]);
+    assert!(!not_picked["context"].as_str().unwrap().contains("turned to her") && !not_picked["speaking"].as_str().unwrap_or_default().contains("waiting on her"), "{not_picked}");
+    let mind = packet(&mouth("@libby:gamecult.org"), vec!["$e1".into()]);
+    assert!(!mind["context"].as_str().unwrap().contains("turned to her"), "a Mind's line is to her only by is_for: {mind}");
 }
 
 #[test]

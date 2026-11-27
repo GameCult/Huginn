@@ -63,7 +63,8 @@ use mind_body::chat_rudp::{RudpChat, connection_id};
 use mind_body::cli::{instance_and_endpoint, instance_and_maybe_endpoint};
 use mind_body::control::{CONTROL_ROOT, FileSource, control_path, swarm_path};
 use mind_body::persona::{Config, FileTrace, Outcome, Start, carry, trace_lines};
-use mind_body::heartbeat::{FileStore, HeartbeatView, own_rooms};
+use mind_body::heartbeat::{FileStore, HeartbeatView, Store, own_rooms_among, woken_for};
+use mind_body::queue::HuginnMind;
 use mind_body::projection::harness::{Fixture, Harness, batch, fixture_request, simulate, state_file};
 use mind_body::projection::{DomainSource, HttpForge, HuginnPersonaSource, KitModel, LiveReads, MindDomain, Model, MouthReader, ReadSource, Organs as ProjectOrgans, PersonaSource, Request as ProjectRequest, TUNING_FILE, TUNING_ROOT, Through, TurnKind, connector_key, project};
 
@@ -261,13 +262,23 @@ fn run_project(args: &[String]) -> Result<String> {
         (Some(address), Some(forge)) => Some(MindDomain::new(HuginnClient::new(address, instance.clone(), TIMEOUT), HttpForge::new(&forge))),
         _ => None,
     };
-    // Her own rooms, as the heartbeat reads them: the rooms the mouth names for a repo she stewards. Unread, she has none.
-    let own = match (&domain, &chat) {
-        (Some(domain), Some(chat)) => match (domain.stewarded(), chat.pending()) {
-            (Ok(repos), Ok(pending)) => own_rooms(repos.iter().map(String::as_str), pending.deliveries.iter().map(|delivery| delivery.room_alias.as_str())),
-            _ => vec![],
+    // Her own rooms, as the heartbeat reads them: the rooms the mouth names for a repo she stewards. An unread mind or mouth is
+    // said in the report, not read as no rooms.
+    let (own, own_unread) = match (address, &chat) {
+        (Some(address), Some(chat)) => match chat.pending() {
+            Ok(pending) => match own_rooms_among(&HuginnMind::new(HuginnClient::new(address, instance.clone(), TIMEOUT)), pending.deliveries.iter().map(|delivery| delivery.room_alias.as_str())) {
+                Ok(rooms) => (rooms, None),
+                Err(error) => (vec![], Some(format!("her stewardships unread: {error}"))),
+            },
+            Err(error) => (vec![], Some(format!("the mouth's pending unread: {error}"))),
         },
-        _ => vec![],
+        _ => (vec![], None),
+    };
+    // The lines the heartbeat woke her for, from its handled keys; an unread state is said in the report, not read as none.
+    let (woken, woken_unread) = match heartbeat.as_ref().map(Store::load) {
+        Some(Ok(state)) => (state.map(|state| woken_for(&state, &instance.0)).unwrap_or_default(), None),
+        Some(Err(error)) => (vec![], Some(format!("the heartbeat state unread: {error}"))),
+        None => (vec![], None),
     };
     // Her reads by intent (map 16.22.3): her mind through the same endpoint, the forge when it is named, the web.
     let reads = address.map(|address| LiveReads::new(HuginnClient::new(address, instance.clone(), TIMEOUT), setting("MIND_PERSONA_FORGE_URL").map(|forge| HttpForge::new(&forge))));
@@ -295,11 +306,18 @@ fn run_project(args: &[String]) -> Result<String> {
         last_heard: vec![],
         recent: vec![],
         own_rooms: own,
+        woken_for: woken,
         last_outcome,
         last_wake: None,
         records: vec![],
     };
-    let report = project(&organs, &request, chrono::Utc::now())?;
+    let mut report = project(&organs, &request, chrono::Utc::now())?;
+    if let Some(unread) = own_unread {
+        report["own_rooms_unread"] = unread.into();
+    }
+    if let Some(unread) = woken_unread {
+        report["woken_for_unread"] = unread.into();
+    }
     let addressing = &report["addressing"];
     // The addressing source is what decides "said to her": said first, where a person running this by hand sees it.
     eprintln!(

@@ -407,6 +407,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
             last_heard: vec![],
             recent: past.recent,
             own_rooms: own.clone(),
+            woken_for: vec![],
             last_outcome: past.last_outcome,
             last_wake: past.last_wake,
             records: past.records,

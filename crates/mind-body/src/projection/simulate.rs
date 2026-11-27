@@ -43,7 +43,7 @@ use super::turn::{self, Actuator, Edited, Sent, history, last_wake};
 use super::{DomainFacts, DomainSource, MouthReader, Organs, ReadFixture, ReadSource, Request, Through, TurnKind};
 use crate::address::{Addressee, is_for, localpart};
 use crate::chat_client::ChatPending;
-use crate::heartbeat::{Addressing, DEFAULT_BEAT_S, EXCHANGE_MINUTES, FactLine, FileStore, HeartbeatView, Speaker, WakeCause, addressed_by_member, line_facts, wakes};
+use crate::heartbeat::{Addressing, DEFAULT_BEAT_S, EXCHANGE_MINUTES, FactLine, FileStore, Hearer, HeartbeatView, LineFacts, Speaker, WakeCause, addressed_by_member, floor_to, line_facts, wakes};
 use crate::tempo::{Standing, pick};
 
 /// The most personas a simulation holds: the swarm.
@@ -256,13 +256,17 @@ struct Woken {
     by: Vec<Value>,
 }
 
+/// The lines she sees, and their facts from the heartbeat's one owner of them.
+fn seeing(lines: &[Line], member: &Member, cast: &[String], gap: Duration) -> (Vec<usize>, Vec<LineFacts>) {
+    let visible: Vec<usize> = (0..lines.len()).filter(|at| lines[*at].visible_to(&member.entry.id, &member.rooms)).collect();
+    let facts: Vec<FactLine> = visible.iter().map(|at| FactLine { sender: &lines[*at].from, room: &lines[*at].room, at_ms: lines[*at].at_ms }).collect();
+    let facts = line_facts(&facts, &member.entry.id, cast, &member.entry.own_rooms, u64::try_from(gap.num_milliseconds()).unwrap_or(0));
+    (visible, facts)
+}
+
 /// Her wake, if a line she has not seen wakes her: in the room of the earliest such line, with the strongest cause among
 /// that room's waking lines.
-fn woken(lines: &[Line], seen: &Seen, member: &Member, operators: &[String], cast: &[String], gap: Duration) -> Option<Woken> {
-    // The lines she sees, and their facts from the heartbeat's one owner of them.
-    let visible: Vec<usize> = (0..lines.len()).filter(|at| lines[*at].visible_to(&member.entry.id, &member.rooms)).collect();
-    let seeing: Vec<FactLine> = visible.iter().map(|at| FactLine { sender: &lines[*at].from, room: &lines[*at].room, at_ms: lines[*at].at_ms, is_direct: lines[*at].dm_to.is_some() }).collect();
-    let facts = line_facts(&seeing, &member.entry.id, cast, &member.entry.own_rooms, u64::try_from(gap.num_milliseconds()).unwrap_or(0));
+fn woken(lines: &[Line], seen: &Seen, member: &Member, operators: &[String], cast: &[String], visible: Vec<usize>, facts: Vec<LineFacts>) -> Option<Woken> {
     let mut found: Vec<(usize, WakeCause)> = Vec::new();
     for (at, facts) in visible.into_iter().zip(facts) {
         if !unseen(seen, lines, at) {
@@ -386,6 +390,8 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
     let opening = lines.len();
     let mut seen: Vec<Seen> = vec![Seen::new(); members.len()];
     let mut last_beat = plan.start;
+    // The lines whose open floor a Mind took, so no other is picked for them.
+    let mut floor_taken: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     // Every turn record of hers, oldest first: the run's trace, which her last outcome, her recent selections, her exchange
     // and her last wake are read from (`turn::history`).
     let mut records: Vec<Vec<Value>> = vec![Vec::new(); members.len()];
@@ -397,7 +403,50 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
         scripted(round, &mut lines, &mut rounds_of, &mut causes)?;
         let round_at = at_round(round);
         // Decided from the room as the round opens, as a poll decides from the pending it read.
-        let mut woke: Vec<(usize, Option<Woken>)> = members.iter().enumerate().filter_map(|(at, member)| woken(&lines, &seen[at], member, &plan.operators, &cast, Duration::minutes(plan.exchange_minutes)).map(|why| (at, Some(why)))).collect();
+        let mut seeings: Vec<(Vec<usize>, Vec<LineFacts>)> = members.iter().map(|member| seeing(&lines, member, &cast, Duration::minutes(plan.exchange_minutes))).collect();
+        // The open floor, as the heartbeat judges it: each line some Mind has not seen and no Mind has taken falls to one
+        // Mind, the beat's pick among those who hear it.
+        let standing = |at: usize, member: &Member| Standing {
+            slug: localpart(&member.entry.id).to_owned(),
+            eligible: true,
+            waited_s: last_wake(&records[at]).map(|turn| u64::try_from((round_at - turn).num_seconds()).unwrap_or(0)),
+            last_turn_ms: last_wake(&records[at]).map(|turn| turn.timestamp_millis()),
+            topic_permille: 0,
+            addressed_by_member: addressed_by_member(&plan.operators, &member.addressee, &pending_for(&lines, &member.entry.id, &member.rooms, |index| unseen(&seen[at], &lines, index)).deliveries),
+        };
+        let standings: Vec<Standing> = members.iter().enumerate().map(|(at, member)| standing(at, member)).collect();
+        let mut won: Vec<Vec<usize>> = vec![Vec::new(); members.len()];
+        for line in 0..lines.len() {
+            if floor_taken.contains(&line) {
+                continue;
+            }
+            let hearers: Vec<(usize, Hearer)> = members
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| unseen(&seen[*at], &lines, line))
+                .filter_map(|(at, member)| {
+                    let place = seeings[at].0.iter().position(|visible| *visible == line)?;
+                    Some((at, Hearer { addressee: &member.addressee, delivery: lines[line].delivery(line, &member.entry.id, &lines), open: seeings[at].1[place].open_floor, standing: standings[at].clone() }))
+                })
+                .collect();
+            let Some(first) = hearers.first().map(|(at, _)| *at) else { continue };
+            let hearing: Vec<Hearer> = hearers.iter().map(|(_, hearer)| Hearer { addressee: hearer.addressee, delivery: hearer.delivery.clone(), open: hearer.open, standing: hearer.standing.clone() }).collect();
+            if let Some(winner) = floor_to(&hearing, speaker(&lines[line], &members[first], &plan.operators, &cast), plan.beat_s) {
+                won[hearers[winner].0].push(line);
+                floor_taken.insert(line);
+            }
+        }
+        for (at, (visible, facts)) in seeings.iter_mut().enumerate() {
+            for (line, facts) in visible.iter().zip(facts.iter_mut()) {
+                facts.open_floor &= won[at].contains(line);
+            }
+        }
+        let mut woke: Vec<(usize, Option<Woken>)> = members
+            .iter()
+            .zip(seeings)
+            .enumerate()
+            .filter_map(|(at, (member, (visible, facts)))| woken(&lines, &seen[at], member, &plan.operators, &cast, visible, facts).map(|why| (at, Some(why))))
+            .collect();
         // The beat, as the heartbeat's: when it has fallen, one more wake for the winner of `tempo::pick` among those
         // not already woken.
         if plan.beat_s > 0 && (round_at - last_beat).num_seconds() >= i64::from(plan.beat_s) {
@@ -447,6 +496,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
                 last_heard: vec![],
                 recent: past.recent,
                 own_rooms: member.entry.own_rooms.clone(),
+                woken_for: won[at].iter().map(|line| lines[*line].delivery(*line, &id, &lines).event_id).collect(),
                 last_outcome: past.last_outcome,
                 last_wake: past.last_wake,
                 records: past.records,
