@@ -219,6 +219,9 @@ pub struct Request {
     pub recent: Vec<Vec<String>>,
     /// The rooms that are hers, by the key the lines carry: live from `heartbeat::own_rooms` (the rooms named for her stewarded repos), simulated from the plan.
     pub own_rooms: Vec<String>,
+    /// The events the heartbeat woke her for (`heartbeat::woken_for`; a simulation's, the lines its floor gave her): said to her,
+    /// as the wake that named her decided, whoever they were and in whatever room.
+    pub woken_for: Vec<String>,
     /// The record of her last turn, which her packet opens with what came of (`outcome::outcome_of`): the Interpreter's
     /// decision under `interpreter` and the receipts of the lines that went out under `posted`, or `failed`. A
     /// simulation carries each turn's to her next; a harness run takes a fixture's (`--last-outcome`). None live until
@@ -299,8 +302,10 @@ fn read_room(chat: &dyn MouthReader, request: &Request, own: &Addressee) -> (Roo
             text: delivery.text.clone(),
             at_ms: delivery.at_unix_ms,
             // The heartbeat's rule, the one that woke her: never a second opinion here. A human's line in
-            // her own room always wakes her, so it is to her, as a direct message is (the plan's or unit's `own_rooms`).
-            to_her: is_for(own, delivery) || (request.own_rooms.contains(&delivery.room_alias) && delivery.sender != request.own_sender && !request.minds.contains(&delivery.sender)),
+            // her own room always wakes her, so it is to her, as a direct message is (the plan's or unit's `own_rooms`), and so
+            // is a line the heartbeat woke her for (an open hello she was picked to answer: `woken_for`).
+            to_her: is_for(own, delivery)
+                || (delivery.sender != request.own_sender && !request.minds.contains(&delivery.sender) && (request.own_rooms.contains(&delivery.room_alias) || request.woken_for.contains(&delivery.event_id))),
             event: delivery.event_id.clone(),
             reply: replied(&delivery.reply_to),
         })

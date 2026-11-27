@@ -221,6 +221,12 @@ pub trait Store {
     fn save_addressing(&self, addressing: &Addressing) -> Result<()>;
 }
 
+/// The lines the heartbeat woke `slug` for, as her handled keys name them (`slug:event`): what her packet reads as said to
+/// her, so the wake and the packet cannot disagree about whose line it was.
+pub fn woken_for(state: &HeartbeatState, slug: &str) -> Vec<String> {
+    state.handled_mentions.iter().filter_map(|key| key.split_once(':').filter(|(who, _)| *who == slug).map(|(_, event)| event.to_owned())).collect()
+}
+
 /// What a Persona unit may read of `heartbeat.cc`: the swarm's addressing. Read-only.
 pub trait HeartbeatView {
     fn addressing(&self) -> Result<Option<Addressing>>;

@@ -364,6 +364,7 @@ pub fn fixture_request(harness: &Harness, fixture: &Fixture, state: Option<Value
         last_heard: fixture.last_heard.clone(),
         recent: vec![],
         own_rooms: vec![],
+        woken_for: vec![],
         last_outcome: None,
         last_wake: None,
         records: vec![],

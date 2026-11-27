@@ -932,9 +932,8 @@ mod wake_rule {
         rig.turn(BOB, 4000);
         said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
         assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "the beat is due: Ann takes the floor and the beat does not wake Bob on the same line");
-        rig.end_unit(ANN);
         rig.advance(1);
-        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "nor a poll later while the line is within the exchange window");
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "nor a poll later, Ann still in her turn, while the line is within the exchange window");
         rig.advance(31 * 60);
         assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a Mind that holds only an old taken line is woken by the beat like any other");
     }
@@ -976,6 +975,16 @@ mod wake_rule {
         rig.in_a_turn(BOB);
         said_in_general(&rig, general(1, "@newcomer:chat", "Bob, hello?"));
         assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a line that names Bob is Bob's, even while he is busy: Ann is not picked for it");
+    }
+
+    #[test]
+    fn the_lines_the_heartbeat_woke_her_for_are_read_from_her_own_handled_keys() {
+        let rig = quiet_rig();
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+        let state = rig.store.state.borrow().clone().unwrap();
+        assert_eq!(woken_for(&state, "ann"), vec!["$e1".to_owned()], "the hello that woke her");
+        assert!(woken_for(&state, "bob").is_empty(), "not the Mind who was not woken for it");
     }
 
     #[test]

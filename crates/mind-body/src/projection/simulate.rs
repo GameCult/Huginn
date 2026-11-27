@@ -455,6 +455,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
                 last_heard: vec![],
                 recent: recent[at].clone(),
                 own_rooms: member.entry.own_rooms.clone(),
+                woken_for: won[at].iter().map(|line| lines[*line].delivery(*line, &id, &lines).event_id).collect(),
                 last_outcome: last[at].take(),
                 last_wake: last_turn[at],
                 records: records[at].clone(),
