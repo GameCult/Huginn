@@ -50,13 +50,18 @@ impl Chat for FakeChat {
 }
 
 fn mouth(chat: &FakeChat) -> Mouth<'_> {
-    Mouth { chat, persona: "eureka".into(), key: "run-t1".into(), basis: None, sent: Cell::new(0) }
+    Mouth { chat, persona: "eureka".into(), seen: BTreeMap::new(), since_unix_ms: 7 }
 }
 
 /// One turn from the operator-warm fixture, she saying one line in reply, through `actuator`.
 fn warm_turn(actuator: &dyn Actuator) -> Taken {
+    warm_turn_saying("He smiles at the screen, then types. <typed>Missed you too, friend.</typed>", actuator)
+}
+
+/// The same turn, her prose being `prose`.
+fn warm_turn_saying(prose: &'static str, actuator: &dyn Actuator) -> Taken {
     let dir = tempfile::tempdir().unwrap();
-    let model = Scripted::new(|_| "He smiles at the screen, then types. <typed>Missed you too, friend.</typed>".into());
+    let model = Scripted::new(move |_| prose.into());
     let fixture = room("operator-warm.toml");
     let harness = harness(dir.path(), None, Some(&model));
     let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: harness.model, domain: None, reads: None };
@@ -72,6 +77,23 @@ fn t_l1_mouth_sends_the_text_that_went_and_records_the_receipt() {
     assert_eq!(sent.len(), 1);
     assert_eq!((sent[0].request_id.as_str(), sent[0].persona.as_str(), sent[0].room_alias.as_str(), sent[0].text.as_str()), ("run-t1:s0", "eureka", "!dm-meta:gamecult.org", "Missed you too, friend."));
     assert_eq!(taken.record["posted"], json!([{ "event": "$sent-1", "room": "!dm-meta:gamecult.org", "text": "Missed you too, friend." }]));
+}
+
+#[test]
+fn t_l2_each_send_of_a_turn_has_its_own_id_and_its_own_rooms_basis() {
+    let chat = FakeChat::new(None);
+    let mouth = Mouth { seen: BTreeMap::from([("!dm-meta:gamecult.org".to_owned(), "$newest".to_owned())]), ..mouth(&chat) };
+    let taken = warm_turn_saying("He types. <typed>First thing.</typed> Then more. <typed>Second, and different.</typed>", &mouth);
+    let sent = chat.sent.borrow();
+    let ids: Vec<&str> = sent.iter().map(|request| request.request_id.as_str()).collect();
+    assert_eq!(ids, ["run-t1:s0", "run-t1:s1"], "one id per said line, named by the turn's key and the line's place");
+    assert_eq!(taken.record["posted"].as_array().unwrap().len(), 2);
+    let basis = |request: &ChatSendRequest| request.basis.clone().unwrap();
+    assert_eq!(basis(&sent[0]), SendBasis { seen_event_id: Some("$newest".into()), since_unix_ms: 7 }, "the basis is the room's own newest event");
+    let elsewhere = Mouth { seen: BTreeMap::from([("#other:gamecult.org".to_owned(), "$elsewhere".to_owned())]), ..mouth(&chat) };
+    chat.sent.borrow_mut().clear();
+    let _ = elsewhere.send("k:s0", "!dm-meta:gamecult.org", "hi", None, &[]);
+    assert_eq!(basis(&chat.sent.borrow()[0]), SendBasis { seen_event_id: None, since_unix_ms: 7 }, "another room's newest event is not this room's basis");
 }
 
 #[test]

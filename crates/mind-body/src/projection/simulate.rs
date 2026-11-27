@@ -190,7 +190,7 @@ struct SimRoom<'a> {
 }
 
 impl Actuator for SimRoom<'_> {
-    fn send(&self, room: &str, text: &str, in_reply_to: Option<&str>, mentions: &[String]) -> Sent {
+    fn send(&self, _id: &str, room: &str, text: &str, in_reply_to: Option<&str>, mentions: &[String]) -> Sent {
         let offset = self.sent.replace(self.sent.get() + 1);
         let mut lines = self.lines.borrow_mut();
         let reply_to = match in_reply_to {

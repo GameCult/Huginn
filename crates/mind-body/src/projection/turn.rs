@@ -3,7 +3,7 @@
 //! the turn the Minds take on chat. Her records are her trace: what she last did, what she showed lately, what she has
 //! said in this conversation and when she last woke are read back from them (`history`), and kept nowhere else.
 
-use std::cell::Cell;
+use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -27,30 +27,30 @@ pub(crate) type Edited = Option<&'static str>;
 
 /// What a turn's decision reaches the world through. A refusal is an answer the record keeps, never a fault.
 pub(crate) trait Actuator {
-    /// Say `text` in `room`, replying to the line `in_reply_to` and waking `mentions`, where the actuator carries them.
-    fn send(&self, room: &str, text: &str, in_reply_to: Option<&str>, mentions: &[String]) -> Sent;
+    /// Say `text` in `room`, replying to the line `in_reply_to` and waking `mentions`, where the actuator carries them. `id`
+    /// names this send, `{key}:s{index}` of the turn's key and the line's place in what she decided: the one source of the
+    /// mouth's transaction id, so the same turn sent again is the same send and no two sends of a turn share one.
+    fn send(&self, id: &str, room: &str, text: &str, in_reply_to: Option<&str>, mentions: &[String]) -> Sent;
     /// Add `added` to her line `event`.
     fn edit(&self, event: &str, added: &str) -> Edited;
 }
 
 /// The mouth as the actuator. `chat_send_request.v2` carries no mentions and no reply link, so her line goes out plain and
 /// the receipt records the text that went, not the decision; the mouth has no edit, so an amendment is refused
-/// `no_edit_at_the_mouth` and told to her as not amended. Each send is its own transaction, `{key}:s{index}`, so the
-/// same turn sent again is the same send.
-#[allow(dead_code, reason = "the live drain (map 16.36.5, cut L2) is its first caller")]
+/// `no_edit_at_the_mouth` and told to her as not amended. Each send is its own transaction, the id `take` names.
 pub(crate) struct Mouth<'a> {
     pub chat: &'a dyn Chat,
     pub persona: String,
-    pub key: String,
-    /// The newest event of the room her input held, and when her process began.
-    pub basis: Option<SendBasis>,
-    pub sent: Cell<usize>,
+    /// The newest event of each room her input held, by the room's alias; a room her input did not hold has none.
+    pub seen: BTreeMap<String, String>,
+    /// When her process began.
+    pub since_unix_ms: u64,
 }
 
 impl Actuator for Mouth<'_> {
-    fn send(&self, room: &str, text: &str, _in_reply_to: Option<&str>, _mentions: &[String]) -> Sent {
-        let index = self.sent.replace(self.sent.get() + 1);
-        let request = ChatSendRequest { request_id: format!("{}:s{index}", self.key), persona: self.persona.clone(), room_alias: room.to_owned(), text: text.to_owned(), basis: self.basis.clone() };
+    fn send(&self, id: &str, room: &str, text: &str, _in_reply_to: Option<&str>, _mentions: &[String]) -> Sent {
+        let basis = SendBasis { seen_event_id: self.seen.get(room).cloned(), since_unix_ms: self.since_unix_ms };
+        let request = ChatSendRequest { request_id: id.to_owned(), persona: self.persona.clone(), room_alias: room.to_owned(), text: text.to_owned(), basis: Some(basis) };
         match self.chat.send(&request) {
             Ok(receipt) => match (receipt.event_id, receipt.refusal) {
                 (_, Some(refusal)) => Sent::Refused(refusal.name().to_owned()),
@@ -86,12 +86,12 @@ pub(crate) fn take(organs: &Organs, request: &Request, actuator: &dyn Actuator, 
         None => {
             // What she says is the Interpreter's decision alone.
             let (mut posted, mut refused_sends, mut edited) = (Vec::new(), Vec::new(), Vec::new());
-            for decided in render["interpreter"]["said"].as_array().into_iter().flatten() {
+            for (index, decided) in render["interpreter"]["said"].as_array().into_iter().flatten().enumerate() {
                 let room = decided["room"].as_str().unwrap_or(&here);
                 let text = decided["text"].as_str().unwrap_or_default();
                 let mentions: Vec<String> = decided["mentions"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
                 let reply = decided["in_reply_to"]["event"].as_str();
-                match actuator.send(room, text, reply, &mentions) {
+                match actuator.send(&format!("{key}:s{index}"), room, text, reply, &mentions) {
                     Sent::Posted(event) => posted.push(json!({ "event": event, "room": room, "text": text })),
                     Sent::Refused(refusal) => refused_sends.push(match reply {
                         Some(event) => json!({ "room": room, "text": text, "in_reply_to": event, "refusal": refusal }),
