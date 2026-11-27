@@ -66,12 +66,11 @@ impl Actuator for Mouth<'_> {
     }
 }
 
-/// One turn taken: what `project` reported, her record of it, her state after the commit and what the commit did.
+/// One turn taken: what `project` reported, her record of it (the commit's work under `committed`) and her state after it.
 pub(crate) struct Taken {
     pub report: Value,
     pub record: Value,
     pub state: Value,
-    pub applied: Applied,
 }
 
 impl Taken {
@@ -125,7 +124,7 @@ pub(crate) fn take(organs: &Organs, request: &Request, actuator: &dyn Actuator, 
         record["selected"] = render["selected"].clone();
     }
     record["at"] = json!(now.to_rfc3339());
-    Taken { report, record, state, applied }
+    Taken { report, record, state }
 }
 
 /// What her records say of her: her last turn's record, the ids her last projections selected, her last records and

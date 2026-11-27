@@ -40,7 +40,7 @@ use super::harness::{Harness, Line, Message, OVERLAP_FLAG, cosine, pending_for, 
 use super::select::Draw;
 use super::tuning;
 use super::turn::{self, Actuator, Edited, Sent, history, last_wake};
-use super::{DomainFacts, DomainSource, MouthReader, Organs, ReadFixture, ReadSource, Request, Through, TurnKind, project};
+use super::{DomainFacts, DomainSource, MouthReader, Organs, ReadFixture, ReadSource, Request, Through, TurnKind};
 use crate::address::{Addressee, is_for, localpart};
 use crate::chat_client::ChatPending;
 use crate::heartbeat::{Addressing, DEFAULT_BEAT_S, FileStore, HeartbeatView, LineFacts, Speaker, WakeCause, WakePolicy, addressed_by_member, wakes};

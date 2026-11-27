@@ -19,7 +19,6 @@ use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use cultcache_rs::{CultCache, DatabaseEntry, SingleFileMessagePackBackingStore};
 use eureka_pipeline::{MemoryOrigin, Slug};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::address::{Addressee, addresses, is_for, localpart};

@@ -121,7 +121,7 @@ fn t_l1_failed_turn_record() {
     keys.retain(|key| !matches!(*key, "selected" | "at" | "committed"));
     assert_eq!(keys, ["failed"], "the record holds the failure alone beside what every record carries");
     assert_eq!(taken.state, state, "a failed turn applies nothing");
-    assert_eq!(taken.applied, Applied::default());
+    assert_eq!(taken.record["committed"], json!(Applied::default()));
 }
 
 #[test]
