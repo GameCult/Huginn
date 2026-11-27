@@ -515,10 +515,7 @@ impl LiveReads {
 
     fn recall(&self, words: &str) -> Result<String, ReadFailure> {
         let PipelinePageItems::Headers(items) = self.ask(Selection::default(), Some(SemanticQuery { text: Line(words.to_owned()), top_k: RECALL_TOP_K }))? else { return Err(ReadFailure::Failed) };
-        if items.is_empty() {
-            return Err(ReadFailure::NotFound);
-        }
-        Ok(format!("{}\n{TITLES_ONLY}", items.iter().map(|item| format!("- {}", facts_words(&item.facts))).collect::<Vec<_>>().join("\n")))
+        recall_text(items.iter().map(|item| &item.facts))
     }
 
     fn rulings(&self, slug: &str, since: DateTime<Utc>) -> Result<String, ReadFailure> {
@@ -644,6 +641,12 @@ fn search(forge: &dyn ForgeGet, name: &str, words: &str) -> Result<String, ReadF
             format!("- #{} {} ({} {state}, opened by {}, {})", item["number"], item["title"].as_str().unwrap_or_default(), if pull { "pull request" } else { "issue" }, item["user"]["login"].as_str().unwrap_or("?"), item["created_at"].as_str().unwrap_or_default().get(..10).unwrap_or_default())
         })
         .collect();
+    if listed.is_empty() { Err(ReadFailure::NotFound) } else { Ok(format!("{}\n{TITLES_ONLY}", listed.join("\n"))) }
+}
+
+/// What a mind recall shows, live and under test: each document's words as a list, then the titles-only line. None is not found.
+fn recall_text<'a>(facts: impl IntoIterator<Item = &'a PipelineFacts>) -> Result<String, ReadFailure> {
+    let listed: Vec<String> = facts.into_iter().map(|facts| format!("- {}", facts_words(facts))).collect();
     if listed.is_empty() { Err(ReadFailure::NotFound) } else { Ok(format!("{}\n{TITLES_ONLY}", listed.join("\n"))) }
 }
 

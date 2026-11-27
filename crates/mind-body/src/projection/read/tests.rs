@@ -221,3 +221,27 @@ fn a_read_that_returns_only_titles_says_the_contents_were_not_read() {
     let named = rulings_text([("Ruling one", None), ("Ruling two", Some("The text."))]).unwrap();
     assert_eq!(named, "- Ruling one (title only: the ruling was not read)\n- Ruling two: The text.");
 }
+
+/// Soul s2 (live-titles-only-unpinned; m10, m11): the live repo root and the live recall end with the titles-only line, and
+/// the live opening of one pull request does not.
+#[test]
+fn the_live_root_listing_and_recall_say_titles_only() {
+    struct Forge;
+    impl ForgeGet for Forge {
+        fn get(&self, path: &str) -> anyhow::Result<(u16, String)> {
+            let body = if path.contains("/pulls/") {
+                serde_json::json!({ "number": 3, "title": "A title", "state": "closed", "merged": true, "user": { "login": "nibu" }, "body": "The whole body." })
+            } else if path.contains("/pulls") {
+                serde_json::json!([{ "number": 3, "title": "A title", "state": "closed", "merged": true, "user": { "login": "nibu" } }])
+            } else {
+                serde_json::json!({ "description": "A repo." })
+            };
+            Ok((200, body.to_string()))
+        }
+    }
+    assert!(repo_read(&Forge, "GameCult/Lodur").unwrap().ends_with(TITLES_ONLY));
+    assert!(!repo_read(&Forge, "GameCult/Lodur#3").unwrap().contains(TITLES_ONLY));
+    let facts = PipelineFacts::Target { revision: 1, invariants: Vec::new() };
+    assert!(recall_text([&facts]).unwrap().ends_with(TITLES_ONLY));
+    assert_eq!(recall_text([]), Err(ReadFailure::NotFound));
+}
