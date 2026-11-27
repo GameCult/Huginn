@@ -170,6 +170,10 @@ pub(crate) enum Skip {
 pub trait DomainSource {
     /// What moved in her domain from `since` to `now`.
     fn read(&self, since: DateTime<Utc>, now: DateTime<Utc>) -> Result<DomainFacts>;
+    /// The repos she stewards in force (`Org/Repo`): the drain's input to `heartbeat::own_rooms`. A source with no mind behind it names none.
+    fn stewarded(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 }
 
 impl DomainSource for DomainFacts {
@@ -199,16 +203,15 @@ impl MindDomain {
             _ => bail!("her mind answered a read with something else"),
         }
     }
-
-    /// The repos she stewards in force (`Org/Repo`), through her read door: the drain's input to `heartbeat::own_rooms`.
-    pub fn stewarded(&self) -> Result<Vec<String>> {
-        stewarded(&|selection| self.ask(selection), &self.client.instance().0)
-    }
 }
 
 impl DomainSource for MindDomain {
     fn read(&self, since: DateTime<Utc>, now: DateTime<Utc>) -> Result<DomainFacts> {
         read(&|selection| self.ask(selection), &self.client.instance().0, &self.forge, since, now)
+    }
+
+    fn stewarded(&self) -> Result<Vec<String>> {
+        stewarded(&|selection| self.ask(selection), &self.client.instance().0)
     }
 }
 

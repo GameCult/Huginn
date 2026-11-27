@@ -67,17 +67,24 @@ fn no_one() -> Addressees {
 }
 
 #[test]
-fn a_held_brake_is_dead_and_a_released_one_has_no_organ() {
+fn a_held_brake_is_dead_and_a_released_one_builds_its_organs_only_then() {
     let dir = TempDir::new().unwrap();
     let (control, swarm) = (dir.path().join(INSTANCE).join("control.cc"), dir.path().join("swarm.cc"));
     let instance = Slug(INSTANCE.into());
+    let built = std::cell::Cell::new(0);
+    let build = || -> Result<Start<crate::chat_rudp::RudpChat>> {
+        built.set(built.get() + 1);
+        bail!("no organs in this test")
+    };
     ControlWriter::open(&control).unwrap().set_brake(true, at(0), "op").unwrap();
     SwarmWriter::open(&swarm).unwrap().set_brake(true, at(0), "op").unwrap();
-    assert_eq!(carry(&FileSource::new(&control), &FileSource::new(&swarm), &instance), Outcome::NoOrgan);
+    assert_eq!(carry(&FileSource::new(&control), &FileSource::new(&swarm), &instance, build), Outcome::Failed("no organs in this test".into()));
+    assert_eq!(built.get(), 1);
     SwarmWriter::open(&swarm).unwrap().set_brake(false, at(1), "op").unwrap();
-    assert!(matches!(carry(&FileSource::new(&control), &FileSource::new(&swarm), &instance), Outcome::Dead(_)), "the swarm brake held stops her");
+    assert!(matches!(carry(&FileSource::new(&control), &FileSource::new(&swarm), &instance, build), Outcome::Dead(_)), "the swarm brake held stops her");
     let missing = dir.path().join("absent.cc");
-    assert!(matches!(carry(&FileSource::new(&missing), &FileSource::new(&missing), &instance), Outcome::Dead(_)), "an unreadable brake is held");
+    assert!(matches!(carry(&FileSource::new(&missing), &FileSource::new(&missing), &instance, build), Outcome::Dead(_)), "an unreadable brake is held");
+    assert_eq!(built.get(), 1, "a held brake built nothing");
 }
 
 #[test]

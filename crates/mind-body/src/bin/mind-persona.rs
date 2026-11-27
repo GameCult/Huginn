@@ -1,17 +1,23 @@
 //! `mind-persona --instance <slug> [--endpoint rudp://<ip>:<port>]`:
 //! one start of the Persona organ (`mind_body::persona::carry`) inside
 //! `mind-persona@<instance>`. This reads the process's arguments and
-//! environment, the things the library never reads, and prints the outcome:
-//! `dead` when a brake is held, `no organ` when they allow a turn, since she has
-//! none until the three-stage turn lands. It exits 0 for both, and 2 when the
-//! arguments or the environment are wrong.
+//! environment, the things the library never reads, builds the organs once the brakes allow a turn, and prints the
+//! outcome: `dead` when a brake is held; else the drain (`drained: N turns, acked through S, K puts refused`), which takes
+//! a turn in each room holding a waking line and acks once (`persona-turn-drains-deliveries`); or `failed: <why>` for a
+//! start that read nothing, exit 1. It exits 0 for `dead` and `drained`, and 2 when the arguments or the environment
+//! are wrong.
 //!
 //! The persona flags (`--rooms`, `--operator`, `--minds`, `--self-sender`, or
 //! `MIND_PERSONA_ROOMS`, `MIND_PERSONA_OPERATOR`, `MIND_PERSONA_MINDS`,
 //! `MIND_PERSONA_SELF_SENDER` and `MIND_PERSONA_MODEL` from the unit's
-//! `persona.env`) are still parsed, so a start refuses the configuration the turn
-//! will need. Without `--endpoint` the daemon is `HUGINN_ENDPOINT`; no call is made
-//! to it.
+//! `persona.env`) are parsed first, so a start refuses a configuration the turn will not run on. A released start needs
+//! the daemon (`--endpoint` or `HUGINN_ENDPOINT`, her persona door), the mouth (`BIFROST_CHAT_ENDPOINT`,
+//! `BIFROST_CHAT_KEY_FILE`), the connector (`MIND_PERSONA_CONNECTOR_ENDPOINT` and the `connector-key` credential) and
+//! `STATE_DIRECTORY`, where her trace is `persona-trace.cc`; it reads `MIND_PERSONA_FORGE_URL`, `MIND_PERSONA_TUNING`
+//! and `MIND_HEARTBEAT_STATE` as `project` does. Without the connector or the mouth it ends `failed`, touching nothing.
+//!
+//! `mind-persona trace --instance <slug> [--last N]` prints the newest N (default 20) records of her trace as JSON lines,
+//! oldest first. It is read-only.
 //!
 //! `mind-persona project --instance <slug> [--endpoint rudp://<ip>:<port>] [--kind chat|beat|reflection] [--in <room>]
 //! [--room <fixture.toml>] [--seed N] [--state <file>] [--last-outcome <record.json>] [--select-only | --renders K
@@ -51,16 +57,18 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use eureka_pipeline::Slug;
 use eureka_state::HuginnClient;
 use mind_body::chat_rudp::{RudpChat, connection_id};
 use mind_body::cli::{instance_and_endpoint, instance_and_maybe_endpoint};
 use mind_body::control::{CONTROL_ROOT, FileSource, control_path, swarm_path};
-use mind_body::persona::{Config, carry};
+use mind_body::persona::{Config, FileTrace, Outcome, Start, carry, trace_lines};
 use mind_body::heartbeat::{FileStore, HeartbeatView, own_rooms};
 use mind_body::projection::harness::{Fixture, Harness, batch, fixture_request, simulate, state_file};
 use mind_body::projection::{DomainSource, HttpForge, HuginnPersonaSource, KitModel, LiveReads, MindDomain, Model, MouthReader, ReadSource, Organs as ProjectOrgans, PersonaSource, Request as ProjectRequest, TUNING_FILE, TUNING_ROOT, Through, TurnKind, connector_key, project};
 
 const USAGE: &str = "usage: mind-persona --instance <slug> [--endpoint rudp://<ip>:<port>] [--rooms a,b] [--operator id[,id]] [--minds id[,id]] [--self-sender id]";
+const TRACE_USAGE: &str = "usage: mind-persona trace --instance <slug> [--last N]";
 const PROJECT_USAGE: &str = "usage: mind-persona project --instance <slug> [--endpoint rudp://<ip>:<port>] [--kind chat|beat|reflection] [--in <room>] [--room <fixture.toml>] [--seed N] [--state <file>] [--last-outcome <record.json>] [--select-only | --renders K [--through projector|persona|interpreter] [--judge <state-file>]] | (--batch <plan> | --simulate <plan>) --out <report.md>";
 /// How long one call to the mind may take.
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -77,13 +85,73 @@ fn setting(name: &str) -> Option<String> {
 }
 
 #[allow(clippy::disallowed_methods, reason = "the binary reads its own arguments and environment, and hands them to the library")]
-fn run() -> Result<String> {
+fn run() -> Result<Outcome> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (_config, rest) = Config::from_args_and_env(&args, setting, USAGE)?;
-    let (instance, _endpoint) = instance_and_endpoint(&rest, setting("HUGINN_ENDPOINT"), USAGE)?;
+    let (config, rest) = Config::from_args_and_env(&args, setting, USAGE)?;
+    let (instance, endpoint) = instance_and_endpoint(&rest, setting("HUGINN_ENDPOINT"), USAGE)?;
     let control = FileSource::new(control_path(Path::new(CONTROL_ROOT), &instance)?);
     let swarm = FileSource::new(swarm_path(Path::new(CONTROL_ROOT)));
-    Ok(carry(&control, &swarm, &instance).to_string())
+    Ok(carry(&control, &swarm, &instance, || start(config, &instance, endpoint)))
+}
+
+/// The organs of a released start: built only when the brakes allow a turn, each from the unit's environment.
+fn start(config: Config, instance: &Slug, endpoint: SocketAddr) -> Result<Start<RudpChat>> {
+    let chat = chat(instance)?.ok_or_else(|| anyhow!("BIFROST_CHAT_ENDPOINT and BIFROST_CHAT_KEY_FILE are not set"))?;
+    let connector: SocketAddr = required("MIND_PERSONA_CONNECTOR_ENDPOINT")?.parse().map_err(|_| anyhow!("MIND_PERSONA_CONNECTOR_ENDPOINT is not <ip>:<port>"))?;
+    let model = KitModel::open(connector, connector_key(&credentials_directory()?)?, &instance.0, MODEL_TIMEOUT)?;
+    let client = || HuginnClient::new(endpoint, instance.clone(), TIMEOUT);
+    let forge = setting("MIND_PERSONA_FORGE_URL");
+    Ok(Start {
+        config,
+        persona: Box::new(HuginnPersonaSource::new(client())),
+        chat,
+        trace: Box::new(trace_of()?),
+        addressing: setting("MIND_HEARTBEAT_STATE").map(|path| Box::new(FileStore::new(path)) as Box<dyn HeartbeatView>),
+        model: Box::new(model),
+        domain: forge.as_deref().map(|forge| Box::new(MindDomain::new(client(), HttpForge::new(forge))) as Box<dyn DomainSource>),
+        reads: Some(Box::new(LiveReads::new(client(), forge.as_deref().map(HttpForge::new)))),
+        tuning: tuning_of(instance),
+        clock: Box::new(chrono::Utc::now),
+    })
+}
+
+/// Her trace: the unit's state directory, `persona-trace.cc`.
+#[allow(clippy::disallowed_methods, reason = "the binary reads its own environment, and hands it to the library")]
+fn trace_of() -> Result<FileTrace> {
+    let directory = required("STATE_DIRECTORY")?;
+    Ok(FileTrace::new(Path::new(directory.split(':').next().unwrap_or_default()).join("persona-trace.cc")))
+}
+
+/// The tuning file: `MIND_PERSONA_TUNING`, else the installed one.
+fn tuning_of(instance: &Slug) -> PathBuf {
+    setting("MIND_PERSONA_TUNING").map_or_else(|| Path::new(TUNING_ROOT).join(&instance.0).join(TUNING_FILE), PathBuf::from)
+}
+
+/// The mouth, when the environment names it.
+fn chat(instance: &Slug) -> Result<Option<RudpChat>> {
+    match (setting("BIFROST_CHAT_ENDPOINT"), setting("BIFROST_CHAT_KEY_FILE")) {
+        (Some(endpoint), Some(_)) => {
+            let endpoint: SocketAddr = endpoint.strip_prefix("rudp://").and_then(|address| address.parse().ok()).ok_or_else(|| anyhow!("BIFROST_CHAT_ENDPOINT is not rudp://<ip>:<port>"))?;
+            Ok(Some(RudpChat::new(endpoint, connection_id(&credential("BIFROST_CHAT_KEY_FILE")?), instance.0.clone(), CHAT_TIMEOUT)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `trace --instance <slug> [--last N]`: the newest records of her trace, as JSON lines.
+fn run_trace(args: &[String]) -> Result<String> {
+    let (mut instance, mut last) = (None, 20usize);
+    let mut given = args.iter();
+    while let Some(flag) = given.next() {
+        let mut value = || given.next().cloned().ok_or_else(|| anyhow!("{TRACE_USAGE}"));
+        match flag.as_str() {
+            "--instance" => instance = Some(value()?),
+            "--last" => last = value()?.parse().map_err(|_| anyhow!("{TRACE_USAGE}"))?,
+            _ => bail!("{TRACE_USAGE}"),
+        }
+    }
+    instance.ok_or_else(|| anyhow!("{TRACE_USAGE}"))?;
+    Ok(trace_lines(&trace_of()?, last)?.join("\n"))
 }
 
 fn required(name: &str) -> Result<String> {
@@ -156,7 +224,7 @@ fn run_project(args: &[String]) -> Result<String> {
         bail!("{PROJECT_USAGE}");
     }
     let (instance, address) = instance_and_maybe_endpoint(&rest, setting("HUGINN_ENDPOINT"), PROJECT_USAGE)?;
-    let tuning = setting("MIND_PERSONA_TUNING").map_or_else(|| Path::new(TUNING_ROOT).join(&instance.0).join(TUNING_FILE), PathBuf::from);
+    let tuning = tuning_of(&instance);
     // Her stored state is asked only when no state is given; with a state file no daemon is needed or reached.
     let persona = address.map(|address| HuginnPersonaSource::new(HuginnClient::new(address, instance.clone(), TIMEOUT)));
     let renders = if select_only || planned { None } else { Some(renders.unwrap_or(1)) };
@@ -186,13 +254,7 @@ fn run_project(args: &[String]) -> Result<String> {
         let request = ProjectRequest { judge_against: judge, last_outcome, ..fixture_request(&harness, fixture, state, seed.unwrap_or(seed_now), renders, through) };
         return Ok(serde_json::to_string_pretty(&project(&organs, &request, fixture.now)?)?);
     }
-    let chat = match (setting("BIFROST_CHAT_ENDPOINT"), setting("BIFROST_CHAT_KEY_FILE")) {
-        (Some(endpoint), Some(_)) => {
-            let endpoint: SocketAddr = endpoint.strip_prefix("rudp://").and_then(|address| address.parse().ok()).ok_or_else(|| anyhow!("BIFROST_CHAT_ENDPOINT is not rudp://<ip>:<port>"))?;
-            Some(RudpChat::new(endpoint, connection_id(&credential("BIFROST_CHAT_KEY_FILE")?), instance.0.clone(), CHAT_TIMEOUT))
-        }
-        _ => None,
-    };
+    let chat = chat(&instance)?;
     let heartbeat = setting("MIND_HEARTBEAT_STATE").map(FileStore::new);
     // Her domain: her mind through the endpoint given (her read door, for a Persona) and the forge, both read-only.
     let domain = match (address, setting("MIND_PERSONA_FORGE_URL")) {
@@ -262,8 +324,23 @@ fn main() {
         }
         return;
     }
+    if args.first().map(String::as_str) == Some("trace") {
+        match run_trace(&args[1..]) {
+            Ok(lines) => println!("{lines}"),
+            Err(error) => {
+                eprintln!("mind-persona trace: {error:#}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     match run() {
-        Ok(outcome) => println!("{outcome}"),
+        Ok(outcome) => {
+            println!("{outcome}");
+            if matches!(outcome, Outcome::Failed(_)) {
+                std::process::exit(1);
+            }
+        }
         Err(error) => {
             eprintln!("mind-persona: {error:#}");
             std::process::exit(2);

@@ -14,7 +14,7 @@ wrong or the mind cannot be reached.
 
 `mind-heartbeat` is the one process that decides who wakes and when. It starts a Persona's unit and writes no Mind: the beat (`HEARTBEAT_BEAT_S`, default 1800 s) goes to the idle, released Mind that has waited longest, bent by a member addressing her, and the operator or another Mind naming a Persona wakes her at once, once per message. `mind-heartbeat timeline` prints its latest record.
 
-`mind-persona` is inert: it reads the brakes and exits `dead` or `no organ`. It writes nothing. Nothing launches `mind-self-run`.
+`mind-persona` reads the brakes and exits `dead`, or drains: one turn in each room with a waking line (at most three), one put of her state and one trace record per turn, one ack. `mind-persona trace --instance <slug> [--last N]` prints her trace. Nothing launches `mind-self-run`.
 
 The actuator has its own ignored test, `the_real_bin_finds_her_run_...` in
 `tests/self_run.rs`: the real `mind-self-run` against the real daemon with a

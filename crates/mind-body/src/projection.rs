@@ -38,7 +38,7 @@ use std::path::PathBuf;
 use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use eureka_state::HuginnClient;
-use huginn_mind::HuginnMindResponse;
+use huginn_mind::{Faculty, HuginnMindResponse, MindRefusal, PersonaPutOutcome, PipelineProvenance};
 use serde_json::{Value, json};
 
 use crate::address::{Addressee, is_for, localpart};
@@ -49,6 +49,8 @@ pub use domain::{DomainFacts, DomainSource, HttpForge, MindDomain};
 pub use narrate::{Answer, Continued, Failed, KitModel, Model, Reasoning, Spent, Turn, connector_key};
 pub use read::{LiveReads, ReadFailure, ReadFixture, ReadRequest, ReadSource};
 pub use select::TurnKind;
+pub(crate) use commit::apply as apply_commit;
+pub(crate) use turn::{Mouth, Taken, history, take};
 pub use tuning::{TUNING_FILE, TUNING_ROOT};
 
 use narrate::{cap_prose, cap_words, distinct_2, field_names, heard_overlap, judge_prompt, judged, offers_options, persona_prompt, projector_prompt, word_budget, words};
@@ -82,6 +84,35 @@ impl PersonaSource for HuginnPersonaSource {
             HuginnMindResponse::Persona(Some(view)) => Ok((view.value, view.receipt_id)),
             HuginnMindResponse::Persona(None) => bail!("the mind holds no persona state"),
             _ => bail!("the mind answered the persona request with something else"),
+        }
+    }
+}
+
+/// How a put of her persona state was answered.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Put {
+    Committed,
+    /// The stored document is not the one she was read at.
+    Stale,
+    /// Refused for another reason, named.
+    Refused(String),
+}
+
+/// Her persona state, read and put: what a drain acts through. `project` holds `PersonaSource` alone and cannot put.
+pub trait PersonaStore: PersonaSource {
+    /// Replace her persona document whole under the `updatedAt` she was read at; `session` names the turn.
+    fn put(&self, state: &Value, expected_updated_at: Option<&str>, session: &str) -> Result<Put>;
+}
+
+impl PersonaStore for HuginnPersonaSource {
+    fn put(&self, state: &Value, expected_updated_at: Option<&str>, session: &str) -> Result<Put> {
+        let short = |text: &str| eureka_pipeline::Short(text.to_owned());
+        let provenance = PipelineProvenance { faculty: Faculty::Member, agent: short(AGENT), session: short(session), tool: short(AGENT), imported_from: None };
+        match self.client.persona_put(provenance, state.clone(), expected_updated_at.map(str::to_owned)).map_err(|_| anyhow!("the mind could not be asked to put the persona"))? {
+            HuginnMindResponse::PersonaPut(PersonaPutOutcome::Committed { .. }) => Ok(Put::Committed),
+            HuginnMindResponse::PersonaPut(PersonaPutOutcome::Refused(MindRefusal::PersonaStale { .. })) | HuginnMindResponse::Refused(MindRefusal::PersonaStale { .. }) => Ok(Put::Stale),
+            HuginnMindResponse::PersonaPut(PersonaPutOutcome::Refused(refusal)) | HuginnMindResponse::Refused(refusal) => Ok(Put::Refused(format!("{refusal:?}"))),
+            _ => bail!("the mind answered the persona put with something else"),
         }
     }
 }
@@ -236,7 +267,7 @@ pub struct Request {
 /// holds one; else her own names (handle and public name), with why: no store configured, no heartbeat file, a file
 /// that could not be read, or a table without her row. The table's age is the store's last write: under a held swarm
 /// brake the heartbeat does not poll, so an old table is a stale one.
-fn own_addressee(addressing: Option<&dyn HeartbeatView>, own_sender: &str, public_name: &str, now: DateTime<Utc>) -> (Addressee, Value) {
+pub(crate) fn own_addressee(addressing: Option<&dyn HeartbeatView>, own_sender: &str, public_name: &str, now: DateTime<Utc>) -> (Addressee, Value) {
     let written_at = addressing.and_then(HeartbeatView::written_at);
     let age = written_at.map(|at| (now - at).num_minutes());
     let report = |source: &str, why: &str| json!({ "source": source, "why": why, "written_at": written_at.map(|at| at.to_rfc3339()), "age_minutes": age });
