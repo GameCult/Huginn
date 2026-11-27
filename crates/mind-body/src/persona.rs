@@ -5,14 +5,14 @@
 //! touched. A released one reads her persona state and her pending deliveries once, takes one turn in each room that
 //! holds a waking line (`heartbeat::wakes`, the one rule), oldest waking line first, at most `TURNS_PER_START` of them
 //! (a start the beat woke, with no waking line, takes one turn in the room of the newest pending line, else her first
-//! room), and acks once. Each turn is `projection::take`, the simulator's turn: the Interpreter's decision through the
+//! room), and acks after each turn. Each turn is `projection::take`, the simulator's turn: the Interpreter's decision through the
 //! mouth, the commit's application of her proposals, one put of her state, one record appended to her trace.
 //!
 //! The put is `persona_put` under the `updatedAt` she was read at. A stale one (Self or Life put between) reads her
 //! again, applies the same record again and puts once more; a second refusal is `put_refused` in the record and on
 //! stderr, and her lines have already gone out. The record is appended after the put, refused or not.
 //!
-//! The ack rule: after the turns, ack through the highest seq below the first waking delivery whose room's turn did not
+//! The ack rule: after each turn (the unit has a runtime bound, and a start killed between turns must not replay an answered message), ack through the highest seq below the first waking delivery whose room's turn did not
 //! record a decision (it failed, or was not taken); every line below it is acked, the ones that woke no one as ambient.
 //! A failed turn leaves its room's waking lines pending, so her next wake shows them again. The heartbeat never acks.
 //!
@@ -35,7 +35,7 @@ use crate::address::{Addressee, addresses, is_for, localpart};
 use crate::chat_client::{Basis, Chat, ChatDelivery, TailLine};
 use crate::control::{ControlSource, Effective, HeldReason, derive};
 use crate::heartbeat::{HeartbeatView, Speaker, own_rooms, pending_facts, wakes};
-use crate::projection::{DomainSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, apply_commit, history, own_addressee, take};
+use crate::projection::{DomainSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, apply_commit, history, own_addressee as heard_as, take};
 
 /// The admitting agent's name on what her Persona admitted; `self_run::inbox` still reads her briefs by it.
 pub const AGENT: &str = "mind-persona";
@@ -274,7 +274,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     let repos = start.domain.as_ref().and_then(|domain| domain.stewarded().ok()).unwrap_or_default();
     let own = own_rooms(repos.iter().map(String::as_str), deliveries.iter().map(|delivery| delivery.room_alias.as_str()));
     let public_name = state.get("publicName").and_then(Value::as_str).unwrap_or_default().to_owned();
-    let (her, _) = own_addressee(start.addressing.as_deref(), &config.own_sender, &public_name, began);
+    let (her, _) = heard_as(start.addressing.as_deref(), &config.own_sender, &public_name, began);
     let facts = pending_facts(&deliveries, &config.own_sender, &config.minds, &own);
     let waking: Vec<(u64, &str)> = deliveries
         .iter()
@@ -306,6 +306,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     let mouth = Mouth { chat: &start.chat, persona: instance.0.clone(), seen, since_unix_ms: began_ms };
     let organs = Organs { persona: None, chat: Some(&start.chat), addressing: start.addressing.as_deref(), model: Some(start.model.as_ref()), domain: start.domain.as_deref(), reads: start.reads.as_deref() };
     let mut taken: Vec<Turn> = Vec::new();
+    let mut acked: Option<u64> = None;
     for (index, room) in rooms.iter().enumerate() {
         let key = format!("{began_ms}-t{index}");
         let now = (start.clock)();
@@ -351,17 +352,18 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
             eprintln!("mind-persona: the record of turn {key} was not appended: {fault:#}");
         }
         taken.push(Turn { room: (*room).to_owned(), decided: turn.record.get("failed").is_none() && recorded.is_ok(), put_refused });
-    }
-    // The ack: through the highest seq below the first waking line whose room has no decision.
-    let blocked = waking.iter().find(|(_, room)| !taken.iter().any(|turn| turn.decided && turn.room == *room)).map(|(seq, _)| *seq);
-    let acked_through = deliveries.iter().map(|delivery| delivery.seq).filter(|seq| blocked.is_none_or(|limit| *seq < limit)).max().filter(|seq| match start.chat.ack(*seq) {
-        Ok(()) => true,
-        Err(fault) => {
-            eprintln!("mind-persona: the ack through {seq} failed: {fault:#}");
-            false
+        // The ack follows each turn's commit, so a start killed between turns does not replay a message she answered: through
+        // the highest seq below the first waking line whose room has no decision yet.
+        let blocked = waking.iter().find(|(_, room)| !taken.iter().any(|turn| turn.decided && turn.room == *room)).map(|(seq, _)| *seq);
+        let through = deliveries.iter().map(|delivery| delivery.seq).filter(|seq| blocked.is_none_or(|limit| *seq < limit)).max().filter(|seq| acked.is_none_or(|held| *seq > held));
+        if let Some(seq) = through {
+            match start.chat.ack(seq) {
+                Ok(()) => acked = Some(seq),
+                Err(fault) => eprintln!("mind-persona: the ack through {seq} failed: {fault:#}"),
+            }
         }
-    });
-    Outcome::Drained { turns: taken.len(), acked_through, put_refused: taken.iter().filter(|turn| turn.put_refused).count() }
+    }
+    Outcome::Drained { turns: taken.len(), acked_through: acked, put_refused: taken.iter().filter(|turn| turn.put_refused).count() }
 }
 
 /// Who sent a delivery, as the wake rule sees them.

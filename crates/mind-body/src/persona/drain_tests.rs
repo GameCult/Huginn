@@ -214,17 +214,33 @@ impl Rig {
 fn t_l2_drain_acks_after_decision() {
     let rig = Rig::new(vec![line(1, &room(1), META, "morning"), line(2, &room(2), META, "evening"), line(3, &room(1), META, "again")]);
     assert_eq!(rig.run(scripted(false)), Outcome::Drained { turns: 2, acked_through: Some(3), put_refused: 0 });
-    assert_eq!(*rig.mouth.acks.borrow(), [3], "one ack through the highest pending seq");
+    assert_eq!(*rig.mouth.acks.borrow(), [1, 3], "each ack stops below the first waking line of a room not yet decided");
     let log = rig.log();
-    assert_eq!(log.last().map(String::as_str), Some("ack"), "the ack comes last: {log:?}");
-    assert_eq!(log.iter().filter(|event| *event == "trace").count(), 2, "{log:?}");
-    assert!(log.iter().position(|event| event == "ack") > log.iter().rposition(|event| event == "trace"), "after both trace appends: {log:?}");
+    let events: Vec<&str> = log.iter().map(String::as_str).filter(|event| *event != "put").collect();
+    assert_eq!(events, ["send", "trace", "ack", "send", "trace", "ack"], "each ack follows its turn's trace append: {log:?}");
     let ids: Vec<String> = rig.mouth.sent.borrow().iter().map(|request| request.request_id.clone()).collect();
     assert_eq!(ids.len(), 2);
     assert!(ids[0].ends_with("-t0:s0") && ids[1].ends_with("-t1:s0"), "one key per turn, one id per send: {ids:?}");
     let keys: Vec<String> = rig.trace.rows.borrow().iter().map(|(key, _)| key.clone()).collect();
     assert_eq!(keys.iter().map(|key| format!("{key}:s0")).collect::<Vec<_>>(), ids, "the key of the record is the key of the send");
     assert!(rig.held_seqs().is_empty());
+}
+
+/// The unit has a runtime bound: a start killed between turn 1 and turn 2 must not replay turn 1's message.
+#[test]
+fn t_l2_a_start_killed_between_turns_does_not_replay_the_answered_message() {
+    struct Dies(Scripted);
+    impl Model for Dies {
+        fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
+            assert!(!prompt.contains("KILLME"), "killed");
+            self.0.ask(request_id, model, prompt, schema)
+        }
+    }
+    let rig = Rig::new(vec![line(1, &room(1), META, "alpha"), line(2, &room(2), META, "KILLME bravo")]);
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rig.run(Dies(scripted(false)))));
+    assert!(died.is_err(), "the start was killed in turn 2");
+    assert_eq!(rig.mouth.sent.borrow().len(), 1, "turn 1 answered");
+    assert_eq!(rig.held_seqs(), [2], "turn 1's message is acked and not replayed; the killed turn's stays");
 }
 
 #[test]

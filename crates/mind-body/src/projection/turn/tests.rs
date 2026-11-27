@@ -82,8 +82,8 @@ fn t_l1_mouth_sends_the_text_that_went_and_records_the_receipt() {
 #[test]
 fn t_l2_each_send_of_a_turn_has_its_own_id_and_its_own_rooms_basis() {
     let chat = FakeChat::new(None);
-    let mouth = Mouth { seen: BTreeMap::from([("!dm-meta:gamecult.org".to_owned(), "$newest".to_owned())]), ..mouth(&chat) };
-    let taken = warm_turn_saying("He types. <typed>First thing.</typed> Then more. <typed>Second, and different.</typed>", &mouth);
+    let mouth_in_dm = Mouth { seen: BTreeMap::from([("!dm-meta:gamecult.org".to_owned(), "$newest".to_owned())]), ..mouth(&chat) };
+    let taken = warm_turn_saying("He types. <typed>First thing.</typed> Then more. <typed>Second, and different.</typed>", &mouth_in_dm);
     let sent = chat.sent.borrow();
     let ids: Vec<&str> = sent.iter().map(|request| request.request_id.as_str()).collect();
     assert_eq!(ids, ["run-t1:s0", "run-t1:s1"], "one id per said line, named by the turn's key and the line's place");

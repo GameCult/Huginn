@@ -2,7 +2,7 @@
 //!
 //! Today that is `control`, the operator's brakes, and `cli`, the operator's
 //! hand on them. The brakes are the operator's consent, not her body: the store
-//! is root-owned and no organ of hers writes it.
+//! is root-owned and nothing of hers writes it.
 //!
 //! `launch` holds her units under systemd and the reads of the runs a Self run
 //! holds; `queue` is her port to her mind and what an open question holds.
