@@ -8,6 +8,7 @@ use crate::projection::harness::tests::{Replaying, Scripted, control};
 use serde_json::json;
 use crate::projection::narrate::PROJECTOR_OPENING;
 use crate::projection::{Answer, Failed, Model, Spent};
+use crate::projection::read::TITLES_ONLY;
 
 const TOBIAH: &str = "@eureka:gamecult.org";
 const LIBBY: &str = "@libby:gamecult.org";
@@ -800,7 +801,8 @@ who = "her"
     let since = DateTime::parse_from_rfc3339("2026-11-19T15:00:00Z").unwrap().with_timezone(&Utc);
     let reads = CastReads { recorded: &recorded, domain: Some(&domain) };
     let read = |slug: &str| reads.read(&ReadRequest::Campaign(slug.into()), since);
-    assert_eq!(read("heimdall-body"), Ok("- Account merge ships dark by default: notices and the merge pages stay off until the operator turns them on".to_owned()));
+    assert_eq!(read("heimdall-body"), Ok(format!("- Account merge ships dark by default: notices and the merge pages stay off until the operator turns them on
+{TITLES_ONLY}")));
     assert_eq!(read("nowhere"), Err(ReadFailure::NotFound));
     let mut worded = domain.clone();
     worded.campaigns[0].rulings[0].ruling = Some("dark until the operator sets AccountMerge__Enabled".into());

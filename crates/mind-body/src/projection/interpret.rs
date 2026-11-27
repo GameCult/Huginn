@@ -766,10 +766,15 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
     let note_bodies = without_drafts(&bodies, &found);
     let mut batch = parsed.remember;
     let mut retried = false;
+    // What the first pass settled without sending back: a second answer that says it again is the model restating its answer, not a rephrasing.
+    let mut settled_texts: Vec<String> = Vec::new();
     loop {
         let mut again: Vec<(String, MemoryRefusal)> = Vec::new();
         for proposed in batch {
             let text = proposed.text.trim();
+            if retried && settled_texts.iter().any(|seen| seen == text) {
+                continue;
+            }
             let reason = if text.is_empty() {
                 Some(MemoryRefusal::MemoryEmpty)
             } else if text.len() > MEMORY_BYTES {
@@ -785,11 +790,13 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
                 if reason.retryable() && !retried {
                     again.push((text.to_owned(), reason));
                 } else {
+                    settled_texts.push(text.to_owned());
                     memory_refused.push(json!({ "act": "remember", "text": text, "reason": reason }));
                 }
                 continue;
             }
             remembered += 1;
+            settled_texts.push(text.to_owned());
             let (about, unknown): (Vec<String>, Vec<String>) = proposed.about.into_iter().partition(|id| shown(id));
             about_dropped.extend(unknown);
             proposals.push(json!({ "kind": "remember", "text": text, "about": about, "importance": proposed.importance.clamp(0.0, 1.0), "private": proposed.private, "room": room }));

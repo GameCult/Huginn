@@ -144,7 +144,7 @@ fn r7_a_live_search_keeps_only_results_that_hold_her_words() {
         }
     }
     let kept = repo_read(&Recorded, "GameCult/Bifrost?q=consent").unwrap();
-    assert!(kept.starts_with("- #87 ") && kept.lines().count() == 2 && kept.lines().nth(1).is_some_and(|line| line.starts_with("- #71 ")), "{kept}");
+    assert!(kept.starts_with("- #87 ") && kept.lines().count() == 3 && kept.ends_with(TITLES_ONLY) && kept.lines().nth(1).is_some_and(|line| line.starts_with("- #71 ")), "{kept}");
     assert!(repo_read(&Recorded, "GameCult/Bifrost?q=CONSENT receipt").unwrap().starts_with("- #71 "));
     assert_eq!(repo_read(&Recorded, "GameCult/Bifrost?q=consent signature"), Err(ReadFailure::NotFound));
     assert_eq!(repo_read(&Recorded, "GameCult/Bifrost?q=sealion"), Err(ReadFailure::NotFound));
