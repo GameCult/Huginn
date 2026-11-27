@@ -169,6 +169,11 @@ fn delivery(seq: u64, sender: &str, text: &str, mentions: &[&str]) -> ChatDelive
     }
 }
 
+/// A line in a room where a Mind spoke just before it: the floor is not open to anyone.
+fn quiet(line: ChatDelivery) -> ChatDelivery {
+    ChatDelivery { context: vec![crate::chat_client::ContextLine { sender: "@ann:chat".into(), text: "x".into(), at_unix_ms: 0 }], ..line }
+}
+
 const ANN: usize = 0;
 const BOB: usize = 1;
 const NAMES: [&str; 2] = ["ann", "bob"];
@@ -426,8 +431,8 @@ fn a_member_message_naming_nobody_of_hers_scores_nobody() {
     rig.turn(ANN, 1000);
     rig.turn(BOB, 90);
     rig.beat_fell();
-    rig.say(BOB, delivery(1, "@member:chat", "good morning, swarm", &[]));
-    rig.say(BOB, delivery(2, "@member:chat", "is BDS green?", &[]));
+    rig.say(BOB, quiet(delivery(1, "@member:chat", "good morning, swarm", &[])));
+    rig.say(BOB, quiet(delivery(2, "@member:chat", "is BDS green?", &[])));
     rig.advance(900);
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "BDS is nobody's here: no one stewards it");
 }
@@ -509,7 +514,7 @@ fn the_heartbeat_writes_the_table_it_read_and_only_when_it_changed() {
     rig.poll();
     assert_eq!(rig.store.addressing_saves.get(), 1, "the roster is written at the first poll");
     assert!(!addresses(&table_row(&rig, "@bob:chat"), &delivery(9, "@op:chat", "BDS is down", &[])), "nothing pending, nothing read: no project name yet");
-    rig.say(BOB, delivery(1, "@member:chat", "hello", &[]));
+    rig.say(BOB, quiet(delivery(1, "@member:chat", "hello", &[])));
     rig.poll();
     assert_eq!(rig.store.addressing_saves.get(), 2);
     assert!(addresses(&table_row(&rig, "@bob:chat"), &delivery(9, "@op:chat", "BDS is down", &[])));
@@ -522,7 +527,7 @@ fn the_heartbeat_writes_the_table_it_read_and_only_when_it_changed() {
 fn a_failed_stewardship_read_keeps_her_last_read_names_and_roster_names_when_none_are_stored() {
     let rig = quiet_rig();
     steward(&rig, BOB, "GameCult/BadDaySimulator", &["BDS"]);
-    rig.say(BOB, delivery(1, "@member:chat", "hello", &[]));
+    rig.say(BOB, quiet(delivery(1, "@member:chat", "hello", &[])));
     rig.poll();
     rig.stewardship_down.set(true);
     rig.say(BOB, delivery(2, "@op:chat", "BDS is down", &[]));
@@ -728,7 +733,7 @@ fn matrixs_addressing_facts_wake_her_off_the_beat_only_on_a_message_from_the_ros
 fn a_member_line_in_a_room_named_for_her_repo_wakes_her_off_the_beat() {
     let rig = quiet_rig();
     steward(&rig, BOB, "GameCult/Swarm", &["Zed"]);
-    rig.say(BOB, ChatDelivery { room_alias: "#elsewhere:chat".into(), ..delivery(1, "@member:chat", "what a day", &[]) });
+    rig.say(BOB, quiet(ChatDelivery { room_alias: "#elsewhere:chat".into(), ..delivery(1, "@member:chat", "what a day", &[]) }));
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a public room that is not hers wakes her only by address");
     rig.say(BOB, delivery(2, "@member:chat", "what a day", &[]));
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "#swarm is named for her repo");
@@ -757,8 +762,9 @@ mod wake_rule {
     /// What the poll concludes for one delivery (its context is its own); `own` are her rooms.
     fn woken(line: &ChatDelivery, speaker: Speaker, own: &[&str]) -> Option<WakeCause> {
         let own: Vec<String> = own.iter().map(|room| (*room).to_owned()).collect();
-        let facts = pending_facts(&[line], "@bob:chat", &minds(), &own);
-        wakes(&bob(), line, speaker, facts[0])
+        // The open floor is the caller's, narrowed to the pick (`floor_to`): these lines are judged without it.
+        let facts = LineFacts { open_floor: false, ..pending_facts(&[line], "@bob:chat", &minds(), &own)[0] };
+        wakes(&bob(), line, speaker, facts)
     }
 
     /// Four alternating Mind lines, the last of them `ago` before `at`, a minute apart.
@@ -826,19 +832,90 @@ mod wake_rule {
         assert_eq!(woken(&dm, Speaker::Member, &[]), Some(WakeCause::AddressedByHuman));
     }
 
-    /// Ruling persona-attention-and-initiative (2) wants an open hello answered by some Mind; the rule has no fact for it.
-    #[test]
-    fn a_member_naming_her_untagged_in_a_public_room_wakes_her_and_a_hello_to_everyone_wakes_no_one() {
-        let general = |text: &str| ChatDelivery { room_alias: "#general:chat".into(), ..delivery(1, "@member:chat", text, &[]) };
-        assert_eq!(woken(&general("Bob, can you look at this?"), Speaker::Member, &[]), Some(WakeCause::AddressedByHuman));
-        assert_eq!(woken(&general("hello everyone!"), Speaker::Member, &[]), None);
-        let rig = quiet_rig();
-        for who in [ANN, BOB] {
-            rig.say(who, ChatDelivery { room_alias: "#general:chat".into(), ..delivery(1, "@newcomer:chat", "hello everyone!", &[]) });
-        }
-        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "no Mind is woken by it off the beat");
+    fn general(seq: u64, sender: &str, text: &str) -> ChatDelivery {
+        ChatDelivery { room_alias: "#general:chat".into(), at_unix_ms: 1000 * seq, ..delivery(seq, sender, text, &[]) }
     }
 
+    fn said_in_general(rig: &Rig, line: ChatDelivery) {
+        for who in [ANN, BOB] {
+            rig.say(who, line.clone());
+        }
+    }
+
+    #[test]
+    fn a_member_naming_her_untagged_in_a_public_room_wakes_her() {
+        assert_eq!(woken(&general(1, "@member:chat", "Bob, can you look at this?"), Speaker::Member, &[]), Some(WakeCause::AddressedByHuman));
+    }
+
+    #[test]
+    fn a_newcomers_open_hello_wakes_exactly_one_mind_the_one_the_pick_names() {
+        let rig = quiet_rig();
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "never-tied waits break to the lowest slug, as the beat's pick does");
+        let rig = quiet_rig();
+        rig.turn(ANN, 5);
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "the longer waiter takes it");
+        rig.end_unit(BOB);
+        rig.advance(1);
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "once per line: the Mind who took it is not woken again and no other is picked for it");
+    }
+
+    #[test]
+    fn a_second_hello_after_that_mind_answered_wakes_no_extra_mind() {
+        let rig = quiet_rig();
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+        rig.end_unit(ANN);
+        rig.advance(60);
+        let answered = vec![crate::chat_client::ContextLine { sender: "@ann:chat".into(), text: "welcome".into(), at_unix_ms: 1500 }];
+        said_in_general(&rig, ChatDelivery { context: answered, ..general(2, "@other:chat", "me too, hello") });
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "she is in the exchange she opened; Bob is not picked for a line a Mind has answered the room on");
+        let rig = quiet_rig();
+        let answered = vec![crate::chat_client::ContextLine { sender: "@ann:chat".into(), text: "welcome".into(), at_unix_ms: 1500 }];
+        rig.say(BOB, ChatDelivery { context: answered, ..general(2, "@other:chat", "me too, hello") });
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a Mind who was not in the exchange is not woken by it");
+        let rig = quiet_rig();
+        rig.say(BOB, ChatDelivery { context: vec![crate::chat_client::ContextLine { sender: "@ann:chat".into(), text: "welcome".into(), at_unix_ms: 1500 }], ..general(3, "@other:chat", "Bob, you too?") });
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "unless the line addresses her");
+    }
+
+    #[test]
+    fn a_minds_own_line_a_notice_an_edit_a_tag_or_an_operator_opens_no_floor() {
+        for (line, why) in [
+            (general(1, "@ann:chat", "hello everyone!"), "a Mind's line"),
+            (ChatDelivery { form: Form::Notice, ..general(2, "@newcomer:chat", "hello everyone!") }, "a notice"),
+            (ChatDelivery { form: Form::Edit, ..general(3, "@newcomer:chat", "hello everyone!") }, "an edit"),
+            (general(4, "@op:chat", "hello everyone!"), "the operator's line (a member's alone opens it)"),
+        ] {
+            let rig = quiet_rig();
+            said_in_general(&rig, line);
+            assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "{why}");
+        }
+        let rig = quiet_rig();
+        said_in_general(&rig, ChatDelivery { mentions: vec!["@bob:chat".into()], ..general(5, "@newcomer:chat", "hello") });
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a line that tags one Mind is hers alone, not the floor's");
+        let rig = quiet_rig();
+        steward(&rig, BOB, "GameCult/Swarm", &["Zed"]);
+        said_in_general(&rig, general(6, "@newcomer:chat", "is Zed down?"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a line that names a project belongs to its steward, not the floor");
+    }
+
+    #[test]
+    fn the_open_floor_is_judged_the_same_from_the_pending_lines_and_from_the_simulators_room() {
+        // Never-acted Minds of the roster, eligible: the pick breaks to the lowest slug, in both.
+        let who = |slug: &str, eligible: bool| (Addressee::new(&format!("@{slug}:chat"), [slug]), tempo::Standing { slug: slug.into(), eligible, waited_s: None, last_turn_ms: None, topic_permille: 0, addressed_by_member: false });
+        let (zed, ann) = (who("zed", true), who("ann", true));
+        let line = general(1, "@newcomer:chat", "hello everyone!");
+        fn hear<'a>(minds: &[&'a (Addressee, tempo::Standing)], open: &[bool], line: &ChatDelivery) -> Vec<Hearer<'a>> {
+            minds.iter().zip(open).map(|(mind, open)| Hearer { addressee: &mind.0, delivery: line.clone(), open: *open, standing: mind.1.clone() }).collect()
+        }
+        assert_eq!(floor_to(&hear(&[&zed, &ann], &[true, true], &line), Speaker::Member, BEAT_S), Some(1), "ann sorts before zed");
+        assert_eq!(floor_to(&hear(&[&zed, &ann], &[true, false], &line), Speaker::Member, BEAT_S), Some(0), "a Mind for whom a Mind has spoken in the room is not a candidate");
+        let busy = who("ann", false);
+        assert_eq!(floor_to(&hear(&[&zed, &busy], &[true, true], &line), Speaker::Member, BEAT_S), Some(0), "a busy Mind is not picked");
+        assert_eq!(floor_to(&hear(&[&zed, &ann], &[true, true], &line), Speaker::Mind, BEAT_S), None);
+    }
     #[test]
     fn the_exchange_holds_to_the_millisecond_of_the_window() {
         let window = 30 * MINUTE;

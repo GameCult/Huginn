@@ -449,13 +449,16 @@ pub(crate) struct LineFacts {
     pub own_room: bool,
     /// She has spoken in the room's current exchange: the lines before this one that follow each other without a long gap.
     pub in_exchange: bool,
+    /// No Mind of the roster has spoken in the line's room within the exchange window before it. `line_facts` sets it from
+    /// the lines; the caller leaves it set only for the Mind the floor falls to (`floor_to`), and `wakes` reads it as hers.
+    pub open_floor: bool,
 }
 
 /// Fail-safe: a caller that has not counted the Mind run is at the cap, so a Mind's line wakes no one; the room facts
 /// are unknown, so none opens a wake.
 impl Default for LineFacts {
     fn default() -> Self {
-        Self { mind_run: usize::MAX, own_room: false, in_exchange: false }
+        Self { mind_run: usize::MAX, own_room: false, in_exchange: false, open_floor: false }
     }
 }
 
@@ -500,6 +503,7 @@ pub(crate) fn line_facts(lines: &[FactLine], her: &str, minds: &[String], own_ro
                 mind_run,
                 own_room: own_rooms.iter().any(|room| room == line.room),
                 in_exchange: lines[..at].iter().any(|earlier| earlier.room == line.room && earlier.sender == her && earlier.at_ms >= since),
+                open_floor: !lines[..at].iter().any(|earlier| earlier.room == line.room && earlier.at_ms >= since && minds.iter().any(|mind| *mind == earlier.sender)),
             }
         })
         .collect()
@@ -538,11 +542,55 @@ pub(crate) fn wakes(who: &Addressee, delivery: &ChatDelivery, speaker: Speaker, 
     }
     let addressed = is_for(who, delivery);
     if speaker.human() {
-        let wakes = addressed || facts.own_room || facts.in_exchange;
+        let wakes = addressed || facts.own_room || facts.in_exchange || (speaker == Speaker::Member && facts.open_floor);
         return wakes.then_some(if addressed { WakeCause::AddressedByHuman } else { WakeCause::Human });
     }
     let explicit = delivery.mentions.iter().any(|id| id == who.matrix_id()) || matches!(delivery.basis, Some(Basis::Tag | Basis::Reply));
     (explicit && facts.mind_run < MIND_RUN_BACKSTOP).then_some(WakeCause::AddressedByMind)
+}
+
+/// One Mind that has a line pending, as the open floor sees her: the line as her mouth gave it, whether its room's floor is open
+/// to her (`LineFacts::open_floor`), and her standing in the beat's pick.
+pub(crate) struct Hearer<'a> {
+    pub addressee: &'a Addressee,
+    pub delivery: ChatDelivery,
+    pub open: bool,
+    pub standing: Standing,
+}
+
+/// The one Mind an open line falls to, as an index into `hearers`: a member's untagged new message in a public room that
+/// names no Mind of the roster, when no Mind has spoken there within the exchange window. She is the beat's pick
+/// (`tempo::pick`) among the hearers whose floor is open, so the poll and the simulator choose the same one. None when the
+/// line is not open or no hearer is eligible.
+pub(crate) fn floor_to(hearers: &[Hearer], speaker: Speaker, beat_s: u32) -> Option<usize> {
+    let line = &hearers.first()?.delivery;
+    let open = speaker == Speaker::Member
+        && line.form == Form::Message
+        && !hearers.iter().any(|hearer| hearer.delivery.is_direct || !hearer.delivery.mentions.is_empty() || is_for(hearer.addressee, &hearer.delivery));
+    if !open {
+        return None;
+    }
+    let candidates: Vec<usize> = (0..hearers.len()).filter(|at| hearers[*at].open).collect();
+    let standings: Vec<Standing> = candidates.iter().map(|at| hearers[*at].standing.clone()).collect();
+    tempo::pick(&standings, beat_s).map(|at| candidates[at])
+}
+
+/// Every Mind's standing in the pick, from the heartbeat's state: eligible when idle and released.
+fn standings_of(rows: &[Row], state: &HeartbeatState, now: DateTime<Utc>, config: &Config) -> Vec<Standing> {
+    rows.iter()
+        .map(|row| {
+            let last = state.last_turn_at.get(&row.slug().0).copied();
+            Standing {
+                slug: row.slug().0.clone(),
+                eligible: row.idle(),
+                waited_s: last.map(|turn| u64::try_from((now - turn).num_seconds()).unwrap_or(0)),
+                last_turn_ms: last.map(|turn| turn.timestamp_millis()),
+                // The seam for topic subscriptions (a later cut): a Mind's nearest subscription scores her deliveries here.
+                topic_permille: 0,
+                addressed_by_member: row.addressed_by_member(config),
+            }
+        })
+        .collect()
 }
 
 impl Config {
@@ -606,6 +654,56 @@ fn read_pending(chat: &dyn Chat) -> Result<Vec<ChatDelivery>> {
         all.extend(page);
     }
     Ok(all)
+}
+
+/// The facts of each of a row's pending lines (in seq order, as `pending`), the open floor narrowed to the events in `taken`.
+fn row_facts(row: &Row, pending: &[&ChatDelivery], minds: &[String], taken: &[String]) -> Vec<LineFacts> {
+    let mut facts = pending_facts(pending, row.addressee.matrix_id(), minds, &row.own_rooms);
+    for (delivery, facts) in pending.iter().zip(&mut facts) {
+        facts.open_floor &= taken.contains(&delivery.event_id);
+    }
+    facts
+}
+
+/// Per row, the events whose open floor falls to her: each pending line is judged once, over every row that holds it, and a
+/// line some Mind already took (a handled key for its event) is not judged again.
+fn floors(rows: &[Row], state: &HeartbeatState, now: DateTime<Utc>, config: &Config, minds: &[String]) -> Vec<Vec<String>> {
+    let standings = standings_of(rows, state, now, config);
+    let sorted: Vec<Vec<&ChatDelivery>> = rows
+        .iter()
+        .map(|row| {
+            let mut pending: Vec<&ChatDelivery> = row.pending.iter().collect();
+            pending.sort_by_key(|delivery| delivery.seq);
+            pending
+        })
+        .collect();
+    let raw: Vec<Vec<LineFacts>> = rows.iter().zip(&sorted).map(|(row, pending)| pending_facts(pending, row.addressee.matrix_id(), minds, &row.own_rooms)).collect();
+    let mut won: Vec<Vec<String>> = vec![Vec::new(); rows.len()];
+    let mut judged: Vec<&str> = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        for (delivery, facts) in sorted[index].iter().zip(&raw[index]) {
+            let event = delivery.event_id.as_str();
+            let taken = state.handled_mentions.iter().any(|key| key.split_once(':').is_some_and(|(_, held)| held == event));
+            if !facts.open_floor || taken || judged.contains(&event) {
+                continue;
+            }
+            judged.push(event);
+            let hearers: Vec<Hearer> = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(at, other)| {
+                    let place = sorted[at].iter().position(|held| held.event_id == event)?;
+                    Some(Hearer { addressee: &other.addressee, delivery: sorted[at][place].clone(), open: raw[at][place].open_floor, standing: standings[at].clone() })
+                })
+                .collect();
+            if let Some(winner) = floor_to(&hearers, config.speaker(&row.addressee, delivery), config.beat_s)
+                && let Some(at) = rows.iter().position(|other| other.slug().0 == hearers[winner].standing.slug)
+            {
+                won[at].push(event.to_owned());
+            }
+        }
+    }
+    won
 }
 
 struct Row<'a> {
@@ -708,9 +806,11 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
     let mut launches: Vec<String> = Vec::new();
     let mut launched: Vec<Slug> = Vec::new();
 
-    // Off the beat: the operator or another Mind of the roster naming her, once per message. It does not wait for the beat;
-    // it needs her idle and released.
-    for row in &mut rows {
+    // Off the beat: a line that wakes her by `wakes`, once per message. It does not wait for the beat; it needs her idle and
+    // released. The open floor is decided first, over every Mind's pending lines, so one Mind of the roster takes each.
+    let minds: Vec<String> = config.personas.iter().map(|mind| mind.matrix_id.clone()).collect();
+    let floor = floors(&rows, &state, now, config, &minds);
+    for (index, row) in rows.iter_mut().enumerate() {
         if !row.idle() {
             continue;
         }
@@ -718,8 +818,7 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
         let mentioned = {
             let mut pending: Vec<&ChatDelivery> = row.pending.iter().collect();
             pending.sort_by_key(|delivery| delivery.seq);
-            let minds: Vec<String> = config.personas.iter().map(|mind| mind.matrix_id.clone()).collect();
-            let facts = pending_facts(&pending, row.addressee.matrix_id(), &minds, &row.own_rooms);
+            let facts = row_facts(row, &pending, &minds, &floor[index]);
             pending
                 .into_iter()
                 .zip(facts)
@@ -731,6 +830,13 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
         match wake(organs, row) {
             Woke::Started => {
                 state.handled_mentions.push(key);
+                // The floor lines she took are taken: no other Mind is picked for them.
+                for event in &floor[index] {
+                    let taken = format!("{}:{event}", slug.0);
+                    if !state.handled_mentions.contains(&taken) {
+                        state.handled_mentions.push(taken);
+                    }
+                }
                 let excess = state.handled_mentions.len().saturating_sub(MENTIONS_KEPT);
                 state.handled_mentions.drain(..excess);
                 state.last_turn_at.insert(slug.0.clone(), now);
@@ -745,21 +851,7 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
 
     // On the beat: when the beat has passed, one wake for the winner of the pick.
     let due = (now - state.last_beat_at).num_seconds() >= i64::from(beat_s);
-    let standings: Vec<Standing> = rows
-        .iter()
-        .map(|row| {
-            let last = state.last_turn_at.get(&row.slug().0).copied();
-            Standing {
-                slug: row.slug().0.clone(),
-                eligible: row.idle(),
-                waited_s: last.map(|turn| u64::try_from((now - turn).num_seconds()).unwrap_or(0)),
-                last_turn_ms: last.map(|turn| turn.timestamp_millis()),
-                // The seam for topic subscriptions (a later cut): a Mind's nearest subscription scores her deliveries here.
-                topic_permille: 0,
-                addressed_by_member: row.addressed_by_member(config),
-            }
-        })
-        .collect();
+    let standings = standings_of(&rows, &state, now, config);
     // A winner whose unit cannot start loses the beat to the next of the pick, so
     // one failing Mind never starves the others; a wake ends the beat.
     let mut passed: Vec<Standing> = standings.clone();

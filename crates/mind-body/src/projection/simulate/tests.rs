@@ -108,7 +108,7 @@ fn ask(from: &str, says: &str, speaker: Speaker, facts: LineFacts) -> Option<Wak
 }
 
 fn facts(own_room: bool, in_exchange: bool) -> LineFacts {
-    LineFacts { mind_run: 0, own_room, in_exchange }
+    LineFacts { mind_run: 0, own_room, in_exchange, open_floor: false }
 }
 
 #[test]
@@ -173,12 +173,14 @@ fn t_w1_same_facts_both_paths() {
         .collect();
     let pending: Vec<&ChatDelivery> = deliveries.iter().collect();
     let polled = pending_facts(&pending, LIBBY, &cast, &own);
-    let by_sim: Vec<Option<WakeCause>> = heard.iter().map(|at| wakes(&libby, &lines[*at].delivery(*at, LIBBY, &lines), speaker(&lines[*at]), simulated[*at])).collect();
-    let by_poll: Vec<Option<WakeCause>> = heard.iter().zip(&polled).map(|(at, facts)| wakes(&libby, &lines[*at].delivery(*at, LIBBY, &lines), speaker(&lines[*at]), *facts)).collect();
+    // The open floor is the caller's, narrowed to the pick; this test judges the rest.
+    let closed = |facts: LineFacts| LineFacts { open_floor: false, ..facts };
+    let by_sim: Vec<Option<WakeCause>> = heard.iter().map(|at| wakes(&libby, &lines[*at].delivery(*at, LIBBY, &lines), speaker(&lines[*at]), closed(simulated[*at]))).collect();
+    let by_poll: Vec<Option<WakeCause>> = heard.iter().zip(&polled).map(|(at, facts)| wakes(&libby, &lines[*at].delivery(*at, LIBBY, &lines), speaker(&lines[*at]), closed(*facts))).collect();
     assert_eq!(by_sim, by_poll);
     assert_eq!(by_sim, vec![None, Some(WakeCause::Human), Some(WakeCause::Human), Some(WakeCause::AddressedByMind), None], "a general line before she spoke, one in her exchange, her room, a Mind's tag, a general line after the exchange lapsed");
     for (at, facts) in heard.iter().zip(&polled) {
-        assert_eq!((facts.mind_run, facts.own_room, facts.in_exchange), (simulated[*at].mind_run, simulated[*at].own_room, simulated[*at].in_exchange), "line {at}");
+        assert_eq!((facts.mind_run, facts.own_room, facts.in_exchange, facts.open_floor), (simulated[*at].mind_run, simulated[*at].own_room, simulated[*at].in_exchange, simulated[*at].open_floor), "line {at}");
     }
     assert_eq!(polled.iter().map(|facts| facts.mind_run).collect::<Vec<_>>(), vec![0, 1, 0, 0, 0], "her line, then a human's line that ends the run, then a Mind's tag after both");
 }
@@ -1100,4 +1102,27 @@ fn t4_x5_timeline_the_note_carries_and_nothing_gates_the_welcome() {
     let libby_state = &members.iter().find(|member| member.entry.id == LIBBY).unwrap().state;
     assert!(libby_state["thoughtMemory"]["shortTerm"].as_array().unwrap().iter().any(|entry| entry["id"] == id), "the note stays in her state");
     assert_eq!(run["metrics"]["personas"]["Libby"]["memories"]["written"], 1, "{}", run["metrics"]["personas"]);
+}
+
+/// A newcomer's untagged hello in a public room, said at `round`, appended to a plan.
+fn hello(path: &Path, round: usize) {
+    let mut text = std::fs::read_to_string(path).unwrap();
+    text.push_str(&format!("[[message]]\nfrom = \"@newcomer:gamecult.org\"\nname = \"Newcomer\"\nroom = \"#minds:gamecult.org\"\nround = {round}\nsays = \"hello everyone!\"\n"));
+    std::fs::write(path, text).unwrap();
+}
+
+#[test]
+fn an_open_hello_wakes_one_persona_and_a_second_after_her_answer_wakes_no_extra_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = bare_plan(dir.path(), 3, "");
+    hello(&path, 0);
+    hello(&path, 2);
+    let (_, run) = run_plan(&path, &chatty());
+    let turns = turns(&run);
+    // The poll's rule, over the same two never-acted Minds: the pick breaks to the lowest slug, `eureka` before `libby`.
+    assert_eq!(turns.len(), 2, "one Mind per hello, the same one: {turns:?}");
+    assert!(turns.iter().all(|(_, persona, why)| *persona == turns[0].1 && why == "human"), "{turns:?}");
+    assert_eq!(turns.iter().map(|(round, _, _)| *round).collect::<Vec<_>>(), vec![1, 2]);
+    let first = run["transcript"].as_array().unwrap().iter().find(|line| line["woke"] == "human").unwrap();
+    assert_eq!(first["from"], TOBIAH, "{first}");
 }
