@@ -329,10 +329,8 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     let done = done_events(&trace);
     let mut oldest_of_room = BTreeSet::new();
     let (aside, waking): (Vec<Waking>, Vec<Waking>) = waking_all.into_iter().filter(|line| !done.contains(line.event)).partition(|line| oldest_of_room.insert(line.room) && strikes(&trace, line.event) >= STRIKES);
-    // The key of every record and send of this start: the newest seq the mouth holds and how long her trace is, so no clock
-    // names a turn. A start that leaves neither changed re-sends its turns under the same ids, which the mouth answers as the
-    // sends they already were.
-    let stem = format!("s{}-n{}", deliveries.last().map_or(0, |delivery| delivery.seq), trace.len());
+    // The key of this start's records in her trace: how long it is, so a record that landed is never written over.
+    let stem = format!("n{}", trace.len());
     // The rooms to take a turn in, oldest waking line first; a start no line woke is the beat's.
     let mut rooms: Vec<&str> = Vec::new();
     for line in &waking {
@@ -383,7 +381,11 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         settle(&taken, &mut acked);
     }
     for (index, room) in rooms.iter().enumerate() {
-        let key = format!("{stem}-t{index}");
+        // The turn's own key, which names its sends: an answer is the answer to the oldest line it wakes on, so a start that
+        // finds the line still pending (the record did not land, or the ack is held below it) sends it under the id it already
+        // went out under, and the mouth answers it as the send it was. A beat answers no line and is a fresh speech each start.
+        let key = waking.iter().find(|line| line.room == *room).map_or_else(|| format!("b{began_ms}-t{index}"), |line| format!("l{}", line.event));
+        let record_key = format!("{stem}-t{index}");
         let now = (start.clock)();
         let past = match start.trace.records() {
             Ok(records) => history(&records),
@@ -433,7 +435,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         }
         // Her lines went out when the record says so, whether or not the trace could keep it: the decision is the turn's and
         // the ack follows it. A trace that cannot be written loses her memory of the turn, never the answer to her line.
-        if let Err(fault) = start.trace.record(&key, &turn.record) {
+        if let Err(fault) = start.trace.record(&record_key, &turn.record) {
             eprintln!("mind-persona: the record of turn {key} was not appended: {fault:#}");
         }
         taken.push(Turn { room: (*room).to_owned(), decided: turn.record.get("failed").is_none(), put_refused });
