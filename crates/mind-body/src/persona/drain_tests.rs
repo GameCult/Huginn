@@ -155,6 +155,11 @@ const REFUSED: &str = "the model's turn ended early: Refusal";
 /// A failure that is the body's: no answer came.
 const OUTAGE: &str = "the connector did not answer: unavailable";
 
+/// A failure that is the line's: the model answered, and refused it.
+const REFUSED: &str = "the model's turn ended early: Refusal";
+/// A failure that is the body's: no answer came.
+const OUTAGE: &str = "the connector did not answer: unavailable";
+
 /// The recorded model, failing any call whose prompt carries `marker`: a turn that holds the marked line fails.
 struct Flaky {
     inner: Scripted,
