@@ -881,6 +881,20 @@ mod wake_rule {
     }
 
     #[test]
+    fn every_open_line_a_mind_took_in_one_wake_is_taken_and_a_line_tagging_anyone_is_not_open() {
+        let rig = quiet_rig();
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        said_in_general(&rig, general(2, "@other:chat", "hello, I am new too"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+        rig.end_unit(ANN);
+        rig.advance(1);
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "her one turn took both lines: Bob is not picked for the second");
+        let rig = quiet_rig();
+        said_in_general(&rig, ChatDelivery { mentions: vec!["@alice:chat".into()], ..general(3, "@newcomer:chat", "hello alice") });
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a line that tags a person is not the floor's");
+    }
+
+    #[test]
     fn a_minds_own_line_a_notice_an_edit_a_tag_or_an_operator_opens_no_floor() {
         for (line, why) in [
             (general(1, "@ann:chat", "hello everyone!"), "a Mind's line"),

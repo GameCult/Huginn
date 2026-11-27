@@ -542,7 +542,7 @@ pub(crate) fn wakes(who: &Addressee, delivery: &ChatDelivery, speaker: Speaker, 
     }
     let addressed = is_for(who, delivery);
     if speaker.human() {
-        let wakes = addressed || facts.own_room || facts.in_exchange || (speaker == Speaker::Member && facts.open_floor);
+        let wakes = addressed || facts.own_room || facts.in_exchange || facts.open_floor;
         return wakes.then_some(if addressed { WakeCause::AddressedByHuman } else { WakeCause::Human });
     }
     let explicit = delivery.mentions.iter().any(|id| id == who.matrix_id()) || matches!(delivery.basis, Some(Basis::Tag | Basis::Reply));
@@ -563,9 +563,8 @@ pub(crate) struct Hearer<'a> {
 /// (`tempo::pick`) among the hearers whose floor is open, so the poll and the simulator choose the same one. None when the
 /// line is not open or no hearer is eligible.
 pub(crate) fn floor_to(hearers: &[Hearer], speaker: Speaker, beat_s: u32) -> Option<usize> {
-    let line = &hearers.first()?.delivery;
+    hearers.first()?;
     let open = speaker == Speaker::Member
-        && line.form == Form::Message
         && !hearers.iter().any(|hearer| hearer.delivery.is_direct || !hearer.delivery.mentions.is_empty() || is_for(hearer.addressee, &hearer.delivery));
     if !open {
         return None;
