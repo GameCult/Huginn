@@ -102,7 +102,8 @@ fn k28_a_search_finds_an_older_change_by_her_words() {
         }
     }
     let forge = Forge(std::cell::RefCell::default(), true);
-    assert_eq!(repo_read(&forge, "GameCult/Bifrost?q=consent receipt").unwrap(), "- #89 Chat sign-in gates on a live consent receipt (pull request merged, opened by heimdall, 2026-11-12)");
+    assert_eq!(repo_read(&forge, "GameCult/Bifrost?q=consent receipt").unwrap(), format!("- #89 Chat sign-in gates on a live consent receipt (pull request merged, opened by heimdall, 2026-11-12)
+{TITLES_ONLY}"));
     assert_eq!(forge.0.borrow()[0], "/api/v1/repos/GameCult/Bifrost/issues?state=all&q=consent%20receipt&limit=10");
     assert_eq!(repo_read(&Forge(std::cell::RefCell::default(), false), "GameCult/Bifrost?q=nothing here"), Err(ReadFailure::NotFound));
     assert_eq!(ReadRequest::Repo("GameCult/Bifrost?q=consent receipt".into()).what(her()), "a search of GameCult/Bifrost for \"consent receipt\"");
@@ -120,10 +121,13 @@ fn r7_a_fixture_search_matches_the_titles_of_its_recorded_changes() {
     .unwrap();
     let since = Utc::now();
     let search = |target: &str| fixture.read(&ReadRequest::Repo(target.into()), since);
-    assert_eq!(search("GameCult/Bifrost?q=consent receipt"), Ok("- #89 Consent receipt for door grants".into()));
-    assert_eq!(search("GameCult/Bifrost?q=body"), Ok("- #89 Consent receipt for door grants".into()), "the body counts as the forge's does");
+    assert_eq!(search("GameCult/Bifrost?q=consent receipt"), Ok(format!("- #89 Consent receipt for door grants
+{TITLES_ONLY}")));
+    assert_eq!(search("GameCult/Bifrost?q=body"), Ok(format!("- #89 Consent receipt for door grants
+{TITLES_ONLY}")), "the body counts as the forge's does");
     assert_eq!(search("GameCult/Bifrost?q=consent rec"), Err(ReadFailure::NotFound), "whole words only");
-    assert_eq!(search("gamecult/bifrost?q=Consent"), Ok("- #89 Consent receipt for door grants".into()), "the repo's own changes only, case-blind");
+    assert_eq!(search("gamecult/bifrost?q=Consent"), Ok(format!("- #89 Consent receipt for door grants
+{TITLES_ONLY}")), "the repo's own changes only, case-blind");
     assert_eq!(search("GameCult/Bifrost?q=consent signature"), Err(ReadFailure::NotFound));
     assert_eq!(search("gamecult/BIFROST#90"), Ok("Sign-in gate".into()), "a recorded read by its normal form");
 }
@@ -189,5 +193,23 @@ fn r9_a_fixture_search_says_the_number_once() {
     let fixture: ReadFixture = serde_json::from_value(serde_json::json!([{ "kind": "repo", "target": "GameCult/Bifrost#87", "text": "#87 Merge pages and notices (opened by heimdall, merged)
 
 Prove both." }])).unwrap();
-    assert_eq!(fixture.read(&ReadRequest::Repo("GameCult/Bifrost?q=merge pages".into()), Utc::now()), Ok("- #87 Merge pages and notices (opened by heimdall, merged)".into()));
+    assert_eq!(fixture.read(&ReadRequest::Repo("GameCult/Bifrost?q=merge pages".into()), Utc::now()), Ok(format!("- #87 Merge pages and notices (opened by heimdall, merged)
+{TITLES_ONLY}")));
+}
+
+/// R19, Heimdall: he described a pull request's contents after a read that returned only titles. Every read whose result
+/// is titles says so, and a read that returns the text does not.
+#[test]
+fn a_read_that_returns_only_titles_says_the_contents_were_not_read() {
+    let fixture: ReadFixture = serde_json::from_value(serde_json::json!([
+        { "kind": "repo", "target": "GameCult/Bifrost#87", "text": "#87 Merge pages and notices\nThe body." }
+    ]))
+    .unwrap();
+    let search = fixture.read(&ReadRequest::Repo("GameCult/Bifrost?q=merge pages".into()), Utc::now()).unwrap();
+    assert!(search.ends_with(TITLES_ONLY) && TITLES_ONLY.contains("contents were not read"), "{search}");
+    let opened = fixture.read(&ReadRequest::Repo("GameCult/Bifrost#87".into()), Utc::now()).unwrap();
+    assert!(!opened.contains(TITLES_ONLY), "a read of the text is not titles only: {opened}");
+    let named = rulings_text([("Ruling one", None), ("Ruling two", Some("The text."))]).unwrap();
+    assert!(named.ends_with(TITLES_ONLY), "{named}");
+    assert!(!rulings_text([("Ruling two", Some("The text."))]).unwrap().contains(TITLES_ONLY));
 }

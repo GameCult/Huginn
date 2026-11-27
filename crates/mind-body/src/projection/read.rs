@@ -475,7 +475,7 @@ fn fixture_search(entries: &[ReadEntry], request: &ReadRequest) -> Option<String
             (of.to_lowercase() == repo && (search_finds(words, title) || search_finds(words, body))).then(|| format!("- #{number} {title}"))
         })
         .collect();
-    (!listed.is_empty()).then(|| listed.join("\n"))
+    (!listed.is_empty()).then(|| format!("{}\n{TITLES_ONLY}", listed.join("\n")))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -511,7 +511,7 @@ impl LiveReads {
         if items.is_empty() {
             return Err(ReadFailure::NotFound);
         }
-        Ok(items.iter().map(|item| format!("- {}", facts_words(&item.facts))).collect::<Vec<_>>().join("\n"))
+        Ok(format!("{}\n{TITLES_ONLY}", items.iter().map(|item| format!("- {}", facts_words(&item.facts))).collect::<Vec<_>>().join("\n")))
     }
 
     fn rulings(&self, slug: &str, since: DateTime<Utc>) -> Result<String, ReadFailure> {
@@ -547,11 +547,20 @@ impl LiveReads {
     }
 }
 
+/// The line that ends a read whose result is titles and nothing of what they head (map 16.35, R19): she reads it with the
+/// list, so she does not describe the contents of what she only saw named.
+pub(crate) const TITLES_ONLY: &str = "Only titles were returned here; the contents were not read.";
+
 /// What a campaign read shows, live and in the simulator alike (map 16.25.8): each ruling, newest first, at most
 /// `RULINGS_SHOWN`, as `- {title}: {ruling}`, or `- {title}` when no ruling text is held. None is not found.
 pub(crate) fn rulings_text<'a>(rulings: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> Result<String, ReadFailure> {
-    let shown: Vec<String> = rulings.into_iter().take(RULINGS_SHOWN as usize).map(|(title, ruling)| ruling.map_or_else(|| format!("- {title}"), |ruling| format!("- {title}: {ruling}"))).collect();
-    if shown.is_empty() { Err(ReadFailure::NotFound) } else { Ok(shown.join("\n")) }
+    let rulings: Vec<(&str, Option<&str>)> = rulings.into_iter().take(RULINGS_SHOWN as usize).collect();
+    let shown: Vec<String> = rulings.iter().map(|(title, ruling)| ruling.map_or_else(|| format!("- {title}"), |ruling| format!("- {title}: {ruling}"))).collect();
+    if shown.is_empty() {
+        return Err(ReadFailure::NotFound);
+    }
+    let titled = rulings.iter().any(|(_, ruling)| ruling.is_none());
+    Ok(if titled { format!("{}\n{TITLES_ONLY}", shown.join("\n")) } else { shown.join("\n") })
 }
 
 fn forge_text(forge: &dyn ForgeGet, path: &str) -> Result<String, ReadFailure> {
@@ -596,7 +605,8 @@ fn repo_read(forge: &dyn ForgeGet, target: &str) -> Result<String, ReadFailure> 
             Ok(format!("{}
 
 Recent pull requests, merged and closed:
-{}", repo["description"].as_str().unwrap_or_default(), listed.join("
+{}
+{TITLES_ONLY}", repo["description"].as_str().unwrap_or_default(), listed.join("
 ")))
         }
         Some('#') => {
@@ -632,7 +642,7 @@ fn search(forge: &dyn ForgeGet, name: &str, words: &str) -> Result<String, ReadF
             format!("- #{} {} ({} {state}, opened by {}, {})", item["number"], item["title"].as_str().unwrap_or_default(), if pull { "pull request" } else { "issue" }, item["user"]["login"].as_str().unwrap_or("?"), item["created_at"].as_str().unwrap_or_default().get(..10).unwrap_or_default())
         })
         .collect();
-    if listed.is_empty() { Err(ReadFailure::NotFound) } else { Ok(listed.join("\n")) }
+    if listed.is_empty() { Err(ReadFailure::NotFound) } else { Ok(format!("{}\n{TITLES_ONLY}", listed.join("\n"))) }
 }
 
 /// A document of her mind as a recall shows it: its id and the words its kind is known by.
