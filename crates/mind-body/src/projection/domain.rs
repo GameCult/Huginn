@@ -190,17 +190,25 @@ impl MindDomain {
     }
 }
 
+impl MindDomain {
+    fn ask(&self, selection: &Selection) -> Result<PipelineSelectionPage> {
+        let request = HuginnMindRequest::Query { instance: self.client.instance().clone(), selection: selection.clone(), semantic: None };
+        match self.client.call(request).map_err(|_| anyhow!("her mind could not be asked"))? {
+            HuginnMindResponse::Query(page) => Ok(page),
+            HuginnMindResponse::Refused(_) => bail!("her mind refused the read"),
+            _ => bail!("her mind answered a read with something else"),
+        }
+    }
+
+    /// The repos she stewards in force (`Org/Repo`), through her read door: the drain's input to `heartbeat::own_rooms`.
+    pub fn stewarded(&self) -> Result<Vec<String>> {
+        stewarded(&|selection| self.ask(selection), &self.client.instance().0)
+    }
+}
+
 impl DomainSource for MindDomain {
     fn read(&self, since: DateTime<Utc>, now: DateTime<Utc>) -> Result<DomainFacts> {
-        let ask = |selection: &Selection| -> Result<PipelineSelectionPage> {
-            let request = HuginnMindRequest::Query { instance: self.client.instance().clone(), selection: selection.clone(), semantic: None };
-            match self.client.call(request).map_err(|_| anyhow!("her mind could not be asked"))? {
-                HuginnMindResponse::Query(page) => Ok(page),
-                HuginnMindResponse::Refused(_) => bail!("her mind refused the read"),
-                _ => bail!("her mind answered a read with something else"),
-            }
-        };
-        read(&ask, &self.client.instance().0, &self.forge, since, now)
+        read(&|selection| self.ask(selection), &self.client.instance().0, &self.forge, since, now)
     }
 }
 
@@ -288,10 +296,8 @@ fn who(provenance: &PipelineProvenance, her: &str) -> Who {
     }
 }
 
-/// Her domain from `since`: her in-force stewardships and her campaigns through `ask` (her door), each stewarded repo's
-/// pull requests through `forge`. Any failure fails the whole read, except a repo that is archived, missing or moved,
-/// which is skipped and named.
-pub(crate) fn read(ask: &Ask, her: &str, forge: &dyn ForgeGet, since: DateTime<Utc>, now: DateTime<Utc>) -> Result<DomainFacts> {
+/// The repos `her` stewards in force, each once.
+pub(crate) fn stewarded(ask: &Ask, her: &str) -> Result<Vec<String>> {
     let mut repos: Vec<String> = Vec::new();
     for item in all(ask, &in_force(of_kind(PipelineKind::Stewardship)))? {
         if let PipelineFacts::Stewardship { instance, repo, .. } = &item.facts
@@ -301,6 +307,14 @@ pub(crate) fn read(ask: &Ask, her: &str, forge: &dyn ForgeGet, since: DateTime<U
             repos.push(repo.0.clone());
         }
     }
+    Ok(repos)
+}
+
+/// Her domain from `since`: her in-force stewardships and her campaigns through `ask` (her door), each stewarded repo's
+/// pull requests through `forge`. Any failure fails the whole read, except a repo that is archived, missing or moved,
+/// which is skipped and named.
+pub(crate) fn read(ask: &Ask, her: &str, forge: &dyn ForgeGet, since: DateTime<Utc>, now: DateTime<Utc>) -> Result<DomainFacts> {
+    let repos = stewarded(ask, her)?;
     let slugs: Vec<String> = all(ask, &in_force(of_kind(PipelineKind::Campaign)))?.iter().map(|item| root(item).to_owned()).collect::<BTreeSet<_>>().into_iter().collect();
     let mut campaigns: Vec<CampaignFacts> = slugs.iter().map(|slug| CampaignFacts { slug: slug.clone(), rulings: Vec::new() }).collect();
     if !slugs.is_empty() {

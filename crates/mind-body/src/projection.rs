@@ -217,7 +217,7 @@ pub struct Request {
     pub last_heard: Vec<(String, u64)>,
     /// The ids each earlier projection selected, oldest first, for freshness: read from her records (`turn::history`).
     pub recent: Vec<Vec<String>>,
-    /// The rooms that are hers, by the key the lines carry: a simulation's plan. The live body records none yet.
+    /// The rooms that are hers, by the key the lines carry: live from `heartbeat::own_rooms` (the rooms named for her stewarded repos), simulated from the plan.
     pub own_rooms: Vec<String>,
     /// The record of her last turn, which her packet opens with what came of (`outcome::outcome_of`): the Interpreter's
     /// decision under `interpreter` and the receipts of the lines that went out under `posted`, or `failed`. Read from her
@@ -296,7 +296,7 @@ fn read_room(chat: &dyn MouthReader, request: &Request, own: &Addressee) -> (Roo
             display: delivery.sender_display.clone(),
             text: delivery.text.clone(),
             at_ms: delivery.at_unix_ms,
-            // The heartbeat's rule, the one that woke her: never a second opinion here. Under humans_pace a human's line in
+            // The heartbeat's rule, the one that woke her: never a second opinion here. A human's line in
             // her own room always wakes her, so it is to her, as a direct message is (the plan's or unit's `own_rooms`).
             to_her: is_for(own, delivery) || (request.own_rooms.contains(&delivery.room_alias) && delivery.sender != request.own_sender && !request.minds.contains(&delivery.sender)),
             event: delivery.event_id.clone(),

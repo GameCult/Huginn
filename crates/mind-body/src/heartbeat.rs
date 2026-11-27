@@ -421,28 +421,13 @@ impl Speaker {
     }
 }
 
-/// Which lines wake a Persona off the beat. `Live` is the heartbeat's rule today and the only one `poll` uses; the rest
-/// are what desk question `po-mind-wakes-mind` weighs, run in `mind-persona project --simulate` until it is answered.
-/// The beat is not here: every policy has it, and it wakes one Persona by `tempo::pick`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum WakePolicy {
-    /// The operator or another Mind addressing her (`is_for`). A member's line does not.
-    Live,
-    /// Ruling `persona-only-wake-humans-in-rooms`: a line addressing her, from anyone, and any human line in her rooms.
-    Ruled,
-    /// Ruling `persona-only-humans-pace`: a human's line wakes her in her own room (a direct message, or a room that is
-    /// hers); in a public room only when it addresses her or continues an exchange she is in. A Mind's line wakes her
-    /// only by an explicit mention (a Matrix mention of her or a reply to her, never a name in prose), in any room, and
-    /// only while fewer than this many Mind lines in a row came before it across her rooms (`LineFacts::mind_run`): the
-    /// backstop.
-    HumansPace(usize),
-    /// `Ruled`, with at most this many lines in her current Mind-only run (`LineFacts::mind_run`) before a human must
-    /// speak where it runs: a Mind's line past the cap wakes no one.
-    NamesWithCap(usize),
-    /// The swarm's old loop, a control: any line in her rooms but her own.
-    AllMessages,
-}
+/// The backstop of the wake rule: a Mind's explicit mention wakes her only while fewer than this many Mind lines in a row
+/// came before it across her rooms (`LineFacts::mind_run`).
+pub(crate) const MIND_RUN_BACKSTOP: usize = 4;
+
+/// She is in a room's exchange when she has spoken there within this many minutes before the line: others talking on does
+/// not keep her in it. A simulation plan may set another window; the live poll uses this one.
+pub(crate) const EXCHANGE_MINUTES: i64 = 30;
 
 /// Why a line wakes her, strongest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
@@ -451,18 +436,15 @@ pub(crate) enum WakeCause {
     AddressedByHuman,
     Human,
     AddressedByMind,
-    /// A Mind's line that does not address her: only the control wakes on it.
-    Mind,
 }
 
-/// What the room says about a line, beside the line: the facts a policy may weigh. The live poll knows none of them yet
-/// and passes the default; `Live` reads none.
+/// What the room says about a line, beside the line: the facts `wakes` weighs, from `line_facts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LineFacts {
     /// How many lines her current Mind-only run held before this one: one run across every room she sees, so a loop
     /// cannot dodge the backstop by changing rooms, and ended only by a human's line in a room the run has lines in.
     pub mind_run: usize,
-    /// The line is in a room of hers: a direct message (the delivery says so) or a room configured as hers.
+    /// The line is in a room of hers: a direct message, or a room named for a repo she stewards (`own_rooms`).
     pub own_room: bool,
     /// She has spoken in the room's current exchange: the lines before this one that follow each other without a long gap.
     pub in_exchange: bool,
@@ -476,31 +458,72 @@ impl Default for LineFacts {
     }
 }
 
-/// Whether a line in her rooms wakes `who` off the beat under `policy`, and why. The one owner of the wake rule: the
-/// heartbeat's poll asks it with `Live`, the simulator with the policy under test.
-pub(crate) fn wakes(policy: WakePolicy, who: &Addressee, delivery: &ChatDelivery, speaker: Speaker, facts: LineFacts) -> Option<WakeCause> {
+/// One line of the rooms she sees, as `line_facts` weighs it: who said it, where, and when.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FactLine<'a> {
+    pub sender: &'a str,
+    pub room: &'a str,
+    pub at_ms: u64,
+    pub is_direct: bool,
+}
+
+/// The facts of every line of an ordered list of the lines she sees, hers included: the one owner of the Mind run, her
+/// rooms and her exchange, for the live poll and the simulator alike. `minds` is every Mind of the roster, her too.
+pub(crate) fn line_facts(lines: &[FactLine], her: &str, minds: &[String], own_rooms: &[String], window_ms: u64) -> Vec<LineFacts> {
+    let mut run = 0usize;
+    let mut run_rooms: Vec<&str> = Vec::new();
+    lines
+        .iter()
+        .enumerate()
+        .map(|(at, line)| {
+            let mind_run = run;
+            if minds.iter().any(|mind| mind == line.sender) {
+                run += 1;
+                run_rooms.push(line.room);
+            } else if run_rooms.contains(&line.room) {
+                run = 0;
+                run_rooms.clear();
+            }
+            let since = line.at_ms.saturating_sub(window_ms);
+            LineFacts {
+                mind_run,
+                own_room: line.is_direct || own_rooms.iter().any(|room| room == line.room),
+                in_exchange: lines[..at].iter().any(|earlier| earlier.room == line.room && earlier.sender == her && earlier.at_ms >= since),
+            }
+        })
+        .collect()
+}
+
+/// Which of `aliases` are her own rooms: those named for a repo she stewards (`#huginn:gamecult.org` for `GameCult/Huginn`),
+/// case-blind. A direct message is hers by `FactLine::is_direct`, not by name.
+pub fn own_rooms<'a>(repos: impl IntoIterator<Item = &'a str>, aliases: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let names: Vec<&str> = repos.into_iter().map(|repo| repo.rsplit_once('/').map_or(repo, |(_, name)| name)).collect();
+    let mut found: Vec<String> = Vec::new();
+    for alias in aliases {
+        let local = alias.strip_prefix('#').map(|rest| rest.split_once(':').map_or(rest, |(local, _)| local));
+        if local.is_some_and(|local| names.iter().any(|name| name.eq_ignore_ascii_case(local))) && !found.iter().any(|held| held == alias) {
+            found.push(alias.to_owned());
+        }
+    }
+    found
+}
+
+/// Whether a line in her rooms wakes `who` off the beat, and why: the one owner of the wake rule, asked by the heartbeat's
+/// poll and by the simulator. A human's line wakes her in her own room (a direct message, or a room named for a repo she
+/// stewards), and in a public room only when it addresses her or continues an exchange she is in. A Mind's line wakes
+/// her only by an explicit mention (a Matrix mention of her or a reply to her, never a name in prose), in any room, and
+/// only while fewer than `MIND_RUN_BACKSTOP` Mind lines in a row came before it across her rooms.
+pub(crate) fn wakes(who: &Addressee, delivery: &ChatDelivery, speaker: Speaker, facts: LineFacts) -> Option<WakeCause> {
     if speaker == Speaker::Her {
         return None;
     }
     let addressed = is_for(who, delivery);
-    let human = speaker.human();
-    let cause = match (human, addressed) {
-        (true, true) => WakeCause::AddressedByHuman,
-        (true, false) => WakeCause::Human,
-        (false, true) => WakeCause::AddressedByMind,
-        (false, false) => WakeCause::Mind,
-    };
-    let wakes = match policy {
-        WakePolicy::Live => addressed && matches!(speaker, Speaker::Operator | Speaker::Mind),
-        WakePolicy::Ruled => human || addressed,
-        WakePolicy::HumansPace(cap) => {
-            let explicit = delivery.mentions.iter().any(|id| id == who.matrix_id()) || matches!(delivery.basis, Some(Basis::Tag | Basis::Reply));
-            if human { addressed || delivery.is_direct || facts.own_room || facts.in_exchange } else { explicit && facts.mind_run < cap }
-        }
-        WakePolicy::NamesWithCap(cap) => human || (addressed && facts.mind_run < cap),
-        WakePolicy::AllMessages => true,
-    };
-    wakes.then_some(cause)
+    if speaker.human() {
+        let wakes = addressed || delivery.is_direct || facts.own_room || facts.in_exchange;
+        return wakes.then_some(if addressed { WakeCause::AddressedByHuman } else { WakeCause::Human });
+    }
+    let explicit = delivery.mentions.iter().any(|id| id == who.matrix_id()) || matches!(delivery.basis, Some(Basis::Tag | Basis::Reply));
+    (explicit && facts.mind_run < MIND_RUN_BACKSTOP).then_some(WakeCause::AddressedByMind)
 }
 
 impl Config {
@@ -516,6 +539,34 @@ impl Config {
             Speaker::Member
         }
     }
+}
+
+/// The facts of each of `pending` (in seq order), over the lines she can see: every delivery's context lines before it,
+/// then the delivery, merged in time order and each line once. The mouth's context is the room's own earlier lines, hers
+/// among them, so the Mind run and her exchange read as the simulator's room gives them.
+pub(crate) fn pending_facts(pending: &[&ChatDelivery], her: &str, minds: &[String], own_rooms: &[String]) -> Vec<LineFacts> {
+    let mut lines: Vec<(FactLine, Option<usize>)> = Vec::new();
+    for (index, delivery) in pending.iter().enumerate() {
+        let room = delivery.room_alias.as_str();
+        for context in &delivery.context {
+            if !lines.iter().any(|(held, _)| held.room == room && held.sender == context.sender && held.at_ms == context.at_unix_ms) {
+                lines.push((FactLine { sender: &context.sender, room, at_ms: context.at_unix_ms, is_direct: delivery.is_direct }, None));
+            }
+        }
+        match lines.iter_mut().find(|(held, _)| held.room == room && held.sender == delivery.sender && held.at_ms == delivery.at_unix_ms) {
+            Some((_, slot)) => *slot = Some(index),
+            None => lines.push((FactLine { sender: &delivery.sender, room, at_ms: delivery.at_unix_ms, is_direct: delivery.is_direct }, Some(index))),
+        }
+    }
+    lines.sort_by_key(|(line, _)| line.at_ms);
+    let facts = line_facts(&lines.iter().map(|(line, _)| *line).collect::<Vec<_>>(), her, minds, own_rooms, u64::try_from(EXCHANGE_MINUTES * 60_000).unwrap_or_default());
+    let mut of = vec![LineFacts::default(); pending.len()];
+    for ((_, slot), facts) in lines.iter().zip(facts) {
+        if let Some(index) = slot {
+            of[*index] = facts;
+        }
+    }
+    of
 }
 
 /// The mouth pages a pending answer, so fewer deliveries may come than wait.
@@ -546,6 +597,8 @@ struct Row<'a> {
     pending: Vec<ChatDelivery>,
     /// Whom a delivery may address in her: her roster names and her projects' names as the last poll that read her pending chat left them.
     addressee: Addressee,
+    /// Her rooms among the pending deliveries': those named for a repo she stewards, as the last poll read her stewardships.
+    own_rooms: Vec<String>,
     note: String,
 }
 
@@ -608,7 +661,7 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
         // Her last-read names when the table holds her, else her roster names alone.
         let roster = Addressee::new(&seat.who.matrix_id, [seat.who.public_name.as_str(), seat.who.handle.as_str()]);
         let kept = stored_addressing.minds.iter().find(|stored| stored.matrix_id() == seat.who.matrix_id).cloned().unwrap_or_else(|| roster.clone());
-        let mut row = Row { seat, released, busy, pending: vec![], addressee: kept, note: String::new() };
+        let mut row = Row { seat, released, busy, pending: vec![], addressee: kept, own_rooms: vec![], note: String::new() };
         // Pending chat, read-only, for a released Mind.
         if row.released {
             match read_pending(seat.chat) {
@@ -621,7 +674,10 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
             // Her projects' names address her too; read only when something is pending. A failed read keeps her last-read row.
             if !row.pending.is_empty() {
                 match stewardships_of(seat.mind) {
-                    Ok((names, repos)) => row.addressee = roster.with_stewardships(names, repos),
+                    Ok((names, repos)) => {
+                        row.own_rooms = own_rooms(repos.iter().map(|repo| repo.0.as_str()), row.pending.iter().map(|delivery| delivery.room_alias.as_str()));
+                        row.addressee = roster.with_stewardships(names, repos);
+                    }
                     Err(error) => row.note = format!("{} stewardship names unread: {error}", row.note).trim().to_string(),
                 }
             }
@@ -643,10 +699,13 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
         let mentioned = {
             let mut pending: Vec<&ChatDelivery> = row.pending.iter().collect();
             pending.sort_by_key(|delivery| delivery.seq);
+            let minds: Vec<String> = config.personas.iter().map(|mind| mind.matrix_id.clone()).collect();
+            let facts = pending_facts(&pending, row.addressee.matrix_id(), &minds, &row.own_rooms);
             pending
                 .into_iter()
-                .filter(|delivery| wakes(WakePolicy::Live, &row.addressee, delivery, config.speaker(&row.addressee, delivery), LineFacts::default()).is_some())
-                .map(|delivery| format!("{}:{}", slug.0, delivery.event_id))
+                .zip(facts)
+                .filter(|(delivery, facts)| wakes(&row.addressee, delivery, config.speaker(&row.addressee, delivery), *facts).is_some())
+                .map(|(delivery, _)| format!("{}:{}", slug.0, delivery.event_id))
                 .find(|key| !state.handled_mentions.contains(key))
         };
         let Some(key) = mentioned else { continue };

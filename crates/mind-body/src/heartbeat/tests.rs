@@ -391,10 +391,12 @@ fn the_operator_naming_a_persona_wakes_her_at_once_off_the_beat_and_once_per_mes
 }
 
 #[test]
-fn another_mind_naming_a_persona_wakes_her_once_off_the_beat() {
+fn another_mind_tagging_a_persona_wakes_her_once_off_the_beat_and_a_name_in_prose_does_not() {
     let rig = quiet_rig();
     rig.say(BOB, delivery(1, "@ann:chat", "Bob, a word", &[]));
-    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a Mind of the roster wakes her at once");
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a name in a Mind's prose wakes no one");
+    rig.say(BOB, delivery(2, "@ann:chat", "a word", &["@bob:chat"]));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a Mind of the roster tagging her wakes her at once");
     rig.end_unit(BOB);
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "the same message polled again wakes nobody");
 }
@@ -408,16 +410,13 @@ fn a_mind_naming_no_one_or_herself_wakes_nobody() {
 }
 
 #[test]
-fn a_member_naming_a_persona_wakes_nobody_off_the_beat_but_counts_as_full_urgency_on_it() {
+fn a_member_naming_a_persona_wakes_her_at_once() {
     let rig = Rig::new();
     rig.turn(ANN, 1000);
     rig.turn(BOB, 90);
     rig.beat_fell();
     rig.say(BOB, delivery(1, "@member:chat", "Bob, are you there?", &[]));
-    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a member does not start a turn");
-    rig.advance(900);
-    // Bob waited 990 s x ten for the member addressing him; Ann waited 1900 s x one: Bob wins the beat.
-    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] });
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a member addressing her wakes her off the beat");
     assert_eq!(rig.store.traces.borrow().last().unwrap().instances[BOB].urgency_permille, 1000);
 }
 
@@ -473,20 +472,18 @@ fn a_listed_name_wakes_on_its_exact_spelling_only_and_a_derived_name_in_any_case
 }
 
 #[test]
-fn another_mind_naming_a_project_wakes_its_steward_and_a_member_scores_her_without_waking_her() {
+fn a_member_naming_a_project_wakes_its_steward_and_a_mind_naming_it_in_prose_does_not() {
     let rig = quiet_rig();
     steward(&rig, BOB, "GameCult/BadDaySimulator", &["BDS"]);
     rig.say(BOB, delivery(1, "@ann:chat", "BDS needs a look", &[]));
-    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a Mind of the roster naming her project wakes her");
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a Mind's prose naming her project wakes no one");
     let rig = Rig::new();
     rig.turn(ANN, 1000);
     rig.turn(BOB, 90);
     steward(&rig, BOB, "GameCult/BadDaySimulator", &["BDS"]);
     rig.beat_fell();
     rig.say(BOB, delivery(1, "@member:chat", "is BDS green?", &[]));
-    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a member does not start a turn");
-    rig.advance(900);
-    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "the member's naming scores her at full urgency");
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a member naming her project wakes her");
 }
 
 #[test]
@@ -699,7 +696,7 @@ fn the_file_store_reads_back_the_addressing_it_wrote_to_the_view() {
 }
 
 /// Matrix's word that a message is her DM, a tag or a reply wakes her off the beat from the operator; a notice or an edit never does,
-/// whatever its basis, and a stranger's direct message is delivered but wakes no one.
+/// whatever its basis, and a member's direct message wakes her too.
 #[test]
 fn matrixs_addressing_facts_wake_her_off_the_beat_only_on_a_message_from_the_roster() {
     use crate::chat_client::{Basis, Form};
@@ -722,5 +719,17 @@ fn matrixs_addressing_facts_wake_her_off_the_beat_only_on_a_message_from_the_ros
     }
     let rig = quiet_rig();
     rig.say(BOB, with(1, "@stranger:chat", Some(Basis::Direct), Form::Message));
-    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "the sender gate stays: a stranger's DM is delivered and wakes no one off the beat");
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a member's direct message wakes her: no sender gate");
+}
+
+/// The fact the live poll lacked: a member's unaddressed line in a room named for a repo she stewards wakes her, and the same line
+/// in a room named for nothing of hers does not.
+#[test]
+fn a_member_line_in_a_room_named_for_her_repo_wakes_her_off_the_beat() {
+    let rig = quiet_rig();
+    steward(&rig, BOB, "GameCult/Swarm", &["Zed"]);
+    rig.say(BOB, ChatDelivery { room_alias: "#elsewhere:chat".into(), ..delivery(1, "@member:chat", "what a day", &[]) });
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a public room that is not hers wakes her only by address");
+    rig.say(BOB, delivery(2, "@member:chat", "what a day", &[]));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "#swarm is named for her repo");
 }
