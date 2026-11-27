@@ -78,14 +78,15 @@ impl std::fmt::Display for Failed {
     }
 }
 
-/// Whether a failed turn's reason (the `failed` of its record) belongs to the line it held: the model answered and the answer, or
-/// the input, was the fault (an answer that is not the speech contract, a refusal, an over-long input or output). Transport,
-/// connector, quota, timeout and unavailability are the body's, not the line's: that turn is retried, never counted. The
-/// reasons are the ones this module and the Interpreter write; one not named here is the body's.
-pub(crate) fn belongs_to_the_line(reason: &str) -> bool {
-    reason == "the answer is not the speech contract"
-        || ["Refusal", "ContextWindow", "MaxOutputTokens"].iter().any(|stop| reason == format!("the model's turn ended early: {stop}"))
-        || ["ResultSize", "InvalidRequest"].iter().any(|kind| reason == format!("the provider failed the call: {kind}"))
+/// The failures that are outages: the turn's reason (the `failed` of its record) says no answer could be had, not that the
+/// answer was bad. One list, and the only one: a turn that fails this way is retried on every start and never counts as a
+/// strike against a line; every other reason, named anywhere or not at all, does. The reasons are the ones this module
+/// writes: the connector did not answer or refused the call, or the provider failed the call with one of these kinds.
+const OUTAGE_PREFIXES: [&str; 2] = ["the connector did not answer", "the connector refused the call"];
+const OUTAGE_KINDS: [&str; 4] = ["RateLimited", "Unavailable", "Timeout", "Authentication"];
+
+pub(crate) fn is_transient(reason: &str) -> bool {
+    OUTAGE_PREFIXES.iter().any(|prefix| reason.starts_with(prefix)) || OUTAGE_KINDS.iter().any(|kind| reason == format!("the provider failed the call: {kind}"))
 }
 
 impl Failed {

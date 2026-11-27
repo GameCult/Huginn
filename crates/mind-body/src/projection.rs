@@ -47,7 +47,7 @@ use crate::heartbeat::HeartbeatView;
 
 pub use domain::{DomainFacts, DomainSource, HttpForge, MindDomain};
 pub use narrate::{Answer, Continued, Failed, KitModel, Model, Reasoning, Spent, Turn, connector_key};
-pub(crate) use narrate::belongs_to_the_line;
+pub(crate) use narrate::is_transient;
 pub use read::{LiveReads, ReadFailure, ReadFixture, ReadRequest, ReadSource};
 pub use select::TurnKind;
 pub(crate) use commit::apply as apply_commit;

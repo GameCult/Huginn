@@ -541,13 +541,63 @@ fn t_l2_an_outage_and_a_refusal_are_one_strike() {
     assert!(set_aside(&rig) && rig.held_seqs().is_empty(), "the second refusal is the second strike");
 }
 
+/// The outages are one list; every other reason, named or not, is a strike.
 #[test]
-fn t_l2_only_the_lines_own_failures_are_strikes() {
-    use crate::projection::belongs_to_the_line as line_own;
-    for reason in ["the answer is not the speech contract", "the model's turn ended early: Refusal", "the model's turn ended early: ContextWindow", "the provider failed the call: InvalidRequest", "the provider failed the call: ResultSize"] {
-        assert!(line_own(reason), "{reason}");
+fn t_l2_the_outages_are_one_list_and_every_other_failure_is_a_strike() {
+    use crate::projection::is_transient;
+    for reason in ["the provider failed the call: RateLimited", "the provider failed the call: Unavailable", "the provider failed the call: Timeout", "the provider failed the call: Authentication", "the connector did not answer: x", "the connector refused the call: Y"] {
+        assert!(is_transient(reason), "{reason}");
     }
-    for reason in ["the provider failed the call: RateLimited", "the provider failed the call: Unavailable", "the provider failed the call: Timeout", "the provider failed the call: Authentication", "the provider failed the call: Provider", "the connector did not answer: x", "the connector refused the call: Y", "something new"] {
-        assert!(!line_own(reason), "{reason}");
+    for reason in [
+        "the answer is not the speech contract",
+        "the model's turn ended early: Refusal",
+        "the model's turn ended early: ContextWindow",
+        "the model's turn ended early: MaxOutputTokens",
+        "the provider failed the call: InvalidRequest",
+        "the provider failed the call: ResultSize",
+        "the provider failed the call: Provider",
+        "the request is not a valid connector request",
+        "something nobody has named yet",
+    ] {
+        assert!(!is_transient(reason), "{reason}");
     }
+}
+
+/// Soul's probe: a later line that shares the room with a poison line is not struck for it.
+#[test]
+fn t_l2_a_line_that_arrived_after_the_poison_line_is_not_set_aside_for_sharing_its_room() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "FAILME one")]);
+    rig.run(failing(REFUSED));
+    rig.mouth.held.borrow_mut().push(line(2, &room(1), META, "two"));
+    rig.run(failing(REFUSED));
+    rig.run(failing(REFUSED));
+    let aside: Vec<Value> = rig.trace.rows.borrow().iter().filter_map(|(_, record)| record.get("set_aside").cloned()).collect();
+    assert_eq!(aside.len(), 1, "one set-aside record: {aside:?}");
+    assert_eq!(aside[0][0]["event"], "$e1", "the poison line, and only it");
+    assert_eq!(sends_to(&rig, &room(1)), 1, "start 3 answered the second line, which no longer reads the first");
+    assert!(rig.held_seqs().is_empty());
+}
+
+/// A room of poison lines is peeled one at a time, two failed turns each, oldest first; a good line behind them is answered.
+#[test]
+fn t_l2_a_room_of_poison_lines_is_peeled_one_at_a_time_oldest_first() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "FAILME one"), line(2, &room(1), META, "FAILME two"), line(3, &room(1), META, "FAILME three")]);
+    for _ in 0..7 {
+        rig.run(failing(REFUSED));
+    }
+    let aside: Vec<Value> = rig.trace.rows.borrow().iter().filter_map(|(_, record)| record.get("set_aside").map(|lines| lines[0]["event"].clone())).collect();
+    assert_eq!(aside, [json!("$e1"), json!("$e2"), json!("$e3")]);
+    assert_eq!(rig.trace.rows.borrow().iter().filter(|(_, record)| record.get("failed").is_some()).count(), 6, "two failed turns for each line, never more");
+    assert!(rig.held_seqs().is_empty());
+}
+
+/// A failure nobody has named is a strike too: a room that fails for a reason of its own cannot hold the ack forever.
+#[test]
+fn t_l2_a_failure_nobody_named_cannot_hold_the_ack_forever() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "FAILME one"), line(2, &room(2), META, "fine")]);
+    for _ in 0..3 {
+        rig.run(failing("her room could not be read"));
+    }
+    assert!(set_aside(&rig));
+    assert!(rig.held_seqs().is_empty(), "the ack passed the line: {:?}", rig.held_seqs());
 }

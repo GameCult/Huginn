@@ -41,7 +41,7 @@ use crate::address::{Addressee, addresses, is_for, localpart};
 use crate::chat_client::{Basis, Chat, ChatDelivery, TailLine};
 use crate::control::{ControlSource, Effective, HeldReason, derive};
 use crate::heartbeat::{HeartbeatView, Speaker, own_rooms, pending_facts, read_pending, wakes};
-use crate::projection::{belongs_to_the_line, DomainSource, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, apply_commit, history, own_addressee as heard_as, take};
+use crate::projection::{is_transient, DomainSource, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, apply_commit, history, own_addressee as heard_as, take};
 
 /// The admitting agent's name on what her Persona admitted; `self_run::inbox` still reads her briefs by it.
 pub const AGENT: &str = "mind-persona";
@@ -281,10 +281,10 @@ fn done_events(records: &[Value]) -> BTreeSet<&str> {
     done
 }
 
-/// How many of her turns that held `event` failed for a reason that is the line's (`belongs_to_the_line`): an outage, quota stop or
-/// connector failure is the body's, retried, and no strike.
+/// How many strikes her trace charges `event`: a failed turn that was not an outage (`is_transient`) charged one to the
+/// oldest line it was waking on, the room's held turn, and to no other line it happened to share the room with.
 fn strikes(records: &[Value], event: &str) -> usize {
-    records.iter().filter(|record| record["failed"].as_str().is_some_and(belongs_to_the_line) && record["held"].as_array().is_some_and(|held| held.iter().any(|id| id == event))).count()
+    records.iter().filter(|record| record["strike"] == event).count()
 }
 
 fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
@@ -321,21 +321,15 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         .map(|(delivery, _)| Waking { seq: delivery.seq, room: delivery.room_alias.as_str(), event: delivery.event_id.as_str() })
         .collect();
     let woken = !waking_all.is_empty();
-    // A line her trace shows decided is not waking again, whatever else in the queue is still stuck; one whose turns failed
-    // twice is set aside, acked past with no third turn.
+    // A line her trace shows decided is not waking again, whatever else in the queue is still stuck. The oldest line of a
+    // room with two strikes is set aside and acked past, that line only: the room's later lines are tried without it.
     let done = done_events(&trace);
-    let (aside, waking): (Vec<Waking>, Vec<Waking>) = waking_all.into_iter().filter(|line| !done.contains(line.event)).partition(|line| strikes(&trace, line.event) >= STRIKES);
+    let mut oldest_of_room = BTreeSet::new();
+    let (aside, waking): (Vec<Waking>, Vec<Waking>) = waking_all.into_iter().filter(|line| !done.contains(line.event)).partition(|line| oldest_of_room.insert(line.room) && strikes(&trace, line.event) >= STRIKES);
     // The key of every record and send of this start: the newest seq the mouth holds and how long her trace is, so no clock
     // names a turn. A start that leaves neither changed re-sends its turns under the same ids, which the mouth answers as the
     // sends they already were.
     let stem = format!("s{}-n{}", deliveries.last().map_or(0, |delivery| delivery.seq), trace.len());
-    if !aside.is_empty() {
-        let lines: Vec<Value> = aside.iter().map(|line| json!({ "room": line.room, "event": line.event })).collect();
-        eprintln!("mind-persona: {} waking line(s) failed {STRIKES} turns and were set aside: {lines:?}", lines.len());
-        if let Err(fault) = start.trace.record(&format!("{stem}-a"), &json!({ "set_aside": lines, "at": began.to_rfc3339() })) {
-            eprintln!("mind-persona: the record of the lines set aside was not appended: {fault:#}");
-        }
-    }
     // The rooms to take a turn in, oldest waking line first; a start no line woke is the beat's.
     let mut rooms: Vec<&str> = Vec::new();
     for line in &waking {
@@ -374,7 +368,15 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
             }
         }
     };
-    if rooms.is_empty() {
+    // A line set aside is recorded, then acked past before the room's turn, so that turn reads the room without it.
+    if !aside.is_empty() {
+        let lines: Vec<Value> = aside.iter().map(|line| json!({ "room": line.room, "event": line.event })).collect();
+        eprintln!("mind-persona: {} waking line(s) failed {STRIKES} turns and were set aside: {lines:?}", lines.len());
+        if let Err(fault) = start.trace.record(&format!("{stem}-a"), &json!({ "set_aside": lines, "at": began.to_rfc3339() })) {
+            eprintln!("mind-persona: the record of the lines set aside was not appended: {fault:#}");
+        }
+    }
+    if rooms.is_empty() || !aside.is_empty() {
         settle(&taken, &mut acked);
     }
     for (index, room) in rooms.iter().enumerate() {
@@ -408,6 +410,12 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         // What the turn held, for the starts after it to read: which lines she has decided, and which she has failed on.
         turn.record["room"] = json!(room);
         turn.record["held"] = json!(deliveries.iter().filter(|delivery| delivery.room_alias == **room).map(|delivery| delivery.event_id.as_str()).collect::<Vec<_>>());
+        // A failure that is no outage is a strike against the oldest line this turn was waking on, and no other.
+        if turn.record["failed"].as_str().is_some_and(|reason| !is_transient(reason))
+            && let Some(line) = waking.iter().find(|line| line.room == *room)
+        {
+            turn.record["strike"] = json!(line.event);
+        }
         let mut put_refused = false;
         if turn.record.get("failed").is_none() && turn.state != state {
             match put_applied(start.persona.as_ref(), &state, &turn, &key, now, start.clock.as_ref()) {
