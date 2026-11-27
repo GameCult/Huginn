@@ -78,6 +78,16 @@ impl std::fmt::Display for Failed {
     }
 }
 
+/// Whether a failed turn's reason (the `failed` of its record) belongs to the line it held: the model answered and the answer, or
+/// the input, was the fault (an answer that is not the speech contract, a refusal, an over-long input or output). Transport,
+/// connector, quota, timeout and unavailability are the body's, not the line's: that turn is retried, never counted. The
+/// reasons are the ones this module and the Interpreter write; one not named here is the body's.
+pub(crate) fn belongs_to_the_line(reason: &str) -> bool {
+    reason == "the answer is not the speech contract"
+        || ["Refusal", "ContextWindow", "MaxOutputTokens"].iter().any(|stop| reason == format!("the model's turn ended early: {stop}"))
+        || ["ResultSize", "InvalidRequest"].iter().any(|kind| reason == format!("the provider failed the call: {kind}"))
+}
+
 impl Failed {
     fn without_usage(reason: impl Into<String>) -> Self {
         Self { reason: reason.into(), usage: None }

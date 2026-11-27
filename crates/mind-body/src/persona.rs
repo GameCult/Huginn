@@ -41,7 +41,7 @@ use crate::address::{Addressee, addresses, is_for, localpart};
 use crate::chat_client::{Basis, Chat, ChatDelivery, TailLine};
 use crate::control::{ControlSource, Effective, HeldReason, derive};
 use crate::heartbeat::{HeartbeatView, Speaker, own_rooms, pending_facts, read_pending, wakes};
-use crate::projection::{DomainSource, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, apply_commit, history, own_addressee as heard_as, take};
+use crate::projection::{belongs_to_the_line, DomainSource, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, apply_commit, history, own_addressee as heard_as, take};
 
 /// The admitting agent's name on what her Persona admitted; `self_run::inbox` still reads her briefs by it.
 pub const AGENT: &str = "mind-persona";
@@ -281,9 +281,10 @@ fn done_events(records: &[Value]) -> BTreeSet<&str> {
     done
 }
 
-/// How many of her turns that held `event` failed.
+/// How many of her turns that held `event` failed for a reason that is the line's (`belongs_to_the_line`): an outage, quota stop or
+/// connector failure is the body's, retried, and no strike.
 fn strikes(records: &[Value], event: &str) -> usize {
-    records.iter().filter(|record| record.get("failed").is_some() && record["held"].as_array().is_some_and(|held| held.iter().any(|id| id == event))).count()
+    records.iter().filter(|record| record["failed"].as_str().is_some_and(belongs_to_the_line) && record["held"].as_array().is_some_and(|held| held.iter().any(|id| id == event))).count()
 }
 
 fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
