@@ -6,6 +6,7 @@ use serde_json::json;
 
 use super::*;
 use crate::chat_client::{ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, ChatPending, ChatRead, ChatSendReceipt, Refusal};
+use crate::projection::commit::Applied;
 use crate::projection::harness::fixture_request;
 use crate::projection::harness::tests::{Scripted, control, harness, room};
 use crate::projection::narrate::PROJECTOR_OPENING;
@@ -116,7 +117,7 @@ fn t_l1_failed_turn_record() {
     let request = fixture_request(&harness, &fixture, Some(state.clone()), 3, Some(1), Through::Interpreter);
     let taken = take(&organs, &request, &mouth(&chat), "run-t1", fixture.now);
     assert!(chat.sent.borrow().is_empty(), "a failed turn sends nothing");
-    assert_eq!(taken.failed(), Some("the provider failed the call: Overloaded"));
+    assert_eq!(taken.record["failed"].as_str(), Some("the provider failed the call: Overloaded"));
     let mut keys: Vec<&str> = taken.record.as_object().unwrap().keys().map(String::as_str).collect();
     keys.retain(|key| !matches!(*key, "selected" | "at" | "committed"));
     assert_eq!(keys, ["failed"], "the record holds the failure alone beside what every record carries");

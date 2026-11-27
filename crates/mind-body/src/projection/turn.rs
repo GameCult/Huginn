@@ -8,7 +8,7 @@ use std::cell::Cell;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-use super::commit::{self, Applied};
+use super::commit;
 use super::{Organs, Request, project};
 use crate::chat_client::{Chat, ChatSendRequest, SendBasis};
 
@@ -71,13 +71,6 @@ pub(crate) struct Taken {
     pub report: Value,
     pub record: Value,
     pub state: Value,
-}
-
-impl Taken {
-    /// The reason the turn failed, when it did: a failed call is a failure, never a silence.
-    pub(crate) fn failed(&self) -> Option<&str> {
-        self.record["failed"].as_str()
-    }
 }
 
 /// One turn: `project` through the Interpreter, each said line through `actuator.send`, each amendment through

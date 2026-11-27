@@ -504,7 +504,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
             rounds_of.resize(lines.len(), round);
             causes.resize(lines.len(), Some(cause));
             held_to_schema(&member.entry.name, &id, &taken.state, &key)?;
-            let failed = taken.failed().map(str::to_owned);
+            let failed = taken.record["failed"].as_str().map(str::to_owned);
             // A line is seen by her only through a wake whose record carries a decision (K65, map 16.34.3): a failed wake
             // sees nothing, so its lines wake her again and show again, as the live mouth hands out a delivery until it is
             // acked. Only the room she read is seen. A later step that broke (`broke_after`) still sees: a decision stands.
