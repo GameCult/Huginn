@@ -370,6 +370,35 @@ pub(crate) enum MemoryRefusal {
     MemoryUnlisted,
 }
 
+impl MemoryRefusal {
+    /// Whether the Interpreter can mend it by saying the note again (`decide_in`): its wording, not its count.
+    fn retryable(self) -> bool {
+        matches!(self, Self::MemoryLong | Self::Echo)
+    }
+
+    /// The reason in plain words, as the Interpreter is told it when a note goes back to it once.
+    fn why(self) -> String {
+        match self {
+            Self::MemoryEmpty => "it said nothing".to_owned(),
+            Self::MemoryLong => format!("it is over {MEMORY_BYTES} bytes; keep it shorter"),
+            Self::Echo => format!("it repeats someone's words from what reached the person or what they read, {ECHO_MIN_WORDS} words or more in a row; no one's line is kept as a memory, so say it in words of its own"),
+            Self::OverMemories => "one answer keeps at most four notes".to_owned(),
+            Self::MemoryUnlisted => "it names no memory listed".to_owned(),
+        }
+    }
+}
+
+/// What a note is measured against (`quotes`): the bodies she was shown and read, less her own drafts of this wake. A
+/// heard line that quotes her draft back, or a read that holds it, is her words coming back, so a note may carry them
+/// (R19, Libby's draft lost); the rest of the line, and every other line, still counts.
+fn without_drafts(bodies: &[String], found: &Drafts) -> Vec<String> {
+    bodies
+        .iter()
+        .map(|body| found.drafts.iter().filter(|draft| !draft.text.trim().is_empty()).fold(body.clone(), |text, draft| text.replace(draft.text.as_str(), " ")))
+        .filter(|body| !body.trim().is_empty())
+        .collect()
+}
+
 /// Where in her wake a decision falls (map 16.22.3): what was decided earlier this wake (none for her first segment),
 /// where her new segment begins in her prose, what she has read so far this wake, and her earlier segments with their
 /// bridges, as the Interpreter is shown them. Drafts are numbered across the wake, and each decision decides every draft
@@ -727,32 +756,68 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
     // What she remembers of this moment, and which of her listed memories it settles (map 16.35.4): proposals the commit
     // applies (`commit::apply`), each held to code's structural checks. A memory carries no one's line: one that echoes
     // what she was shown or read, or quotes a run of it, is refused, so no heard words reach the Projector by way of her
-    // state (I16.7).
+    // state (I16.7). Her own drafts are hers: words of them that a heard line or a read quotes back are not what it
+    // measures a note against (`without_drafts`). A note refused for its wording (`MemoryRefusal::retryable`) goes back to
+    // the Interpreter once, with code's plain reason, and the second answer is held to the same checks and stands.
     let mut proposals: Vec<Value> = Vec::new();
     let mut memory_refused: Vec<Value> = Vec::new();
     let mut about_dropped: Vec<String> = Vec::new();
     let mut remembered = 0usize;
-    for proposed in parsed.remember {
-        let text = proposed.text.trim();
-        let reason = if text.is_empty() {
-            Some(MemoryRefusal::MemoryEmpty)
-        } else if text.len() > MEMORY_BYTES {
-            Some(MemoryRefusal::MemoryLong)
-        } else if quotes(text, &bodies) {
-            Some(MemoryRefusal::Echo)
-        } else if remembered >= MEMORIES_MAX {
-            Some(MemoryRefusal::OverMemories)
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
-            memory_refused.push(json!({ "act": "remember", "text": text, "reason": reason }));
-            continue;
+    let note_bodies = without_drafts(&bodies, &found);
+    let mut batch = parsed.remember;
+    let mut retried = false;
+    loop {
+        let mut again: Vec<(String, MemoryRefusal)> = Vec::new();
+        for proposed in batch {
+            let text = proposed.text.trim();
+            let reason = if text.is_empty() {
+                Some(MemoryRefusal::MemoryEmpty)
+            } else if text.len() > MEMORY_BYTES {
+                Some(MemoryRefusal::MemoryLong)
+            } else if quotes(text, &note_bodies) {
+                Some(MemoryRefusal::Echo)
+            } else if remembered >= MEMORIES_MAX {
+                Some(MemoryRefusal::OverMemories)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                if reason.retryable() && !retried {
+                    again.push((text.to_owned(), reason));
+                } else {
+                    memory_refused.push(json!({ "act": "remember", "text": text, "reason": reason }));
+                }
+                continue;
+            }
+            remembered += 1;
+            let (about, unknown): (Vec<String>, Vec<String>) = proposed.about.into_iter().partition(|id| shown(id));
+            about_dropped.extend(unknown);
+            proposals.push(json!({ "kind": "remember", "text": text, "about": about, "importance": proposed.importance.clamp(0.0, 1.0), "private": proposed.private, "room": room }));
         }
-        remembered += 1;
-        let (about, unknown): (Vec<String>, Vec<String>) = proposed.about.into_iter().partition(|id| shown(id));
-        about_dropped.extend(unknown);
-        proposals.push(json!({ "kind": "remember", "text": text, "about": about, "importance": proposed.importance.clamp(0.0, 1.0), "private": proposed.private, "room": room }));
+        if again.is_empty() {
+            break;
+        }
+        let refused_notes: String = again.iter().map(|(text, reason)| format!("- \"{text}\": {}\n", reason.why())).collect();
+        let asking = format!("{prompt}\n\nSome notes in an earlier answer to this were refused:\n{refused_notes}Answer the speech contract again. Only `remember` is read this time: say each refused note you still want kept in words of its own, or leave it out. Everything else in your earlier answer is settled.");
+        let request_id = format!("{segment_id}:{attempt}");
+        let (usage, second) = match model.ask(&request_id, &tuning.interpreter.model, &asking, Some(SPEECH_SCHEMA)) {
+            Ok(answer) => (answer.usage, serde_json::from_str::<Answer>(&answer.text).ok().map(|answer| answer.remember)),
+            Err(failed) => (failed.usage, None),
+        };
+        decision["calls"].as_array_mut().into_iter().for_each(|calls| calls.push(json!({ "usage": usage, "retry": false, "memory_retry": true })));
+        let first_refusals = again.iter().map(|(text, reason)| json!({ "text": text, "reason": reason })).collect::<Vec<_>>();
+        match second {
+            Some(second) => {
+                decision["memory_retried"] = json!(first_refusals);
+                batch = second;
+                retried = true;
+            }
+            // No second answer: the first refusals stand.
+            None => {
+                memory_refused.extend(again.iter().map(|(text, reason)| json!({ "act": "remember", "text": text, "reason": reason })));
+                break;
+            }
+        }
     }
     let mut settled: Vec<&str> = Vec::new();
     for id in &parsed.resolve {

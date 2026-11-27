@@ -2055,3 +2055,64 @@ fn t6_notes_past_the_guard_stop_and_the_ones_about_who_is_here_come_first() {
         assert!(packet.sections.notes <= 600, "{:?}", packet.sections);
     }
 }
+
+/// The decision when the recorded Interpreter answers `first`, and `second` to the prompt that sends refused notes back;
+/// with how many times it was sent back.
+fn answered_twice(packet: &Packet, prose: &str, first: Value, second: Value) -> (Value, usize) {
+    let sent_back = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let counted = sent_back.clone();
+    let (first, second) = (first.to_string(), second.to_string());
+    let model = Scripted::new(|_| String::new()).interpreting(move |prompt| {
+        if prompt.contains("notes in an earlier answer to this were refused") {
+            counted.set(counted.get() + 1);
+            second.clone()
+        } else {
+            first.clone()
+        }
+    });
+    let decision = decide(&model, "test", packet, "The room is warm.", prose, &Tuning::default());
+    (decision, sent_back.get())
+}
+
+/// R19 (retry, once): a note refused as an echo goes back to the Interpreter once with the plain reason, and a rephrasing is
+/// kept; a second refusal stands as it is reported today, and the note is not sent back a second time.
+#[test]
+fn r19_a_refused_note_is_sent_back_once() {
+    let packet = libby_packet(&[(META, "Meta", X1_META_R1, true)]);
+    let rephrased = "Meta asked Libby to hold the welcome lines and say when they are ready.";
+    let (decision, sent_back) = answered_twice(&packet, X5_LIBBY_R1, json!({ "say": [], "gaps": [], "remember": [note(X1_META_R1, &[META])] }), json!({ "say": [], "gaps": [], "remember": [note(rephrased, &[META])] }));
+    assert_eq!(sent_back, 1, "{decision}");
+    assert_eq!((decision["state"][0]["text"].as_str(), decision.get("memory_refused"), decision["memory_retried"][0]["reason"].as_str()), (Some(rephrased), None, Some("echo")), "{decision}");
+    assert_eq!(decision["calls"].as_array().map(Vec::len), Some(2), "{decision}");
+
+    let (stuck, sent_back) = answered_twice(&packet, X5_LIBBY_R1, json!({ "say": [], "gaps": [], "remember": [note(X1_META_R1, &[META])] }), json!({ "say": [], "gaps": [], "remember": [note(X1_META_R1, &[META])] }));
+    assert_eq!((sent_back, stuck["state"].clone(), stuck["memory_refused"][0]["reason"].as_str()), (1, json!([]), Some("echo")), "{stuck}");
+
+    let long = "Meta asked about welcome lines. ".repeat(30);
+    let (shortened, sent_back) = answered_twice(&packet, X5_LIBBY_R1, json!({ "say": [], "gaps": [], "remember": [note(&long, &[META])] }), json!({ "say": [], "gaps": [], "remember": [note(X5_NOTE, &[META])] }));
+    assert_eq!((sent_back, shortened["state"][0]["text"].as_str(), shortened["memory_retried"][0]["reason"].as_str()), (1, Some(X5_NOTE), Some("memory_long")), "{shortened}");
+
+    // A note refused only for being past the count is not sent back: rephrasing does not make room.
+    let five: Vec<Value> = (1..=5).map(|n| note(&format!("Libby noticed thing number {n} about the welcome."), &[META])).collect();
+    let (counted, sent_back) = answered_twice(&packet, X5_LIBBY_R1, json!({ "say": [], "gaps": [], "remember": five }), json!({ "say": [], "gaps": [] }));
+    assert_eq!((sent_back, counted["memory_refused"][0]["reason"].as_str()), (0, Some("over_memories")), "{counted}");
+}
+
+/// R19 (her own draft): a heard line that quotes her draft back does not make a note carrying that draft an echo, while the
+/// rest of that line, and any other line, still does.
+#[test]
+fn r19_a_note_may_carry_her_own_draft_text() {
+    let draft = "Welcome. Say hello whenever you like, nobody here needs you to have something to fix first.";
+    let heard = format!("Libby, I have your lines here: {draft} Tell Meta when you have changed the second one.");
+    let packet = libby_packet(&[(HER, "Heimdall", &heard, true)]);
+    let prose = format!("Here is the draft. <typed>{draft}</typed>");
+    let carrying = format!("Libby wrote this welcome and is holding it: {draft}");
+    let decision = answered(&packet, &prose, json!({ "say": [], "gaps": [], "remember": [note(&carrying, &[HER])] }));
+    assert_eq!((decision["state"][0]["text"].as_str(), decision.get("memory_refused")), (Some(carrying.as_str()), None), "{decision}");
+    // Without the draft in her wake the same note is her copy of a heard line.
+    let undrafted = answered(&packet, "Here is the draft.", json!({ "say": [], "gaps": [], "remember": [note(&carrying, &[HER])] }));
+    assert_eq!(undrafted["memory_refused"][0]["reason"].as_str(), Some("echo"), "{undrafted}");
+    // The words around her draft are Heimdall's, and still refused.
+    let theirs = answered(&packet, &prose, json!({ "say": [], "gaps": [], "remember": [note("Heimdall said: Tell Meta when you have changed the second one, Libby, he asked.", &[HER])] }));
+    assert_eq!(theirs["memory_refused"][0]["reason"].as_str(), Some("echo"), "{theirs}");
+}
