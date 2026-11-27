@@ -368,6 +368,8 @@ pub(crate) enum MemoryRefusal {
     OverMemories,
     /// A `resolve` id that names no memory listed to the Interpreter.
     MemoryUnlisted,
+    /// A note of the retry's answer past the number of notes sent back: not read, so not kept (`decide_in`).
+    RetryOverflow,
 }
 
 /// Whether the Interpreter can mend a refused note by saying it again (`decide_in`): its wording, not its count.
@@ -383,6 +385,7 @@ fn memory_why(refusal: MemoryRefusal) -> String {
         MemoryRefusal::Echo => format!("it repeats someone's words from what reached the person or what they read, {ECHO_MIN_WORDS} words or more in a row; no one's line is kept as a memory, so say it in words of its own"),
         MemoryRefusal::OverMemories => "one answer keeps at most four notes".to_owned(),
         MemoryRefusal::MemoryUnlisted => "it names no memory listed".to_owned(),
+        MemoryRefusal::RetryOverflow => "the answer to the retry held more notes than were sent back".to_owned(),
     }
 }
 
@@ -796,6 +799,7 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
             }
             if retried {
                 if room_left == 0 {
+                    memory_refused.push(json!({ "act": "remember", "text": text, "reason": MemoryRefusal::RetryOverflow }));
                     continue;
                 }
                 room_left -= 1;
@@ -833,7 +837,10 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
         let asking = format!("{prompt}\n\nSome notes in an earlier answer to this were refused:\n{refused_notes}Answer the speech contract again. Only `remember` is read this time: say each refused note you still want kept in words of its own, or leave it out. Everything else in your earlier answer is settled.");
         let request_id = format!("{segment_id}:{attempt}");
         let (usage, second, failed) = match model.ask(&request_id, &tuning.interpreter.model, &asking, Some(SPEECH_SCHEMA)) {
-            Ok(answer) => (answer.usage, serde_json::from_str::<Answer>(&answer.text).ok().map(|answer| answer.remember), None),
+            Ok(answer) => match serde_json::from_str::<Answer>(&answer.text) {
+                Ok(second) => (answer.usage, Some(second.remember), None),
+                Err(_) => (answer.usage, None, Some("the answer is not the speech contract".to_owned())),
+            },
             Err(failed) => (failed.usage, None, Some(failed.reason)),
         };
         let mut call = json!({ "usage": usage, "retry": false, "memory_retry": true });

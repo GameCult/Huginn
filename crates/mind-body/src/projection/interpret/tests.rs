@@ -2223,3 +2223,42 @@ fn r19_a_draft_that_copies_a_heard_line_does_not_launder_it_into_a_note() {
     let decision = answered(&packet, &prose, json!({ "say": [], "gaps": [], "remember": [note(&format!("Meta said: {X1_META_R1}"), &[META])] }));
     assert_eq!((decision["state"].clone(), decision["memory_refused"][0]["reason"].as_str()), (json!([]), Some("echo")), "{decision}");
 }
+
+/// Soul s2 (own-line-pins-missing; n05 exactly `ECHO_MIN_WORDS` words, n03 a prefix of the joined string): a posted line of
+/// exactly eight words is exempt, and a line is exempt only as whole words: `today` does not cut into `todayish`.
+#[test]
+fn r19_an_eight_word_line_is_exempt_whole_words_only() {
+    let own = "the welcome lines are ready for newcomers today";
+    assert_eq!(span::tokens(own).count(), ECHO_MIN_WORDS);
+    let heard = format!("Libby, here: {own}. Tell Meta when you have changed it.");
+    let packet = with_own_line(libby_packet(&[(HER, "Heimdall", &heard, true)]), own);
+    let carrying = format!("Libby posted that {own}.");
+    let decision = answered(&packet, "Noted.", json!({ "say": [], "gaps": [], "remember": [note(&carrying, &[HER])] }));
+    assert_eq!((decision["state"][0]["text"].as_str(), decision.get("memory_refused")), (Some(carrying.as_str()), None), "{decision}");
+    let longer = "Heimdall: the welcome lines are ready for newcomers todayish and Meta wants them held.";
+    let packet = with_own_line(libby_packet(&[(HER, "Heimdall", longer, true)]), own);
+    let copied = "Heimdall noted welcome lines are ready for newcomers todayish and Meta wants them held.";
+    let decision = answered(&packet, "Noted.", json!({ "say": [], "gaps": [], "remember": [note(copied, &[HER])] }));
+    assert_eq!(decision["memory_refused"][0]["reason"].as_str(), Some("echo"), "{decision}");
+}
+
+/// Soul s2 (cap-drop-unrecorded, retry-parse-fail-no-why): a second-answer note past the number sent back is recorded as
+/// refused with its own reason, and a second answer that is not the contract records why on its call.
+#[test]
+fn r19_a_dropped_retry_note_is_recorded_and_an_unparsable_retry_says_why() {
+    let packet = libby_packet(&[(META, "Meta", X1_META_R1, true)]);
+    let accepted = "Libby told Meta she would hold the welcome lines until Heimdall rules.";
+    let rephrased = "Meta asked Libby to hold the welcome lines and say when they are ready.";
+    let (decision, _, _) = retry_run(
+        &packet,
+        X5_LIBBY_R1,
+        json!({ "say": [], "gaps": [], "remember": [note(X1_META_R1, &[META]), note(accepted, &[META])] }),
+        json!({ "say": [], "gaps": [], "remember": [note("Libby promised Meta to wait for Heimdall's ruling on the welcome lines.", &[META]), note(rephrased, &[META])] }),
+    );
+    assert_eq!(decision["memory_refused"][0]["reason"].as_str(), Some("retry_overflow"), "{decision}");
+    assert_eq!(decision["memory_refused"][0]["text"].as_str(), Some(rephrased), "{decision}");
+    let reply = json!({ "say": [], "gaps": [], "remember": [note(X1_META_R1, &[META])] }).to_string();
+    let scripted = Scripted::new(|_| String::new()).interpreting(move |prompt| if prompt.contains("notes in an earlier answer to this were refused") { "not json".to_owned() } else { reply.clone() });
+    let decision = decide(&scripted, "test", &packet, "The room is warm.", X5_LIBBY_R1, &Tuning::default());
+    assert_eq!((decision["memory_refused"][0]["reason"].as_str(), decision["calls"][1]["failed"].as_str()), (Some("echo"), Some("the answer is not the speech contract")), "{decision}");
+}
