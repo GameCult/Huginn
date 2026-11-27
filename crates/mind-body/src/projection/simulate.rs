@@ -2,7 +2,7 @@
 //! one `project` through the Persona stage, and each one's drafts the Interpreter sends join the room as from her Matrix id, so the
 //! next one hears them.
 //!
-//! Who wakes is the heartbeat's: `heartbeat::wakes` under the plan's `WakePolicy`, over each persona's addressee as the
+//! Who wakes is the heartbeat's: `heartbeat::wakes` over each persona's addressee as the
 //! heartbeat's addressing table holds it (her stewarded projects' names included) when the plan names the table. The
 //! beat is the heartbeat's too: when it falls, one Persona wakes, the winner of `tempo::pick`. Who wakes in a round is
 //! decided from the room as the round opens, as one heartbeat poll decides from the pending it read: a line spoken by a
@@ -42,7 +42,7 @@ use super::tuning;
 use super::{DomainFacts, DomainSource, MouthReader, Organs, ReadFixture, ReadSource, Request, Through, TurnKind, project};
 use crate::address::{Addressee, is_for, localpart};
 use crate::chat_client::ChatPending;
-use crate::heartbeat::{Addressing, DEFAULT_BEAT_S, FileStore, HeartbeatView, LineFacts, Speaker, WakeCause, WakePolicy, addressed_by_member, wakes};
+use crate::heartbeat::{Addressing, DEFAULT_BEAT_S, EXCHANGE_MINUTES, FactLine, FileStore, HeartbeatView, Speaker, WakeCause, addressed_by_member, line_facts, wakes};
 use crate::tempo::{Standing, pick};
 
 /// The most personas a simulation holds: the swarm.
@@ -61,14 +61,12 @@ struct SimFile {
     repeats: usize,
     #[serde(default)]
     seed: u64,
-    #[serde(default = "ruled")]
-    wake: WakePolicy,
     /// The heartbeat's beat, in seconds of simulated time; 0 is no beat.
     #[serde(default = "beat_s")]
     beat_s: u32,
     #[serde(default = "two")]
     round_minutes: i64,
-    /// She is in a room's exchange when she has spoken there within this many minutes before the line (`humans_pace`):
+    /// She is in a room's exchange when she has spoken there within this many minutes before the line:
     /// others talking on does not keep her in it.
     #[serde(default = "exchange_minutes")]
     exchange_minutes: i64,
@@ -94,11 +92,7 @@ fn two() -> i64 {
 }
 
 fn exchange_minutes() -> i64 {
-    30
-}
-
-fn ruled() -> WakePolicy {
-    WakePolicy::Ruled
+    EXCHANGE_MINUTES
 }
 
 fn beat_s() -> u32 {
@@ -115,7 +109,7 @@ struct CastEntry {
     /// Her rooms; none is every room of the plan.
     #[serde(default)]
     rooms: Vec<String>,
-    /// The rooms that are hers, where any human line wakes her under `humans_pace`. Neither the heartbeat's table nor
+    /// The rooms that are hers, where any human line wakes her. Neither the heartbeat's table nor
     /// `persona.env` records which rooms a Mind owns, so the plan says; a direct message is always hers.
     #[serde(default)]
     own_rooms: Vec<String>,
@@ -196,30 +190,6 @@ fn speaker(line: &Line, member: &Member, operators: &[String], cast: &[String]) 
     }
 }
 
-/// For each line, how many Mind lines in a row came before it in her current Mind-only run: one run across every room
-/// she sees, which a human's line ends only when it is in a room the run has lines in. Meta chatting in #eureka does not
-/// end a loop in #minds.
-fn mind_runs(lines: &[Line], cast: &[String], member: &Member) -> Vec<usize> {
-    let mut run = 0usize;
-    let mut run_rooms: Vec<&str> = Vec::new();
-    lines
-        .iter()
-        .map(|line| {
-            let before = run;
-            if line.visible_to(&member.entry.id, &member.rooms) {
-                if cast.contains(&line.from) {
-                    run += 1;
-                    run_rooms.push(&line.room);
-                } else if run_rooms.contains(&line.room.as_str()) {
-                    run = 0;
-                    run_rooms.clear();
-                }
-            }
-            before
-        })
-        .collect()
-}
-
 /// How a Mind's line addressed her, by the evidence `is_for` had, strongest first: a Matrix tag or a reply to her, her
 /// Matrix id written as plain text, or one of her names in the text.
 fn how_addressed(line: &Line, at: usize, member: &Member, lines: &[Line]) -> &'static str {
@@ -233,7 +203,7 @@ fn how_addressed(line: &Line, at: usize, member: &Member, lines: &[Line]) -> &'s
     }
 }
 
-/// One wake: why (the strongest cause among her new lines, under the plan's policy) and, when only Minds' lines caused
+/// One wake: why (the strongest cause among her new lines) and, when only Minds' lines caused
 /// it, the strongest evidence that addressed her and the lines that did.
 struct Woken {
     cause: WakeCause,
@@ -243,25 +213,20 @@ struct Woken {
     by: Vec<Value>,
 }
 
-/// Whether she is in the exchange a line belongs to: she spoke in its room within `window` before it.
-fn in_exchange(lines: &[Line], at: usize, her: &str, window: Duration) -> bool {
-    let line = &lines[at];
-    let since = line.at_ms.saturating_sub(u64::try_from(window.num_milliseconds()).unwrap_or(0));
-    lines[..at].iter().any(|earlier| earlier.room == line.room && earlier.from == her && earlier.at_ms >= since)
-}
-
 /// Her wake, if a line she has not seen wakes her: in the room of the earliest such line, with the strongest cause among
 /// that room's waking lines.
-#[allow(clippy::too_many_arguments, reason = "one wake decision's inputs, each a plan or room fact")]
-fn woken(lines: &[Line], runs: &[usize], seen: &Seen, member: &Member, operators: &[String], cast: &[String], policy: WakePolicy, gap: Duration) -> Option<Woken> {
+fn woken(lines: &[Line], seen: &Seen, member: &Member, operators: &[String], cast: &[String], gap: Duration) -> Option<Woken> {
+    // The lines she sees, and their facts from the heartbeat's one owner of them.
+    let visible: Vec<usize> = (0..lines.len()).filter(|at| lines[*at].visible_to(&member.entry.id, &member.rooms)).collect();
+    let seeing: Vec<FactLine> = visible.iter().map(|at| FactLine { sender: &lines[*at].from, room: &lines[*at].room, at_ms: lines[*at].at_ms, is_direct: lines[*at].dm_to.is_some() }).collect();
+    let facts = line_facts(&seeing, &member.entry.id, cast, &member.entry.own_rooms, u64::try_from(gap.num_milliseconds()).unwrap_or(0));
     let mut found: Vec<(usize, WakeCause)> = Vec::new();
-    for (at, line) in lines.iter().enumerate() {
-        if !unseen(seen, lines, at) || !line.visible_to(&member.entry.id, &member.rooms) {
+    for (at, facts) in visible.into_iter().zip(facts) {
+        if !unseen(seen, lines, at) {
             continue;
         }
-        let delivery = line.delivery(at, &member.entry.id, lines);
-        let facts = LineFacts { mind_run: runs[at], own_room: member.entry.own_rooms.contains(&line.room), in_exchange: in_exchange(lines, at, &member.entry.id, gap) };
-        if let Some(cause) = wakes(policy, &member.addressee, &delivery, speaker(line, member, operators, cast), facts) {
+        let delivery = lines[at].delivery(at, &member.entry.id, lines);
+        if let Some(cause) = wakes(&member.addressee, &delivery, speaker(&lines[at], member, operators, cast), facts) {
             found.push((at, cause));
         }
     }
@@ -285,7 +250,6 @@ fn cause_word(cause: Option<WakeCause>) -> &'static str {
         Some(WakeCause::AddressedByHuman) => "addressed_by_human",
         Some(WakeCause::Human) => "human",
         Some(WakeCause::AddressedByMind) => "addressed_by_mind",
-        Some(WakeCause::Mind) => "mind",
         None => "beat",
     }
 }
@@ -393,7 +357,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
         scripted(round, &mut lines, &mut rounds_of, &mut causes)?;
         let round_at = at_round(round);
         // Decided from the room as the round opens, as a poll decides from the pending it read.
-        let mut woke: Vec<(usize, Option<Woken>)> = members.iter().enumerate().filter_map(|(at, member)| woken(&lines, &mind_runs(&lines, &cast, member), &seen[at], member, &plan.operators, &cast, plan.wake, Duration::minutes(plan.exchange_minutes)).map(|why| (at, Some(why)))).collect();
+        let mut woke: Vec<(usize, Option<Woken>)> = members.iter().enumerate().filter_map(|(at, member)| woken(&lines, &seen[at], member, &plan.operators, &cast, Duration::minutes(plan.exchange_minutes)).map(|why| (at, Some(why)))).collect();
         // The beat, as the heartbeat's: when it has fallen, one more wake for the winner of `tempo::pick` among those
         // not already woken.
         if plan.beat_s > 0 && (round_at - last_beat).num_seconds() >= i64::from(plan.beat_s) {
@@ -725,16 +689,6 @@ fn number(value: &Value) -> String {
     value.as_f64().map_or_else(|| "n/a".into(), |number| format!("{number:.3}"))
 }
 
-fn policy_words(policy: WakePolicy) -> String {
-    match policy {
-        WakePolicy::Live => "live: the operator or another Mind addressing her (the heartbeat's rule today)".into(),
-        WakePolicy::Ruled => "ruled: a line addressing her, from anyone, and any human line in her rooms".into(),
-        WakePolicy::HumansPace(cap) => format!("humans_pace (cap {cap}): a human's line wakes a Mind in her own room always, and in a public room when it addresses her or continues an exchange she is in; a Mind's line wakes another only by an explicit mention or a reply, while her current Mind-only run, across her rooms, is under {cap} lines, never by a name in prose"),
-        WakePolicy::NamesWithCap(cap) => format!("names_with_cap {cap}: ruled, but a Mind's line wakes no one once her current Mind-only run, across her rooms, has {cap} lines, until a human speaks where it runs"),
-        WakePolicy::AllMessages => "all_messages: any line in her rooms, a Mind's too (the old loop, the control)".into(),
-    }
-}
-
 /// `count` lines spread evenly over the transcript, the first and the last included.
 fn representative(transcript: &[Value], count: usize) -> Vec<&Value> {
     if transcript.len() <= count {
@@ -806,7 +760,7 @@ fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: O
     let _ = writeln!(out, "- rooms: {}; rounds: {}; repeats: {}; seed: {}; minutes a round: {}; she is in a room's exchange when she spoke there within {} min", plan.rooms.join(", "), plan.rounds, plan.repeats, plan.seed, plan.round_minutes, plan.exchange_minutes);
     let owners: Vec<String> = members.iter().filter(|member| !member.entry.own_rooms.is_empty()).map(|member| format!("{}: {}", member.entry.name, member.entry.own_rooms.join(", "))).collect();
     let _ = writeln!(out, "- own rooms (from the plan: neither the heartbeat's table nor `persona.env` records room ownership): {}", if owners.is_empty() { "none".to_owned() } else { owners.join("; ") });
-    let _ = writeln!(out, "- wake: {}; beat: {}", policy_words(plan.wake), if plan.beat_s == 0 { "off".to_owned() } else { format!("every {} s of simulated time, one Persona by `tempo::pick`", plan.beat_s) });
+    let _ = writeln!(out, "- wake: humans pace (`heartbeat::wakes`); beat: {}", if plan.beat_s == 0 { "off".to_owned() } else { format!("every {} s of simulated time, one Persona by `tempo::pick`", plan.beat_s) });
     let _ = writeln!(out, "- group state in the Projector's packet: {}", match group_state { Some(true) => "on", Some(false) => "off", None => "unknown (the tuning did not load)" });
     let _ = writeln!(out, "- speech: the Interpreter's lines, each posted to its room; none is silence");
     let _ = writeln!(out, "- wakes are counted per wake, by its strongest cause: addressed by a human, a human line, addressed by a Mind, a Mind's line (control only), the beat. A Mind-addressed wake's evidence is its strongest: a Matrix mention or reply, her id written as text, a name in the text");
