@@ -44,7 +44,7 @@ use serde_json::{Value, json};
 use super::Affordance;
 use super::read::{self, Asked, Kind, QUOTE_MIN_WORDS, ReadRequest, SPAN_MIN_WORDS};
 use super::narrate::{Model, heard_overlap, lived_stream, words};
-use super::select::{Forms, Packet, capitalized, named_pronouns, spoken, turn_words, voiced};
+use super::select::{Amendable, Forms, Packet, capitalized, named_pronouns, spoken, turn_words, voiced};
 use super::tuning::Tuning;
 
 /// The most lines she says in one turn.
@@ -386,14 +386,33 @@ fn memory_why(refusal: MemoryRefusal) -> String {
     }
 }
 
-/// What a note is measured against (`quotes`): the bodies she was shown and read, less her own drafts of this wake. A
-/// heard line that quotes her draft back, or a read that holds it, is her words coming back, so a note may carry them
-/// (R19, Libby's draft lost); the rest of the line, and every other line, still counts.
-fn without_drafts(bodies: &[String], found: &Drafts) -> Vec<String> {
+/// What a note is measured against (`quotes`): the bodies she was shown and read, less her own posted lines that come back
+/// in them, whole and at word boundaries (`span::tokens`), and only a line of at least `ECHO_MIN_WORDS` words, as a shorter
+/// run is no quotation. A line of hers already posted came before this wake, so a heard line or a read that holds it is her
+/// own words coming back and a note may carry them. Her drafts of this wake are not here: everything she heard came before
+/// them, so a draft that matches a heard line copied it, and a note carrying it would carry that line (Soul's s1).
+fn without_own_lines(bodies: &[String], own: &[Amendable]) -> Vec<String> {
+    let lines: Vec<Vec<String>> = own.iter().map(|line| span::tokens(&line.text).collect::<Vec<_>>()).filter(|words| words.len() >= ECHO_MIN_WORDS).collect();
+    if lines.is_empty() {
+        return bodies.to_vec();
+    }
     bodies
         .iter()
-        .map(|body| found.drafts.iter().filter(|draft| !draft.text.trim().is_empty()).fold(body.clone(), |text, draft| text.replace(draft.text.as_str(), " ")))
-        .filter(|body| !body.trim().is_empty())
+        .map(|body| {
+            let words: Vec<String> = span::tokens(body).collect();
+            let (mut kept, mut at) = (Vec::new(), 0);
+            while at < words.len() {
+                match lines.iter().find(|line| words[at..].starts_with(line)) {
+                    Some(line) => at += line.len(),
+                    None => {
+                        kept.push(words[at].as_str());
+                        at += 1;
+                    }
+                }
+            }
+            kept.join(" ")
+        })
+        .filter(|body| !body.is_empty())
         .collect()
 }
 
@@ -754,24 +773,32 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
     // What she remembers of this moment, and which of her listed memories it settles (map 16.35.4): proposals the commit
     // applies (`commit::apply`), each held to code's structural checks. A memory carries no one's line: one that echoes
     // what she was shown or read, or quotes a run of it, is refused, so no heard words reach the Projector by way of her
-    // state (I16.7). Her own drafts are hers: words of them that a heard line or a read quotes back are not what it
-    // measures a note against (`without_drafts`). A note refused for its wording (`retryable`) goes back to
+    // state (I16.7). Her own posted lines are hers: a heard line or a read that quotes one back is not what it
+    // measures a note against (`without_own_lines`). A note refused for its wording (`retryable`) goes back to
     // the Interpreter once, with code's plain reason, and the second answer is held to the same checks and stands.
     let mut proposals: Vec<Value> = Vec::new();
     let mut memory_refused: Vec<Value> = Vec::new();
     let mut about_dropped: Vec<String> = Vec::new();
     let mut remembered = 0usize;
-    let note_bodies = without_drafts(&bodies, &found);
+    let note_bodies = without_own_lines(&bodies, &packet.amendable);
     let mut batch = parsed.remember;
     let mut retried = false;
     // What the first pass settled without sending back: a second answer that says it again is the model restating its answer, not a rephrasing.
     let mut settled_texts: Vec<String> = Vec::new();
+    // The second answer is read for at most as many notes as were sent back: a restatement of the whole list, reworded, is not a rephrasing.
+    let mut room_left = 0usize;
     loop {
         let mut again: Vec<(String, MemoryRefusal)> = Vec::new();
         for proposed in batch {
             let text = proposed.text.trim();
             if retried && settled_texts.iter().any(|seen| seen == text) {
                 continue;
+            }
+            if retried {
+                if room_left == 0 {
+                    continue;
+                }
+                room_left -= 1;
             }
             let reason = if text.is_empty() {
                 Some(MemoryRefusal::MemoryEmpty)
@@ -805,15 +832,19 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
         let refused_notes: String = again.iter().map(|(text, reason)| format!("- \"{text}\": {}\n", memory_why(*reason))).collect();
         let asking = format!("{prompt}\n\nSome notes in an earlier answer to this were refused:\n{refused_notes}Answer the speech contract again. Only `remember` is read this time: say each refused note you still want kept in words of its own, or leave it out. Everything else in your earlier answer is settled.");
         let request_id = format!("{segment_id}:{attempt}");
-        let (usage, second) = match model.ask(&request_id, &tuning.interpreter.model, &asking, Some(SPEECH_SCHEMA)) {
-            Ok(answer) => (answer.usage, serde_json::from_str::<Answer>(&answer.text).ok().map(|answer| answer.remember)),
-            Err(failed) => (failed.usage, None),
+        let (usage, second, failed) = match model.ask(&request_id, &tuning.interpreter.model, &asking, Some(SPEECH_SCHEMA)) {
+            Ok(answer) => (answer.usage, serde_json::from_str::<Answer>(&answer.text).ok().map(|answer| answer.remember), None),
+            Err(failed) => (failed.usage, None, Some(failed.reason)),
         };
-        decision["calls"].as_array_mut().into_iter().for_each(|calls| calls.push(json!({ "usage": usage, "retry": false, "memory_retry": true })));
-        let first_refusals = again.iter().map(|(text, reason)| json!({ "text": text, "reason": reason })).collect::<Vec<_>>();
+        let mut call = json!({ "usage": usage, "retry": false, "memory_retry": true });
+        if let Some(reason) = failed {
+            call["failed"] = json!(reason);
+        }
+        decision["calls"].as_array_mut().into_iter().for_each(|calls| calls.push(call));
+        decision["memory_retried"] = json!(again.iter().map(|(text, reason)| json!({ "text": text, "reason": reason })).collect::<Vec<_>>());
         match second {
             Some(second) => {
-                decision["memory_retried"] = json!(first_refusals);
+                room_left = again.len();
                 batch = second;
                 retried = true;
             }
