@@ -171,23 +171,16 @@ fn her_own_row_is_in_the_addressing_exactly_once_whatever_the_table_holds() {
 }
 
 #[test]
-fn the_trace_store_keeps_each_turn_under_its_run_and_turn() {
+fn the_trace_store_keeps_each_record_under_its_key_and_lists_them_oldest_first() {
     let dir = TempDir::new().unwrap();
-    let path = dir.path().join("persona-trace.cc");
-    let trace = TurnTrace {
-        run: "mind-1".into(),
-        turn: 2,
-        at: at(0),
-        inputs: vec![TraceItem { provenance: "member".into(), room: "swarm".into(), text: "hi".into() }],
-        outputs: vec![],
-        outcome: "answered".into(),
-    };
-    FileTrace::new(&path).record(&trace).unwrap();
-    let mut cache = CultCache::new();
-    cache.register_entry_type::<TurnTrace>().unwrap();
-    cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(&path)).unwrap();
-    cache.pull_all_backing_stores().unwrap();
-    assert_eq!(cache.get::<TurnTrace>("mind-1-2").unwrap(), Some(trace));
+    let trace = FileTrace::new(dir.path().join("persona-trace.cc"));
+    let record = |turn: u32, minute: i64| serde_json::json!({ "at": at(minute).to_rfc3339(), "posted": [], "turn": turn });
+    trace.record("mind-1-t10", &record(10, 3)).unwrap();
+    trace.record("mind-1-t2", &record(2, 1)).unwrap();
+    trace.record("mind-1-t3", &record(3, 2)).unwrap();
+    let turns: Vec<u64> = trace.records().unwrap().iter().map(|record| record["turn"].as_u64().unwrap()).collect();
+    assert_eq!(turns, [2, 3, 10], "oldest first by when, not by key");
+    assert_eq!(trace.records().unwrap()[0], record(2, 1), "the record is stored whole");
 }
 
 #[test]

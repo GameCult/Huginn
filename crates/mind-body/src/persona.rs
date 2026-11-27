@@ -8,7 +8,7 @@
 //!
 //! What the module holds for that turn is what a chat line is made of: her `Config`, who a sender is to her
 //! (`sender_role`), whom a message addresses (`addressees`, `addressing_of`), the framed `message` line, the tail of
-//! her rooms (`render_tail`) and the turn trace's store (`FileTrace`). Items no start calls yet carry an
+//! her rooms (`render_tail`) and the turn records' store (`FileTrace`). Items no start calls yet carry an
 //! `allow(dead_code)` that the first caller removes.
 
 use std::collections::BTreeMap;
@@ -19,7 +19,7 @@ use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use cultcache_rs::{CultCache, DatabaseEntry, SingleFileMessagePackBackingStore};
 use eureka_pipeline::{MemoryOrigin, Slug};
-use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::address::{Addressee, addresses, is_for, localpart};
 use crate::chat_client::{Basis, ChatDelivery, TailLine};
@@ -127,36 +127,21 @@ impl Config {
     }
 }
 
-/// Where a turn's record goes.
+/// Where a turn's record goes: the record itself, the shape `projection::outcome::outcome_of` reads, keyed `<run>-t<turn>`.
+/// Her last outcome, her recent selections, her exchange records and her last wake are read back from it
+/// (`projection::turn::history`); nothing else holds them.
 pub trait Trace {
-    fn record(&self, trace: &TurnTrace) -> Result<()>;
+    fn record(&self, key: &str, record: &Value) -> Result<()>;
+    /// Every record, oldest first.
+    fn records(&self) -> Result<Vec<Value>>;
 }
 
-/// One item of a trace with the provenance it came in under: `operator`,
-/// `member`, `persona` for what she was shown; `her own` for what she produced.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TraceItem {
-    pub provenance: String,
-    pub room: String,
-    pub text: String,
-}
-
-/// The record of one turn: what went in, what came out, how it ended.
-#[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
-#[cultcache(type = "eureka.persona.turn_trace.v1", schema = "PersonaTurnTrace")]
-pub struct TurnTrace {
+/// One stored record: the turn's record, whole.
+#[derive(Clone, Debug, PartialEq, DatabaseEntry)]
+#[cultcache(type = "eureka.persona.turn_record.v1", schema = "PersonaTurnRecord")]
+pub struct TurnRecord {
     #[cultcache(key = 0)]
-    pub run: String,
-    #[cultcache(key = 1)]
-    pub turn: u32,
-    #[cultcache(key = 2)]
-    pub at: DateTime<Utc>,
-    #[cultcache(key = 3)]
-    pub inputs: Vec<TraceItem>,
-    #[cultcache(key = 4)]
-    pub outputs: Vec<TraceItem>,
-    #[cultcache(key = 5)]
-    pub outcome: String,
+    pub value: Value,
 }
 
 /// The trace in a CultCache single-file store under the unit's state directory.
@@ -168,16 +153,26 @@ impl FileTrace {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
     }
+
+    fn open(&self) -> Result<CultCache> {
+        let mut cache = CultCache::new();
+        cache.register_entry_type::<TurnRecord>()?;
+        cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(&self.path))?;
+        cache.pull_all_backing_stores()?;
+        Ok(cache)
+    }
 }
 
 impl Trace for FileTrace {
-    fn record(&self, trace: &TurnTrace) -> Result<()> {
-        let mut cache = CultCache::new();
-        cache.register_entry_type::<TurnTrace>()?;
-        cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(&self.path))?;
-        cache.pull_all_backing_stores()?;
-        cache.put(format!("{}-{}", trace.run, trace.turn), trace)?;
+    fn record(&self, key: &str, record: &Value) -> Result<()> {
+        self.open()?.put(key.to_owned(), &TurnRecord { value: record.clone() })?;
         Ok(())
+    }
+
+    fn records(&self) -> Result<Vec<Value>> {
+        let mut rows: Vec<(String, String, Value)> = self.open()?.get_all_with_keys::<TurnRecord>()?.into_iter().map(|(key, row)| (row.value["at"].as_str().unwrap_or_default().to_owned(), key, row.value)).collect();
+        rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        Ok(rows.into_iter().map(|(_, _, value)| value).collect())
     }
 }
 

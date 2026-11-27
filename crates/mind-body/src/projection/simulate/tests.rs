@@ -1057,3 +1057,50 @@ fn t4_x5_timeline_the_note_carries_and_nothing_gates_the_welcome() {
     assert!(libby_state["thoughtMemory"]["shortTerm"].as_array().unwrap().iter().any(|entry| entry["id"] == id), "the note stays in her state");
     assert_eq!(run["metrics"]["personas"]["Libby"]["memories"]["written"], 1, "{}", run["metrics"]["personas"]);
 }
+
+#[test]
+fn t_l1_sim_and_mouth_records_same_shape() {
+    use crate::projection::harness::fixture_request;
+    use crate::projection::harness::tests::{harness, room};
+    use crate::projection::outcome::outcome_of;
+    use crate::projection::select::forms;
+    use crate::projection::turn::{Mouth, take};
+    let dir = tempfile::tempdir().unwrap();
+    let model = Scripted::new(|_| "He smiles at the screen, then types. <typed>Missed you too, friend.</typed>".into());
+    let fixture = room("operator-warm.toml");
+    let harness = harness(dir.path(), None, Some(&model));
+    let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: harness.model, domain: None, reads: None };
+    let request = fixture_request(&harness, &fixture, Some(control()), 3, Some(1), Through::Interpreter);
+    let lines = RefCell::new(Vec::new());
+    let sim = SimRoom { lines: &lines, her: TOBIAH, name: "Tobiah", here: "!dm-meta:gamecult.org", dm_to: None, cast: &[], operators: &[], now: fixture.now, sent: Cell::new(0) };
+    let simulated = take(&organs, &request, &sim, "r1-t1", fixture.now);
+    struct Chat1;
+    impl crate::chat_client::Chat for Chat1 {
+        fn pending(&self, _: u64) -> Result<ChatPending> {
+            bail!("unused")
+        }
+        fn send(&self, request: &crate::chat_client::ChatSendRequest) -> Result<crate::chat_client::ChatSendReceipt> {
+            Ok(crate::chat_client::ChatSendReceipt { request_id: request.request_id.clone(), event_id: Some("$0".into()), refusal: None, newer: vec![] })
+        }
+        fn open_direct(&self, _: &crate::chat_client::ChatOpenDirectRequest) -> Result<crate::chat_client::ChatOpenDirectReceipt> {
+            bail!("unused")
+        }
+        fn fetch(&self, _: &crate::chat_client::ChatFetchRequest) -> Result<crate::chat_client::ChatFetchReceipt> {
+            bail!("unused")
+        }
+        fn ack(&self, _: u64) -> Result<()> {
+            bail!("unused")
+        }
+        fn read(&self, _: &crate::chat_client::ChatRead) -> Result<()> {
+            bail!("unused")
+        }
+    }
+    let mouth = Mouth { chat: &Chat1, persona: "eureka".into(), key: "r1-t1".into(), basis: None, sent: Cell::new(0) };
+    let live = take(&organs, &request, &mouth, "r1-t1", fixture.now);
+    let keys = |record: &Value| record.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&simulated.record), keys(&live.record), "one record shape, simulated or live");
+    assert_eq!(lines.borrow().len(), 1, "the room appended her line");
+    assert_eq!(simulated.record["posted"][0]["text"], live.record["posted"][0]["text"]);
+    let told = |taken: &crate::projection::turn::Taken| outcome_of(&taken.record).unwrap().lines(forms(&taken.state));
+    assert_eq!(told(&simulated), told(&live), "she is told the same of either");
+}

@@ -1,0 +1,146 @@
+use std::cell::RefCell;
+
+use anyhow::{Result, bail};
+use chrono::Duration;
+use serde_json::json;
+
+use super::*;
+use crate::chat_client::{ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, ChatPending, ChatRead, ChatSendReceipt, Refusal};
+use crate::projection::commit::Applied;
+use crate::projection::harness::fixture_request;
+use crate::projection::harness::tests::{Scripted, control, harness, room};
+use crate::projection::narrate::PROJECTOR_OPENING;
+use crate::projection::outcome::outcome_of;
+use crate::projection::select::forms;
+use crate::projection::{Answer, Failed, Model, Organs, Through};
+
+/// A mouth that records each send and answers it as `answer` says; it does nothing else.
+struct FakeChat {
+    sent: RefCell<Vec<ChatSendRequest>>,
+    refusal: Option<Refusal>,
+}
+
+impl FakeChat {
+    fn new(refusal: Option<Refusal>) -> Self {
+        Self { sent: RefCell::default(), refusal }
+    }
+}
+
+impl Chat for FakeChat {
+    fn pending(&self, _: u64) -> Result<ChatPending> {
+        bail!("a turn reads the room through its organs, not the actuator")
+    }
+    fn send(&self, request: &ChatSendRequest) -> Result<ChatSendReceipt> {
+        self.sent.borrow_mut().push(request.clone());
+        let event_id = self.refusal.is_none().then(|| format!("$sent-{}", self.sent.borrow().len()));
+        Ok(ChatSendReceipt { request_id: request.request_id.clone(), event_id, refusal: self.refusal, newer: vec![] })
+    }
+    fn open_direct(&self, _: &ChatOpenDirectRequest) -> Result<ChatOpenDirectReceipt> {
+        bail!("a turn opens no conversation")
+    }
+    fn fetch(&self, _: &ChatFetchRequest) -> Result<ChatFetchReceipt> {
+        bail!("a turn fetches nothing")
+    }
+    fn ack(&self, _: u64) -> Result<()> {
+        bail!("a turn acks nothing")
+    }
+    fn read(&self, _: &ChatRead) -> Result<()> {
+        bail!("a turn reports no read")
+    }
+}
+
+fn mouth(chat: &FakeChat) -> Mouth<'_> {
+    Mouth { chat, persona: "eureka".into(), key: "run-t1".into(), basis: None, sent: Cell::new(0) }
+}
+
+/// One turn from the operator-warm fixture, she saying one line in reply, through `actuator`.
+fn warm_turn(actuator: &dyn Actuator) -> Taken {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Scripted::new(|_| "He smiles at the screen, then types. <typed>Missed you too, friend.</typed>".into());
+    let fixture = room("operator-warm.toml");
+    let harness = harness(dir.path(), None, Some(&model));
+    let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: harness.model, domain: None, reads: None };
+    let request = fixture_request(&harness, &fixture, Some(control()), 3, Some(1), Through::Interpreter);
+    take(&organs, &request, actuator, "run-t1", fixture.now)
+}
+
+#[test]
+fn t_l1_mouth_sends_the_text_that_went_and_records_the_receipt() {
+    let chat = FakeChat::new(None);
+    let taken = warm_turn(&mouth(&chat));
+    let sent = chat.sent.borrow();
+    assert_eq!(sent.len(), 1);
+    assert_eq!((sent[0].request_id.as_str(), sent[0].persona.as_str(), sent[0].room_alias.as_str(), sent[0].text.as_str()), ("run-t1:s0", "eureka", "!dm-meta:gamecult.org", "Missed you too, friend."));
+    assert_eq!(taken.record["posted"], json!([{ "event": "$sent-1", "room": "!dm-meta:gamecult.org", "text": "Missed you too, friend." }]));
+}
+
+#[test]
+fn t_l1_mouth_refusal_is_a_refused_send_and_no_posted_row() {
+    let chat = FakeChat::new(Some(Refusal::RoomMoved));
+    let taken = warm_turn(&mouth(&chat));
+    assert_eq!(taken.record["posted"], json!([]));
+    assert_eq!(taken.record["refused_sends"][0]["refusal"], "RoomMoved");
+    assert_eq!(taken.record["refused_sends"][0]["text"], "Missed you too, friend.");
+}
+
+#[test]
+fn t_l1_mouth_edit_told() {
+    assert_eq!(mouth(&FakeChat::new(None)).edit("$sent-1", "I could not."), Some("no_edit_at_the_mouth"));
+    let record = json!({
+        "interpreter": { "said": [{ "room": "!r:x", "text": "I will send it." }], "amended": [{ "event": "$sent-1", "added": "I could not.", "room": "!r:x" }] },
+        "posted": [{ "event": "$sent-1", "room": "!r:x", "text": "I will send it." }],
+        "edited": [{ "event": "$sent-1", "refusal": "no_edit_at_the_mouth" }],
+        "refused_sends": [],
+    });
+    let told = outcome_of(&record).expect("a record she can be told of");
+    let told = told.lines(forms(&control())).join("\n");
+    assert!(told.contains("a line cannot be added to once it is said here"), "{told}");
+    assert!(told.contains("Nothing changed"), "{told}");
+}
+
+struct FailingPersona;
+
+impl Model for FailingPersona {
+    fn ask(&self, _request_id: &str, _model: &str, prompt: &str, _schema: Option<&str>) -> std::result::Result<Answer, Failed> {
+        if prompt.starts_with(PROJECTOR_OPENING) { Ok(Answer { text: "The room is slow.".into(), usage: None }) } else { Err(Failed { reason: "the provider failed the call: Overloaded".into(), usage: None }) }
+    }
+}
+
+#[test]
+fn t_l1_failed_turn_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat = FakeChat::new(None);
+    let fixture = room("operator-warm.toml");
+    let harness = harness(dir.path(), None, Some(&FailingPersona));
+    let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: harness.model, domain: None, reads: None };
+    let state = control();
+    let request = fixture_request(&harness, &fixture, Some(state.clone()), 3, Some(1), Through::Interpreter);
+    let taken = take(&organs, &request, &mouth(&chat), "run-t1", fixture.now);
+    assert!(chat.sent.borrow().is_empty(), "a failed turn sends nothing");
+    assert_eq!(taken.record["failed"].as_str(), Some("the provider failed the call: Overloaded"));
+    let mut keys: Vec<&str> = taken.record.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.retain(|key| !matches!(*key, "selected" | "at" | "committed"));
+    assert_eq!(keys, ["failed"], "the record holds the failure alone beside what every record carries");
+    assert_eq!(taken.state, state, "a failed turn applies nothing");
+    assert_eq!(taken.record["committed"], json!(Applied::default()));
+}
+
+#[test]
+fn t_l1_history_from_records() {
+    let at = |minute: i64| (chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap() + Duration::minutes(minute)).to_rfc3339();
+    let turn = |minute: i64, ids: &[&str]| json!({ "interpreter": {}, "selected": ids, "at": at(minute) });
+    let mut records: Vec<Value> = (0..7).map(|at| turn(at, &[&format!("m{at}")])).collect();
+    assert_eq!(history(&[]), Past::default());
+    let past = history(&records);
+    assert_eq!(past.recent, [["m2"], ["m3"], ["m4"], ["m5"], ["m6"]], "the last five selections, oldest first");
+    assert_eq!(past.last_outcome.as_ref(), records.last());
+    assert_eq!(past.last_wake.map(|wake| wake.to_rfc3339()), Some(at(6)));
+    records.push(json!({ "failed": "Overloaded", "selected": ["m7"], "at": at(7) }));
+    let past = history(&records);
+    assert_eq!(past.last_outcome.as_ref().map(|last| last["failed"].clone()), Some(json!("Overloaded")), "her last outcome is the failure");
+    assert_eq!(past.last_wake.map(|wake| wake.to_rfc3339()), Some(at(6)), "a failed turn is no wake");
+    assert_eq!(past.recent.last(), Some(&vec!["m7".to_owned()]), "a failed turn still showed what it selected");
+    let long: Vec<Value> = (0..60).map(|at| turn(at, &[])).collect();
+    assert_eq!(history(&long).records.len(), 50);
+    assert_eq!(history(&long).records[0]["at"], json!(at(10)), "her last fifty, oldest first");
+}

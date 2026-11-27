@@ -31,6 +31,7 @@ mod select;
 mod simulate;
 mod span;
 mod tuning;
+mod turn;
 
 use std::path::PathBuf;
 
@@ -214,22 +215,19 @@ pub struct Request {
     pub through: Through,
     /// When she last heard from people (Matrix id, unix ms) beyond the room's tail: a fixture's table. Empty live.
     pub last_heard: Vec<(String, u64)>,
-    /// The ids each earlier projection selected, oldest first, for freshness: a simulation's earlier turns of hers.
-    /// Empty live until trace v2 (C3c) carries them.
+    /// The ids each earlier projection selected, oldest first, for freshness: read from her records (`turn::history`).
     pub recent: Vec<Vec<String>>,
     /// The rooms that are hers, by the key the lines carry: a simulation's plan. The live body records none yet.
     pub own_rooms: Vec<String>,
     /// The record of her last turn, which her packet opens with what came of (`outcome::outcome_of`): the Interpreter's
-    /// decision under `interpreter` and the receipts of the lines that went out under `posted`, or `failed`. A
-    /// simulation carries each turn's to her next; a harness run takes a fixture's (`--last-outcome`). None live until
-    /// the commit's trace (C3c) carries it.
+    /// decision under `interpreter` and the receipts of the lines that went out under `posted`, or `failed`. Read from her
+    /// records (`turn::history`); a harness run takes a fixture's (`--last-outcome`).
     pub last_outcome: Option<Value>,
-    /// When she last woke: her domain's window opens there, held to at least a day and at most a week (map 16.22.2). A
-    /// simulation carries each Mind's; none, as live until the commit's trace (C3c) carries it, is a week.
+    /// When she last woke: her domain's window opens there, held to at least a day and at most a week (map 16.22.2). Read
+    /// from her records (`turn::history`); none is a week.
     pub last_wake: Option<DateTime<Utc>>,
-    /// Her earlier turn records, oldest first (the commit's trace live, once C3c writes it; a simulation's own): what she
-    /// has said and read in this conversation is read from them (`exchange::exchange_of`, map 16.24.1). Empty live until
-    /// the trace exists.
+    /// Her earlier turn records, oldest first: her trace live, the run's list simulated, both read by `turn::history`. What
+    /// she has said and read in this conversation is read from them (`exchange::exchange_of`, map 16.24.1).
     pub records: Vec<Value>,
 }
 

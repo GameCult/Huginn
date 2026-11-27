@@ -12,9 +12,9 @@
 //! her again next round: no line is seen without a turn that read it. The turns of a round go in an order drawn from
 //! the seed, each against the room as it stands at that turn.
 //!
-//! What came of each of her turns opens her next packet (map 16.16): the simulator keeps each turn's record as the commit's
-//! trace will (the Interpreter's decision and the lines the room appended for her), and passes it as her next turn's
-//! `last_outcome`; a failed turn's record is a failure. When she adds to a line of hers (map 16.17), the room is the
+//! What came of each of her turns opens her next packet (map 16.16): the run keeps each turn's record, as her trace live
+//! (`turn::take`: the Interpreter's decision and the lines the room appended for her), and her next turn reads her
+//! `last_outcome` from them (`turn::history`); a failed turn's record is a failure. When she adds to a line of hers (map 16.17), the room is the
 //! actuator, as the mouth will be live (B1): it appends `EDIT_MARK` and her draft to that line itself, wakes no one, and
 //! records a receipt in her turn's record. When a line of hers replies to another (map 16.20.8 (D), K20), the room records
 //! the relation by the replied line's event, as the mouth will live (Bifrost B3), and refuses one not in the line's room;
@@ -24,6 +24,7 @@
 //! from her turn's record and its receipts, as live C3c's commit will apply them: the memories she writes and settles
 //! (map 16.35.4). The report lists them per turn, and counts them per Mind with her short-term size at the run's end.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -33,13 +34,13 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::commit;
 use super::narrate::MAX_OUTPUT_TOKENS;
 use super::read::{self, ReadFailure, ReadRequest};
 use super::harness::{Harness, Line, Message, OVERLAP_FLAG, cosine, pending_for, state_file, turn_markdown, usage_markdown, usage_total};
 use super::select::Draw;
 use super::tuning;
-use super::{DomainFacts, DomainSource, MouthReader, Organs, ReadFixture, ReadSource, Request, Through, TurnKind, project};
+use super::turn::{self, Actuator, Edited, Sent, history, last_wake};
+use super::{DomainFacts, DomainSource, MouthReader, Organs, ReadFixture, ReadSource, Request, Through, TurnKind};
 use crate::address::{Addressee, is_for, localpart};
 use crate::chat_client::ChatPending;
 use crate::heartbeat::{Addressing, DEFAULT_BEAT_S, FileStore, HeartbeatView, LineFacts, Speaker, WakeCause, WakePolicy, addressed_by_member, wakes};
@@ -164,7 +165,7 @@ fn unseen(seen: &Seen, lines: &[Line], at: usize) -> bool {
 
 /// One persona's view of the room at her turn: the lines she has not seen are new.
 struct View<'a> {
-    lines: &'a [Line],
+    lines: &'a RefCell<Vec<Line>>,
     viewer: &'a str,
     rooms: &'a [String],
     seen: &'a Seen,
@@ -172,7 +173,49 @@ struct View<'a> {
 
 impl MouthReader for View<'_> {
     fn pending(&self) -> Result<ChatPending> {
-        Ok(pending_for(self.lines, self.viewer, self.rooms, |at| unseen(self.seen, self.lines, at)))
+        let lines = self.lines.borrow();
+        Ok(pending_for(&lines, self.viewer, self.rooms, |at| unseen(self.seen, &lines, at)))
+    }
+}
+
+/// The simulated room as the turn's actuator, as the mouth will be live (B1, B3): a send appends a line from her, by its
+/// index, which serves as its event, and an event not in the room's lines refuses the reply; an edit composes the new body
+/// from the line as it stands, so nothing she or the Interpreter sends can rewrite a word of it. An edit appends no line,
+/// so it wakes no one, and every view after it reads the amended text.
+struct SimRoom<'a> {
+    lines: &'a RefCell<Vec<Line>>,
+    her: &'a str,
+    name: &'a str,
+    /// The room of the turn, and when she was woken by a direct message, whom it answers.
+    here: &'a str,
+    dm_to: Option<String>,
+    cast: &'a [String],
+    operators: &'a [String],
+    now: DateTime<Utc>,
+    sent: Cell<u64>,
+}
+
+impl Actuator for SimRoom<'_> {
+    fn send(&self, room: &str, text: &str, in_reply_to: Option<&str>, mentions: &[String]) -> Sent {
+        let offset = self.sent.replace(self.sent.get() + 1);
+        let mut lines = self.lines.borrow_mut();
+        let reply_to = match in_reply_to {
+            None => None,
+            Some(event) => match replied(&lines, event, room) {
+                Some(at) => Some(at),
+                None => return Sent::Refused("reply_target_not_in_room".to_owned()),
+            },
+        };
+        let mentions = mentions.iter().filter(|id| self.cast.contains(*id) || self.operators.contains(*id)).cloned().collect();
+        let at_ms = u64::try_from(self.now.timestamp_millis()).unwrap_or_default() + offset;
+        let dm_to = if room == self.here { self.dm_to.clone() } else { None };
+        let event = lines.len().to_string();
+        lines.push(Line { from: self.her.to_owned(), name: self.name.to_owned(), room: room.to_owned(), at_ms, says: text.to_owned(), mentions, dm_to, follow_up: false, reply_to, new: false });
+        Sent::Posted(event)
+    }
+
+    fn edit(&self, event: &str, added: &str) -> Edited {
+        edit(&mut self.lines.borrow_mut(), self.her, event, added)
     }
 }
 
@@ -378,12 +421,9 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
     scripted(0, &mut lines, &mut rounds_of, &mut causes)?;
     let opening = lines.len();
     let mut seen: Vec<Seen> = vec![Seen::new(); members.len()];
-    let mut last_turn: Vec<Option<DateTime<Utc>>> = vec![None; members.len()];
     let mut last_beat = plan.start;
-    let mut recent: Vec<Vec<Vec<String>>> = vec![Vec::new(); members.len()];
-    // Each persona's last turn's record, as the commit's trace will hold it: what came of it opens her next packet.
-    let mut last: Vec<Option<Value>> = vec![None; members.len()];
-    // Every turn record of hers, oldest first: what she has said and read in a conversation is read from them (K26).
+    // Every turn record of hers, oldest first: the run's trace, which her last outcome, her recent selections, her exchange
+    // and her last wake are read from (`turn::history`).
     let mut records: Vec<Vec<Value>> = vec![Vec::new(); members.len()];
     let mut turns = Vec::new();
     // Every note to Self the run's turns left, oldest first: what Self's inbox reader (C5) will list from the traces.
@@ -403,8 +443,8 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
                 .map(|(at, member)| Standing {
                     slug: localpart(&member.entry.id).to_owned(),
                     eligible: !woke.iter().any(|(woken, _)| *woken == at),
-                    waited_s: last_turn[at].map(|turn| u64::try_from((round_at - turn).num_seconds()).unwrap_or(0)),
-                    last_turn_ms: last_turn[at].map(|turn| turn.timestamp_millis()),
+                    waited_s: last_wake(&records[at]).map(|turn| u64::try_from((round_at - turn).num_seconds()).unwrap_or(0)),
+                    last_turn_ms: last_wake(&records[at]).map(|turn| turn.timestamp_millis()),
                     topic_permille: 0,
                     addressed_by_member: addressed_by_member(&plan.operators, &member.addressee, &pending_for(&lines, &member.entry.id, &member.rooms, |index| unseen(&seen[at], &lines, index)).deliveries),
                 })
@@ -426,6 +466,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
             let dm_to = woke_on.filter(|line| line.dm_to.as_deref() == Some(id.as_str())).map(|line| line.from.clone());
             let kind = if fresh.iter().any(|line| line.room == here) { TurnKind::Chat } else { TurnKind::Beat };
             let now = round_at + Duration::seconds(30 + counter as i64);
+            let past = history(&records[at]);
             let request = Request {
                 instance: localpart(&id).to_owned(),
                 kind,
@@ -440,96 +481,47 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
                 tuning: harness.tuning.clone(),
                 through: Through::Interpreter,
                 last_heard: vec![],
-                recent: recent[at].clone(),
+                recent: past.recent,
                 own_rooms: member.entry.own_rooms.clone(),
-                last_outcome: last[at].take(),
-                last_wake: last_turn[at],
-                records: records[at].clone(),
+                last_outcome: past.last_outcome,
+                last_wake: past.last_wake,
+                records: past.records,
             };
-            let view = View { lines: &lines, viewer: &id, rooms: &member.rooms, seen: &seen[at] };
-            let names = Names(&member.addressee);
-            let reads = member.entry.reads.as_ref().map(|recorded| CastReads { recorded, domain: member.entry.domain.as_ref() });
-            let organs = Organs { persona: None, chat: Some(&view), addressing: Some(&names), model: harness.model, domain: member.entry.domain.as_ref().map(|facts| facts as &dyn DomainSource), reads: reads.as_ref().map(|reads| reads as &dyn ReadSource) };
-            let report = project(&organs, &request, now).unwrap_or_else(|fault| json!({ "error": format!("{fault:#}") }));
             // What the room held when she read it, before her own lines go in.
             let read_to = lines.len();
-            let render = &report["renders"][0];
-            if let Some(selected) = render["selected"].as_array() {
-                recent[at].push(selected.iter().filter_map(Value::as_str).map(str::to_owned).collect());
-            }
-            // A failed call is a failure, never a silence.
-            let failed = report.get("error").or_else(|| render.get("failed")).or_else(|| render["persona"].get("failed")).or_else(|| render["interpreter"].get("failed")).map(|fault| fault.as_str().unwrap_or_default().to_owned());
+            let key = format!("r{}-t{counter}", repeat + 1);
+            let room = RefCell::new(std::mem::take(&mut lines));
+            let taken = {
+                let view = View { lines: &room, viewer: &id, rooms: &member.rooms, seen: &seen[at] };
+                let names = Names(&member.addressee);
+                let reads = member.entry.reads.as_ref().map(|recorded| CastReads { recorded, domain: member.entry.domain.as_ref() });
+                let organs = Organs { persona: None, chat: Some(&view), addressing: Some(&names), model: harness.model, domain: member.entry.domain.as_ref().map(|facts| facts as &dyn DomainSource), reads: reads.as_ref().map(|reads| reads as &dyn ReadSource) };
+                let actuator = SimRoom { lines: &room, her: &id, name: &member.entry.name, here: &here, dm_to, cast: &cast, operators: &plan.operators, now, sent: Cell::new(0) };
+                turn::take(&organs, &request, &actuator, &key, now)
+            };
+            lines = room.into_inner();
+            let cause = cause_word(why.as_ref().map(|why| why.cause));
+            rounds_of.resize(lines.len(), round);
+            causes.resize(lines.len(), Some(cause));
+            held_to_schema(&member.entry.name, &id, &taken.state, &key)?;
+            let failed = taken.record["failed"].as_str().map(str::to_owned);
             // A line is seen by her only through a wake whose record carries a decision (K65, map 16.34.3): a failed wake
             // sees nothing, so its lines wake her again and show again, as the live mouth hands out a delivery until it is
             // acked. Only the room she read is seen. A later step that broke (`broke_after`) still sees: a decision stands.
             if failed.is_none() {
                 seen[at].insert(here.clone(), read_to);
-                last_turn[at] = Some(now);
             }
-            // What she says is the Interpreter's decision alone; who it wakes is its structured mentions and the line it replies to.
-            let said: Vec<Value> = if failed.is_some() { vec![] } else { render["interpreter"]["said"].as_array().cloned().unwrap_or_default() };
-            let cause = cause_word(why.as_ref().map(|why| why.cause));
-            let mut spoken: Vec<String> = Vec::new();
-            // The room's receipts: each line it appended, by its index, which serves as its event.
-            let mut posted: Vec<Value> = Vec::new();
-            let mut refused_sends: Vec<Value> = Vec::new();
-            for (offset, decided) in said.iter().enumerate() {
-                let room = decided["room"].as_str().unwrap_or(&here).to_owned();
-                let says = decided["text"].as_str().unwrap_or_default().to_owned();
-                let mentions: Vec<String> = decided["mentions"].as_array().map(|ids| ids.iter().filter_map(Value::as_str).filter(|id| cast.contains(&(*id).to_owned()) || plan.operators.contains(&(*id).to_owned())).map(str::to_owned).collect()).unwrap_or_default();
-                // The room is the reply's actuator, as the mouth will be (B3): an event not in this room refuses the send, so
-                // nothing reached the room and no receipt is written.
-                let reply_to = match decided["in_reply_to"]["event"].as_str() {
-                    None => None,
-                    Some(event) => match replied(&lines, event, &room) {
-                        Some(at) => Some(at),
-                        None => {
-                            refused_sends.push(json!({ "room": room, "text": says, "in_reply_to": event, "refusal": "reply_target_not_in_room" }));
-                            continue;
-                        }
-                    },
-                };
-                let at_ms = u64::try_from(now.timestamp_millis()).unwrap_or_default() + offset as u64;
-                let to = if room == here { dm_to.clone() } else { None };
-                posted.push(json!({ "event": lines.len().to_string(), "room": room, "text": says }));
-                lines.push(Line { from: id.clone(), name: member.entry.name.clone(), room, at_ms, says: says.clone(), mentions, dm_to: to, follow_up: false, reply_to, new: false });
-                rounds_of.push(round);
-                causes.push(Some(cause));
-                spoken.push(says);
-            }
-            // The room is the amendment's actuator, as the mouth will be live (B1): it composes the new body from the line as
-            // it stands, so nothing she or the Interpreter sends can rewrite a word of it. An edit appends no line, so it
-            // wakes no one, and every view after it reads the amended text.
-            let mut edited: Vec<Value> = Vec::new();
-            for amended in render["interpreter"]["amended"].as_array().into_iter().flatten().filter(|_| failed.is_none()) {
-                let event = amended["event"].as_str().unwrap_or_default();
-                let refusal = edit(&mut lines, &id, event, amended["added"].as_str().unwrap_or_default());
-                edited.push(json!({ "event": event, "refusal": refusal }));
-            }
-            for (index, note) in render["interpreter"]["suggestions"].as_array().into_iter().flatten().filter(|_| failed.is_none()).enumerate() {
+            for (index, note) in taken.report["renders"][0]["interpreter"]["suggestions"].as_array().into_iter().flatten().filter(|_| failed.is_none()).enumerate() {
                 inbox.push(json!({ "key": format!("r{}-t{counter}-s{index}", repeat + 1), "mind": localpart(&id), "round": round, "at": now.to_rfc3339(), "kind": note["kind"], "about": note["about"], "room": note["room"], "text": note["text"] }));
             }
-            let mut record = match &failed {
-                Some(failed) => json!({ "failed": failed }),
-                None => json!({ "interpreter": render["interpreter"], "posted": posted, "edited": edited, "refused_sends": refused_sends }),
-            };
-            // A later step of her wake that broke (a continuation or a later Interpreter call, map 16.22.3): what was decided
-            // before it went out, and she is told the rest broke off.
-            if let Some(step) = ["continuation_failed", "later_failed"].into_iter().find(|step| render["interpreter"].get(*step).is_some()) {
-                record["broke_after"] = json!(step);
-            }
-            // The commit: her turn's proposals applied to her in-run state on the receipts above, as C3c's will be live, and
-            // what it did kept in the record her next outcome reads.
-            let (state, applied) = commit::apply(&members[at].state, &record, &format!("r{}-t{counter}", repeat + 1), now);
-            held_to_schema(&member.entry.name, &id, &state, &format!("r{}-t{counter}", repeat + 1))?;
-            record["committed"] = json!(applied);
-            last[at] = Some(record.clone());
-            records[at].push(record.clone());
+            let spoken: Vec<&str> = taken.record["posted"].as_array().into_iter().flatten().filter_map(|receipt| receipt["text"].as_str()).collect();
             let line = (!spoken.is_empty()).then(|| spoken.join(" / "));
             let outcome = if failed.is_some() { "failed" } else if line.is_some() { "spoke" } else { "silent" };
             let (how, by) = why.map_or((None, vec![]), |why| (why.how, why.by));
-            let turn = json!({ "round": round, "persona": member.entry.name, "id": id, "woke": cause, "how": how, "addressed_by": by, "kind": kind, "room": here, "outcome": outcome, "failed": failed, "said": line, "edited": edited, "committed": record["committed"], "report": report });
-            members[at].state = state;
+            let edited = taken.record.get("edited").cloned().unwrap_or_else(|| json!([]));
+            let turn = json!({ "round": round, "persona": member.entry.name, "id": id, "woke": cause, "how": how, "addressed_by": by, "kind": kind, "room": here, "outcome": outcome, "failed": failed, "said": line, "edited": edited, "committed": taken.record["committed"], "report": taken.report });
+            records[at].push(taken.record);
+            members[at].state = taken.state;
             turns.push(turn);
         }
     }
