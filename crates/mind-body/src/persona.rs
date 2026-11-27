@@ -268,6 +268,9 @@ struct Waking<'a> {
     seq: u64,
     room: &'a str,
     event: &'a str,
+    /// Who sent it, as the mouth names them, and what they said.
+    sender: &'a str,
+    text: &'a str,
 }
 
 /// The events her trace shows she is done with: every line a turn held that did not fail (`held`, the room's event ids
@@ -318,7 +321,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         .iter()
         .zip(&facts)
         .filter(|(delivery, facts)| wakes(&her, delivery, speaker(config, delivery), **facts).is_some())
-        .map(|(delivery, _)| Waking { seq: delivery.seq, room: delivery.room_alias.as_str(), event: delivery.event_id.as_str() })
+        .map(|(delivery, _)| Waking { seq: delivery.seq, room: delivery.room_alias.as_str(), event: delivery.event_id.as_str(), sender: if delivery.sender_display.is_empty() { delivery.sender.as_str() } else { delivery.sender_display.as_str() }, text: delivery.text.as_str() })
         .collect();
     let woken = !waking_all.is_empty();
     // A line her trace shows decided is not waking again, whatever else in the queue is still stuck. The oldest line of a
@@ -370,7 +373,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     };
     // A line set aside is recorded, then acked past before the room's turn, so that turn reads the room without it.
     if !aside.is_empty() {
-        let lines: Vec<Value> = aside.iter().map(|line| json!({ "room": line.room, "event": line.event })).collect();
+        let lines: Vec<Value> = aside.iter().map(|line| json!({ "room": line.room, "event": line.event, "sender": line.sender, "text": line.text })).collect();
         eprintln!("mind-persona: {} waking line(s) failed {STRIKES} turns and were set aside: {lines:?}", lines.len());
         if let Err(fault) = start.trace.record(&format!("{stem}-a"), &json!({ "set_aside": lines, "at": began.to_rfc3339() })) {
             eprintln!("mind-persona: the record of the lines set aside was not appended: {fault:#}");

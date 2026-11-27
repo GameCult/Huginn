@@ -466,7 +466,8 @@ fn fixtures(s: &str) -> Vec<(Part, bool)> {
     out.push((Part::NoteRefused(Refusal::SecondNote), false));
     out.push((Part::Failed, false));
     out.push((Part::NotKept, false));
-    out.push((Part::SetAside { room: room() }, false));
+    out.push((Part::SetAside { room: room(), line: Some(("Nibu".to_owned(), w())) }, true));
+    out.push((Part::SetAside { room: room(), line: None }, false));
     out.push((Part::BrokeAfter { room: room() }, false));
     for (request, shows) in [
         (ReadRequest::Web(format!("https://example.org/{s}")), true),
@@ -654,6 +655,8 @@ fn a_put_refused_twice_and_a_set_aside_line_are_told_plainly() {
     let mut refused = record("<typed>Hi Nibu.</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [] }), &["Hi Nibu."]);
     refused["put_refused"] = json!("stale again");
     assert_eq!(told(&refused).0, ["- What he meant to keep from that turn was not kept.", "- #minds:gamecult.org has, from him: \"Hi Nibu.\"."], "the refusal's words are the mind's, not hers: she is told only that it was not kept");
-    let aside = json!({ "set_aside": [{ "room": MINDS, "event": "$e1" }], "at": "2026-11-27T10:00:00Z" });
-    assert_eq!(told(&aside).0, ["- Nothing reached #minds:gamecult.org. His turn on a line there failed twice, so the line was set aside, and it will not be tried again."]);
+    let aside = json!({ "set_aside": [{ "room": MINDS, "event": "$e1", "sender": "Nibu", "text": "are you there" }], "at": "2026-11-27T10:00:00Z" });
+    assert_eq!(told(&aside).0, ["- Nothing reached #minds:gamecult.org. His turn on Nibu's line \"are you there\" failed twice, so it was set aside."]);
+    let unnamed = json!({ "set_aside": [{ "room": MINDS, "event": "$e1" }], "at": "2026-11-27T10:00:00Z" });
+    assert_eq!(told(&unnamed).0, ["- Nothing reached #minds:gamecult.org. His turn on a line there failed twice, so it was set aside."]);
 }

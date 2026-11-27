@@ -162,6 +162,14 @@ mod form {
             }
         }
 
+        /// A person's name in this form: the told and reported forms name them, the event form names no one.
+        pub(super) fn name(&self, who: &str) -> Option<String> {
+            match self {
+                Self::Told(_) | Self::Report => Some(who.to_owned()),
+                Self::Event(_) => None,
+            }
+        }
+
         /// What a read was, in this form.
         pub(super) fn read(&self, name: &ReadName, her: Forms) -> String {
             match (self, &name.told) {
@@ -237,9 +245,9 @@ enum Part {
     /// Her state after the turn was put and refused twice: what she meant to keep from that turn was not kept (the drain's
     /// `put_refused`).
     NotKept,
-    /// A waking line whose turn failed twice, acked past with no third try (the drain's `set_aside`): it is told by the room
-    /// it was in, and nothing reached it.
-    SetAside { room: Option<String> },
+    /// A waking line whose turn failed twice, acked past with no third try (the drain's `set_aside`): told by the room it was
+    /// in and, when the record names them, whose line it was and its words.
+    SetAside { room: Option<String>, line: Option<(String, Words)> },
     /// Receipts went out, and a later step of the turn broke (C3c's `broke_after`, 16.20.7).
     BrokeAfter { room: Option<String> },
     /// A read she performed (map 16.22.3): what, in code's words; never its content, which is in her view while the
@@ -303,7 +311,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     }
     // A record the drain wrote when it set lines aside carries no decision: it says only which rooms' lines it left.
     for set_aside in record["set_aside"].as_array().into_iter().flatten() {
-        outcome.parts.push(Part::SetAside { room: words(&set_aside["room"]) });
+        outcome.parts.push(Part::SetAside { room: words(&set_aside["room"]), line: words(&set_aside["sender"]).zip(words_of(&set_aside["text"])) });
     }
     if record.get("set_aside").is_some() {
         return Some(outcome);
@@ -607,7 +615,7 @@ impl Part {
             Self::NoteRefused(_) => "No note was left:".to_owned(),
             Self::Failed => format!("Nothing reached the room, and nothing {subj} meant last time happened:"),
             Self::NotKept => format!("What {subj} meant to keep from that turn was not kept."),
-            Self::SetAside { room } => format!("Nothing reached {}.", place(room)),
+            Self::SetAside { room, .. } => format!("Nothing reached {}.", place(room)),
             Self::BrokeAfter { room } => format!("Nothing more reached {}:", place(room)),
             Self::Read { what } => format!("{cap_subj} read {}.", form.read(what, her)),
             Self::ReadFailed { what, .. } => format!("{cap_subj} reached for {} and could not read it:", form.read(what, her)),
@@ -672,7 +680,10 @@ impl Part {
             Self::NoteRefused(_) => format!(" it carried something {subj} may not pass on."),
             Self::Failed => format!(" the turn broke off, not by {poss} choice."),
             Self::NotKept => String::new(),
-            Self::SetAside { .. } => format!(" {} turn on a line there failed twice, so the line was set aside, and it will not be tried again.", capitalized(poss)),
+            Self::SetAside { line, .. } => match line.as_ref().and_then(|(sender, text)| form.name(sender).zip(form.words(text))) {
+                Some((sender, quote)) => format!(" {} turn on {sender}'s line {quote} failed twice, so it was set aside.", capitalized(poss)),
+                None => format!(" {} turn on a line there failed twice, so it was set aside.", capitalized(poss)),
+            },
             Self::BrokeAfter { .. } => format!(" the rest of that turn broke off, not by {poss} choice."),
             Self::Read { .. } => String::new(),
             Self::ReadFailed { failure, .. } => format!(" {}.", failure.words()),

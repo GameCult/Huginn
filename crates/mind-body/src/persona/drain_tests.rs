@@ -394,13 +394,14 @@ fn t_l2_a_poison_room_does_not_take_the_answered_rooms_again_and_is_set_aside_af
     let rows = rig.trace.rows.borrow();
     assert_eq!(rows.iter().filter(|(_, record)| record.get("failed").is_some()).count(), 2, "exactly two failed turns, never a third");
     let (_, aside) = rows.last().unwrap();
-    assert_eq!(aside["set_aside"], json!([{ "room": room(2), "event": "$e2" }]), "the line set aside is in her trace: {aside}");
+    assert_eq!(aside["set_aside"], json!([{ "room": room(2), "event": "$e2", "sender": META, "text": "FAILME bravo" }]), "the line set aside is in her trace: {aside}");
 }
 
 /// The line is not dropped silently: her next turn is told, in the outcome's own words, that it failed and was set aside.
 #[test]
 fn t_l2_she_is_told_the_next_wake_that_her_turn_on_the_line_failed_and_it_was_set_aside() {
     let rig = Rig::new(vec![line(1, &room(2), META, "FAILME bravo")]);
+    rig.mouth.held.borrow_mut()[0].sender_display = "Meta".into();
     for _ in 0..3 {
         rig.run(Flaky { inner: scripted(false), marker: "FAILME", reason: REFUSED });
     }
@@ -408,7 +409,7 @@ fn t_l2_she_is_told_the_next_wake_that_her_turn_on_the_line_failed_and_it_was_se
     rig.mouth.held.borrow_mut().push(line(2, &room(1), META, "hello again"));
     let prompts = Rc::new(RefCell::new(Vec::new()));
     rig.run(Spy { inner: scripted(false), prompts: prompts.clone() });
-    let told = prompts.borrow().iter().any(|prompt| prompt.contains("failed twice, so the line was set aside"));
+    let told = prompts.borrow().iter().any(|prompt| prompt.contains("turn on Meta's line \"FAILME bravo\" failed twice, so it was set aside"));
     assert!(told, "her next wake says so: {:?}", prompts.borrow());
 }
 
@@ -563,14 +564,27 @@ fn t_l2_the_outages_are_one_list_and_every_other_failure_is_a_strike() {
     }
 }
 
+/// The model refusing a turn whose input holds the poison line. Her being told of a line set aside quotes it, which is not
+/// the line in her input.
+struct RefusesThePoisonLine(Scripted);
+
+impl Model for RefusesThePoisonLine {
+    fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
+        if prompt.contains("FAILME") && !prompt.contains("so it was set aside") {
+            return Err(Failed { reason: REFUSED.into(), usage: None });
+        }
+        self.0.ask(request_id, model, prompt, schema)
+    }
+}
+
 /// Soul's probe: a later line that shares the room with a poison line is not struck for it.
 #[test]
 fn t_l2_a_line_that_arrived_after_the_poison_line_is_not_set_aside_for_sharing_its_room() {
     let rig = Rig::new(vec![line(1, &room(1), META, "FAILME one")]);
-    rig.run(failing(REFUSED));
+    rig.run(RefusesThePoisonLine(scripted(false)));
     rig.mouth.held.borrow_mut().push(line(2, &room(1), META, "two"));
-    rig.run(failing(REFUSED));
-    rig.run(failing(REFUSED));
+    rig.run(RefusesThePoisonLine(scripted(false)));
+    rig.run(RefusesThePoisonLine(scripted(false)));
     let aside: Vec<Value> = rig.trace.rows.borrow().iter().filter_map(|(_, record)| record.get("set_aside").cloned()).collect();
     assert_eq!(aside.len(), 1, "one set-aside record: {aside:?}");
     assert_eq!(aside[0][0]["event"], "$e1", "the poison line, and only it");
