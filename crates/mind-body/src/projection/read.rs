@@ -451,10 +451,17 @@ impl ReadSource for ReadFixture {
         }
         match self.0.iter().find(|entry| request_of(entry).is_some_and(|recorded| recorded.normal() == key)) {
             Some(ReadEntry { refused: Some(why), .. }) => Err(*why),
-            Some(ReadEntry { text: Some(text), .. }) => Ok(text.clone()),
+            Some(entry @ ReadEntry { text: Some(text), .. }) => Ok(if lists_titles(entry) && !text.ends_with(TITLES_ONLY) { format!("{text}
+{TITLES_ONLY}") } else { text.clone() }),
             _ => Err(ReadFailure::NotFound),
         }
     }
+}
+
+/// Whether a recorded read is one whose live answer is titles only, so the simulator says what live says: a mind recall
+/// (headers), and a repo's root (its recent pull requests by title).
+fn lists_titles(entry: &ReadEntry) -> bool {
+    entry.kind == "mind" || (entry.kind == "repo" && entry.target.strip_prefix("GameCult/").is_some_and(|rest| !rest.contains(['/', '#', '@', '?'])))
 }
 
 /// A search of a repo by its recorded pull requests and issues: each whose title (first line) or body (the rest) the
@@ -552,15 +559,10 @@ impl LiveReads {
 pub(crate) const TITLES_ONLY: &str = "Only titles were returned here; the contents were not read.";
 
 /// What a campaign read shows, live and in the simulator alike (map 16.25.8): each ruling, newest first, at most
-/// `RULINGS_SHOWN`, as `- {title}: {ruling}`, or `- {title}` when no ruling text is held. None is not found.
+/// `RULINGS_SHOWN`, as `- {title}: {ruling}`, or `- {title} (title only: ...)` when no ruling text is held. None is not found.
 pub(crate) fn rulings_text<'a>(rulings: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> Result<String, ReadFailure> {
-    let rulings: Vec<(&str, Option<&str>)> = rulings.into_iter().take(RULINGS_SHOWN as usize).collect();
-    let shown: Vec<String> = rulings.iter().map(|(title, ruling)| ruling.map_or_else(|| format!("- {title}"), |ruling| format!("- {title}: {ruling}"))).collect();
-    if shown.is_empty() {
-        return Err(ReadFailure::NotFound);
-    }
-    let titled = rulings.iter().any(|(_, ruling)| ruling.is_none());
-    Ok(if titled { format!("{}\n{TITLES_ONLY}", shown.join("\n")) } else { shown.join("\n") })
+    let shown: Vec<String> = rulings.into_iter().take(RULINGS_SHOWN as usize).map(|(title, ruling)| ruling.map_or_else(|| format!("- {title} (title only: the ruling was not read)"), |ruling| format!("- {title}: {ruling}"))).collect();
+    if shown.is_empty() { Err(ReadFailure::NotFound) } else { Ok(shown.join("\n")) }
 }
 
 fn forge_text(forge: &dyn ForgeGet, path: &str) -> Result<String, ReadFailure> {

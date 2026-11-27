@@ -198,18 +198,26 @@ Prove both." }])).unwrap();
 }
 
 /// R19, Heimdall: he described a pull request's contents after a read that returned only titles. Every read whose result
-/// is titles says so, and a read that returns the text does not.
+/// is titles says so, and a read that returns the text does not. The recorded reads of a simulation say what live says
+/// (Soul s1, titles-only-gaps), and a rulings list marks only the rows that lack text (mixed-rulings-say-titles-only).
 #[test]
 fn a_read_that_returns_only_titles_says_the_contents_were_not_read() {
     let fixture: ReadFixture = serde_json::from_value(serde_json::json!([
-        { "kind": "repo", "target": "GameCult/Bifrost#87", "text": "#87 Merge pages and notices\nThe body." }
+        { "kind": "repo", "target": "GameCult/Bifrost#87", "text": "#87 Merge pages and notices\nThe body." },
+        { "kind": "repo", "target": "GameCult/Bifrost", "text": "A door.\n\nRecent pull requests, merged and closed:\n- #87 Merge pages and notices (merged, opened by heimdall)" },
+        { "kind": "repo", "target": "GameCult/Bifrost/README.md", "text": "The readme." },
+        { "kind": "mind", "target": "passkey cooling-off", "text": "- A ruling title" },
+        { "kind": "web", "target": "http://example.org/", "text": "A page." }
     ]))
     .unwrap();
-    let search = fixture.read(&ReadRequest::Repo("GameCult/Bifrost?q=merge pages".into()), Utc::now()).unwrap();
+    let read = |request: ReadRequest| fixture.read(&request, Utc::now()).unwrap();
+    let search = read(ReadRequest::Repo("GameCult/Bifrost?q=merge pages".into()));
     assert!(search.ends_with(TITLES_ONLY) && TITLES_ONLY.contains("contents were not read"), "{search}");
-    let opened = fixture.read(&ReadRequest::Repo("GameCult/Bifrost#87".into()), Utc::now()).unwrap();
-    assert!(!opened.contains(TITLES_ONLY), "a read of the text is not titles only: {opened}");
+    assert!(read(ReadRequest::Repo("GameCult/Bifrost".into())).ends_with(TITLES_ONLY));
+    assert!(read(ReadRequest::Mind("passkey cooling-off".into())).ends_with(TITLES_ONLY));
+    for whole in [read(ReadRequest::Repo("GameCult/Bifrost#87".into())), read(ReadRequest::Repo("GameCult/Bifrost/README.md".into())), read(ReadRequest::Web("http://example.org/".into()))] {
+        assert!(!whole.contains(TITLES_ONLY), "a read of the text is not titles only: {whole}");
+    }
     let named = rulings_text([("Ruling one", None), ("Ruling two", Some("The text."))]).unwrap();
-    assert!(named.ends_with(TITLES_ONLY), "{named}");
-    assert!(!rulings_text([("Ruling two", Some("The text."))]).unwrap().contains(TITLES_ONLY));
+    assert_eq!(named, "- Ruling one (title only: the ruling was not read)\n- Ruling two: The text.");
 }
