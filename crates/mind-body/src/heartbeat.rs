@@ -32,7 +32,7 @@ use eureka_pipeline::{OrgRepo, PipelineKind, RunTurn, Slug};
 use huginn_mind::PipelineFacts;
 
 use crate::address::{Addressee, Name, is_for, project_names};
-use crate::chat_client::{Basis, Chat, ChatDelivery};
+use crate::chat_client::{Basis, Chat, ChatDelivery, ChatPending};
 use crate::control::{ControlSource, Effective, FileSource, HeldReason, SwarmEffective, read_effective, read_envelope, set_mode_world_readable};
 use crate::launch::{Clock, Launcher};
 use crate::queue::{MindPort, headers, in_force, of_kind};
@@ -572,19 +572,23 @@ pub(crate) fn pending_facts(pending: &[&ChatDelivery], her: &str, minds: &[Strin
 /// The mouth pages a pending answer, so fewer deliveries may come than wait.
 /// The heartbeat acks nothing: it asks again after the highest seq it has until
 /// the answer is empty. A mouth that never empties is cut off at `PENDING_PAGES`.
-fn read_pending(chat: &dyn Chat) -> Result<Vec<ChatDelivery>> {
-    let mut all: Vec<ChatDelivery> = Vec::new();
-    let mut after = 0;
-    for _ in 0..PENDING_PAGES {
-        let page = chat.pending(after)?.deliveries;
-        let Some(top) = page.iter().map(|delivery| delivery.seq).max() else {
+/// The answer's first page is the one that carries the room tail, and every later page adds its deliveries to it.
+pub(crate) fn read_pending(chat: &dyn Chat) -> Result<ChatPending> {
+    let mut all = chat.pending(0)?;
+    let mut after = all.deliveries.iter().map(|delivery| delivery.seq).max().unwrap_or(0);
+    for _ in 1..PENDING_PAGES {
+        if after == 0 {
+            break;
+        }
+        let mut page = chat.pending(after)?;
+        let Some(top) = page.deliveries.iter().map(|delivery| delivery.seq).max() else {
             break;
         };
         if top <= after {
             break;
         }
         after = top;
-        all.extend(page);
+        all.deliveries.append(&mut page.deliveries);
     }
     Ok(all)
 }
@@ -665,7 +669,7 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
         // Pending chat, read-only, for a released Mind.
         if row.released {
             match read_pending(seat.chat) {
-                Ok(deliveries) => row.pending = deliveries,
+                Ok(pending) => row.pending = pending.deliveries,
                 Err(_) => {
                     eventful = true;
                     row.note = "chat: pending failed".into();

@@ -54,13 +54,14 @@ struct FakeMouth {
     sent: RefCell<Vec<ChatSendRequest>>,
     acks: RefCell<Vec<u64>>,
     reads: Cell<usize>,
+    ack_fails: Cell<bool>,
     log: Log,
 }
 
 impl Chat for Rc<FakeMouth> {
-    fn pending(&self, _: u64) -> Result<ChatPending> {
+    fn pending(&self, after: u64) -> Result<ChatPending> {
         self.reads.set(self.reads.get() + 1);
-        Ok(ChatPending { persona: "eureka".into(), deliveries: self.held.borrow().clone(), tail: Some(vec![]), tail_gaps: vec![] })
+        Ok(ChatPending { persona: "eureka".into(), deliveries: self.held.borrow().iter().filter(|delivery| delivery.seq > after).cloned().collect(), tail: Some(vec![]), tail_gaps: vec![] })
     }
     fn send(&self, request: &ChatSendRequest) -> Result<ChatSendReceipt> {
         self.sent.borrow_mut().push(request.clone());
@@ -74,6 +75,9 @@ impl Chat for Rc<FakeMouth> {
         bail!("a drain fetches nothing")
     }
     fn ack(&self, through_seq: u64) -> Result<()> {
+        if self.ack_fails.get() {
+            bail!("the mouth is unreachable");
+        }
         self.log.borrow_mut().push("ack".into());
         self.acks.borrow_mut().push(through_seq);
         self.held.borrow_mut().retain(|delivery| delivery.seq > through_seq);
@@ -84,8 +88,10 @@ impl Chat for Rc<FakeMouth> {
     }
 }
 
-/// Her persona document as the mind holds it: a put under the stored `updatedAt` commits, any other is stale. `outside`
-/// is Self or Life's put landing between her read and her put: it edits the stored document once per put, as long as it lasts.
+/// Her persona document as the mind holds it: a put under the stored `updatedAt` commits, any other is stale, and one not
+/// stamped later than the stored `updatedAt` is refused (the daemon's P5). `outside` is Self or Life's put landing between
+/// her read and her put, stamped 2.5 s after the rig's start (after her turn began, before she puts, as a real one is): it
+/// edits the stored document once per put, as long as it lasts.
 struct FakeStore {
     stored: RefCell<Value>,
     puts: RefCell<Vec<Value>>,
@@ -106,10 +112,14 @@ impl PersonaStore for Rc<FakeStore> {
             self.outside.set(self.outside.get() - 1);
             let mut stored = self.stored.borrow_mut();
             stored["outside"] = json!("kept");
-            stored["updatedAt"] = json!(format!("2026-11-26T00:0{}:00Z", self.puts.borrow().len() + self.outside.get()));
+            stored["updatedAt"] = json!((Utc.timestamp_millis_opt(i64::try_from(BASE_MS).unwrap() + 2500 + i64::try_from(self.puts.borrow().len() + self.outside.get()).unwrap()).unwrap()).to_rfc3339());
         }
         if self.stored.borrow().get("updatedAt").and_then(Value::as_str) != expected_updated_at {
             return Ok(Put::Stale);
+        }
+        let stamp = |value: &Value| value.get("updatedAt").and_then(Value::as_str).and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok());
+        if stamp(&self.stored.borrow()).is_some_and(|stored| stamp(state).is_none_or(|put| put <= stored)) {
+            return Ok(Put::Refused("updatedAt must be later than the stored one".into()));
         }
         *self.stored.borrow_mut() = state.clone();
         self.puts.borrow_mut().push(state.clone());
@@ -119,11 +129,16 @@ impl PersonaStore for Rc<FakeStore> {
 
 struct MemTrace {
     rows: RefCell<Vec<(String, Value)>>,
+    /// The trace cannot be written (the state directory is full).
+    fail: Cell<bool>,
     log: Log,
 }
 
 impl Trace for Rc<MemTrace> {
     fn record(&self, key: &str, record: &Value) -> Result<()> {
+        if self.fail.get() {
+            bail!("no space left on device");
+        }
         self.log.borrow_mut().push("trace".into());
         self.rows.borrow_mut().push((key.to_owned(), record.clone()));
         Ok(())
@@ -173,9 +188,9 @@ impl Rig {
         let dir = TempDir::new().unwrap();
         ControlWriter::open(dir.path().join("control.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
         SwarmWriter::open(dir.path().join("swarm.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
-        let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), sent: RefCell::default(), acks: RefCell::default(), reads: Cell::new(0), log: log.clone() });
+        let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), sent: RefCell::default(), acks: RefCell::default(), reads: Cell::new(0), ack_fails: Cell::new(false), log: log.clone() });
         let store = Rc::new(FakeStore { stored: RefCell::new(control()), puts: RefCell::default(), outside: Cell::new(0), log: log.clone() });
-        let trace = Rc::new(MemTrace { rows: RefCell::default(), log: log.clone() });
+        let trace = Rc::new(MemTrace { rows: RefCell::default(), fail: Cell::new(false), log: log.clone() });
         Self { mouth, store, trace, log, dir }
     }
 
@@ -266,7 +281,7 @@ fn t_l2_65_mentions_do_not_storm() {
     let lines = (1..=65).map(|seq| line(seq, &room(seq % 3), META, &format!("are you there {seq}"))).collect();
     let rig = Rig::new(lines);
     assert_eq!(rig.run(scripted(false)), Outcome::Drained { turns: 3, acked_through: Some(65), put_refused: 0 });
-    assert_eq!(rig.mouth.reads.get(), 4, "the drain read pending once, and each of its three turns read the room");
+    assert_eq!(rig.mouth.reads.get(), 5, "the drain read pending to its empty second page, and each of its three turns read the room");
     assert!(Chat::pending(&rig.mouth, 0).unwrap().deliveries.is_empty(), "a poll after the start finds nothing pending");
 }
 
@@ -277,6 +292,8 @@ fn t_l2_stale_put_reapplies_once() {
     assert_eq!(rig.run(scripted(true)), Outcome::Drained { turns: 1, acked_through: Some(1), put_refused: 0 });
     let stored = rig.store.stored.borrow();
     assert_eq!(stored["outside"], "kept", "the outside value survives");
+    let landed = chrono::DateTime::parse_from_rfc3339(stored["updatedAt"].as_str().unwrap()).unwrap();
+    assert!(landed.timestamp_millis() > i64::try_from(BASE_MS).unwrap() + 2500, "her put is stamped at the put, later than the outside write it merged over: {landed}");
     let notes = stored["thoughtMemory"]["shortTerm"].as_array().unwrap();
     assert!(notes.iter().any(|note| note["summary"].as_str().is_some_and(|text| text.contains("glad to hear from Meta"))), "the same record is applied again to the fresh state: {notes:?}");
     assert_eq!(rig.log().iter().filter(|event| *event == "put").count(), 2, "one stale put, one retry");
@@ -333,4 +350,132 @@ fn t_l2_trace_print() {
     assert_eq!(printed, [json!({ "at": "2026-11-27T11:00:00Z", "posted": [] }).to_string(), json!({ "at": "2026-11-27T12:00:00Z", "posted": [] }).to_string()]);
     assert_eq!(std::fs::read(dir.path().join("persona-trace.cc")).unwrap(), before, "printing writes nothing");
     assert_eq!(trace_lines(&trace, 10).unwrap().len(), 3);
+}
+
+/// A model that keeps every prompt it is asked.
+struct Spy {
+    inner: Scripted,
+    prompts: Rc<RefCell<Vec<String>>>,
+}
+
+impl Model for Spy {
+    fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
+        self.prompts.borrow_mut().push(prompt.to_owned());
+        self.inner.ask(request_id, model, prompt, schema)
+    }
+}
+
+fn sends_to(rig: &Rig, room: &str) -> usize {
+    rig.mouth.sent.borrow().iter().filter(|request| request.room_alias == room).count()
+}
+
+/// Soul's probe: one room whose turn fails every time must not hold the ack below lines she already answered in another room.
+#[test]
+fn t_l2_a_poison_room_does_not_take_the_answered_rooms_again_and_is_set_aside_after_two_failures() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "alpha is fine"), line(2, &room(2), META, "FAILME bravo"), line(3, &room(1), META, "alpha again")]);
+    let failing = || Flaky { inner: scripted(false), marker: "FAILME" };
+    rig.run(failing());
+    assert_eq!(rig.held_seqs(), [2, 3], "start 1: room 1 answered, room 2 failed once");
+    rig.run(failing());
+    assert_eq!(sends_to(&rig, &room(1)), 1, "start 2 took room 2 only: the answered room's line 3 is decided, not waking");
+    assert_eq!(rig.held_seqs(), [2, 3]);
+    let outcome = rig.run(failing());
+    assert_eq!(outcome, Outcome::Drained { turns: 0, acked_through: Some(3), put_refused: 0 }, "start 3 takes no third turn on the line: it is set aside and acked past");
+    assert_eq!(sends_to(&rig, &room(1)), 1, "room 1 was never taken again");
+    assert!(rig.held_seqs().is_empty(), "the other rooms stop re-waking");
+    let rows = rig.trace.rows.borrow();
+    assert_eq!(rows.iter().filter(|(_, record)| record.get("failed").is_some()).count(), 2, "exactly two failed turns, never a third");
+    let (_, aside) = rows.last().unwrap();
+    assert_eq!(aside["set_aside"], json!([{ "room": room(2), "event": "$e2" }]), "the line set aside is in her trace: {aside}");
+}
+
+/// The line is not dropped silently: her next turn is told, in the outcome's own words, that it failed and was set aside.
+#[test]
+fn t_l2_she_is_told_the_next_wake_that_her_turn_on_the_line_failed_and_it_was_set_aside() {
+    let rig = Rig::new(vec![line(1, &room(2), META, "FAILME bravo")]);
+    for _ in 0..3 {
+        rig.run(Flaky { inner: scripted(false), marker: "FAILME" });
+    }
+    assert!(rig.held_seqs().is_empty());
+    rig.mouth.held.borrow_mut().push(line(2, &room(1), META, "hello again"));
+    let prompts = Rc::new(RefCell::new(Vec::new()));
+    rig.run(Spy { inner: scripted(false), prompts: prompts.clone() });
+    let told = prompts.borrow().iter().any(|prompt| prompt.contains("failed twice, so the line was set aside"));
+    assert!(told, "her next wake says so: {:?}", prompts.borrow());
+}
+
+/// Her lines went out; the trace could not keep the record. The ack is the decision, and the line is not answered again.
+#[test]
+fn t_l2_a_trace_that_cannot_be_written_does_not_make_her_answer_the_line_again() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "hello")]);
+    rig.trace.fail.set(true);
+    assert_eq!(rig.run(scripted(false)), Outcome::Drained { turns: 1, acked_through: Some(1), put_refused: 0 });
+    assert_eq!(sends_to(&rig, &room(1)), 1);
+    assert!(rig.held_seqs().is_empty(), "the line is acked: the next start has nothing to answer");
+}
+
+#[test]
+fn t_l2_a_refused_put_is_told_the_next_wake() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "hello")]);
+    rig.store.outside.set(2);
+    assert_eq!(rig.run(scripted(true)), Outcome::Drained { turns: 1, acked_through: Some(1), put_refused: 1 });
+    rig.mouth.held.borrow_mut().push(line(2, &room(1), META, "and again"));
+    let prompts = Rc::new(RefCell::new(Vec::new()));
+    rig.run(Spy { inner: scripted(false), prompts: prompts.clone() });
+    let told = prompts.borrow().iter().any(|prompt| prompt.contains("meant to keep from that turn was not kept"));
+    assert!(told, "her next wake says her notes did not land: {:?}", prompts.borrow());
+}
+
+#[test]
+fn t_l2_each_rooms_send_basis_is_its_newest_event() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "first"), line(2, &room(2), META, "elsewhere"), line(3, &room(1), META, "second")]);
+    rig.run(scripted(false));
+    let sent = rig.mouth.sent.borrow();
+    let basis = |room: &str| sent.iter().find(|request| request.room_alias == room).and_then(|request| request.basis.as_ref()).and_then(|basis| basis.seen_event_id.clone());
+    assert_eq!(basis(&room(1)).as_deref(), Some("$e3"), "the newest line of the room, not its first");
+    assert_eq!(basis(&room(2)).as_deref(), Some("$e2"), "never another room's event");
+}
+
+#[test]
+fn t_l2_a_beat_start_speaks_in_the_room_of_the_newest_pending_line() {
+    let ops = "#ops:gamecult.org";
+    let rig = Rig::new(vec![line(1, MINDS, LIBBY, "the deploy went fine"), line(2, ops, LIBBY, "lunch anyone")]);
+    assert_eq!(rig.run(scripted(false)), Outcome::Drained { turns: 1, acked_through: Some(2), put_refused: 0 });
+    let rooms: Vec<String> = rig.mouth.sent.borrow().iter().map(|request| request.room_alias.clone()).collect();
+    assert_eq!(rooms, [ops], "the beat's one turn is in the newest pending line's room");
+}
+
+#[test]
+fn t_l2_a_turn_that_changed_nothing_puts_nothing_and_one_that_did_puts_once() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "hello")]);
+    rig.run(scripted(false));
+    assert!(rig.store.puts.borrow().is_empty() && !rig.log().contains(&"put".to_owned()), "no put for an unchanged state: {:?}", rig.log());
+    let rig = Rig::new(vec![line(1, &room(1), META, "hello")]);
+    rig.run(scripted(true));
+    assert_eq!(rig.store.puts.borrow().len(), 1);
+}
+
+#[test]
+fn t_l2_an_ack_goes_through_a_seq_once_and_a_failed_ack_is_not_reported_as_acked() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "alpha is fine"), line(2, &room(2), META, "FAILME bravo")]);
+    rig.run(Flaky { inner: scripted(false), marker: "FAILME" });
+    assert_eq!(*rig.mouth.acks.borrow(), [1], "the failed turn's settling does not ack through 1 a second time");
+    let rig = Rig::new(vec![line(1, &room(1), META, "hello")]);
+    rig.mouth.ack_fails.set(true);
+    assert_eq!(rig.run(scripted(false)), Outcome::Drained { turns: 1, acked_through: None, put_refused: 0 }, "the ack did not happen, and the outcome says so");
+    assert_eq!(rig.held_seqs(), [1]);
+}
+
+/// Every turn of a start is its own key, and a start that finds her trace longer is under other keys: no wall clock names one.
+#[test]
+fn t_l2_a_turn_key_comes_from_the_mouth_and_her_trace_not_the_clock() {
+    let rig = Rig::new(vec![line(7, &room(1), META, "alpha"), line(9, &room(2), META, "bravo")]);
+    rig.run(scripted(false));
+    let first: Vec<String> = rig.trace.rows.borrow().iter().map(|(key, _)| key.clone()).collect();
+    assert_eq!(first, ["s9-n0-t0", "s9-n0-t1"]);
+    rig.mouth.held.borrow_mut().push(line(9, &room(1), META, "again"));
+    rig.run(scripted(false));
+    let keys: Vec<String> = rig.trace.rows.borrow().iter().map(|(key, _)| key.clone()).collect();
+    assert_eq!(keys.len(), 3);
+    assert_eq!(keys[2], "s9-n2-t0", "the same newest seq under a longer trace is another key");
 }

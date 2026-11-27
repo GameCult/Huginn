@@ -2,13 +2,13 @@
 //! `eureka-body:ruling:persona-turn-drains-deliveries`, map section 16.36.2).
 //!
 //! A start reads the instance brake and the swarm brake once. A held brake ends it `Dead` before anything else is
-//! touched. A released one reads her persona state and her pending deliveries once, takes one turn in each room that
+//! touched. A released one reads her persona state and every page of her pending deliveries (the depth the heartbeat reads) once, takes one turn in each room that
 //! holds a waking line (`heartbeat::wakes`, the one rule), oldest waking line first, at most `TURNS_PER_START` of them
 //! (a start the beat woke, with no waking line, takes one turn in the room of the newest pending line, else her first
 //! room), and acks after each turn. Each turn is `projection::take`, the simulator's turn: the Interpreter's decision through the
 //! mouth, the commit's application of her proposals, one put of her state, one record appended to her trace.
 //!
-//! The put is `persona_put` under the `updatedAt` she was read at. A stale one (Self or Life put between) reads her
+//! The put is `persona_put` under the `updatedAt` she was read at, stamped at the put and later than the stored one (P5). A stale one (Self or Life put between) reads her
 //! again, applies the same record again and puts once more; a second refusal is `put_refused` in the record and on
 //! stderr, and her lines have already gone out. The record is appended after the put, refused or not.
 //!
@@ -16,12 +16,17 @@
 //! record a decision (it failed, or was not taken); every line below it is acked, the ones that woke no one as ambient.
 //! A failed turn leaves its room's waking lines pending, so her next wake shows them again. The heartbeat never acks.
 //!
+//! The trace is what bounds that. Each turn's record carries its `room` and the `held` event ids of the room's lines the
+//! drain read for it. A line a turn that did not fail held is decided and wakes no one again, so a room stuck behind the ack
+//! never has the answered rooms taken again; a line two failed turns held is set aside: one `set_aside` record, the line acked
+//! past, and her next turn is told so (`outcome`).
+//!
 //! What the module holds besides the drain is what a chat line is made of: her `Config`, who a sender is to her
 //! (`sender_role`), whom a message addresses (`addressees`, `addressing_of`), the framed `message` line, the tail of
 //! her rooms (`render_tail`) and the turn records' store (`FileTrace`). Items no start calls yet carry an
 //! `allow(dead_code)` that the first caller removes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -35,7 +40,7 @@ use serde_json::{Value, json};
 use crate::address::{Addressee, addresses, is_for, localpart};
 use crate::chat_client::{Basis, Chat, ChatDelivery, TailLine};
 use crate::control::{ControlSource, Effective, HeldReason, derive};
-use crate::heartbeat::{HeartbeatView, Speaker, own_rooms, pending_facts, wakes};
+use crate::heartbeat::{HeartbeatView, Speaker, own_rooms, pending_facts, read_pending, wakes};
 use crate::projection::{DomainSource, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, apply_commit, history, own_addressee as heard_as, take};
 
 /// The admitting agent's name on what her Persona admitted; `self_run::inbox` still reads her briefs by it.
@@ -247,12 +252,38 @@ pub fn carry<C: Chat>(control: &impl ControlSource, swarm: &impl ControlSource, 
     }
 }
 
-/// One turn's standing for the ack: the room it was in, whether she decided and it is in her trace, and whether the put
+/// One turn's standing for the ack: the room it was in, whether she decided (the turn did not fail), and whether the put
 /// was refused twice.
 struct Turn {
     room: String,
     decided: bool,
     put_refused: bool,
+}
+
+/// How many turns that held a waking line may fail before the line is set aside.
+pub const STRIKES: usize = 2;
+
+/// A waking line: where it sits in the mouth's queue, and which room and event it is.
+struct Waking<'a> {
+    seq: u64,
+    room: &'a str,
+    event: &'a str,
+}
+
+/// The events her trace shows she is done with: every line a turn held that did not fail (`held`, the room's event ids
+/// the drain read for it), and every line set aside (`set_aside`).
+fn done_events(records: &[Value]) -> BTreeSet<&str> {
+    let mut done = BTreeSet::new();
+    for record in records.iter().filter(|record| record.get("failed").is_none()) {
+        done.extend(record["held"].as_array().into_iter().flatten().filter_map(Value::as_str));
+        done.extend(record["set_aside"].as_array().into_iter().flatten().filter_map(|aside| aside["event"].as_str()));
+    }
+    done
+}
+
+/// How many of her turns that held `event` failed.
+fn strikes(records: &[Value], event: &str) -> usize {
+    records.iter().filter(|record| record.get("failed").is_some() && record["held"].as_array().is_some_and(|held| held.iter().any(|id| id == event))).count()
 }
 
 fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
@@ -264,9 +295,14 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         Ok((state, _)) => state,
         Err(fault) => return failed("her persona state was not read", fault),
     };
-    let pending = match start.chat.pending(0) {
+    // Every page of what is pending, as the heartbeat reads it: the wake rule and the ack must see the same queue.
+    let pending = match read_pending(&start.chat) {
         Ok(pending) => pending,
         Err(fault) => return failed("the mouth was not read", fault),
+    };
+    let trace = match start.trace.records() {
+        Ok(records) => records,
+        Err(fault) => return failed("her trace was not read", fault),
     };
     let mut deliveries: Vec<&ChatDelivery> = pending.deliveries.iter().collect();
     deliveries.sort_by_key(|delivery| delivery.seq);
@@ -277,22 +313,38 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     let public_name = state.get("publicName").and_then(Value::as_str).unwrap_or_default().to_owned();
     let (her, _) = heard_as(start.addressing.as_deref(), &config.own_sender, &public_name, began);
     let facts = pending_facts(&deliveries, &config.own_sender, &config.minds, &own);
-    let waking: Vec<(u64, &str)> = deliveries
+    let waking_all: Vec<Waking> = deliveries
         .iter()
         .zip(&facts)
         .filter(|(delivery, facts)| wakes(&her, delivery, speaker(config, delivery), **facts).is_some())
-        .map(|(delivery, _)| (delivery.seq, delivery.room_alias.as_str()))
+        .map(|(delivery, _)| Waking { seq: delivery.seq, room: delivery.room_alias.as_str(), event: delivery.event_id.as_str() })
         .collect();
-    // The rooms to take a turn in, oldest waking line first; a start with no waking line is the beat's.
+    let woken = !waking_all.is_empty();
+    // A line her trace shows decided is not waking again, whatever else in the queue is still stuck; one whose turns failed
+    // twice is set aside, acked past with no third turn.
+    let done = done_events(&trace);
+    let (aside, waking): (Vec<Waking>, Vec<Waking>) = waking_all.into_iter().filter(|line| !done.contains(line.event)).partition(|line| strikes(&trace, line.event) >= STRIKES);
+    // The key of every record and send of this start: the newest seq the mouth holds and how long her trace is, so no clock
+    // names a turn. A start that leaves neither changed re-sends its turns under the same ids, which the mouth answers as the
+    // sends they already were.
+    let stem = format!("s{}-n{}", deliveries.last().map_or(0, |delivery| delivery.seq), trace.len());
+    if !aside.is_empty() {
+        let lines: Vec<Value> = aside.iter().map(|line| json!({ "room": line.room, "event": line.event })).collect();
+        eprintln!("mind-persona: {} waking line(s) failed {STRIKES} turns and were set aside: {lines:?}", lines.len());
+        if let Err(fault) = start.trace.record(&format!("{stem}-a"), &json!({ "set_aside": lines, "at": began.to_rfc3339() })) {
+            eprintln!("mind-persona: the record of the lines set aside was not appended: {fault:#}");
+        }
+    }
+    // The rooms to take a turn in, oldest waking line first; a start no line woke is the beat's.
     let mut rooms: Vec<&str> = Vec::new();
-    for (_, room) in &waking {
-        if !rooms.contains(room) {
-            rooms.push(room);
+    for line in &waking {
+        if !rooms.contains(&line.room) {
+            rooms.push(line.room);
         }
     }
     rooms.truncate(TURNS_PER_START);
-    let kind = if rooms.is_empty() { TurnKind::Beat } else { TurnKind::Chat };
-    if rooms.is_empty() {
+    let kind = if woken { TurnKind::Chat } else { TurnKind::Beat };
+    if !woken {
         rooms.extend(deliveries.last().map(|delivery| delivery.room_alias.as_str()).or(config.rooms.first().map(String::as_str)));
     }
     // The newest event of each room her input held: a send is refused if another sender reached the room after it.
@@ -308,8 +360,24 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     let organs = Organs { persona: None, chat: Some(&start.chat), addressing: start.addressing.as_deref(), model: Some(start.model.as_ref()), domain: start.domain.as_deref(), reads: start.reads.as_deref() };
     let mut taken: Vec<Turn> = Vec::new();
     let mut acked: Option<u64> = None;
+    // The ack follows each turn's commit, so a start killed between turns does not replay a message she answered: through
+    // the highest seq below the first waking line whose room has no decision yet. A line set aside or already decided waits
+    // for no room.
+    let settle = |taken: &[Turn], acked: &mut Option<u64>| {
+        let blocked = waking.iter().find(|line| !taken.iter().any(|turn| turn.decided && turn.room == line.room)).map(|line| line.seq);
+        let through = deliveries.iter().map(|delivery| delivery.seq).filter(|seq| blocked.is_none_or(|limit| *seq < limit)).max().filter(|seq| acked.is_none_or(|held| *seq > held));
+        if let Some(seq) = through {
+            match start.chat.ack(seq) {
+                Ok(()) => *acked = Some(seq),
+                Err(fault) => eprintln!("mind-persona: the ack through {seq} failed: {fault:#}"),
+            }
+        }
+    };
+    if rooms.is_empty() {
+        settle(&taken, &mut acked);
+    }
     for (index, room) in rooms.iter().enumerate() {
-        let key = format!("{began_ms}-t{index}");
+        let key = format!("{stem}-t{index}");
         let now = (start.clock)();
         let past = match start.trace.records() {
             Ok(records) => history(&records),
@@ -336,9 +404,12 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
             records: past.records,
         };
         let mut turn = take(&organs, &request, &mouth, &key, now);
+        // What the turn held, for the starts after it to read: which lines she has decided, and which she has failed on.
+        turn.record["room"] = json!(room);
+        turn.record["held"] = json!(deliveries.iter().filter(|delivery| delivery.room_alias == **room).map(|delivery| delivery.event_id.as_str()).collect::<Vec<_>>());
         let mut put_refused = false;
         if turn.record.get("failed").is_none() && turn.state != state {
-            match put_applied(start.persona.as_ref(), &state, &turn, &key, now) {
+            match put_applied(start.persona.as_ref(), &state, &turn, &key, now, start.clock.as_ref()) {
                 Ok(landed) => state = landed,
                 Err((fresh, why)) => {
                     put_refused = true;
@@ -348,21 +419,13 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
                 }
             }
         }
-        let recorded = start.trace.record(&key, &turn.record);
-        if let Err(fault) = &recorded {
+        // Her lines went out when the record says so, whether or not the trace could keep it: the decision is the turn's and
+        // the ack follows it. A trace that cannot be written loses her memory of the turn, never the answer to her line.
+        if let Err(fault) = start.trace.record(&key, &turn.record) {
             eprintln!("mind-persona: the record of turn {key} was not appended: {fault:#}");
         }
-        taken.push(Turn { room: (*room).to_owned(), decided: turn.record.get("failed").is_none() && recorded.is_ok(), put_refused });
-        // The ack follows each turn's commit, so a start killed between turns does not replay a message she answered: through
-        // the highest seq below the first waking line whose room has no decision yet.
-        let blocked = waking.iter().find(|(_, room)| !taken.iter().any(|turn| turn.decided && turn.room == *room)).map(|(seq, _)| *seq);
-        let through = deliveries.iter().map(|delivery| delivery.seq).filter(|seq| blocked.is_none_or(|limit| *seq < limit)).max().filter(|seq| acked.is_none_or(|held| *seq > held));
-        if let Some(seq) = through {
-            match start.chat.ack(seq) {
-                Ok(()) => acked = Some(seq),
-                Err(fault) => eprintln!("mind-persona: the ack through {seq} failed: {fault:#}"),
-            }
-        }
+        taken.push(Turn { room: (*room).to_owned(), decided: turn.record.get("failed").is_none(), put_refused });
+        settle(&taken, &mut acked);
     }
     Outcome::Drained { turns: taken.len(), acked_through: acked, put_refused: taken.iter().filter(|turn| turn.put_refused).count() }
 }
@@ -394,15 +457,23 @@ fn speaker(config: &Config, delivery: &ChatDelivery) -> Speaker {
     }
 }
 
+/// The `updatedAt` a put carries: the time of the put, and strictly later than the one stored, which the daemon requires
+/// (P5). A write by Self or Life during her turn is stamped after the turn began, so the turn's own start time would be
+/// refused.
+fn stamp_after(now: DateTime<Utc>, stored: Option<&str>) -> String {
+    let floor = stored.and_then(|text| DateTime::parse_from_rfc3339(text).ok()).map(|at| at.with_timezone(&Utc) + chrono::Duration::milliseconds(1));
+    floor.map_or(now, |floor| now.max(floor)).to_rfc3339()
+}
+
 /// `turn`'s state put under the `updatedAt` she was read at (`read`, the state the turn began from). A stale put reads
 /// her again, applies the same record to the state as it stands and puts once more. The state as stored is the answer;
 /// when the second put is refused too, the state as it then stands, and why.
-fn put_applied(store: &dyn PersonaStore, read: &Value, turn: &Taken, key: &str, now: DateTime<Utc>) -> std::result::Result<Value, (Value, String)> {
-    let stamped = |mut state: Value| {
-        state["updatedAt"] = json!(now.to_rfc3339());
+fn put_applied(store: &dyn PersonaStore, read: &Value, turn: &Taken, key: &str, now: DateTime<Utc>, clock: &dyn Fn() -> DateTime<Utc>) -> std::result::Result<Value, (Value, String)> {
+    let stamped = |mut state: Value, stored: &Value| {
+        state["updatedAt"] = json!(stamp_after(clock(), stored.get("updatedAt").and_then(Value::as_str)));
         state
     };
-    let next = stamped(turn.state.clone());
+    let next = stamped(turn.state.clone(), read);
     match store.put(&next, read.get("updatedAt").and_then(Value::as_str), key) {
         Ok(Put::Committed) => return Ok(next),
         Ok(Put::Stale) => {}
@@ -411,7 +482,7 @@ fn put_applied(store: &dyn PersonaStore, read: &Value, turn: &Taken, key: &str, 
     }
     let (fresh, _) = store.persona().map_err(|fault| (read.clone(), format!("her state was not read again: {fault:#}")))?;
     let (applied, _) = apply_commit(&fresh, &turn.record, key, now);
-    let next = stamped(applied);
+    let next = stamped(applied, &fresh);
     match store.put(&next, fresh.get("updatedAt").and_then(Value::as_str), key) {
         Ok(Put::Committed) => Ok(next),
         Ok(Put::Stale) => Err((fresh, "stale again".to_owned())),
