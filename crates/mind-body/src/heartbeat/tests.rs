@@ -833,8 +833,14 @@ mod wake_rule {
     }
 
     fn general(seq: u64, sender: &str, text: &str) -> ChatDelivery {
-        ChatDelivery { room_alias: "#general:chat".into(), at_unix_ms: 1000 * seq, ..delivery(seq, sender, text, &[]) }
+        ChatDelivery { room_alias: "#general:chat".into(), at_unix_ms: now_ms() + 1000 * seq, ..delivery(seq, sender, text, &[]) }
     }
+
+    /// The rig's clock, in the unit the lines carry: a line said just now is within the exchange window of it.
+    fn now_ms() -> u64 {
+        u64::try_from(at(1_000_000).timestamp_millis()).unwrap()
+    }
+
 
     fn said_in_general(rig: &Rig, line: ChatDelivery) {
         for who in [ANN, BOB] {
@@ -868,15 +874,15 @@ mod wake_rule {
         assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
         rig.end_unit(ANN);
         rig.advance(60);
-        let answered = vec![crate::chat_client::ContextLine { sender: "@ann:chat".into(), text: "welcome".into(), at_unix_ms: 1500 }];
+        let answered = vec![crate::chat_client::ContextLine { sender: "@ann:chat".into(), text: "welcome".into(), at_unix_ms: now_ms() + 1500 }];
         said_in_general(&rig, ChatDelivery { context: answered, ..general(2, "@other:chat", "me too, hello") });
         assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "she is in the exchange she opened; Bob is not picked for a line a Mind has answered the room on");
         let rig = quiet_rig();
-        let answered = vec![crate::chat_client::ContextLine { sender: "@ann:chat".into(), text: "welcome".into(), at_unix_ms: 1500 }];
+        let answered = vec![crate::chat_client::ContextLine { sender: "@ann:chat".into(), text: "welcome".into(), at_unix_ms: now_ms() + 1500 }];
         rig.say(BOB, ChatDelivery { context: answered, ..general(2, "@other:chat", "me too, hello") });
         assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a Mind who was not in the exchange is not woken by it");
         let rig = quiet_rig();
-        rig.say(BOB, ChatDelivery { context: vec![crate::chat_client::ContextLine { sender: "@ann:chat".into(), text: "welcome".into(), at_unix_ms: 1500 }], ..general(3, "@other:chat", "Bob, you too?") });
+        rig.say(BOB, ChatDelivery { context: vec![crate::chat_client::ContextLine { sender: "@ann:chat".into(), text: "welcome".into(), at_unix_ms: now_ms() + 1500 }], ..general(3, "@other:chat", "Bob, you too?") });
         assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "unless the line addresses her");
     }
 
@@ -892,6 +898,84 @@ mod wake_rule {
         let rig = quiet_rig();
         said_in_general(&rig, ChatDelivery { mentions: vec!["@alice:chat".into()], ..general(3, "@newcomer:chat", "hello alice") });
         assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a line that tags a person is not the floor's");
+    }
+
+    #[test]
+    fn a_start_that_fails_passes_the_hello_to_the_next_of_the_pick_in_the_same_poll() {
+        let rig = quiet_rig();
+        *rig.launcher.fail_for.borrow_mut() = Some(Slug("ann".into()));
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "Ann wins the pick, her unit will not start, and Bob takes the line in the same poll");
+        assert!(rig.notes().iter().any(|note| note.contains("start failed")), "the refusal is still said");
+        rig.end_unit(BOB);
+        for poll in 0..10 {
+            rig.advance(1);
+            assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "poll {poll}: Bob took it; Ann's broken unit is not tried for it again");
+        }
+    }
+
+    #[test]
+    fn when_every_start_fails_the_line_is_tried_once_per_mind_and_then_waits() {
+        let rig = quiet_rig();
+        rig.launcher.fail.set(true);
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] });
+        rig.launcher.fail.set(false);
+        rig.advance(1);
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "nothing was taken, so the next poll picks again from the top");
+    }
+
+    #[test]
+    fn the_beat_does_not_give_a_hello_one_mind_took_to_a_second_mind() {
+        let rig = Rig::new();
+        rig.turn(ANN, 5000);
+        rig.turn(BOB, 4000);
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "the beat is due: Ann takes the floor and the beat does not wake Bob on the same line");
+        rig.end_unit(ANN);
+        rig.advance(1);
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "nor a poll later while the line is within the exchange window");
+        rig.advance(31 * 60);
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a Mind that holds only an old taken line is woken by the beat like any other");
+    }
+
+    #[test]
+    fn an_old_hello_whose_taken_key_was_forgotten_wakes_no_one_and_the_keys_are_bounded() {
+        let rig = quiet_rig();
+        rig.with_state(|state| state.handled_mentions = (0..70).map(|at| format!("ann:$old{at}")).collect());
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+        assert_eq!(rig.store.state.borrow().as_ref().unwrap().handled_mentions.len(), MENTIONS_KEPT, "the handled keys keep their bound");
+        rig.end_unit(ANN);
+        rig.with_state(|state| state.handled_mentions.clear());
+        rig.advance(31 * 60);
+        rig.beat_fell();
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "the line is older than the window: no key to remember it, and it is no one's to take");
+    }
+
+    #[test]
+    fn a_minds_line_in_another_room_does_not_close_this_rooms_floor() {
+        let rig = quiet_rig();
+        let elsewhere = ChatDelivery { room_alias: "#random:chat".into(), at_unix_ms: now_ms() - 1000, ..delivery(9, "@ann:chat", "something", &[]) };
+        rig.say(ANN, elsewhere);
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "Ann spoke in #random, not in #general: she is still a candidate for the hello");
+    }
+
+    #[test]
+    fn a_busy_or_braked_mind_is_never_picked_for_the_floor_and_a_line_to_a_busy_mind_is_not_the_floor() {
+        let rig = quiet_rig();
+        rig.in_a_turn(ANN);
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "Ann is in a turn: Bob takes it");
+        let rig = quiet_rig();
+        rig.control.braked.borrow_mut().push("ann".into());
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "Ann is braked: Bob takes it");
+        let rig = quiet_rig();
+        rig.in_a_turn(BOB);
+        said_in_general(&rig, general(1, "@newcomer:chat", "Bob, hello?"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a line that names Bob is Bob's, even while he is busy: Ann is not picked for it");
     }
 
     #[test]
