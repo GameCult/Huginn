@@ -278,7 +278,7 @@ fn t_l2_stale_put_reapplies_once() {
     let stored = rig.store.stored.borrow();
     assert_eq!(stored["outside"], "kept", "the outside value survives");
     let notes = stored["thoughtMemory"]["shortTerm"].as_array().unwrap();
-    assert!(notes.iter().any(|note| note["text"].as_str().is_some_and(|text| text.contains("glad to hear from Meta"))), "the same record is applied again to the fresh state: {notes:?}");
+    assert!(notes.iter().any(|note| note["summary"].as_str().is_some_and(|text| text.contains("glad to hear from Meta"))), "the same record is applied again to the fresh state: {notes:?}");
     assert_eq!(rig.log().iter().filter(|event| *event == "put").count(), 2, "one stale put, one retry");
     assert!(rig.trace.rows.borrow()[0].1.get("put_refused").is_none());
 }

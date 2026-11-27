@@ -91,6 +91,7 @@ fn t_l2_each_send_of_a_turn_has_its_own_id_and_its_own_rooms_basis() {
     let basis = |request: &ChatSendRequest| request.basis.clone().unwrap();
     assert_eq!(basis(&sent[0]), SendBasis { seen_event_id: Some("$newest".into()), since_unix_ms: 7 }, "the basis is the room's own newest event");
     let elsewhere = Mouth { seen: BTreeMap::from([("#other:gamecult.org".to_owned(), "$elsewhere".to_owned())]), ..mouth(&chat) };
+    drop(sent);
     chat.sent.borrow_mut().clear();
     let _ = elsewhere.send("k:s0", "!dm-meta:gamecult.org", "hi", None, &[]);
     assert_eq!(basis(&chat.sent.borrow()[0]), SendBasis { seen_event_id: None, since_unix_ms: 7 }, "another room's newest event is not this room's basis");

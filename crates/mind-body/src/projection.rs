@@ -38,7 +38,7 @@ use std::path::PathBuf;
 use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use eureka_state::HuginnClient;
-use huginn_mind::{Faculty, HuginnMindResponse, MindRefusal, PersonaPutOutcome, PipelineProvenance};
+use huginn_mind::HuginnMindResponse;
 use serde_json::{Value, json};
 
 use crate::address::{Addressee, is_for, localpart};
@@ -76,6 +76,11 @@ impl HuginnPersonaSource {
     pub fn new(client: HuginnClient) -> Self {
         Self { client }
     }
+
+    /// The persona door's client, for the drain's put (`persona::carry`).
+    pub(crate) fn client(&self) -> &HuginnClient {
+        &self.client
+    }
 }
 
 impl PersonaSource for HuginnPersonaSource {
@@ -102,19 +107,6 @@ pub enum Put {
 pub trait PersonaStore: PersonaSource {
     /// Replace her persona document whole under the `updatedAt` she was read at; `session` names the turn.
     fn put(&self, state: &Value, expected_updated_at: Option<&str>, session: &str) -> Result<Put>;
-}
-
-impl PersonaStore for HuginnPersonaSource {
-    fn put(&self, state: &Value, expected_updated_at: Option<&str>, session: &str) -> Result<Put> {
-        let short = |text: &str| eureka_pipeline::Short(text.to_owned());
-        let provenance = PipelineProvenance { faculty: Faculty::Member, agent: short(AGENT), session: short(session), tool: short(AGENT), imported_from: None };
-        match self.client.persona_put(provenance, state.clone(), expected_updated_at.map(str::to_owned)).map_err(|_| anyhow!("the mind could not be asked to put the persona"))? {
-            HuginnMindResponse::PersonaPut(PersonaPutOutcome::Committed { .. }) => Ok(Put::Committed),
-            HuginnMindResponse::PersonaPut(PersonaPutOutcome::Refused(MindRefusal::PersonaStale { .. })) | HuginnMindResponse::Refused(MindRefusal::PersonaStale { .. }) => Ok(Put::Stale),
-            HuginnMindResponse::PersonaPut(PersonaPutOutcome::Refused(refusal)) | HuginnMindResponse::Refused(refusal) => Ok(Put::Refused(format!("{refusal:?}"))),
-            _ => bail!("the mind answered the persona put with something else"),
-        }
-    }
 }
 
 /// The mouth, read: pending deliveries and the room tail, which acks nothing. The only chat port `project` holds.
