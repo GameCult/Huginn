@@ -316,7 +316,16 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     let own = own_rooms(repos.iter().map(String::as_str), deliveries.iter().map(|delivery| delivery.room_alias.as_str()));
     let public_name = state.get("publicName").and_then(Value::as_str).unwrap_or_default().to_owned();
     let (her, _) = heard_as(start.addressing.as_deref(), &config.own_sender, &public_name, began);
-    let facts = pending_facts(&deliveries, &config.own_sender, &config.minds, &own);
+    // The lines the heartbeat woke her for, recorded before it started this unit: the open floor is hers only on those, as the
+    // poll judged it, so a start the beat made does not answer a hello another Mind took.
+    let claimed = match start.addressing.as_ref().map(|view| view.woken_for(&instance.0)).transpose() {
+        Ok(lines) => lines.unwrap_or_default(),
+        Err(fault) => return failed("the heartbeat state was not read", fault),
+    };
+    let mut facts = pending_facts(&deliveries, &config.own_sender, &config.minds, &own);
+    for (delivery, facts) in deliveries.iter().zip(&mut facts) {
+        facts.open_floor &= claimed.contains(&delivery.event_id);
+    }
     let waking_all: Vec<Waking> = deliveries
         .iter()
         .zip(&facts)
@@ -407,7 +416,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
             last_heard: vec![],
             recent: past.recent,
             own_rooms: own.clone(),
-            woken_for: vec![],
+            woken_for: claimed.clone(),
             last_outcome: past.last_outcome,
             last_wake: past.last_wake,
             records: past.records,

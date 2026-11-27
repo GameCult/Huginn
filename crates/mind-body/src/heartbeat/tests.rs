@@ -117,6 +117,8 @@ struct MemStore {
     traces: RefCell<Vec<PollTrace>>,
     addressing: RefCell<Option<Addressing>>,
     addressing_saves: Cell<u32>,
+    /// `save` into the order a launcher's `start` logs into.
+    log: std::rc::Rc<RefCell<Vec<&'static str>>>,
 }
 
 impl Store for MemStore {
@@ -125,6 +127,7 @@ impl Store for MemStore {
     }
 
     fn save(&self, state: &HeartbeatState) -> Result<()> {
+        self.log.borrow_mut().push("save");
         *self.state.borrow_mut() = Some(state.clone());
         Ok(())
     }
@@ -865,6 +868,32 @@ mod wake_rule {
         rig.end_unit(BOB);
         rig.advance(1);
         assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "once per line: the Mind who took it is not woken again and no other is picked for it");
+    }
+
+    #[test]
+    fn the_lines_a_wake_is_for_are_recorded_before_her_unit_starts_and_given_back_when_it_does_not_start() {
+        let mut rig = quiet_rig();
+        rig.launcher.log = rig.store.log.clone();
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        rig.store.log.borrow_mut().clear();
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+        let log = rig.store.log.borrow().clone();
+        assert_eq!(log.iter().position(|step| *step == "start").and_then(|start| log[..start].iter().position(|step| *step == "save")), Some(0), "her state held the claim when her unit started: {log:?}");
+        let state = rig.store.state.borrow().clone().unwrap();
+        assert_eq!(woken_for(&state, "ann"), vec![state.handled_mentions[0].split_once(':').unwrap().1.to_owned()], "the line is hers");
+        let rig = quiet_rig();
+        rig.launcher.fail.set(true);
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] });
+        let state = rig.store.state.borrow().clone().unwrap();
+        assert!(woken_for(&state, "ann").is_empty() && woken_for(&state, "bob").is_empty(), "a start that failed claims nothing: {:?}", state.handled_mentions);
+    }
+
+    #[test]
+    fn a_wake_is_for_the_line_that_woke_her_and_the_floor_lines_she_took_and_for_nothing_twice() {
+        assert_eq!(claimed(Some("$a"), &["$b".into(), "$a".into()]), vec!["$a".to_owned(), "$b".to_owned()]);
+        assert_eq!(claimed(None, &["$b".into()]), vec!["$b".to_owned()], "the beat's wake names no line of its own");
+        assert!(claimed(None, &[]).is_empty());
     }
 
     #[test]

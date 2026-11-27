@@ -43,7 +43,7 @@ use super::turn::{self, Actuator, Edited, Sent, history, last_wake};
 use super::{DomainFacts, DomainSource, MouthReader, Organs, ReadFixture, ReadSource, Request, Through, TurnKind};
 use crate::address::{Addressee, is_for, localpart};
 use crate::chat_client::ChatPending;
-use crate::heartbeat::{Addressing, DEFAULT_BEAT_S, EXCHANGE_MINUTES, FactLine, FileStore, Hearer, HeartbeatView, LineFacts, Speaker, WakeCause, addressed_by_member, floor_to, line_facts, wakes};
+use crate::heartbeat::{Addressing, DEFAULT_BEAT_S, EXCHANGE_MINUTES, FactLine, FileStore, Hearer, HeartbeatView, LineFacts, Speaker, WakeCause, addressed_by_member, claimed, floor_to, line_facts, wakes};
 use crate::tempo::{Standing, pick};
 
 /// The most personas a simulation holds: the swarm.
@@ -496,7 +496,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
                 last_heard: vec![],
                 recent: past.recent,
                 own_rooms: member.entry.own_rooms.clone(),
-                woken_for: won[at].iter().map(|line| lines[*line].delivery(*line, &id, &lines).event_id).collect(),
+                woken_for: claimed(why.as_ref().map(|why| lines[why.line].delivery(why.line, &id, &lines).event_id).as_deref(), &won[at].iter().map(|line| lines[*line].delivery(*line, &id, &lines).event_id).collect::<Vec<_>>()),
                 last_outcome: past.last_outcome,
                 last_wake: past.last_wake,
                 records: past.records,

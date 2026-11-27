@@ -182,6 +182,19 @@ fn scripted(remembering: bool) -> Scripted {
     })
 }
 
+/// The heartbeat as a start reads it: no table, and these lines recorded as the ones it woke her for.
+struct Woken(Vec<String>);
+
+impl HeartbeatView for Woken {
+    fn addressing(&self) -> Result<Option<crate::heartbeat::Addressing>> {
+        Ok(None)
+    }
+
+    fn woken_for(&self, _: &str) -> Result<Vec<String>> {
+        Ok(self.0.clone())
+    }
+}
+
 struct Rig {
     mouth: Rc<FakeMouth>,
     store: Rc<FakeStore>,
@@ -205,6 +218,15 @@ impl Rig {
     }
 
     fn run(&self, model: impl Model + 'static) -> Outcome {
+        self.run_as(model, None)
+    }
+
+    /// A start whose heartbeat state holds `woken` as the lines it woke her for.
+    fn run_woken(&self, model: impl Model + 'static, woken: &[&str]) -> Outcome {
+        self.run_as(model, Some(Box::new(Woken(woken.iter().map(|event| (*event).to_owned()).collect()))))
+    }
+
+    fn run_as(&self, model: impl Model + 'static, addressing: Option<Box<dyn HeartbeatView>>) -> Outcome {
         let ticks = self.ticks.clone();
         let start = || {
             Ok(Start {
@@ -212,7 +234,7 @@ impl Rig {
                 persona: Box::new(self.store.clone()),
                 chat: self.mouth.clone(),
                 trace: Box::new(self.trace.clone()),
-                addressing: None,
+                addressing,
                 model: Box::new(model),
                 domain: None,
                 reads: None,
@@ -695,4 +717,17 @@ fn t_l2_her_put_is_stamped_after_a_stored_updated_at_that_is_ahead_of_the_clock(
     assert_eq!(rig.run(scripted(true)), Outcome::Drained { turns: 1, acked_through: Some(1), put_refused: 0 });
     let landed = chrono::DateTime::parse_from_rfc3339(rig.store.stored.borrow()["updatedAt"].as_str().unwrap()).unwrap();
     assert!(landed.timestamp_millis() > i64::try_from(BASE_MS).unwrap() + 3_600_000, "later than the stored stamp: {landed}");
+}
+
+/// The open floor is hers only on the lines the heartbeat woke her for, which it recorded before it started her unit: a beat's
+/// start does not answer a hello the poll gave to another Mind, and one the poll gave her it does.
+#[test]
+fn t_l2_the_open_floor_is_hers_only_on_the_lines_the_heartbeat_woke_her_for() {
+    let hello = || vec![line(1, MINDS, "@newcomer:gamecult.org", "hello everyone!")];
+    let rig = Rig::new(hello());
+    assert_eq!(rig.run_woken(scripted(false), &[]), Outcome::Drained { turns: 1, acked_through: Some(1), put_refused: 0 });
+    assert!(rig.mouth.sent.borrow().iter().all(|request| request.request_id.starts_with('b')), "no line woke her: the beat's turn, answering none");
+    let rig = Rig::new(hello());
+    assert_eq!(rig.run_woken(scripted(false), &["$e1"]), Outcome::Drained { turns: 1, acked_through: Some(1), put_refused: 0 });
+    assert_eq!(rig.mouth.sent.borrow().iter().map(|request| request.request_id.clone()).collect::<Vec<_>>(), ["l$e1:s0"], "the heartbeat woke her for the hello: she answers it");
 }

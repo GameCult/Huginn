@@ -56,6 +56,8 @@ pub(crate) struct Recording {
     /// One named instance whose unit never starts.
     pub(crate) fail_for: RefCell<Option<Slug>>,
     running: RefCell<Vec<(Slug, eureka_pipeline::RunSlot)>>,
+    /// A shared order of events: a start puts `start` here, so a store that logs into the same list shows what came first.
+    pub(crate) log: std::rc::Rc<RefCell<Vec<&'static str>>>,
 }
 
 impl Recording {
@@ -75,6 +77,7 @@ impl Launcher for Recording {
         if self.fail.get() || self.fail_for.borrow().as_ref() == Some(instance) {
             return Err(anyhow!("refused"));
         }
+        self.log.borrow_mut().push("start");
         self.started.borrow_mut().push((instance.clone(), turn));
         self.running.borrow_mut().push((instance.clone(), turn.slot()));
         Ok(())

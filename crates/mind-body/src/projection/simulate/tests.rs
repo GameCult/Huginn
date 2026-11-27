@@ -1171,3 +1171,18 @@ fn an_open_hello_wakes_one_persona_and_a_second_after_her_answer_wakes_no_extra_
     let first = run["transcript"].as_array().unwrap().iter().find(|line| line["woke"] == "human").unwrap();
     assert_eq!(first["from"], TOBIAH, "{first}");
 }
+
+/// The simulator's packet reads what live reads: every line the wake was for is said to her, the floor's and the one that woke
+/// her through her exchange alike (`heartbeat::claimed`, the one derivation, which live records as her handled keys).
+#[test]
+fn a_line_that_woke_her_is_said_to_her_in_the_packet_as_live_reads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = bare_plan(dir.path(), 3, "");
+    hello(&path, 0);
+    hello(&path, 2);
+    let (_, run) = run_plan(&path, &chatty());
+    let round_two = run["turns"].as_array().unwrap().iter().find(|turn| turn["round"] == 2).expect("the second hello woke her");
+    let stimulus = round_two["report"]["packet"]["stimulus"].as_str().unwrap();
+    let said = stimulus.split("Said to ").nth(1).unwrap_or_default().split("Also in the room").next().unwrap_or_default();
+    assert!(said.contains("hello everyone!"), "her exchange woke her; the line is said to her: {stimulus}");
+}

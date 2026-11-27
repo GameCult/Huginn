@@ -221,6 +221,19 @@ pub trait Store {
     fn save_addressing(&self, addressing: &Addressing) -> Result<()>;
 }
 
+/// The lines a wake of one Mind is for: the line that woke her (none for the beat's) and the open-floor lines she took. The
+/// one derivation: the poll records them as her handled keys, `woken_for` reads them back for her packet, and the simulator
+/// hands her packet the same, so the simulator measures what live does.
+pub(crate) fn claimed(waking: Option<&str>, floor: &[String]) -> Vec<String> {
+    let mut events: Vec<String> = Vec::new();
+    for event in waking.into_iter().chain(floor.iter().map(String::as_str)) {
+        if !events.iter().any(|held| held == event) {
+            events.push(event.to_owned());
+        }
+    }
+    events
+}
+
 /// The lines the heartbeat woke `slug` for, as her handled keys name them (`slug:event`): what her packet reads as said to
 /// her, so the wake and the packet cannot disagree about whose line it was.
 pub fn woken_for(state: &HeartbeatState, slug: &str) -> Vec<String> {
@@ -233,6 +246,11 @@ pub trait HeartbeatView {
     /// When the store was last written, so a reader can tell a stale table; none when there is no store at all.
     fn written_at(&self) -> Option<DateTime<Utc>> {
         None
+    }
+    /// The lines the heartbeat woke `slug` for (`woken_for`): the poll records them before it starts her unit, so a start finds
+    /// them. A view with no heartbeat behind it names none.
+    fn woken_for(&self, _slug: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
     }
 }
 
@@ -332,6 +350,10 @@ impl HeartbeatView for FileStore {
 
     fn written_at(&self) -> Option<DateTime<Utc>> {
         std::fs::metadata(&self.path).and_then(|meta| meta.modified()).ok().map(DateTime::<Utc>::from)
+    }
+
+    fn woken_for(&self, slug: &str) -> Result<Vec<String>> {
+        Ok(self.load()?.map(|state| woken_for(&state, slug)).unwrap_or_default())
     }
 }
 
@@ -860,29 +882,32 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
                     .into_iter()
                     .zip(facts)
                     .filter(|(delivery, facts)| wakes(&row.addressee, delivery, config.speaker(&row.addressee, delivery), *facts).is_some())
-                    .map(|(delivery, _)| format!("{}:{}", slug.0, delivery.event_id))
-                    .find(|key| !state.handled_mentions.contains(key))
+                    .map(|(delivery, _)| delivery.event_id.clone())
+                    .find(|event| !state.handled_mentions.contains(&format!("{}:{event}", slug.0)))
             };
-            let Some(key) = mentioned else { continue };
+            let Some(event) = mentioned else { continue };
             tried.push(index);
+            // The wake's lines are recorded before her unit starts, so the start reads them; a start that fails gives them back.
+            let before = state.clone();
+            for event in claimed(Some(&event), &floor[index]) {
+                let key = format!("{}:{event}", slug.0);
+                if !state.handled_mentions.contains(&key) {
+                    state.handled_mentions.push(key);
+                }
+            }
+            let excess = state.handled_mentions.len().saturating_sub(MENTIONS_KEPT);
+            state.handled_mentions.drain(..excess);
+            state.last_turn_at.insert(slug.0.clone(), now);
+            organs.store.save(&state)?;
             match wake(organs, row) {
                 Woke::Started => {
-                    state.handled_mentions.push(key);
-                    // The floor lines she took are taken: no other Mind is picked for them.
-                    for event in &floor[index] {
-                        let taken = format!("{}:{event}", slug.0);
-                        if !state.handled_mentions.contains(&taken) {
-                            state.handled_mentions.push(taken);
-                        }
-                    }
-                    let excess = state.handled_mentions.len().saturating_sub(MENTIONS_KEPT);
-                    state.handled_mentions.drain(..excess);
-                    state.last_turn_at.insert(slug.0.clone(), now);
                     row.busy = true;
                     launches.push(slug.0.clone());
                     launched.push(slug);
                 }
                 refused => {
+                    state = before;
+                    organs.store.save(&state)?;
                     match refused {
                         Woke::Refused(why) => row.note = why,
                         _ => row.busy = true,
