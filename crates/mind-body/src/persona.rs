@@ -261,7 +261,7 @@ struct Turn {
 }
 
 /// How many turns that held a waking line may fail before the line is set aside.
-pub const STRIKES: usize = 2;
+const STRIKES: usize = 2;
 
 /// A waking line: where it sits in the mouth's queue, and which room and event it is.
 struct Waking<'a> {
