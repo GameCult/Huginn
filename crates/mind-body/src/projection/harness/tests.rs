@@ -19,7 +19,7 @@ pub(crate) fn control() -> Value {
     serde_json::from_str(&std::fs::read_to_string(fixtures().join("states/control.json")).unwrap()).unwrap()
 }
 
-fn room(name: &str) -> Fixture {
+pub(crate) fn room(name: &str) -> Fixture {
     Fixture::load(&fixtures().join("rooms").join(name)).unwrap()
 }
 
@@ -100,7 +100,7 @@ impl PersonaSource for NeverAsked {
     }
 }
 
-fn harness<'a>(dir: &Path, persona: Option<&'a dyn PersonaSource>, model: Option<&'a dyn Model>) -> Harness<'a> {
+pub(crate) fn harness<'a>(dir: &Path, persona: Option<&'a dyn PersonaSource>, model: Option<&'a dyn Model>) -> Harness<'a> {
     Harness { instance: "eureka".into(), persona, model, tuning: dir.join("persona-tuning.toml") }
 }
 

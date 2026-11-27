@@ -200,6 +200,8 @@ enum EditRefusal {
     NotFound,
     NotHers,
     TooLong,
+    /// The mouth carries no edit (map 16.36.2, item 7): a line said there stays as it went.
+    NoEditAtTheMouth,
 }
 
 /// One thing that came of her last turn, by its typed reason. A part that reached the room carries the receipt that says
@@ -643,6 +645,7 @@ impl Part {
                     EditRefusal::NotFound => "the line is gone.".to_owned(),
                     EditRefusal::NotHers => format!("the line is not {poss}."),
                     EditRefusal::TooLong => "the line would be too long.".to_owned(),
+                    EditRefusal::NoEditAtTheMouth => "a line cannot be added to once it is said here.".to_owned(),
                 };
                 format!(" {why}{}", drafted(added))
             }
