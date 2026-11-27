@@ -32,7 +32,7 @@ use eureka_pipeline::{OrgRepo, PipelineKind, RunTurn, Slug};
 use huginn_mind::PipelineFacts;
 
 use crate::address::{Addressee, Name, is_for, project_names};
-use crate::chat_client::{Basis, Chat, ChatDelivery};
+use crate::chat_client::{Basis, Chat, ChatDelivery, Form};
 use crate::control::{ControlSource, Effective, FileSource, HeldReason, SwarmEffective, read_effective, read_envelope, set_mode_world_readable};
 use crate::launch::{Clock, Launcher};
 use crate::queue::{MindPort, headers, in_force, of_kind};
@@ -441,10 +441,11 @@ pub(crate) enum WakeCause {
 /// What the room says about a line, beside the line: the facts `wakes` weighs, from `line_facts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LineFacts {
-    /// How many lines her current Mind-only run held before this one: one run across every room she sees, so a loop
-    /// cannot dodge the backstop by changing rooms, and ended only by a human's line in a room the run has lines in.
+    /// How many lines her current Mind-only run held before this one: one run across every line the caller gives, so a
+    /// loop cannot dodge the backstop by changing rooms. A human's line in a room the run has lines in ends it, and so
+    /// does a silence of the exchange window: no line within it, and the next Mind's tag starts afresh.
     pub mind_run: usize,
-    /// The line is in a room of hers: a direct message, or a room named for a repo she stewards (`own_rooms`).
+    /// The line is in a room named for a repo she stewards (`own_rooms`). A direct message is hers by `address::is_for`.
     pub own_room: bool,
     /// She has spoken in the room's current exchange: the lines before this one that follow each other without a long gap.
     pub in_exchange: bool,
@@ -464,18 +465,28 @@ pub(crate) struct FactLine<'a> {
     pub sender: &'a str,
     pub room: &'a str,
     pub at_ms: u64,
-    pub is_direct: bool,
 }
 
 /// The facts of every line of an ordered list of the lines she sees, hers included: the one owner of the Mind run, her
 /// rooms and her exchange, for the live poll and the simulator alike. `minds` is every Mind of the roster, her too.
+/// Both count over the lines they are given and no others: the simulator gives every line of every room she is in; the poll
+/// gives the pending deliveries and the mouth's context of each (at most 20 earlier lines of its room), because the mouth
+/// shows her no room that has nothing pending. So live, a run that alternates rooms is counted per room that has
+/// something pending, and an exchange 20 lines back is not seen; the simulator overstates the bound by that much.
 pub(crate) fn line_facts(lines: &[FactLine], her: &str, minds: &[String], own_rooms: &[String], window_ms: u64) -> Vec<LineFacts> {
     let mut run = 0usize;
     let mut run_rooms: Vec<&str> = Vec::new();
+    let mut last_at: Option<u64> = None;
     lines
         .iter()
         .enumerate()
         .map(|(at, line)| {
+            // The run lapses with time: no line within the window before this one, and no run is left to count.
+            if last_at.is_some_and(|last| line.at_ms.saturating_sub(last) > window_ms) {
+                run = 0;
+                run_rooms.clear();
+            }
+            last_at = Some(line.at_ms);
             let mind_run = run;
             if minds.iter().any(|mind| mind == line.sender) {
                 run += 1;
@@ -487,16 +498,23 @@ pub(crate) fn line_facts(lines: &[FactLine], her: &str, minds: &[String], own_ro
             let since = line.at_ms.saturating_sub(window_ms);
             LineFacts {
                 mind_run,
-                own_room: line.is_direct || own_rooms.iter().any(|room| room == line.room),
+                own_room: own_rooms.iter().any(|room| room == line.room),
                 in_exchange: lines[..at].iter().any(|earlier| earlier.room == line.room && earlier.sender == her && earlier.at_ms >= since),
             }
         })
         .collect()
 }
 
+/// Her own rooms among `aliases`, read from her mind the way the poll reads her stewardships (`stewardships_of`): the drain's
+/// input. An unreadable mind is an error for the caller to report, never an empty answer.
+pub fn own_rooms_among<'a>(mind: &dyn MindPort, aliases: impl IntoIterator<Item = &'a str>) -> Result<Vec<String>> {
+    let (_, repos) = stewardships_of(mind)?;
+    Ok(own_rooms(repos.iter().map(|repo| repo.0.as_str()), aliases))
+}
+
 /// Which of `aliases` are her own rooms: those named for a repo she stewards (`#huginn:gamecult.org` for `GameCult/Huginn`),
-/// case-blind. A direct message is hers by `FactLine::is_direct`, not by name.
-pub fn own_rooms<'a>(repos: impl IntoIterator<Item = &'a str>, aliases: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+/// case-blind. A direct message is hers by `address::is_for`, not by name.
+pub(crate) fn own_rooms<'a>(repos: impl IntoIterator<Item = &'a str>, aliases: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let names: Vec<&str> = repos.into_iter().map(|repo| repo.rsplit_once('/').map_or(repo, |(_, name)| name)).collect();
     let mut found: Vec<String> = Vec::new();
     for alias in aliases {
@@ -514,12 +532,13 @@ pub fn own_rooms<'a>(repos: impl IntoIterator<Item = &'a str>, aliases: impl Int
 /// her only by an explicit mention (a Matrix mention of her or a reply to her, never a name in prose), in any room, and
 /// only while fewer than `MIND_RUN_BACKSTOP` Mind lines in a row came before it across her rooms.
 pub(crate) fn wakes(who: &Addressee, delivery: &ChatDelivery, speaker: Speaker, facts: LineFacts) -> Option<WakeCause> {
-    if speaker == Speaker::Her {
+    // Only a new message wakes her: an edit of a line, or a notice, never does, whoever sent it.
+    if speaker == Speaker::Her || delivery.form != Form::Message {
         return None;
     }
     let addressed = is_for(who, delivery);
     if speaker.human() {
-        let wakes = addressed || delivery.is_direct || facts.own_room || facts.in_exchange;
+        let wakes = addressed || facts.own_room || facts.in_exchange;
         return wakes.then_some(if addressed { WakeCause::AddressedByHuman } else { WakeCause::Human });
     }
     let explicit = delivery.mentions.iter().any(|id| id == who.matrix_id()) || matches!(delivery.basis, Some(Basis::Tag | Basis::Reply));
@@ -550,12 +569,12 @@ pub(crate) fn pending_facts(pending: &[&ChatDelivery], her: &str, minds: &[Strin
         let room = delivery.room_alias.as_str();
         for context in &delivery.context {
             if !lines.iter().any(|(held, _)| held.room == room && held.sender == context.sender && held.at_ms == context.at_unix_ms) {
-                lines.push((FactLine { sender: &context.sender, room, at_ms: context.at_unix_ms, is_direct: delivery.is_direct }, None));
+                lines.push((FactLine { sender: &context.sender, room, at_ms: context.at_unix_ms }, None));
             }
         }
         match lines.iter_mut().find(|(held, _)| held.room == room && held.sender == delivery.sender && held.at_ms == delivery.at_unix_ms) {
             Some((_, slot)) => *slot = Some(index),
-            None => lines.push((FactLine { sender: &delivery.sender, room, at_ms: delivery.at_unix_ms, is_direct: delivery.is_direct }, Some(index))),
+            None => lines.push((FactLine { sender: &delivery.sender, room, at_ms: delivery.at_unix_ms }, Some(index))),
         }
     }
     lines.sort_by_key(|(line, _)| line.at_ms);

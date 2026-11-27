@@ -149,7 +149,7 @@ mind_body::control: struct SwarmWriter  pub-fields[]
 mind_body::control: struct UnsafeStore # [derive (Debug)] pub-fields[path: PathBuf, mode: u32, uid: u32]
 mind_body::heartbeat: # [derive (Clone , Debug , PartialEq , Eq)] pub enum Outcome { Held (HeldReason) , Polled { launched : Vec < Slug > , } , }
 mind_body::heartbeat: const DEFAULT_BEAT_S : u32
-mind_body::heartbeat: fn own_rooms < 'a > (repos : impl IntoIterator < Item = & 'a str > , aliases : impl IntoIterator < Item = & 'a str >) -> Vec < String >
+mind_body::heartbeat: fn own_rooms_among < 'a > (mind : & dyn MindPort , aliases : impl IntoIterator < Item = & 'a str >) -> Result < Vec < String > >
 mind_body::heartbeat: fn poll (organs : & Organs , config : & Config) -> Result < Outcome >
 mind_body::heartbeat: impl Config
 mind_body::heartbeat: impl Config: fn new (personas : Vec < PersonaId > , operators : Vec < String > , beat_s : u32) -> Result < Self >
@@ -261,7 +261,6 @@ mind_body::projection::domain: impl HttpForge
 mind_body::projection::domain: impl HttpForge: fn new (base_url : & str) -> Self
 mind_body::projection::domain: impl MindDomain
 mind_body::projection::domain: impl MindDomain: fn new (client : HuginnClient , forge : HttpForge) -> Self
-mind_body::projection::domain: impl MindDomain: fn stewarded (& self) -> Result < Vec < String > >
 mind_body::projection::domain: impl Names
 mind_body::projection::domain: pub trait DomainSource { fn read (& self , since : DateTime < Utc > , now : DateTime < Utc >) -> Result < DomainFacts > ; }
 mind_body::projection::domain: struct DomainFacts # [derive (Clone , Debug , Default , PartialEq , Eq , Serialize , Deserialize)] pub-fields[]

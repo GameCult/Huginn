@@ -178,8 +178,9 @@ fn t_w1_same_facts_both_paths() {
     assert_eq!(by_sim, by_poll);
     assert_eq!(by_sim, vec![None, Some(WakeCause::Human), Some(WakeCause::Human), Some(WakeCause::AddressedByMind), None], "a general line before she spoke, one in her exchange, her room, a Mind's tag, a general line after the exchange lapsed");
     for (at, facts) in heard.iter().zip(&polled) {
-        assert_eq!((facts.own_room, facts.in_exchange), (simulated[*at].own_room, simulated[*at].in_exchange), "line {at}");
+        assert_eq!((facts.mind_run, facts.own_room, facts.in_exchange), (simulated[*at].mind_run, simulated[*at].own_room, simulated[*at].in_exchange), "line {at}");
     }
+    assert_eq!(polled.iter().map(|facts| facts.mind_run).collect::<Vec<_>>(), vec![0, 1, 0, 0, 0], "her line, then a human's line that ends the run, then a Mind's tag after both");
 }
 
 #[test]
