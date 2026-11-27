@@ -12,9 +12,9 @@
 //! her again next round: no line is seen without a turn that read it. The turns of a round go in an order drawn from
 //! the seed, each against the room as it stands at that turn.
 //!
-//! What came of each of her turns opens her next packet (map 16.16): the simulator keeps each turn's record as the commit's
-//! trace will (the Interpreter's decision and the lines the room appended for her), and passes it as her next turn's
-//! `last_outcome`; a failed turn's record is a failure. When she adds to a line of hers (map 16.17), the room is the
+//! What came of each of her turns opens her next packet (map 16.16): the run keeps each turn's record, as her trace live
+//! (`turn::take`: the Interpreter's decision and the lines the room appended for her), and her next turn reads her
+//! `last_outcome` from them (`turn::history`); a failed turn's record is a failure. When she adds to a line of hers (map 16.17), the room is the
 //! actuator, as the mouth will be live (B1): it appends `EDIT_MARK` and her draft to that line itself, wakes no one, and
 //! records a receipt in her turn's record. When a line of hers replies to another (map 16.20.8 (D), K20), the room records
 //! the relation by the replied line's event, as the mouth will live (Bifrost B3), and refuses one not in the line's room;
