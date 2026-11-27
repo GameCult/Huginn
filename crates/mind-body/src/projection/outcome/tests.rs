@@ -419,6 +419,8 @@ fn variant(part: &Part) -> &'static str {
         Part::NoteLeft(_) => "note_left",
         Part::NoteRefused(_) => "note_refused",
         Part::Failed => "failed",
+        Part::NotKept => "not_kept",
+        Part::SetAside { .. } => "set_aside",
         Part::BrokeAfter { .. } => "broke_after",
         Part::Read { .. } => "read",
         Part::ReadFailed { .. } => "read_failed",
@@ -426,7 +428,7 @@ fn variant(part: &Part) -> &'static str {
     }
 }
 
-const VARIANTS: usize = 15;
+const VARIANTS: usize = 17;
 
 /// Every row kind, and every arm that renders a different sentence, with `s` in every text of a record it carries and in
 /// every read's target; and whether her told form shows those words (an echo, a held
@@ -463,6 +465,8 @@ fn fixtures(s: &str) -> Vec<(Part, bool)> {
     out.push((Part::NoteRefused(Refusal::Private), false));
     out.push((Part::NoteRefused(Refusal::SecondNote), false));
     out.push((Part::Failed, false));
+    out.push((Part::NotKept, false));
+    out.push((Part::SetAside { room: room() }, false));
     out.push((Part::BrokeAfter { room: room() }, false));
     for (request, shows) in [
         (ReadRequest::Web(format!("https://example.org/{s}")), true),
@@ -643,4 +647,13 @@ fn t6_a_refused_send_is_told_as_not_gone_out() {
     elsewhere["refused_sends"][0]["room"] = json!("#elsewhere:gamecult.org");
     let (lines, omitted) = told(&elsewhere);
     assert!(lines.is_empty() && omitted[0].contains("no receipt"), "{lines:?} {omitted:?}");
+}
+
+#[test]
+fn a_put_refused_twice_and_a_set_aside_line_are_told_plainly() {
+    let mut refused = record("<typed>Hi Nibu.</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [] }), &["Hi Nibu."]);
+    refused["put_refused"] = json!("stale again");
+    assert_eq!(told(&refused).0, ["- What he meant to keep from that turn was not kept.", "- #minds:gamecult.org has, from him: \"Hi Nibu.\"."], "the refusal's words are the mind's, not hers: she is told only that it was not kept");
+    let aside = json!({ "set_aside": [{ "room": MINDS, "event": "$e1" }], "at": "2026-11-27T10:00:00Z" });
+    assert_eq!(told(&aside).0, ["- Nothing reached #minds:gamecult.org. His turn on a line there failed twice, so the line was set aside, and it will not be tried again."]);
 }

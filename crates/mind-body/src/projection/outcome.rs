@@ -234,6 +234,12 @@ enum Part {
     /// A note not left: private, or a second one.
     NoteRefused(Refusal),
     Failed,
+    /// Her state after the turn was put and refused twice: what she meant to keep from that turn was not kept (the drain's
+    /// `put_refused`).
+    NotKept,
+    /// A waking line whose turn failed twice, acked past with no third try (the drain's `set_aside`): it is told by the room
+    /// it was in, and nothing reached it.
+    SetAside { room: Option<String> },
     /// Receipts went out, and a later step of the turn broke (C3c's `broke_after`, 16.20.7).
     BrokeAfter { room: Option<String> },
     /// A read she performed (map 16.22.3): what, in code's words; never its content, which is in her view while the
@@ -294,6 +300,16 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     if failed {
         outcome.parts.push(Part::Failed);
         return Some(outcome);
+    }
+    // A record the drain wrote when it set lines aside carries no decision: it says only which rooms' lines it left.
+    for set_aside in record["set_aside"].as_array().into_iter().flatten() {
+        outcome.parts.push(Part::SetAside { room: words(&set_aside["room"]) });
+    }
+    if record.get("set_aside").is_some() {
+        return Some(outcome);
+    }
+    if record.get("put_refused").is_some() {
+        outcome.parts.push(Part::NotKept);
     }
     let room = words(&decision["room"]);
     // A draft refused as an echo is shown by no row: the echo's line quotes none of it, and a gap naming it quotes nothing.
@@ -546,6 +562,7 @@ impl Part {
     fn rank(&self) -> u8 {
         match self {
             Self::Failed => 0,
+            Self::SetAside { .. } | Self::NotKept => 1,
             Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::Unsent { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) | Self::ReadFailed { .. } | Self::ReadRefused { .. } => 1,
             Self::SaidUnbacked { .. } | Self::Amended { unbacked: true, .. } => 2,
             Self::Said { .. } | Self::Amended { .. } | Self::NoteLeft(_) | Self::Read { .. } => 3,
@@ -589,6 +606,8 @@ impl Part {
             Self::NoteRefused(Refusal::SecondNote) => "No second note was left:".to_owned(),
             Self::NoteRefused(_) => "No note was left:".to_owned(),
             Self::Failed => format!("Nothing reached the room, and nothing {subj} meant last time happened:"),
+            Self::NotKept => format!("What {subj} meant to keep from that turn was not kept."),
+            Self::SetAside { room } => format!("Nothing reached {}.", place(room)),
             Self::BrokeAfter { room } => format!("Nothing more reached {}:", place(room)),
             Self::Read { what } => format!("{cap_subj} read {}.", form.read(what, her)),
             Self::ReadFailed { what, .. } => format!("{cap_subj} reached for {} and could not read it:", form.read(what, her)),
@@ -652,6 +671,8 @@ impl Part {
             Self::NoteRefused(Refusal::SecondNote) => " one a turn.".to_owned(),
             Self::NoteRefused(_) => format!(" it carried something {subj} may not pass on."),
             Self::Failed => format!(" the turn broke off, not by {poss} choice."),
+            Self::NotKept => String::new(),
+            Self::SetAside { .. } => format!(" {} turn on a line there failed twice, so the line was set aside, and it will not be tried again.", capitalized(poss)),
             Self::BrokeAfter { .. } => format!(" the rest of that turn broke off, not by {poss} choice."),
             Self::Read { .. } => String::new(),
             Self::ReadFailed { failure, .. } => format!(" {}.", failure.words()),
