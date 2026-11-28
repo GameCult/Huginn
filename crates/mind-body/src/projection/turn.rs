@@ -151,8 +151,9 @@ pub(crate) fn decide(organs: &Organs, request: &Request, key: &str, now: DateTim
 ///
 /// A send is made under its recorded id, so the homeserver answers a repeat with the original event. `Pass::Past` (the record is older
 /// than the homeserver remembers an id) sends nothing: each owed send is recorded in `unknown_sends`, neither posted nor refused, and
-/// she is told it may or may not have gone out. `stalled` holds the rooms whose earlier send got no answer in this start: nothing is
-/// sent into them after it, so her lines never arrive out of order, and a send not sent stays owed.
+/// she is told it may or may not have gone out. `stalled` holds the rooms whose earlier send got no answer or went unknown in this start: nothing
+/// is sent into them after it, so her lines never arrive out of order and none goes in before she is told, and a send not sent stays owed. A send past
+/// the window is unknown whether or not its room is stalled: it cannot be repeated, so waiting would owe it for ever.
 pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, pass: Pass, stalled: &mut BTreeSet<String>) {
     let owed: Vec<Value> = record["owed"].as_array().cloned().unwrap_or_default();
     let mut still = Vec::new();
@@ -169,6 +170,7 @@ pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, pass: Pass, s
                 Some(unknowns) => unknowns.push(unknown),
                 None => record["unknown_sends"] = json!([unknown]),
             }
+            stalled.insert(room.to_owned());
             continue;
         }
         if stalled.contains(room) {
@@ -262,6 +264,11 @@ fn unknown(records: &[Value]) -> Vec<Value> {
         }
     }
     told
+}
+
+/// The rooms of the sends her trace shows unknown and not yet told (`unknown`): no newer line goes into them until a real turn of hers has told her.
+pub(crate) fn untold_rooms(records: &[Value]) -> BTreeSet<String> {
+    unknown(records).iter().filter_map(|sent| sent["room"].as_str().map(str::to_owned)).collect()
 }
 
 /// Her `records`, oldest first, read.

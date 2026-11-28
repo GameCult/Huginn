@@ -1154,3 +1154,31 @@ fn t_l3_the_snapshot_reader_creates_no_lock_file() {
     assert!(TraceSnapshot::new(&path).records().is_ok() && !lock.exists(), "a snapshot creates no lock file");
     assert!(TraceSnapshot::new(dir.path().join("absent.cc")).records().unwrap().is_empty());
 }
+
+/// A record of hers as written ahead, owing `sends` (id, room, text), `age_s` seconds before the rig's clock begins.
+fn owing_record(rig: &Rig, key: &str, age_s: i64, sends: &[(&str, &str, &str)]) {
+    let at = Utc.timestamp_millis_opt(i64::try_from(BASE_MS).unwrap()).unwrap() - Duration::seconds(age_s);
+    let owed: Vec<Value> = sends.iter().map(|(id, room, text)| json!({ "id": id, "room": room, "text": text })).collect();
+    rig.trace.rows.borrow_mut().push((key.into(), json!({ "key": key, "room": sends[0].1, "held": [], "owed": owed, "posted": [], "refused_sends": [], "edited": [], "at": at.to_rfc3339() })));
+}
+
+/// Soul s7 newer-after-unknown. When an older send in a room turns unknown in a start, no newer line goes into that room until she has
+/// been told, which is at her next real turn; another room is not held. Then they go out, in the order she decided them.
+#[test]
+fn t_l3_no_newer_line_goes_into_a_room_after_an_older_send_there_turned_unknown_until_she_is_told() {
+    let rig = Rig::new(vec![]);
+    owing_record(&rig, "n0-t0", 2500, &[("lold:s0", &room(1), "the old line")]);
+    owing_record(&rig, "n1-t0", 100, &[("lnew:s0", &room(1), "the newer line"), ("lelse:s0", &room(2), "elsewhere")]);
+    rig.run(Never);
+    assert!(rig.trace.rows.borrow()[0].1["unknown_sends"][0]["text"] == "the old line", "the older send is unknown");
+    assert!(texts(&rig, &room(1)).is_empty(), "the newer line did not go into the room: {:?}", texts(&rig, &room(1)));
+    assert_eq!(texts(&rig, &room(2)), ["elsewhere"], "another room's send is not held");
+    // She is started, as the poll starts her for the line still owed, and a line wakes her: her turn tells her. Nothing goes in before it.
+    rig.mouth.held.borrow_mut().push(line(1, &room(1), META, "hello"));
+    rig.run(scripted(false));
+    assert!(texts(&rig, &room(1)).is_empty(), "the start that held it goes by: {:?}", texts(&rig, &room(1)));
+    rig.run(Never);
+    let said = texts(&rig, &room(1));
+    assert_eq!(said.len(), 2, "told, so the newer line goes in, and her turn's after it: {said:?}");
+    assert_eq!(said[0], "the newer line");
+}
