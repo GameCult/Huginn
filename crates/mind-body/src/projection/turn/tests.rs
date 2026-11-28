@@ -18,11 +18,13 @@ use crate::projection::{Answer, Failed, Model, Organs, Through};
 struct FakeChat {
     sent: RefCell<Vec<ChatSendRequest>>,
     refusal: Option<Refusal>,
+    /// Answers with neither an event nor a refusal.
+    bare: bool,
 }
 
 impl FakeChat {
     fn new(refusal: Option<Refusal>) -> Self {
-        Self { sent: RefCell::default(), refusal }
+        Self { sent: RefCell::default(), refusal, bare: false }
     }
 }
 
@@ -32,7 +34,7 @@ impl Chat for FakeChat {
     }
     fn send(&self, request: &ChatSendRequest) -> Result<ChatSendReceipt> {
         self.sent.borrow_mut().push(request.clone());
-        let event_id = self.refusal.is_none().then(|| format!("$sent-{}", self.sent.borrow().len()));
+        let event_id = (self.refusal.is_none() && !self.bare).then(|| format!("$sent-{}", self.sent.borrow().len()));
         Ok(ChatSendReceipt { request_id: request.request_id.clone(), event_id, refusal: self.refusal, newer: vec![] })
     }
     fn open_direct(&self, _: &ChatOpenDirectRequest) -> Result<ChatOpenDirectReceipt> {
@@ -344,6 +346,20 @@ fn t_l3_a_send_never_handed_over_goes_out_as_a_first_send_and_only_a_handed_one_
     assert!(silent.sent.borrow().is_empty() && stalled.contains("!a:b"), "a send whose mark cannot be written is not made");
     assert_eq!(record["owed"].as_array().map(Vec::len), Some(2));
     assert!(record["owed"].as_array().unwrap().iter().all(|send| send.get("handed").is_none()), "{record}");
+}
+
+/// A mouth that answers with neither an event nor a refusal made no post a first send can lean on: a first send is refused `no_event`, and a repeat, which
+/// may have posted on its first try, is unknown.
+#[test]
+fn t_l3_an_answer_with_neither_event_nor_refusal_is_refused_for_a_first_send_and_unknown_for_a_repeat() {
+    let mut chat = FakeChat::new(None);
+    chat.bare = true;
+    let mut first = json!({ "owed": [{ "id": "k:s0", "room": "!a:b", "text": "one" }], "posted": [], "refused_sends": [], "edited": [] });
+    deliver(&mouth(&chat), &mut first, Pass::Within, &mut BTreeSet::new(), &mut |_| true);
+    assert_eq!(settled(&first), "refused", "{first}");
+    let mut repeat = json!({ "owed": [{ "id": "k:s0", "room": "!a:b", "text": "one", "handed": true }], "posted": [], "refused_sends": [], "edited": [] });
+    deliver(&mouth(&chat), &mut repeat, Pass::Within, &mut BTreeSet::new(), &mut |_| true);
+    assert_eq!(settled(&repeat), "unknown", "{repeat}");
 }
 
 /// A send of a record past the window is unknown when it was handed over and refused as not sent when it was not: the first may have posted, the second

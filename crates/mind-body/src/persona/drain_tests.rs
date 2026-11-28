@@ -1405,3 +1405,18 @@ fn t_l3_a_held_sibling_stays_owed_unhanded_until_the_window_and_is_then_told_as_
     let rows: Vec<Value> = rig.trace.rows.borrow().iter().map(|(_, record)| record.clone()).collect();
     assert!(!crate::projection::owes(&rows) && rows[0]["refused_sends"][0]["refusal"] == "not_sent_past_the_window", "{}", rows[0]);
 }
+
+/// A start killed after a write ahead still tells her of an unknown the same record held by then: the write carries the stamp the final rewrite would.
+#[test]
+fn t_l3_a_write_ahead_carries_the_stamp_of_an_unknown_the_record_already_holds() {
+    let rig = Rig::new(vec![]);
+    rig.mouth.resend_unknown.set(true);
+    rig.trace.rows.borrow_mut().push(("n0-t0".into(), json!({ "key": "n0-t0", "room": room(1), "held": [], "owed": [
+        { "id": "la:s0", "room": room(1), "text": "one", "handed": true }, { "id": "la:s1", "room": room(2), "text": "two" }], "posted": [], "refused_sends": [], "edited": [],
+        "at": (Utc.timestamp_millis_opt(i64::try_from(BASE_MS).unwrap()).unwrap() - Duration::seconds(60)).to_rfc3339() })));
+    rig.trace.allow.set(1); // the write ahead of the second send lands, and the rewrite after it does not
+    let Outcome::Failed(_) = rig.run(Never) else { panic!("the rewrite cannot land") };
+    let record = rig.trace.rows.borrow()[0].1.clone();
+    assert_eq!(record["unknown_sends"][0]["text"], "one", "{record}");
+    assert!(record["unknown_at"].is_string(), "the unknown is told even if the start dies here: {record}");
+}
