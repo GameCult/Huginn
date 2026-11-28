@@ -1199,3 +1199,21 @@ fn t_l3_a_start_that_cannot_rewrite_a_record_it_owes_fails_as_an_outage_the_poll
     assert_eq!(crate::projection::failed_run(&records).0, 1, "the poll backs off by a failed run: {records:?}");
     assert!(records.last().is_some_and(|last| last["outage"] == true && last.get("strike").is_none()), "an outage, no strike: {records:?}");
 }
+
+/// Soul s7 pins-on-new-lines. A send is repeated up to 1800 s after its record and no later (the least a homeserver remembers a transaction);
+/// every send of a record past that is unknown, a record's several sends each; and a send past it is unknown even in a room an earlier unknown
+/// has held, since it could never be repeated and would be owed for ever.
+#[test]
+fn t_l3_the_window_is_1800_seconds_and_every_send_past_it_is_unknown_even_in_a_held_room() {
+    let rig = Rig::new(vec![]);
+    owing_record(&rig, "n0-t0", 2500, &[("la:s0", &room(1), "one"), ("la:s1", &room(1), "two")]);
+    owing_record(&rig, "n1-t0", 2000, &[("lb:s0", &room(1), "three")]);
+    owing_record(&rig, "n2-t0", 1700, &[("lc:s0", &room(2), "inside")]);
+    rig.run(Never);
+    let rows: Vec<Value> = rig.trace.rows.borrow().iter().map(|(_, record)| record.clone()).collect();
+    assert_eq!(rows[0]["unknown_sends"].as_array().map(Vec::len), Some(2), "both sends of the record: {}", rows[0]);
+    assert_eq!(rows[1]["unknown_sends"].as_array().map(Vec::len), Some(1), "past the window in a held room is unknown, not owed: {}", rows[1]);
+    assert!(rows[1].get("owed").is_none() && rows[0].get("owed").is_none(), "nothing past the window stays owed");
+    assert!(texts(&rig, &room(1)).is_empty(), "nothing past the window was sent");
+    assert_eq!(texts(&rig, &room(2)), ["inside"], "inside the window it is repeated");
+}

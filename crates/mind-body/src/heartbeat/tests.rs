@@ -1358,3 +1358,19 @@ fn t_l3_a_send_settled_starts_no_one() {
     let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
     assert!(launched.is_empty(), "{launched:?}");
 }
+
+/// Soul s7 pins-on-new-lines. A line that wakes her and her trace does not hold decided starts her by the wake rule, which writes the claim for
+/// the line; the owed waker is for a poll with nothing waking her, and does not take its place.
+#[test]
+fn t_l3_a_new_waking_line_is_woken_for_by_the_wake_rule_even_while_a_send_is_owed() {
+    let rig = quiet_rig();
+    rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
+    rig.poll();
+    rig.end_unit(ANN);
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
+    rig.say(ANN, delivery(2, "@op:chat", "Ann, again", &[]));
+    rig.advance(60);
+    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+    assert_eq!(launched, vec![Slug("ann".into())]);
+    assert!(rig.store.state.borrow().clone().unwrap().handled_mentions.contains(&"ann:$e2".to_owned()), "the new line's claim is written: the wake rule started her");
+}
