@@ -59,7 +59,7 @@ const LIBBY: &str = "@libby:chat";
 
 /// A line of a room the mouth holds, the `n`th, stamped so lines order by `n`.
 fn tl(room: &str, n: u64, sender: &str, body: &str) -> TailLine {
-    TailLine { room: room.into(), event_id: format!("$t{room}{n}"), at_unix_ms: 1_700_000_000_000 + n, sender: sender.into(), form: crate::chat_client::Form::Message, basis: None, body: body.into() }
+    TailLine { room: room.into(), event_id: format!("$t{room}{n}"), at_unix_ms: 1_700_000_000_000 + n, sender: sender.into(), form: crate::chat_client::Form::Message, basis: None, body: body.into(), reply_to: Default::default() }
 }
 
 fn no_one() -> Addressees {
@@ -67,17 +67,24 @@ fn no_one() -> Addressees {
 }
 
 #[test]
-fn a_held_brake_is_dead_and_a_released_one_has_no_organ() {
+fn a_held_brake_is_dead_and_a_released_one_builds_its_organs_only_then() {
     let dir = TempDir::new().unwrap();
     let (control, swarm) = (dir.path().join(INSTANCE).join("control.cc"), dir.path().join("swarm.cc"));
     let instance = Slug(INSTANCE.into());
+    let built = std::cell::Cell::new(0);
+    let build = || -> Result<Start<crate::chat_rudp::RudpChat>> {
+        built.set(built.get() + 1);
+        bail!("nothing is built in this test")
+    };
     ControlWriter::open(&control).unwrap().set_brake(true, at(0), "op").unwrap();
     SwarmWriter::open(&swarm).unwrap().set_brake(true, at(0), "op").unwrap();
-    assert_eq!(carry(&FileSource::new(&control), &FileSource::new(&swarm), &instance), Outcome::NoOrgan);
+    assert_eq!(carry(&FileSource::new(&control), &FileSource::new(&swarm), &instance, build), Outcome::Failed("nothing is built in this test".into()));
+    assert_eq!(built.get(), 1);
     SwarmWriter::open(&swarm).unwrap().set_brake(false, at(1), "op").unwrap();
-    assert!(matches!(carry(&FileSource::new(&control), &FileSource::new(&swarm), &instance), Outcome::Dead(_)), "the swarm brake held stops her");
+    assert!(matches!(carry(&FileSource::new(&control), &FileSource::new(&swarm), &instance, build), Outcome::Dead(_)), "the swarm brake held stops her");
     let missing = dir.path().join("absent.cc");
-    assert!(matches!(carry(&FileSource::new(&missing), &FileSource::new(&missing), &instance), Outcome::Dead(_)), "an unreadable brake is held");
+    assert!(matches!(carry(&FileSource::new(&missing), &FileSource::new(&missing), &instance, build), Outcome::Dead(_)), "an unreadable brake is held");
+    assert_eq!(built.get(), 1, "a held brake built nothing");
 }
 
 #[test]
@@ -171,23 +178,16 @@ fn her_own_row_is_in_the_addressing_exactly_once_whatever_the_table_holds() {
 }
 
 #[test]
-fn the_trace_store_keeps_each_turn_under_its_run_and_turn() {
+fn the_trace_store_keeps_each_record_under_its_key_and_lists_them_oldest_first() {
     let dir = TempDir::new().unwrap();
-    let path = dir.path().join("persona-trace.cc");
-    let trace = TurnTrace {
-        run: "mind-1".into(),
-        turn: 2,
-        at: at(0),
-        inputs: vec![TraceItem { provenance: "member".into(), room: "swarm".into(), text: "hi".into() }],
-        outputs: vec![],
-        outcome: "answered".into(),
-    };
-    FileTrace::new(&path).record(&trace).unwrap();
-    let mut cache = CultCache::new();
-    cache.register_entry_type::<TurnTrace>().unwrap();
-    cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(&path)).unwrap();
-    cache.pull_all_backing_stores().unwrap();
-    assert_eq!(cache.get::<TurnTrace>("mind-1-2").unwrap(), Some(trace));
+    let trace = FileTrace::new(dir.path().join("persona-trace.cc"));
+    let record = |turn: u32, minute: i64| serde_json::json!({ "at": at(minute).to_rfc3339(), "posted": [], "turn": turn });
+    trace.record("mind-1-t10", &record(10, 3)).unwrap();
+    trace.record("mind-1-t2", &record(2, 1)).unwrap();
+    trace.record("mind-1-t3", &record(3, 2)).unwrap();
+    let turns: Vec<u64> = trace.records().unwrap().iter().map(|record| record["turn"].as_u64().unwrap()).collect();
+    assert_eq!(turns, [2, 3, 10], "oldest first by when, not by key");
+    assert_eq!(trace.records().unwrap()[0], record(2, 1), "the record is stored whole");
 }
 
 #[test]

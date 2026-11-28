@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 
 use crate::chat_client::{
     ACK, Chat, ChatAck, ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, ChatPending, ChatPendingRequest, ChatRead, ChatRefusal, MouthRefused, Refusal, reply_warnings, ChatSendReceipt, ChatSendRequest, PENDING, PENDING_REQUEST, PENDING_REQUEST_V1, PENDING_REQUEST_V4, PENDING_V2, PENDING_V4, OPEN_DIRECT_RECEIPT, OPEN_DIRECT_REQUEST, FETCH_RECEIPT, FETCH_REQUEST, PENDING_V1, READ, REFUSAL, SEND_RECEIPT,
-    SEND_REQUEST, decode, encode,
+    SEND_REQUEST, SEND_REQUEST_V3, decode, encode,
 };
 
 /// The tag every chat document carries; the mouth refuses any other.
@@ -202,7 +202,17 @@ impl Chat for RudpChat {
     }
 
     fn send(&self, request: &ChatSendRequest) -> Result<ChatSendReceipt> {
-        let receipt: ChatSendReceipt = self.call(SEND_REQUEST, &request.request_id, request, (SEND_RECEIPT, &request.request_id))?;
+        let receipt: ChatSendReceipt = if request.resend {
+            // A mouth that does not serve v3 answers `UnknownKind` keyed by the persona: heard here, the resend is known not made.
+            let answers = [(SEND_RECEIPT, request.request_id.as_str()), (REFUSAL, self.persona.as_str())];
+            let (kind, payload) = self.exchange(SEND_REQUEST_V3, &request.request_id, request, Some(&answers))?.ok_or_else(|| anyhow!("no answer payload"))?;
+            if kind == REFUSAL {
+                bail!("the mouth refused the resend: {}", decode::<ChatRefusal>(&payload)?.refusal.name());
+            }
+            decode(&payload)?
+        } else {
+            self.call(SEND_REQUEST, &request.request_id, request, (SEND_RECEIPT, &request.request_id))?
+        };
         if receipt.request_id != request.request_id {
             bail!("the mouth answered another send");
         }

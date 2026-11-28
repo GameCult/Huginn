@@ -13,7 +13,8 @@
 //! entries separated by `;`, the last field her own Huginn daemon: each Mind is
 //! its own daemon), `MIND_PERSONA_OPERATOR` (id[,id]), `HEARTBEAT_POLL_S`,
 //! `HEARTBEAT_BEAT_S` (seconds between beats, default 1800), `BIFROST_CHAT_ENDPOINT`,
-//! `BIFROST_CHAT_KEY_FILE`, and `STATE_DIRECTORY` (`heartbeat.cc` lives there).
+//! `BIFROST_CHAT_KEY_FILE`, `STATE_DIRECTORY` (`heartbeat.cc` lives there) and `MIND_HEARTBEAT_TRACES`, the path of each Persona's
+//! `persona-trace.cc` with `{slug}` where her slug goes (read through a lock-free snapshot, no write access: her trace is the record of which lines she has decided).
 //! The heartbeat holds no connector key.
 
 use std::net::SocketAddr;
@@ -24,6 +25,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use eureka_state::HuginnClient;
 use mind_body::chat_rudp::{RudpChat, connection_id};
 use mind_body::heartbeat::{Config, DEFAULT_BEAT_S, FileControl, FileStore, Organs, PersonaId, Seat, poll};
+use mind_body::persona::TraceSnapshot;
 use mind_body::launch::{SystemClock, SystemdLauncher};
 use mind_body::queue::HuginnMind;
 
@@ -84,11 +86,16 @@ fn run() -> Result<()> {
     let poll_s = u64::try_from(whole("HEARTBEAT_POLL_S", 20)?).map_err(|_| anyhow!("HEARTBEAT_POLL_S is negative"))?.max(1);
     let minds: Vec<HuginnMind> = config.personas.iter().map(|who| HuginnMind::new(HuginnClient::new(who.huginn, who.slug.clone(), TIMEOUT))).collect();
     let chats: Vec<RudpChat> = config.personas.iter().map(|who| RudpChat::new(chat_address, chat_id, who.slug.0.clone(), CHAT_TIMEOUT)).collect();
+    let traces_at = required("MIND_HEARTBEAT_TRACES")?;
+    if !traces_at.contains("{slug}") {
+        bail!("MIND_HEARTBEAT_TRACES names no {{slug}}");
+    }
+    let traces: Vec<TraceSnapshot> = config.personas.iter().map(|who| TraceSnapshot::new(traces_at.replace("{slug}", &who.slug.0))).collect();
     let seats: Vec<Seat> = config
         .personas
         .iter()
-        .zip(minds.iter().zip(chats.iter()))
-        .map(|(who, (mind, chat))| Seat { who: who.clone(), mind, chat })
+        .zip(minds.iter().zip(chats.iter().zip(traces.iter())))
+        .map(|(who, (mind, (chat, trace)))| Seat { who: who.clone(), mind, chat, trace })
         .collect();
     let launcher = SystemdLauncher::new();
     let organs = Organs { seats: &seats, control: &FileControl, launcher: &launcher, clock: &SystemClock, store: &store };

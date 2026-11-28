@@ -4,13 +4,19 @@
 //! The Projector shows her self and her room: her persona state and what the mouth showed. Her Mind is not read
 //! here; reaching into it is the Interpreter's, through its read tools, when wondering leads to reading.
 //!
-//! Every packet carries its fixed slots: identity, the hour, her mood as change, a bond line for each person
-//! present, the group state (who has been talking to whom, `group_line`), and the stimulus. The rest comes from her state's pools. Each candidate is ordered by
+//! Every packet carries its fixed slots: what came of her last turn when there is one (`outcome`, first), identity, the
+//! hour, her mood when it leans, her body (`body_lines`: her senses
+//! and actuators from `embodiment`, and what this turn can do from `Affordance`), a bond line for each person
+//! present (ending, for whoever turned to her this turn, with that act: `turned_to_her`), who has been talking to whom (`conversation`; its speech cues are the
+//! Persona's and the Interpreter's, never the Projector's), and the stimulus. The rest comes from her
+//! state's pools. The context is rendered in headed sections (`Section`), each saying what kind of text its lines are,
+//! and every anchored thought by one renderer (`thought_line`). Her unresolved short-term notes are not drawn: every one
+//! is shown first, under the notes' guard (`Pool::ShortTerm`, T6). Each other candidate is ordered by
 //! `log(score) / T` plus Gumbel noise and included with probability `1 - exp(-score / inclusion_score)`, where
-//! `score = salience × recency × touch × relevance × unresolved × freshness`; then each pool's cap and the context
-//! budget bound what is kept. A cap is a maximum, never a target: a pool with fewer candidates than its cap still
-//! rotates. Recency decays only the short-term items: a crystallized memory, a value or a stance is as near as it ever
-//! was, and comes forward by what the room is touching (`relevance`, a lexical overlap with the stimulus).
+//! `score = salience × touch × relevance × unresolved × freshness`; then each pool's cap and the notes'
+//! guard (`notes_bytes`, one guard per section, map 16.19.4) bound what is kept. A cap is a maximum, never a target: a pool with fewer candidates than its cap still
+//! rotates. Nothing drawn decays with age: a crystallized memory, a value or a stance is as near as it ever was, and
+//! comes forward by what the room is touching (`relevance`, a lexical overlap with the stimulus).
 //!
 //! Who a message is to is `address::is_for`'s, the rule the heartbeat woke her by, and nothing else here. People are
 //! keyed by their full Matrix id; only the operator and the Minds of the swarm are keyed by the names their bonds use,
@@ -24,11 +30,15 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::Affordance;
+use super::domain::{About, Digest, Item, floor_minute};
+use super::exchange::{self, Exchange};
+use super::outcome::Outcome;
 use super::tuning::{LensWeights, Tuning};
 use crate::address::localpart;
 
@@ -44,8 +54,17 @@ const MOVE_MIN: f64 = 0.03;
 const INCUBATION_UNRESOLVED_MAX: f64 = 2.0;
 /// The most bytes a bond's name or kind takes in its line.
 const NAME_BYTES: usize = 80;
+/// The most words, and bytes, of a display name the Projector is told a person she has no bond with by (K53, `Who`).
+const WHO_WORDS: usize = 3;
+const WHO_BYTES: usize = 32;
 /// The most bytes the line naming the unbonded people present takes.
 const ALSO_HERE_BYTES: usize = 300;
+/// The fewest bytes the pronoun line is clipped to when Here's room is short: its head and one name. Less is left out.
+const PRONOUNS_LEAST: usize = "- pronouns: ".len() + NAME_BYTES;
+/// A body entry the guard would cut to this many bytes or fewer says nothing, and is left out.
+const BODY_ENTRY_MIN: usize = 40;
+/// The fewest bytes of her words an outcome line past its guard keeps: less says nothing, and the line is left out.
+const OUTCOME_QUOTE_MIN: usize = 40;
 
 /// Her pronouns as the packet speaks of her (from `presentation.pronouns`: he, she, or they for anything else, "any"
 /// included), with the verb forms that agree with them.
@@ -70,6 +89,14 @@ pub(crate) fn forms(state: &Value) -> Forms {
     }
 }
 
+/// A text in her pronouns (map 16.19.7): the tuning's guidance names her by the fields of `Forms` in braces (`{subj}`,
+/// `{obj}`, `{poss}`; `{cap_subj}` and `{cap_poss}` to begin a sentence; `{be}`, `{has}` and `{s}` where a verb agrees),
+/// and code fills them, so one file serves every Mind and none is called "she" who is not.
+pub(crate) fn voiced(text: &str, her: Forms) -> String {
+    let cap_poss = capitalized(her.poss);
+    [("{subj}", her.subj), ("{cap_subj}", her.cap_subj), ("{obj}", her.obj), ("{poss}", her.poss), ("{cap_poss}", cap_poss.as_str()), ("{be}", her.be), ("{has}", her.has), ("{s}", her.s)].iter().fold(text.to_owned(), |text, &(mark, word)| text.replace(mark, word))
+}
+
 /// What kind of turn the packet is for. The stimulus and nothing else differs between them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -80,8 +107,9 @@ pub enum TurnKind {
     Reflection,
 }
 
-/// One line of a room: a message or a line of its tail.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One line of a room: a message or a line of its tail. `event` is the mouth's id of it (empty when the mouth gave none);
+/// `reply` is the line it replies to, as the mouth quoted it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RoomLine {
     pub room: String,
     pub sender: String,
@@ -89,6 +117,20 @@ pub(crate) struct RoomLine {
     pub text: String,
     pub at_ms: u64,
     pub to_her: bool,
+    pub event: String,
+    pub reply: Option<Replied>,
+}
+
+/// The line a reply answers (map 16.20.8 (D)): its event, who said it, and its words as the mouth quoted them, none when
+/// it quoted none (redacted, edited, or not text); `at_cap` when the quote reached the mouth's cap and the line may run on.
+/// Every Matrix client shows it above the reply; so does every line rendered here, unless the same page lists that line
+/// whole, where the reply names it instead.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Replied {
+    pub event: String,
+    pub sender: String,
+    pub text: Option<String>,
+    pub at_cap: bool,
 }
 
 /// The room as the mouth showed it: new messages, and the recent tail.
@@ -126,23 +168,17 @@ impl RoomKind {
     }
 }
 
-/// One thing she said, from the trace.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Said {
-    pub id: String,
-    pub room: String,
-    pub text: String,
-    pub at: DateTime<Utc>,
-}
-
-/// What earlier turns left: the ids each of the last projections selected, oldest first, what she said, and her state
-/// at her last turn (movement is measured against it). The commit's trace v2 (C3c) is its source; until then it is
-/// empty.
+/// What earlier turns left: the ids each of the last projections selected, oldest first, her state at her last turn
+/// (movement is measured against it), and what came of her last turn (`outcome`, from its record). Her past lines are
+/// not here: in this conversation they reach her through the exchange block of her view, and never the Projector, since
+/// a line of hers can carry someone else's words (map 16.30.10, Soul's finding 9). The commit's
+/// trace v2 (C3c) is its source; until then only what a caller carried: the simulation's earlier turns, a harness
+/// fixture's record.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct History {
     pub recent: Vec<Vec<String>>,
-    pub said: Vec<Said>,
     pub previous: Option<Value>,
+    pub last: Option<Outcome>,
 }
 
 /// Who the people of a room are to her.
@@ -181,6 +217,14 @@ pub(crate) struct Inputs<'a> {
     pub people: People<'a>,
     pub now: DateTime<Utc>,
     pub seed: u64,
+    /// What this turn can do (`super::affordances`).
+    pub affordances: &'a [Affordance],
+    /// What moved in her domain lately, every item of the window, newest first (`domain::digest`, map 16.22.2): none when
+    /// moved, and when the read failed, which the report says.
+    pub domain: Option<&'a Digest>,
+    /// What she has said and read in this conversation (`exchange::exchange_of`, map 16.24.1, K26): none when the turn has
+    /// no room or no records.
+    pub exchange: Option<&'a Exchange>,
 }
 
 /// Where a turn begins.
@@ -210,13 +254,14 @@ impl Lens {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Pool {
+    /// Her unresolved short-term notes: never drawn, every one shown first under the notes' guard (T6).
+    ShortTerm,
     MemoriesAboutPresent,
     OtherMemories,
     Needs,
     Incubation,
     Stance,
     Value,
-    Said,
 }
 
 /// One selected item: its id goes to the trace, never to the narration.
@@ -234,11 +279,32 @@ pub(crate) struct Packet {
     pub kind: TurnKind,
     pub seed: u64,
     pub lens: Lens,
-    pub identity: String,
+    /// Her name and pronouns: all the Persona and the Interpreter are told of who she is.
+    pub name: String,
+    /// Her voice summary, for the Projector alone (map 16.4, I16.1): it reaches her prose only as the Projector rendered
+    /// it, so no other stage's prompt is built from it.
+    pub voice: String,
     pub context: String,
+    /// What each section of the context took, and which guards bound.
+    pub sections: Sections,
+    /// What reached her as typed lines, the words quoted: the Interpreter's and the report's, never the Projector's.
     pub stimulus: String,
-    /// What was said to her, verbatim, rendered by code for the Persona stage.
+    /// What reaches her on a turn no one spoke to her, as the Projector is shown it under its own heading: on a beat,
+    /// that nothing addressed her and whom she last heard from; a follow-up's finding; a reflection's stock-take. Empty
+    /// on a chat turn, whose who, where and when is a line of Here and now (map 16.20.1). Never the words said to her
+    /// (I16.7).
+    pub arrival: String,
+    /// The speech cues of the conversation (`conversation`, map 16.20.2): the Persona's, at the head of what she reads
+    /// after the stream, and the Interpreter's, beside the room. Never the Projector's (I16.12). Empty when none.
+    pub speaking: String,
+    /// What was said to her, verbatim, rendered by code for the Persona stage: a chat turn's messages, a beat's recent
+    /// room lines.
     pub heard: String,
+    /// On a chat turn someone turned to her: what she reads after the stream in place of `heard`, the Persona's alone.
+    /// For each person who turned to her, a bridge that picks up the arrival in its own terms (`bridge`), then their new
+    /// lines, verbatim; then the others' new lines, then the room's earlier lines. The same lines as `heard`, from the
+    /// same selection. Empty on every other turn.
+    pub bridged: String,
     /// Bytes the messages to her took past the stimulus and heard caps: verbatim beats the cap.
     pub overflow: Overflow,
     pub present: Vec<String>,
@@ -250,14 +316,104 @@ pub(crate) struct Packet {
     pub forms: Forms,
     /// Whom she may mention or reply to: the people this packet showed her from the room, (label, Matrix id).
     pub people: Vec<(String, String)>,
+    /// What this turn can do: the body section's turn line and the Interpreter's "What she can do here" are both
+    /// rendered from it (`turn_words`).
+    pub affordances: Vec<Affordance>,
     /// The one room she may speak in this turn, and its kind.
     pub room: Option<String>,
     pub room_kind: RoomKind,
-    /// The bodies of the lines the stimulus quoted to her this turn, without speakers or rooms: a chat turn's messages,
-    /// a beat's tail lines. What an echo is measured against.
+    /// Who reads what she posts in a direct message, by name (`name_of`): the others its lines show in it, since Matrix
+    /// tells her body no membership (`members`). Her speech form names them (K62). Empty in any other room.
+    pub readers: Vec<String>,
+    /// The bodies of the lines others wrote that she was shown this turn, without speakers or rooms: a chat turn's messages
+    /// and the earlier lines from others its `heard` shows her (map 16.20.3), a beat's tail lines. Never a line of her own:
+    /// her posted words are not what she was sent (B2). What an echo is measured against.
     pub bodies: Vec<String>,
     /// The words of each private item this packet shows her as known privately: none of them may be said in this room.
     pub private: Vec<String>,
+    /// What a byte guard cut (map 16.8): the ids of the bonds and items whose words it clipped, and `(identity)` when it
+    /// clipped her name or voice. Empty for a seed written to the standard's targets.
+    pub clipped: Vec<String>,
+    /// The lines of hers she may add to this turn, for the Interpreter alone (map 16.17).
+    pub amendable: Vec<Amendable>,
+    /// The lines of others she may reply to this turn, for the Interpreter alone (map 16.20.8 (D), K20).
+    pub quotable: Vec<Quotable>,
+    /// The lines of her domain the packet shows her, for the Interpreter's view by id (map 16.22.2).
+    pub domain: Vec<DomainLine>,
+    /// The window the domain section shows and what it left out: the report's, never a model's.
+    pub domain_shown: DomainShown,
+    /// What is in front of her this moment besides the room (map 16.23.1, 16.29.10): what came of her last turn, her words
+    /// verbatim; her side of the conversation; then her domain, rendered by code, whole and without ids, for the Persona after the
+    /// narration. Never the Projector's.
+    pub in_view: String,
+    /// When the turn is, unix ms: when the lines she posts this turn were written.
+    pub now_ms: u64,
+    /// Her own Matrix id: her pronouns are not listed among the people named (`named_pronouns`).
+    pub own_sender: String,
+    /// Every read she made in this conversation, shown or not, found or not (K26, Soul's R7): never made again, and
+    /// marked for the Interpreter.
+    pub already_read: Vec<exchange::Tried>,
+    /// The reads refused in this conversation, as `kind target (why)` (Soul's R8): for the Interpreter, never named again.
+    pub refused_reads: Vec<String>,
+    /// What came of her last turn that the outcome's guard left out of her view, whole: counted in its last line and
+    /// reported here (map 16.20.5, I16.11, 16.29.10), never shown to a model.
+    pub unshown: Vec<String>,
+    /// Her short-term notes this packet shows (map 16.35.4, T6), by id (`m1`, `m2`), for the Interpreter alone, which may
+    /// name one as settled (`resolve`); a crystallized memory is never listed, since no turn settles one. A note the scope
+    /// omits or the notes' guard leaves out is not shown, so it is not listed; one framed as private keeps its framing.
+    pub memories: Vec<Remembered>,
+}
+
+/// A memory of hers this packet recalls (map 16.35.4): its id in the Interpreter's list, the state entry it is, and its
+/// words as the packet shows them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Remembered {
+    pub id: String,
+    pub entry: String,
+    pub words: String,
+}
+
+/// A line of hers she may add to (map 16.17): one her last turn posted, in the turn's room only. The Interpreter cites it by `id` (`a1`, `a2`); `event` is the actuator's handle on it, never shown to a model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Amendable {
+    pub id: String,
+    pub event: String,
+    pub room: String,
+    pub text: String,
+}
+
+/// A line of someone else's she may reply to (K20): one this packet shows her, in the turn's room. The Interpreter cites it
+/// by `id` (`q1`, `q2`); `event` is the actuator's handle on it, never shown to a model. A reply posts her own words with the
+/// relation to it, and the room shows the line, with who said it, above hers: no code writes words in her name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Quotable {
+    pub id: String,
+    pub event: String,
+    pub room: String,
+    /// Who said it, as the packet names them (`name_of`), and their Matrix id.
+    pub who: String,
+    pub sender: String,
+    pub at_ms: u64,
+    pub text: String,
+}
+
+/// A line of her domain as this packet shows it (map 16.22.2): by `id` (`d1`, `d2`) in the Interpreter's view only, so a
+/// read can name it (16.22.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct DomainLine {
+    pub id: String,
+    pub line: String,
+    /// What it is about, for a read of it (16.22.3).
+    pub about: About,
+}
+
+/// The window the domain section shows (its opening, none when no section), how many items of the read it left out by
+/// shrinking the window, and why it was left out whole, when it was.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct DomainShown {
+    pub since: Option<String>,
+    pub left_out: usize,
+    pub omitted: Option<&'static str>,
 }
 
 /// What the messages to her cost past the caps: bytes over the stimulus and heard caps, the older messages to her the
@@ -274,9 +430,13 @@ struct Candidate {
     id: String,
     pool: Pool,
     line: String,
+    /// The item's words as the line shows them: framed as known privately when it is private here.
+    words: String,
     log_score: f64,
     /// The item's words, when the line shows them as known privately.
     private: Option<String>,
+    /// Whether `item_bytes` cut its words.
+    clipped: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -370,26 +530,39 @@ fn strength_words(intensity: f64) -> &'static str {
 /// The three mood axes: name, the word for higher, the word for lower.
 const MOOD_AXES: [(&str, &str, &str); 3] = [("valence", "lighter", "heavier"), ("arousal", "more keyed up", "more settled"), ("dominance", "more in command of things", "more at their mercy")];
 
+/// A mood axis this close to her baseline (or, with no baseline, to middling) is no lean, and is left out.
+const MOOD_LEVEL_MIN: f64 = 0.15;
+
 fn activation(state: &Value, axis: &str) -> Option<f64> {
     number(state, &["activationProfile", "situationalState", axis, "currentActivation"])
 }
 
-/// Mood as change since her last turn; as a level only when there is no last turn to measure from. None when her state
-/// carries no mood: an absence is left out of the packet, never narrated.
+fn baseline(state: &Value, axis: &str) -> Option<f64> {
+    number(state, &["activationProfile", "situationalState", axis, "mean"])
+}
+
+/// Mood as change since her last turn. With no last turn to measure from, each axis is measured against her own baseline
+/// (its trait vector's `mean`), or against middling where it carries none, and only an axis that leans more than
+/// `MOOD_LEVEL_MIN` is said. None when nothing leans, or her state carries no mood: an absence is left out of the packet,
+/// never narrated.
 fn mood_line(state: &Value, previous: Option<&Value>) -> Option<String> {
     let now: Vec<(usize, f64)> = MOOD_AXES.iter().enumerate().filter_map(|(at, (axis, ..))| activation(state, axis).map(|value| (at, value))).collect();
     if now.is_empty() {
         return None;
     }
     let Some(previous) = previous else {
-        let words: Vec<&str> = now
-            .iter()
-            .map(|(at, value)| {
-                let (_, up, down) = MOOD_AXES[*at];
-                if *value >= 0.5 { up } else { down }
-            })
-            .collect();
-        return Some(format!("- mood: {} than middling", words.join(", ")));
+        let (mut usual, mut middling): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+        for (at, value) in &now {
+            let (axis, up, down) = MOOD_AXES[*at];
+            let mean = baseline(state, axis);
+            let lean = value - mean.unwrap_or(0.5);
+            if lean.abs() > MOOD_LEVEL_MIN {
+                (if mean.is_some() { &mut usual } else { &mut middling }).push(if lean > 0.0 { up } else { down });
+            }
+        }
+        let obj = forms(state).obj;
+        let parts: Vec<String> = [(usual, format!("than usual for {obj}")), (middling, "than middling".to_owned())].into_iter().filter(|(words, _)| !words.is_empty()).map(|(words, than)| format!("{} {than}", words.join(", "))).collect();
+        return (!parts.is_empty()).then(|| format!("- mood: {}", parts.join("; ")));
     };
     let moves: Vec<&str> = now
         .iter()
@@ -442,13 +615,13 @@ impl Draw {
     }
 }
 
-fn draw_lens(weights: &LensWeights, present: &[String], candidates: &[Candidate], draw: &mut Draw) -> Lens {
+fn draw_lens(weights: &LensWeights, present: &[Who], candidates: &[Candidate], draw: &mut Draw) -> Lens {
     let has = |pools: &[Pool]| candidates.iter().any(|candidate| pools.contains(&candidate.pool));
     let options = [
         (weights.body_and_hour, Lens::BodyAndHour),
-        (if present.is_empty() { 0.0 } else { weights.person_present }, Lens::PersonPresent(present.first().cloned().unwrap_or_default())),
+        (if present.is_empty() { 0.0 } else { weights.person_present }, Lens::PersonPresent(present.first().map(Who::to_string).unwrap_or_default())),
         (if has(&[Pool::Needs, Pool::Incubation]) { weights.unresolved_want } else { 0.0 }, Lens::UnresolvedWant),
-        (if has(&[Pool::MemoriesAboutPresent, Pool::OtherMemories]) { weights.memory_surfacing } else { 0.0 }, Lens::MemorySurfacing),
+        (if has(&[Pool::ShortTerm, Pool::MemoriesAboutPresent, Pool::OtherMemories]) { weights.memory_surfacing } else { 0.0 }, Lens::MemorySurfacing),
         (if has(&[Pool::Incubation]) { weights.wondering } else { 0.0 }, Lens::Wondering),
     ];
     let total: f64 = options.iter().map(|(weight, _)| weight.max(0.0)).sum();
@@ -474,10 +647,6 @@ fn freshness_log(id: &str, history: &History, tuning: &Tuning) -> f64 {
     if shown == 0 { 0.0 } else { tuning.select.freshness_base.powi(i32::try_from(shown).unwrap_or(i32::MAX)).ln() }
 }
 
-fn recency_log(at: Option<DateTime<Utc>>, now: DateTime<Utc>, tau_h: f64) -> f64 {
-    at.map_or(0.0, |at| -((now - at).num_seconds().max(0) as f64 / 3600.0) / tau_h)
-}
-
 fn in_room(item: &Value, here: Option<&str>) -> bool {
     here.is_some_and(|here| items(item, &["tags"]).iter().filter_map(Value::as_str).any(|tag| tag.strip_prefix("room:") == Some(here)))
 }
@@ -493,19 +662,22 @@ fn candidates(inputs: &Inputs, tuning: &Tuning, present: &BTreeSet<String>, touc
     let item_bytes = tuning.select.item_bytes;
     let her = forms(state);
     let mut out = Vec::new();
-    // Every item passes `scope` here: left out, its words shown as known privately, or as written. `line` renders the
-    // item around its words.
-    let mut push = |id: &str, pool: Pool, scope: Scope, words: &str, line: &dyn Fn(&str) -> String, salience: f64, recency: f64, touch: f64, unresolved: f64| {
+    // Every item passes `scope` here: left out, its words shown as known privately, or as written; then its words are
+    // held to `item_bytes`, here and nowhere else. `line` renders the item around its words.
+    let mut push = |id: &str, pool: Pool, scope: Scope, words: &str, line: &dyn Fn(&str) -> String, salience: f64, relevance: f64, touch: f64, unresolved: f64| {
         if id.is_empty() || salience <= 0.0 {
             return;
         }
-        let (line, private) = match scope {
+        let (shown, private) = match scope {
             Scope::Omitted => return,
-            Scope::Framed => (line(&format!("{} knows privately: {words}", her.subj)), Some(one_line(words))),
-            Scope::Plain => (line(words), None),
+            Scope::Framed => (format!("{} knows privately: {words}", her.subj), Some(one_line(words))),
+            Scope::Plain => (words.to_owned(), None),
         };
-        let log_score = salience.ln() + recency + touch.ln() + unresolved.ln() + freshness_log(id, inputs.history, tuning);
-        out.push(Candidate { id: id.to_owned(), pool, line, log_score, private });
+        // A short-term note is never drawn, so how often it was shown says nothing of it.
+        let fresh = if pool == Pool::ShortTerm { 0.0 } else { freshness_log(id, inputs.history, tuning) };
+        let log_score = salience.ln() + relevance + touch.ln() + unresolved.ln() + fresh;
+        let words = clip(&shown, item_bytes);
+        out.push(Candidate { id: id.to_owned(), pool, line: line(&words), words, log_score, private, clipped: shown.trim().len() > item_bytes });
     };
     let scoped = |item: &Value| scope(inputs, concerns(&inputs.people, item).as_ref(), present);
 
@@ -513,93 +685,241 @@ fn candidates(inputs: &Inputs, tuning: &Tuning, present: &BTreeSet<String>, touc
     let memories = crystallized.chain(items(state, &["thoughtMemory", "shortTerm"]).iter().map(|memory| (memory, true)));
     for (memory, short_term) in memories.filter(|(memory, _)| live(memory)) {
         let about = about_present(&inputs.people, memory, present);
-        let pool = if about { Pool::MemoriesAboutPresent } else { Pool::OtherMemories };
+        let pool = match (short_term, about) {
+            (true, _) => Pool::ShortTerm,
+            (false, true) => Pool::MemoriesAboutPresent,
+            (false, false) => Pool::OtherMemories,
+        };
         let touch = if about { TOUCH_PRESENT } else if in_room(memory, here) { TOUCH_ROOM } else { TOUCH_ELSE };
-        let body = [text(memory, &["summary"]), text(memory, &["tension"])].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
-        if body.is_empty() {
+        let words = thought_words(memory);
+        if words.is_empty() {
             continue;
         }
         let salience = number(memory, &["intensity"]).unwrap_or(SALIENCE_UNSTATED);
-        // Only the day's short-term items fade; a crystallized memory comes forward by what the room touches.
-        let nearness = if short_term { recency_log(time(memory), inputs.now, tuning.select.memory_tau_h) } else { relevance_log(&body, touching) };
-        let line = |words: &str| format!("- memory [{}]: {}", text(memory, &["id"]), clip(&one_line(words), item_bytes));
-        push(text(memory, &["id"]), pool, scoped(memory), &body, &line, salience, nearness, touch, 1.0);
+        // A memory comes forward by what the room touches. A short-term note's score only orders it among her notes past
+        // the guard (T6): who it is about, how much it matters and what the room touches, never its age.
+        push(text(memory, &["id"]), pool, scoped(memory), &words, &|words: &str| thought_line("memory", memory, None, words), salience, relevance_log(&words, touching), touch, 1.0);
     }
 
     for need in items(state, &["affect", "needs"]).iter().filter(|need| live(need)) {
+        let words = thought_words(need);
+        if words.is_empty() {
+            continue;
+        }
         let intensity = number(need, &["intensity"]).unwrap_or(SALIENCE_UNSTATED);
-        let Some(name) = [text(need, &["label"]), text(need, &["summary"])].into_iter().find(|name| !name.is_empty()) else { continue };
         let movement = need_movement(need, inputs.history.previous.as_ref(), her.poss);
-        let line = |words: &str| format!("- need [{}]: {}, {movement}", text(need, &["id"]), clip(&one_line(words), item_bytes));
-        push(text(need, &["id"]), Pool::Needs, scoped(need), name, &line, intensity, 0.0, TOUCH_ELSE, 1.0 + intensity);
+        push(text(need, &["id"]), Pool::Needs, scoped(need), &words, &|words: &str| thought_line("need", need, Some(&movement), words), intensity, 0.0, TOUCH_ELSE, 1.0 + intensity);
     }
 
-    for wondering in items(state, &["thoughtMemory", "incubation"]).iter().filter(|item| live(item) && !text(item, &["summary"]).is_empty()) {
+    for wondering in items(state, &["thoughtMemory", "incubation"]).iter().filter(|item| live(item)) {
+        let words = thought_words(wondering);
+        if words.is_empty() {
+            continue;
+        }
         let days = time(wondering).map_or(0.0, |at| (inputs.now - at).num_seconds().max(0) as f64 / 86_400.0);
         let touch = if about_present(&inputs.people, wondering, present) { TOUCH_PRESENT } else { TOUCH_ELSE };
-        let line = |words: &str| format!("- wondering [{}]: {}", text(wondering, &["id"]), clip(&one_line(words), item_bytes));
         let unresolved = (1.0 + days / 7.0).min(INCUBATION_UNRESOLVED_MAX);
-        push(text(wondering, &["id"]), Pool::Incubation, scoped(wondering), text(wondering, &["summary"]), &line, number(wondering, &["intensity"]).unwrap_or(SALIENCE_UNSTATED), 0.0, touch, unresolved);
+        push(text(wondering, &["id"]), Pool::Incubation, scoped(wondering), &words, &|words: &str| thought_line("wondering", wondering, None, words), number(wondering, &["intensity"]).unwrap_or(SALIENCE_UNSTATED), 0.0, touch, unresolved);
     }
 
-    for stance in items(state, &["affect", "doctrineStances"]).iter().filter(|stance| live(stance) && !text(stance, &["summary"]).is_empty()) {
+    for stance in items(state, &["affect", "doctrineStances"]).iter().filter(|stance| live(stance)) {
+        let words = thought_words(stance);
+        if words.is_empty() {
+            continue;
+        }
         let touch = if about_present(&inputs.people, stance, present) { TOUCH_PRESENT } else { TOUCH_ELSE };
-        let line = |words: &str| format!("- stance [{}]: {}", text(stance, &["id"]), clip(&one_line(words), item_bytes));
-        let relevance = relevance_log(text(stance, &["summary"]), touching);
-        push(text(stance, &["id"]), Pool::Stance, scoped(stance), text(stance, &["summary"]), &line, number(stance, &["intensity"]).unwrap_or(SALIENCE_UNSTATED), relevance, touch, 1.0);
+        let relevance = relevance_log(&words, touching);
+        push(text(stance, &["id"]), Pool::Stance, scoped(stance), &words, &|words: &str| thought_line("stance", stance, None, words), number(stance, &["intensity"]).unwrap_or(SALIENCE_UNSTATED), relevance, touch, 1.0);
     }
 
     // A value has no target, tags or extensions in the schema, so nothing can mark it private; one that carries a mark
     // anyway is not a valid value and is refused, never rendered.
     for value in items(state, &["values"]).iter().filter(|value| concerns(&inputs.people, value).is_none() && (!text(value, &["label"]).is_empty() || !text(value, &["summary"]).is_empty())) {
-        let summary = clip(&one_line(text(value, &["summary"])), item_bytes);
+        let id = text(value, &["id"]);
         let label = clip(text(value, &["label"]), NAME_BYTES);
-        let line = match (label.is_empty(), summary.is_empty()) {
-            (false, false) => format!("- value [{}] {label}: {summary}", text(value, &["id"])),
-            (false, true) => format!("- value [{}] {label}", text(value, &["id"])),
-            _ => format!("- value [{}]: {summary}", text(value, &["id"])),
+        let line = |summary: &str| match (label.is_empty(), summary.is_empty()) {
+            (false, false) => format!("- value [{id}] {label}: {summary}"),
+            (false, true) => format!("- value [{id}] {label}"),
+            _ => format!("- value [{id}]: {summary}"),
         };
         let relevance = relevance_log(&format!("{} {}", text(value, &["label"]), text(value, &["summary"])), touching);
-        push(text(value, &["id"]), Pool::Value, Scope::Plain, &line, &str::to_owned, number(value, &["priority"]).unwrap_or(SALIENCE_UNSTATED), relevance, TOUCH_ELSE, 1.0);
-    }
-
-    for said in &inputs.history.said {
-        let touch = if Some(said.room.as_str()) == here { TOUCH_ROOM } else { TOUCH_ELSE };
-        // What she said in a direct message is private about its partner: shown only there, still only the two of them.
-        let partner = direct(inputs, &said.room).then(|| Concerns::Partner(said.room.clone()));
-        let line = |words: &str| format!("- {} said [{}] in {}: {}", her.subj, said.id, said.room, spoken(&clip(words, item_bytes)));
-        push(&said.id, Pool::Said, scope(inputs, partner.as_ref(), present), &said.text, &line, SALIENCE_UNSTATED, recency_log(Some(said.at), inputs.now, tuning.select.memory_tau_h), touch, 1.0);
+        push(id, Pool::Value, Scope::Plain, &one_line(text(value, &["summary"])), &line, number(value, &["priority"]).unwrap_or(SALIENCE_UNSTATED), relevance, TOUCH_ELSE, 1.0);
     }
     out
+}
+
+/// What an anchored thought (a memory, a need, a wondering, a stance) says, on one line: its summary, its tension after
+/// it, and its question after a dash. A need's `label` is a name for keepers, never what she is shown.
+fn thought_words(item: &Value) -> String {
+    let said = [text(item, &["summary"]), text(item, &["tension"])].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+    let question = text(item, &["question"]);
+    one_line(&match (said.is_empty(), question.is_empty()) {
+        (_, true) => said,
+        (true, false) => question.to_owned(),
+        (false, false) => format!("{said} \u{2014} {question}"),
+    })
+}
+
+/// The one line every anchored thought renders as: `- {kind} [{id}]{, movement}: {words}`. The movement goes before the
+/// colon, so it never reads as part of the thought.
+fn thought_line(kind: &str, item: &Value, movement: Option<&str>, words: &str) -> String {
+    let movement = movement.map(|movement| format!(", {movement}")).unwrap_or_default();
+    format!("- {kind} [{}]{movement}: {words}", text(item, &["id"]))
 }
 
 fn cap_of(pool: Pool, tuning: &Tuning) -> usize {
     let caps = &tuning.select.caps;
     match pool {
+        // No cap: her notes are not drawn, and only the notes' guard holds them (T6).
+        Pool::ShortTerm => usize::MAX,
         Pool::MemoriesAboutPresent => caps.memories_about_present,
         Pool::OtherMemories => caps.other_memories,
         Pool::Needs => caps.needs,
         Pool::Incubation => caps.incubation,
         Pool::Stance => caps.stance,
         Pool::Value => caps.value,
-        Pool::Said => caps.said,
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 // The stimulus, the people present and the fixed slots.
 
-/// How a speaker reads: a bonded person by the bond's label; anyone else by their display name with the Matrix id beside
-/// it, so a stranger called "Meta" never reads as the operator.
+/// What naming a person reads (K53): her state (her own name, her bonds), who the people are, and the room's lines, which
+/// carry the display names the mouth reported.
+#[derive(Clone, Copy)]
+pub(crate) struct Names<'a> {
+    pub state: &'a Value,
+    pub people: People<'a>,
+    pub room: &'a Room,
+}
+
+impl<'a> Inputs<'a> {
+    pub(crate) fn names(&self) -> Names<'a> {
+        Names { state: self.state, people: self.people, room: self.room }
+    }
+}
+
+/// A person as the Projector is told of them (K53, I16.7): who they are to her, in no more room than a name needs. Her own
+/// name for her; the bond's label for someone she is bound to, which is her state's text; for anyone else their display
+/// name cut to at most `WHO_WORDS` words and `WHO_BYTES` bytes, quoted and escaped, then ", someone she does not know",
+/// or that alone when there is no display name (K56: a stranger wearing a bonded name is told apart). Never
+/// a Matrix id. Built by `who_of` alone, so no section or outcome row can name a person to the Projector with text a
+/// stranger chose without limit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Who(String);
+
+impl std::fmt::Display for Who {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The one constructor of `Who` (K53). The display name is the newest the room's lines carry for `sender`.
+pub(crate) fn who_of(sender: &str, names: &Names) -> Who {
+    let sender = sender.trim();
+    let own = text(names.state, &["publicName"]);
+    if !sender.is_empty() && sender == names.people.own_sender && !own.is_empty() {
+        return Who(clip(&one_line(own), NAME_BYTES));
+    }
+    if let Some(label) = bond_label(names, sender).filter(|_| !sender.is_empty()) {
+        return Who(clip(&one_line(&label), NAME_BYTES));
+    }
+    let display = names.room.messages.iter().chain(&names.room.tail).filter(|line| !sender.is_empty() && line.sender == sender && !line.display.trim().is_empty()).max_by_key(|line| line.at_ms).map(|line| name_cut(&line.display)).filter(|name| !name.is_empty());
+    let her = forms(names.state);
+    let stranger = format!("someone {} {} not know", her.subj, if her.s.is_empty() { "do" } else { "does" });
+    // A stranger is told as one whatever name they wear (K56): "Kiko", someone she does not know, never reads as the Kiko
+    // she is bound to.
+    match display {
+        Some(name) => Who(format!("{}, {stranger}", spoken(&name))),
+        None => Who(stranger),
+    }
+}
+
+/// A display name cut to a name's length (K53): its first `WHO_WORDS` words, as many of them as fit `WHO_BYTES`, and a
+/// first word longer than that cut between graphemes.
+fn name_cut(display: &str) -> String {
+    let mut out = String::new();
+    for word in display.split_whitespace().take(WHO_WORDS) {
+        if out.is_empty() && word.len() > WHO_BYTES {
+            let end = word.grapheme_indices(true).map(|(at, grapheme)| at + grapheme.len()).take_while(|end| *end <= WHO_BYTES).last().unwrap_or(0);
+            return word[..end].to_owned();
+        }
+        if out.len() + usize::from(!out.is_empty()) + word.len() > WHO_BYTES {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// How a speaker reads to the Persona and the Interpreter: a bonded person by the bond's label; anyone else by their
+/// display name with the Matrix id beside it, so a stranger called "Meta" never reads as the operator. Never the
+/// Projector's, which names a person by `who_of` (K53).
 fn name_of(line: &RoomLine, inputs: &Inputs) -> String {
-    let person = inputs.people.person_of(&line.sender);
-    let bonded = items(inputs.state, &["affect", "socialBonds"]).iter().find(|bond| live(bond) && inputs.people.person_of(text(bond, &["object", "id"])) == person).map(|bond| text(bond, &["object", "label"]).to_owned()).filter(|label| !label.is_empty());
-    match bonded {
+    match bond_label(&inputs.names(), &line.sender) {
         Some(label) => clip(&one_line(&label), NAME_BYTES),
         // A display name is the speaker's own text: quoted and escaped, at most `NAME_BYTES`, the real id always after it.
         None if !line.display.trim().is_empty() => format!("{} ({})", spoken(&clip(line.display.trim(), NAME_BYTES)), line.sender),
         None => line.sender.clone(),
     }
+}
+
+/// How the sender of a line a reply answers reads: her own name for her, else as `name_of` reads a line of theirs, with the
+/// display name a line of theirs in the room carries.
+fn sender_name(sender: &str, inputs: &Inputs) -> String {
+    let own = text(inputs.state, &["publicName"]);
+    if sender == inputs.people.own_sender && !own.is_empty() {
+        return clip(&one_line(own), NAME_BYTES);
+    }
+    let display = inputs.room.messages.iter().chain(&inputs.room.tail).find(|line| line.sender == sender && !line.display.trim().is_empty()).map(|line| line.display.clone()).unwrap_or_default();
+    name_of(&RoomLine { sender: sender.to_owned(), display, ..RoomLine::default() }, inputs)
+}
+
+/// A reply as every line renders it (map 16.20.8 (D), K20): the line it answers, above it, by who said it and in the words
+/// the mouth quoted (`> {other}: "…"`), and `, replying to {other}` after the speaker's name. Both empty for a line that
+/// replies to nothing. When the page lists the answered line whole (`listed`), the reply names it by who and when
+/// (`, replying to a line shown here ({other}, a few minutes ago)`) and quotes it no second time, wherever the name is no longer
+/// than the quote: a selection made on quoted lines then still fits.
+fn reply_parts(line: &RoomLine, inputs: &Inputs, listed: &[&RoomLine]) -> (String, String) {
+    let Some(replied) = &line.reply else {
+        return (String::new(), String::new());
+    };
+    let other = sender_name(&replied.sender, inputs);
+    let (above, replying) = (format!("> {other}: {}\n", excerpt(replied)), format!(", replying to {other}"));
+    let named = listed.iter().find(|shown| !replied.event.is_empty() && shown.event == replied.event).map(|shown| format!(", replying to a line shown here ({other}, {})", when(shown, inputs)));
+    match named {
+        Some(named) if named.len() <= above.len() + replying.len() => (String::new(), named),
+        _ => (above, replying),
+    }
+}
+
+/// The words of an answered line as a reply shows them: escaped, or `(no words shown)`. A quote that reached the mouth's
+/// cap ends on the last whole word before the cut and says so outside the quote marks (`…" (shortened)`), so no reader
+/// takes the excerpt for the whole line and the mark is never quotable as the speaker's words.
+fn excerpt(replied: &Replied) -> String {
+    match replied.text.as_deref() {
+        None => "(no words shown)".to_owned(),
+        Some(words) if replied.at_cap => {
+            let whole = words.rfind(char::is_whitespace).map(|end| words[..end].trim_end()).filter(|whole| !whole.is_empty()).unwrap_or(words);
+            format!("{} (shortened)", spoken(&format!("{whole}…")))
+        }
+        Some(words) => spoken(words),
+    }
+}
+
+/// When a listed line was said, as she reads it: a chat turn's new lines "just now", every other one coarsely (`coarse`).
+fn when(line: &RoomLine, inputs: &Inputs) -> String {
+    if inputs.kind != TurnKind::Beat && inputs.room.messages.iter().any(|message| std::ptr::eq(message, line)) { "just now".to_owned() } else { coarse_ms(inputs.now, line.at_ms) }
+}
+
+/// The words of a line she was shown: its own, and the words it quotes of another's line when it is a reply to someone
+/// else's. What an echo is measured against (`Packet::bodies`).
+fn shown_words(line: &RoomLine, own_sender: &str) -> impl Iterator<Item = String> {
+    let quoted = line.reply.as_ref().filter(|replied| replied.sender != own_sender).and_then(|replied| replied.text.clone());
+    std::iter::once(line.text.clone()).chain(quoted)
 }
 
 /// Lines appended under a byte cap: a line that would pass it is refused whole.
@@ -630,37 +950,37 @@ impl Lines {
 }
 
 /// A section of room lines under `cap` bytes: its heading, a note counting the older lines that did not fit, then the
-/// newest whole lines that did. Empty when there are no lines, or not even the heading fits.
-fn newest_section(heading: &str, lines: &[String], cap: usize) -> String {
+/// newest whole lines that did; and the indices of the lines it shows. Empty when there are no lines, or not even the
+/// heading fits.
+fn newest_section(heading: &str, lines: &[String], cap: usize) -> (String, Vec<usize>) {
     if lines.is_empty() {
-        return String::new();
+        return (String::new(), Vec::new());
     }
     // The note is at most this long: "(NNNNN earlier not shown)".
     let note_room = 32;
-    let mut kept: Vec<&String> = Vec::new();
+    let mut kept: Vec<usize> = Vec::new();
     let mut used = heading.len() + note_room;
-    for line in lines.iter().rev() {
+    for (at, line) in lines.iter().enumerate().rev() {
         if used + line.len() + 1 > cap {
             break;
         }
         used += line.len() + 1;
-        kept.push(line);
+        kept.push(at);
     }
     kept.reverse();
     let dropped = lines.len() - kept.len();
     let mut out = Lines::new(cap);
     if !out.push(heading) {
-        return String::new();
+        return (String::new(), Vec::new());
     }
     let mut shown = false;
     if dropped > 0 {
         shown |= out.push(&format!("({dropped} earlier not shown)"));
     }
-    for line in kept {
-        shown |= out.push(line);
-    }
+    kept.retain(|at| out.push(&lines[*at]));
+    shown |= !kept.is_empty();
     // A heading over nothing says nothing.
-    if shown { out.out } else { String::new() }
+    if shown { (out.out, kept) } else { (String::new(), Vec::new()) }
 }
 
 /// Which messages to her a turn shows: whole messages, newest first, until the `addressed_bytes` ceiling, and a single
@@ -677,13 +997,25 @@ impl Addressed<'_> {
     fn lines(&self, obj: &str, render: impl Fn(&RoomLine, &str) -> String) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
         if self.left_out > 0 {
-            lines.push(format!("({} more said to {obj}, not shown)", self.left_out));
+            lines.push(self.not_shown(obj));
         }
-        lines.extend(self.shown.iter().map(|(line, cut)| match cut {
-            None => render(line, &spoken(&line.text)),
-            Some(cut) => render(line, &format!("{} [… {} bytes more]", spoken(&line.text[..*cut]), line.text.len() - cut)),
-        }));
+        lines.extend(self.each(render).into_iter().map(|(_, line)| line));
         lines
+    }
+
+    /// Each message shown, chronological, with its rendered line.
+    fn each(&self, render: impl Fn(&RoomLine, &str) -> String) -> Vec<(&RoomLine, String)> {
+        self.shown
+            .iter()
+            .map(|(line, cut)| match cut {
+                None => (*line, render(line, &spoken(&line.text))),
+                Some(cut) => (*line, render(line, &format!("{} [… {} bytes more]", spoken(&line.text[..*cut]), line.text.len() - cut))),
+            })
+            .collect()
+    }
+
+    fn not_shown(&self, obj: &str) -> String {
+        format!("({} more said to {obj}, not shown)", self.left_out)
     }
 }
 
@@ -714,15 +1046,42 @@ fn said_to_her<'a>(to_her: &[&'a RoomLine], render: impl Fn(&RoomLine, &str) -> 
     Addressed { shown, left_out, clipped }
 }
 
-fn chat_stimulus(inputs: &Inputs, tuning: &Tuning) -> (String, String, Overflow) {
+/// The lines each page lists whole, so a reply to one names it rather than quoting it again: what she heard (the
+/// Persona's stream and the Interpreter's), and the stimulus, which reaches only the Interpreter, beside what she heard.
+#[derive(Default)]
+struct Listed<'a> {
+    stimulus: Vec<&'a RoomLine>,
+    heard: Vec<&'a RoomLine>,
+}
+
+/// A chat turn's stimulus, what she heard, the same bridged for the Persona (`Packet::bridged`), the overflow, and the
+/// earlier lines from others it shows her. `present` and `turned` are the packet's people present and who
+/// turned to her (`turned_to_her`): the arrival's who and where, which each bridge renders.
+///
+/// Rendered twice: first with every reply quoted, which selects the lines each page lists whole; then with a reply to one
+/// of those naming it instead. A name is never longer than the quote it replaces (`reply_parts`), so the second pass keeps
+/// every line the first one did and each name points at a line its page shows.
+fn chat_stimulus<'a>(inputs: &'a Inputs, tuning: &Tuning, present: &[(String, Who)], turned: &[(String, String)]) -> (String, String, String, Overflow, Vec<&'a RoomLine>) {
+    let (_, listed) = chat_page(inputs, tuning, present, turned, &Listed::default());
+    chat_page(inputs, tuning, present, turned, &listed).0
+}
+
+fn chat_page<'a>(inputs: &'a Inputs, tuning: &Tuning, present: &[(String, Who)], turned: &[(String, String)], listed: &Listed) -> ((String, String, String, Overflow, Vec<&'a RoomLine>), Listed<'a>) {
     let messages: Vec<&RoomLine> = inputs.room.messages.iter().filter(|line| line.sender != inputs.people.own_sender).collect();
     if messages.is_empty() {
-        return ("Nothing new was said.".into(), String::new(), Overflow::default());
+        return (("Nothing new was said.".into(), String::new(), String::new(), Overflow::default(), Vec::new()), Listed::default());
     }
     let (to_her, others): (Vec<&RoomLine>, Vec<&RoomLine>) = messages.into_iter().partition(|line| line.to_her);
-    let typed = |line: &RoomLine, body: &str| format!("- {} in {}: {body}", name_of(line, inputs), line.room);
-    // Heard lines are prose for the Persona: the speaker and the room from the mouth, then the escaped words.
-    let heard = |line: &RoomLine, body: &str| format!("{}, in {}: {body}", name_of(line, inputs), line.room);
+    let typed = |line: &RoomLine, body: &str| {
+        let (above, replying) = reply_parts(line, inputs, &listed.stimulus);
+        format!("{above}- {} in {}{replying}: {body}", name_of(line, inputs), line.room)
+    };
+    // Heard lines are prose for the Persona: the speaker and the room from the mouth, then the escaped words; a reply with
+    // the line it answers above it.
+    let heard = |line: &RoomLine, body: &str| {
+        let (above, replying) = reply_parts(line, inputs, &listed.heard);
+        format!("{above}{}{replying}, in {}: {body}", name_of(line, inputs), line.room)
+    };
     let ceiling = tuning.select.addressed_bytes;
     // One selection, rendered twice: the stimulus and the heard lines show the same messages to her and the same count.
     let addressed = said_to_her(&to_her, typed, ceiling);
@@ -741,7 +1100,7 @@ fn chat_stimulus(inputs: &Inputs, tuning: &Tuning) -> (String, String, Overflow)
     }
     let others_typed: Vec<String> = others.iter().map(|line| typed(line, &spoken(&line.text))).collect();
     let room_left = tuning.select.stimulus_bytes.saturating_sub(stimulus.len() + 1);
-    let mut also = newest_section("Also in the room:", &others_typed, room_left);
+    let (mut also, also_shown) = newest_section("Also in the room:", &others_typed, room_left);
     if also.is_empty() && !others_typed.is_empty() {
         // The messages to her took the room: the others are counted, never silently gone.
         also = format!("({} more in the room not shown)", others_typed.len());
@@ -756,15 +1115,93 @@ fn chat_stimulus(inputs: &Inputs, tuning: &Tuning) -> (String, String, Overflow)
     let mut heard_text = heard_to_her.join("\n");
     let others_heard: Vec<String> = others.iter().map(|line| heard(line, &spoken(&line.text))).collect();
     let heard_left = tuning.select.heard_bytes.saturating_sub(heard_text.len() + 1);
-    let (kept, _) = newest_that_fit(&others_heard, heard_left);
-    for line in kept {
+    let (others_kept, others_dropped) = newest_that_fit(&others_heard, heard_left);
+    let whole_to_her: Vec<&RoomLine> = addressed.shown.iter().filter(|(_, cut)| cut.is_none()).map(|(line, _)| *line).collect();
+    let mut heard_listed: Vec<&RoomLine> = whole_to_her.iter().copied().chain(others[others_dropped..].iter().copied()).collect();
+    for line in &others_kept {
         if !heard_text.is_empty() {
             heard_text.push('\n');
         }
-        heard_text.push_str(&line);
+        heard_text.push_str(line);
     }
+    // The conversation as it is on screen (map 16.20.3): the room's lines before the new ones, verbatim, newest kept in
+    // what `heard_bytes` leaves, then the new ones as above. The Persona's and the Interpreter's, never the Projector's
+    // (I16.7). The earlier lines from others it shows her are words she heard: the echo check reads them beside the new
+    // messages (`Packet::bodies`).
+    let earlier = earlier_lines(inputs, &listed.heard);
+    let mut earlier_shown = Vec::new();
+    let mut earlier_block = String::new();
+    if !earlier.is_empty() {
+        let (room, just) = (turn_room(inputs).unwrap_or_default(), "Just now:");
+        let heading = format!("Earlier in {room}:");
+        let left = tuning.select.heard_bytes.saturating_sub(heard_text.len() + just.len() + heading.len() + 3);
+        let rendered: Vec<String> = earlier.iter().map(|(line, _)| line.clone()).collect();
+        let (kept, dropped) = newest_that_fit(&rendered, left);
+        if !kept.is_empty() {
+            earlier_block = format!("{heading}\n{}", kept.join("\n"));
+            heard_text = format!("{earlier_block}\n{just}\n{heard_text}");
+            earlier_shown = earlier[dropped..].iter().filter(|(_, line)| line.sender != inputs.people.own_sender).map(|(_, line)| *line).collect();
+            heard_listed.extend(earlier[dropped..].iter().map(|(_, line)| *line));
+        }
+    }
+    // The Persona's (map 16.21): the stream ends on the arrival, so what she reads next opens on it. Each person who
+    // turned to her, in the order their first shown line came, gets a bridge in the arrival's own who and where, then
+    // their new lines; the others' new lines after; the room's earlier lines last, as she would glance back up the
+    // screen. The same selection as `heard`, so no line is in one and not the other.
+    let shown = addressed.each(heard);
+    let mut people: Vec<String> = Vec::new();
+    for (line, _) in &shown {
+        let person = inputs.people.person_of(&line.sender);
+        if !people.contains(&person) {
+            people.push(person);
+        }
+    }
+    let her = forms(inputs.state);
+    let mut blocks: Vec<String> = Vec::new();
+    for person in &people {
+        let mut block: Vec<String> = Vec::new();
+        let name = present.iter().find(|(id, _)| id == person).map(|(_, name)| name.to_string());
+        let place = turned.iter().find(|(id, _)| id == person).map(|(_, place)| place.as_str());
+        if let (Some(name), Some(place)) = (name, place) {
+            block.push(bridge(her, &name, place));
+        }
+        block.extend(shown.iter().filter(|(line, _)| inputs.people.person_of(&line.sender) == *person).map(|(_, text)| text.clone()));
+        blocks.push(block.join("\n"));
+    }
+    if let Some(last) = blocks.last_mut().filter(|_| left_out > 0) {
+        last.push('\n');
+        last.push_str(&addressed.not_shown(obj));
+    }
+    if !blocks.is_empty() && !others_kept.is_empty() {
+        blocks.push(format!("Also just now:\n{}", others_kept.join("\n")));
+    }
+    if !blocks.is_empty() && !earlier_block.is_empty() {
+        blocks.push(earlier_block);
+    }
+    let bridged = blocks.join("\n\n");
     let overflow = Overflow { stimulus: stimulus.len().saturating_sub(tuning.select.stimulus_bytes), heard: heard_text.len().saturating_sub(tuning.select.heard_bytes), said_to_her_not_shown: left_out, clipped_bytes: clipped };
-    (stimulus, heard_text, overflow)
+    let stimulus_listed = whole_to_her.into_iter().chain(also_shown.into_iter().map(|at| others[at])).chain(heard_listed.iter().copied()).collect();
+    ((stimulus, heard_text, bridged, overflow, earlier_shown), Listed { stimulus: stimulus_listed, heard: heard_listed })
+}
+
+/// The turn room's lines before this turn's new messages, oldest first, as the Persona reads them: who (her own lines by
+/// her name), how long ago, and the words verbatim; each with the line it renders.
+fn earlier_lines<'a>(inputs: &'a Inputs, listed: &[&RoomLine]) -> Vec<(String, &'a RoomLine)> {
+    let messages = &inputs.room.messages;
+    let Some(newest) = messages.iter().map(|line| line.at_ms).max() else {
+        return Vec::new();
+    };
+    let new = |line: &RoomLine| messages.iter().any(|message| message.sender == line.sender && message.at_ms == line.at_ms && message.text == line.text);
+    let own = text(inputs.state, &["publicName"]);
+    recent_lines(inputs)
+        .into_iter()
+        .filter(|line| !new(line) && line.at_ms <= newest)
+        .map(|line| {
+            let name = if line.sender == inputs.people.own_sender && !own.is_empty() { clip(&one_line(own), NAME_BYTES) } else { name_of(line, inputs) };
+            let (above, replying) = reply_parts(line, inputs, listed);
+            (format!("{above}{name}{replying}, {}: {}", coarse_ms(inputs.now, line.at_ms), spoken(&line.text)), line)
+        })
+        .collect()
 }
 
 /// Whole lines, newest kept, that fit `budget` bytes with their newlines, and how many older ones did not.
@@ -783,24 +1220,50 @@ fn newest_that_fit(lines: &[String], budget: usize) -> (Vec<String>, usize) {
     (kept, dropped)
 }
 
-fn hours(now: DateTime<Utc>, at_ms: u64) -> i64 {
-    let at = i64::try_from(at_ms).ok().and_then(DateTime::<Utc>::from_timestamp_millis).unwrap_or(now);
-    (now - at).num_hours().max(0)
-}
 
 /// A beat: nothing addressed her; when she last heard from each person she is bound to (the relatedness cue, most
 /// recently heard first, in at most two thirds of the cap, a note counting any left out); then the newest lines of her
-/// rooms in what is left. Every line is refused whole that would pass the cap.
-fn beat_stimulus(inputs: &Inputs, tuning: &Tuning) -> String {
+/// rooms in what is left. Every line is refused whole that would pass the cap. With the tail lines it shows whole.
+fn beat_stimulus<'a>(inputs: &'a Inputs, tuning: &Tuning, listed: &[&RoomLine]) -> (String, Vec<&'a RoomLine>) {
+    let cap = tuning.select.stimulus_bytes;
+    let mut out = Lines { out: beat_contacts(inputs, tuning), cap };
+    let her = forms(inputs.state);
+    let tail = beat_tail(inputs, tuning);
+    let words = |line: &RoomLine| clip(&line.text, tuning.select.item_bytes / 2);
+    let lines: Vec<String> = tail
+        .iter()
+        .map(|line| {
+            let (above, replying) = reply_parts(line, inputs, listed);
+            format!("{above}- {}{replying} in {}, {}: {}", name_of(line, inputs), line.room, coarse_ms(inputs.now, line.at_ms), spoken(&words(line)))
+        })
+        .collect();
+    let (section, shown) = newest_section(&format!("Lately in {} rooms:", her.poss), &lines, cap.saturating_sub(out.out.len() + 2));
+    let whole = if !section.is_empty() && out.push("") && out.push(&section) { shown.into_iter().map(|at| tail[at]).filter(|line| words(line) == line.text).collect() } else { Vec::new() };
+    (out.out, whole)
+}
+
+/// A beat's stimulus and what she heard, rendered twice as a chat turn's are (`chat_stimulus`): first with every reply
+/// quoted, then with a reply to a line its page lists whole naming it. The stimulus reaches only the Interpreter, which
+/// reads what she heard beside it.
+fn beat_pages(inputs: &Inputs, tuning: &Tuning) -> (String, String) {
+    let (_, heard_listed) = beat_heard(inputs, tuning, &[]);
+    let (_, stimulus_listed) = beat_stimulus(inputs, tuning, &heard_listed);
+    let stimulus_listed: Vec<&RoomLine> = stimulus_listed.into_iter().chain(heard_listed.iter().copied()).collect();
+    (beat_stimulus(inputs, tuning, &stimulus_listed).0, beat_heard(inputs, tuning, &heard_listed).0)
+}
+
+/// What reaches a beat's Projector (map 16.19.2): that nothing addressed her, and when she last heard from each person she
+/// is bound to. The room's recent lines are the Persona's (`beat_heard`), verbatim.
+fn beat_contacts(inputs: &Inputs, tuning: &Tuning) -> String {
     let cap = tuning.select.stimulus_bytes;
     let mut contacts: Vec<(Option<u64>, String)> = Vec::new();
     for bond in items(inputs.state, &["affect", "socialBonds"]).iter().filter(|bond| live(bond) && text(bond, &["object", "kind"]) == "person") {
         let person = inputs.people.person_of(text(bond, &["object", "id"]));
-        let label = clip(&one_line([text(bond, &["object", "label"]), text(bond, &["object", "id"])].into_iter().find(|name| !name.is_empty()).unwrap_or_default()), NAME_BYTES);
+        let label = who_of(text(bond, &["object", "id"]), &inputs.names());
         let heard = inputs.room.tail.iter().map(|line| (line.sender.as_str(), line.at_ms)).chain(inputs.room.last_heard.iter().map(|(sender, at)| (sender.as_str(), *at)));
         let last = heard.filter(|(sender, _)| inputs.people.person_of(sender) == person).map(|(_, at)| at).max();
         contacts.push((last, match last {
-            Some(at) => format!("- last heard from {label} {} h ago", hours(inputs.now, at)),
+            Some(at) => format!("- last heard from {label} {}", coarse_ms(inputs.now, at)),
             None => format!("- nothing from {label} in {} rooms lately", forms(inputs.state).poss),
         }));
     }
@@ -819,12 +1282,41 @@ fn beat_stimulus(inputs: &Inputs, tuning: &Tuning) -> String {
     if left_out > 0 {
         out.push(&format!("({left_out} more people {} {} bound to not shown)", her.subj, her.be));
     }
-    let lines: Vec<String> = beat_tail(inputs, tuning).iter().map(|line| format!("- {} in {}, {} h ago: {}", name_of(line, inputs), line.room, hours(inputs.now, line.at_ms), spoken(&clip(&line.text, tuning.select.item_bytes / 2)))).collect();
-    let section = newest_section(&format!("Lately in {} rooms:", her.poss), &lines, cap.saturating_sub(out.out.len() + 2));
-    if !section.is_empty() && out.push("") {
-        out.push(&section);
-    }
     out.out
+}
+
+/// A beat's recent room lines as the Persona reads them, after the stream: the speaker, the room and when, then the words
+/// verbatim, newest kept within `heard_bytes`; with the lines it shows.
+fn beat_heard<'a>(inputs: &'a Inputs, tuning: &Tuning, listed: &[&RoomLine]) -> (String, Vec<&'a RoomLine>) {
+    let tail = beat_tail(inputs, tuning);
+    let lines: Vec<String> = tail
+        .iter()
+        .map(|line| {
+            let (above, replying) = reply_parts(line, inputs, listed);
+            format!("{above}{}{replying}, in {}, {}: {}", name_of(line, inputs), line.room, coarse_ms(inputs.now, line.at_ms), spoken(&line.text))
+        })
+        .collect();
+    let (kept, dropped) = newest_that_fit(&lines, tuning.select.heard_bytes);
+    (kept.join("\n"), tail[dropped..].to_vec())
+}
+
+/// Where each person who turned to her this turn did so (map 16.21): the people whose message to her is new on a chat
+/// turn, by person, with "here" for the turn's room and "in {room}" otherwise, newest first. The arrival is that act on
+/// the person's own line (a bond line, or the also-here line): who, where and when, as something a person does in the
+/// room, never as a line or its words (I16.7). Others who spoke this turn, not to her, are the conversation's room line.
+fn turned_to_her(inputs: &Inputs) -> Vec<(String, String)> {
+    if inputs.kind != TurnKind::Chat {
+        return Vec::new();
+    }
+    let here = turn_room(inputs);
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in inputs.room.messages.iter().rev().filter(|line| line.to_her && line.sender != inputs.people.own_sender) {
+        let person = inputs.people.person_of(&line.sender);
+        if !out.iter().any(|(id, _)| *id == person) {
+            out.push((person, if Some(line.room.as_str()) == here { "here".to_owned() } else { format!("in {}", line.room) }));
+        }
+    }
+    out
 }
 
 /// The tail lines a beat's stimulus quotes: the newest `beat_tail_lines` of others'.
@@ -836,12 +1328,13 @@ fn beat_tail<'a>(inputs: &'a Inputs, tuning: &Tuning) -> Vec<&'a RoomLine> {
 fn reflection_stimulus(inputs: &Inputs, tuning: &Tuning) -> String {
     let lines: Vec<String> = items(inputs.state, &["thoughtMemory", "shortTerm"]).iter().filter(|item| live(item)).map(|item| format!("- {}", clip(&one_line(text(item, &["summary"])), tuning.select.item_bytes))).collect();
     let subj = forms(inputs.state).subj;
-    let section = newest_section(&format!("Since {subj} last took stock:"), &lines, tuning.select.stimulus_bytes);
+    let (section, _) = newest_section(&format!("Since {subj} last took stock:"), &lines, tuning.select.stimulus_bytes);
     if section.is_empty() { clip(&format!("Since {subj} last took stock: nothing new."), tuning.select.stimulus_bytes) } else { section }
 }
 
-/// The people present, newest first: who spoke to her or in her room this turn, or in the beat's lines.
-fn present_people(inputs: &Inputs, tuning: &Tuning) -> Vec<(String, String)> {
+/// The people present, newest first: who spoke to her or in her room this turn, or in the beat's lines; each as the
+/// Projector names them (`Who`, K53).
+fn present_people(inputs: &Inputs, tuning: &Tuning) -> Vec<(String, Who)> {
     let lines: Vec<&RoomLine> = match inputs.kind {
         TurnKind::Chat => inputs.room.messages.iter().collect(),
         TurnKind::Beat => {
@@ -850,19 +1343,20 @@ fn present_people(inputs: &Inputs, tuning: &Tuning) -> Vec<(String, String)> {
         }
         TurnKind::FollowUp | TurnKind::Reflection => Vec::new(),
     };
-    let mut out: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<(String, Who)> = Vec::new();
     for line in lines.iter().rev().filter(|line| line.sender != inputs.people.own_sender) {
         let person = inputs.people.person_of(&line.sender);
         if !out.iter().any(|(id, _)| *id == person) {
-            out.push((person, name_of(line, inputs)));
+            out.push((person, who_of(&line.sender, &inputs.names())));
         }
     }
     out
 }
 
 /// A bond line: the person, the kind of bond after a dash (a label may hold a comma: "Meta, the operator"), trust and
-/// friction as words when the bond carries them, and its summary. What the bond does not carry is left out.
-fn bond_line(bond: &Value, name: &str, tuning: &Tuning, scope: Scope, her: Forms) -> String {
+/// friction as words when the bond carries them, and its summary; then, when the person turned to her this turn, that act
+/// and where (`turned`, map 16.21). What the bond does not carry is left out.
+fn bond_line(bond: &Value, name: &Who, tuning: &Tuning, scope: Scope, her: Forms, turned: Option<&str>) -> String {
     let feel: Vec<&str> = [number(bond, &["trust"]).map(trust_words), number(bond, &["tension"]).map(friction_words)].into_iter().flatten().collect();
     let custom = text(bond, &["customRelationshipKind"]);
     let kind = clip(&one_line(if custom.is_empty() { text(bond, &["relationshipKind"]) } else { custom }), NAME_BYTES);
@@ -888,28 +1382,59 @@ fn bond_line(bond: &Value, name: &str, tuning: &Tuning, scope: Scope, her: Forms
             let _ = write!(line, ": {}. {summary}", feel.join(", "));
         }
     }
+    if let Some(place) = turned {
+        let _ = write!(line, "{}Just now {name} turned to {}, {place}.", if line.ends_with('.') { " " } else { ". " }, her.obj);
+    }
     line
 }
 
-fn identity_of(state: &Value, tuning: &Tuning) -> String {
-    let name = text(state, &["publicName"]);
-    let pronouns = text(state, &["presentation", "pronouns"]);
-    let head = if pronouns.is_empty() { name.to_owned() } else { format!("{name} ({pronouns})") };
-    let voice = text(state, &["presentation", "voiceSummary"]);
-    let whole = if voice.is_empty() { head } else { format!("{head}. {}", one_line(voice)) };
-    clip(&whole, tuning.select.identity_bytes)
+/// What opens the Persona's reading of one person's new lines to her (map 16.21): the arrival picked up in its own
+/// terms, the person's name and where as the packet's arrival names them (`turned_to_her`, the act on their own line),
+/// and "just now", so the lines read as the very thing the narration's arrival brought. In her pronouns (16.19.7).
+pub(crate) fn bridge(her: Forms, name: &str, place: &str) -> String {
+    format!("Then {} read{} what {name} wrote to {}, {place}, just now:", her.subj, her.s, her.obj)
 }
 
-/// The names of unbonded people present, as many as fit `ALSO_HERE_BYTES`, then how many more.
-fn also_here(named: &[String]) -> Option<String> {
+impl Packet {
+    /// Who she is, as the Projector is told: her name and pronouns, then her voice.
+    pub(crate) fn identity(&self) -> String {
+        joined(&self.name, &self.voice)
+    }
+}
+
+fn joined(name: &str, voice: &str) -> String {
+    if voice.is_empty() { name.to_owned() } else { format!("{name}. {voice}") }
+}
+
+/// Her name with her pronouns, and her voice, together within `identity_bytes`: the name first, the voice in what is left;
+/// and whether the guard cut either.
+fn identity_of(state: &Value, tuning: &Tuning) -> (String, String, bool) {
+    let name = text(state, &["publicName"]);
+    let pronouns = text(state, &["presentation", "pronouns"]);
+    let whole = if pronouns.is_empty() { name.to_owned() } else { format!("{name} ({pronouns})") };
+    let head = clip(&whole, tuning.select.identity_bytes);
+    let voice = one_line(text(state, &["presentation", "voiceSummary"]));
+    // A name the guard clipped took all the room: no voice after it.
+    let room = if head.len() < whole.trim().len() { 0 } else { tuning.select.identity_bytes.saturating_sub(head.len() + ". ".len()) };
+    let shown = if voice.is_empty() || room <= '…'.len_utf8() { String::new() } else { clip(&voice, room) };
+    let clipped = head.len() < whole.trim().len() || shown != voice;
+    (head, shown, clipped)
+}
+
+/// The names of people present without a bond line, each with whether they turned to her this turn: first each who did,
+/// with that act, whatever the bytes (map 16.21: other names never crowd the arrival out); then the others, as many as
+/// fit `cap` bytes (at most `ALSO_HERE_BYTES`); then how many more. With `cap` 0 it is the least line: the arrivals
+/// and the count.
+fn also_here(named: &[(String, bool)], cap: usize) -> Option<String> {
     if named.is_empty() {
         return None;
     }
+    let cap = cap.min(ALSO_HERE_BYTES);
     let mut line = String::from("- also here: ");
     let mut shown = 0;
-    for name in named {
+    for (name, turned) in named.iter().filter(|(_, turned)| *turned).chain(named.iter().filter(|(_, turned)| !*turned)) {
         let more_room = 24;
-        if line.len() + name.len() + 2 + more_room > ALSO_HERE_BYTES {
+        if !turned && line.len() + name.len() + 2 + more_room > cap {
             break;
         }
         if shown > 0 {
@@ -933,14 +1458,14 @@ fn is_mind(inputs: &Inputs, sender: &str) -> bool {
 }
 
 /// The label her bond with a sender gives them, when she has a live one.
-fn bond_label(inputs: &Inputs, sender: &str) -> Option<String> {
-    let person = inputs.people.person_of(sender);
-    items(inputs.state, &["affect", "socialBonds"]).iter().find(|bond| live(bond) && inputs.people.person_of(text(bond, &["object", "id"])) == person).map(|bond| text(bond, &["object", "label"]).to_owned()).filter(|label| !label.is_empty())
+fn bond_label(names: &Names, sender: &str) -> Option<String> {
+    let person = names.people.person_of(sender);
+    items(names.state, &["affect", "socialBonds"]).iter().find(|bond| live(bond) && names.people.person_of(text(bond, &["object", "id"])) == person).map(|bond| text(bond, &["object", "label"]).to_owned()).filter(|label| !label.is_empty())
 }
 
 /// The words a line may call its sender by: the Matrix localpart, the display name, and the bond's label when she has one.
 fn names_of(line: &RoomLine, inputs: &Inputs) -> Vec<String> {
-    [Some(localpart(&line.sender).to_owned()), Some(line.display.trim().to_owned()), bond_label(inputs, &line.sender)].into_iter().flatten().filter(|name| !name.is_empty()).collect()
+    [Some(localpart(&line.sender).to_owned()), Some(line.display.trim().to_owned()), bond_label(&inputs.names(), &line.sender)].into_iter().flatten().filter(|name| !name.is_empty()).collect()
 }
 
 /// The recent lines of one room, the one the group state and the pronouns describe: messages and tail together, each
@@ -979,26 +1504,33 @@ fn recent_lines<'a>(inputs: &'a Inputs) -> Vec<&'a RoomLine> {
     lines
 }
 
-/// How a sender reads in the group-state and pronoun lines: her own pronoun for her; otherwise as every line names a
-/// sender (`name_of`): the bond's label, else the display name with the full Matrix id, else the id. Never a bare handle,
-/// which a stranger could share with a Mind of the swarm.
+/// How a sender reads in the group-state and pronoun lines: her own pronoun for her; otherwise as the Projector names a
+/// person (`who_of`, K53): the bond's label, else the display name cut to a name, never a Matrix id.
 fn label_of(line: &RoomLine, inputs: &Inputs) -> String {
-    if line.sender == inputs.people.own_sender { forms(inputs.state).subj.to_owned() } else { name_of(line, inputs) }
+    if line.sender == inputs.people.own_sender { forms(inputs.state).subj.to_owned() } else { who_of(&line.sender, &inputs.names()).to_string() }
 }
 
-/// The group-state slot (`select.group_state`): the conversation as it stands over the room's last `group_lines` lines.
-/// Who has been talking with whom; a human's question to the room that others have answered, as covered (one nobody
-/// answered is not mentioned); when a human last spoke; how many Mind lines in a row; and a human waiting on her by name
-/// since she last spoke. Never what she owes: the room's state, not her duty. Whom a line is to is read from the names in
-/// it and Matrix's word, a cue the Interpreter (C3b) will replace. None when the room shows no line.
-fn group_line(inputs: &Inputs, tuning: &Tuning) -> Option<String> {
+/// The group state (`select.group_state`): the conversation as it stands over the room's last `group_lines` lines, in two
+/// parts by who reads them (map 16.20.2, I16.12). `room` is who has been talking with whom ("X has been talking with Y", no word of it
+/// readable as a quote: re-test R1 found "lately" narrated and once posted as something Kiko said), opening
+/// with whoever turned to her here this turn: room state, the Projector's. `speaking` is the speech cues: a human waiting on her by name since she last spoke, a human's
+/// question to the room that others have answered (one nobody answered is not mentioned), when a human last spoke, and how
+/// many Mind lines in a row. They are for the stages that decide speech, the Persona and the Interpreter, and never the
+/// Projector's, which must not steer. Never what she owes: the room's state, not her duty. Whom a line is to is read from
+/// the names in it and Matrix's word. Each part is None when it says nothing.
+struct Conversation {
+    room: Option<String>,
+    speaking: Option<String>,
+}
+
+fn conversation(inputs: &Inputs, tuning: &Tuning) -> Conversation {
     let lines = recent_lines(inputs);
-    if lines.is_empty() {
-        return None;
+    if lines.is_empty() || !tuning.select.group_state {
+        return Conversation { room: None, speaking: None };
     }
     let own = inputs.people.own_sender;
     let names_her = |line: &RoomLine| line.sender != own && (line.to_her || [localpart(own), text(inputs.state, &["publicName"])].iter().any(|name| crate::address::names_whole_word(&line.text, name, false)));
-    // Everything the line says is over these lines: its last `group_lines`.
+    // Everything the parts say is over these lines: the room's last `group_lines`.
     let window = &lines[lines.len().saturating_sub(tuning.select.group_lines)..];
     let named_in = |line: &RoomLine| window.iter().filter(|other| other.sender != line.sender).find(|other| names_of(other, inputs).iter().any(|name| crate::address::names_whole_word(&line.text, name, false))).copied();
     // A human's last line, when it is a question to the room (no one named), and who has answered it since.
@@ -1007,7 +1539,15 @@ fn group_line(inputs: &Inputs, tuning: &Tuning) -> Option<String> {
         line.text.trim_end().ends_with('?') && !names_her(line) && named_in(line).is_none()
     });
     let mut answered: Vec<String> = Vec::new();
+    // Whoever turned to her here this turn opens the line, newest first, whether or not their line is in the window
+    // (map 16.21): no crowd and no clip cuts them from it.
     let mut talk: Vec<String> = Vec::new();
+    for line in inputs.room.messages.iter().rev().filter(|line| line.to_her && line.sender != own && Some(line.room.as_str()) == turn_room(inputs)) {
+        let pair = format!("{} has been talking with {}", label_of(line, inputs), forms(inputs.state).obj);
+        if !talk.contains(&pair) {
+            talk.push(pair);
+        }
+    }
     for (at, line) in window.iter().enumerate() {
         let speaker = label_of(line, inputs);
         let target = if names_her(line) { Some(forms(inputs.state).obj.to_owned()) } else { named_in(line).map(|other| label_of(other, inputs)) };
@@ -1022,59 +1562,66 @@ fn group_line(inputs: &Inputs, tuning: &Tuning) -> Option<String> {
             continue;
         }
         let pair = match target {
-            Some(target) => format!("{speaker} with {target}"),
-            None => format!("{speaker} to the room"),
+            Some(target) => format!("{speaker} has been talking with {target}"),
+            None => format!("{speaker} has been talking to the room"),
         };
         if !talk.contains(&pair) {
             talk.push(pair);
         }
     }
-    let mut parts = Vec::new();
+    let mut speaking = Vec::new();
     // A human waiting on her by name: a line of a human's that names or tags her, after her own last line. First, so
     // no clip cuts it; said only when true.
     let her_last = window.iter().rposition(|line| line.sender == own);
     if let Some(line) = window.iter().enumerate().rev().find(|(at, line)| her_last.is_none_or(|last| *at > last) && !is_mind(inputs, &line.sender) && names_her(line)).map(|(_, line)| line) {
-        parts.push(format!("{} is waiting on {}", label_of(line, inputs), forms(inputs.state).obj));
+        speaking.push(format!("{} is waiting on {}", label_of(line, inputs), forms(inputs.state).obj));
     }
     if let Some(asked) = question
         && !answered.is_empty()
     {
-        parts.push(format!("{} asked the room a question, and {} answered it", label_of(window[asked], inputs), answered.join("; ")));
-    }
-    if !talk.is_empty() {
-        parts.push(format!("lately {}", talk.join("; ")));
+        speaking.push(format!("{} asked the room a question, and {} answered it", label_of(window[asked], inputs), answered.join("; ")));
     }
     if let Some(line) = window.iter().rev().find(|line| !is_mind(inputs, &line.sender)) {
-        parts.push(format!("{} last spoke {} min ago", label_of(line, inputs), minutes(inputs.now, line.at_ms)));
+        speaking.push(format!("{} last spoke {}", label_of(line, inputs), coarse_ms(inputs.now, line.at_ms)));
     }
     let minds_in_a_row = window.iter().rev().take_while(|line| is_mind(inputs, &line.sender)).count();
     if minds_in_a_row >= 2 {
-        parts.push(format!("the last {minds_in_a_row} lines are the Minds' alone"));
+        speaking.push(format!("the last {minds_in_a_row} lines are the Minds' alone"));
     }
     // Each part a sentence of its own: the lists inside a part use semicolons, and a label may hold a comma.
-    let sentences: Vec<String> = parts.iter().map(|part| sentence(part)).collect();
-    (!sentences.is_empty()).then(|| clip(&format!("- the conversation: {}", sentences.join(" ")), tuning.select.group_bytes))
+    let sentences = |parts: &[String]| parts.iter().map(|part| sentence(part)).collect::<Vec<_>>().join(" ");
+    Conversation {
+        room: (!talk.is_empty()).then(|| clip(&format!("- the conversation: {}", sentence(&talk.join("; "))), tuning.select.group_bytes)),
+        speaking: (!speaking.is_empty()).then(|| clip(&sentences(&speaking), tuning.select.group_bytes)),
+    }
 }
 
 /// The pronouns of everyone the packet names from the room: `tuning.pronouns` by Matrix id (the persona state has no
 /// pronoun field for another person; `presentation.pronouns` is hers alone), and they/them for anyone it does not list.
-/// Everyone the packet shows from the room, as (label, Matrix id), newest messages first, then the recent room lines:
-/// whom the pronoun line names, and whom the Interpreter may mention.
-fn people_in_view(inputs: &Inputs, tuning: &Tuning) -> Vec<(String, String)> {
-    let mut people: Vec<(String, String)> = Vec::new();
+/// Everyone the packet shows from the room, by a line of theirs, newest messages first, then the recent room lines: whom
+/// the pronoun line names (`label_of`), and whom the Interpreter may mention (`name_of`).
+fn people_in_view<'a>(inputs: &'a Inputs, tuning: &Tuning) -> Vec<&'a RoomLine> {
+    let mut people: Vec<&RoomLine> = Vec::new();
     let messages = inputs.room.messages.iter();
     let shown_tail = recent_lines(inputs).into_iter().rev().take(tuning.select.group_lines.max(tuning.select.beat_tail_lines));
     for line in messages.chain(shown_tail) {
-        if line.sender == inputs.people.own_sender || people.iter().any(|(_, id)| *id == line.sender) {
+        if line.sender == inputs.people.own_sender || people.iter().any(|seen| seen.sender == line.sender) {
             continue;
         }
-        people.push((label_of(line, inputs), line.sender.clone()));
+        people.push(line);
     }
     people
 }
 
+/// The pronouns of everyone `text` names by a handle (`Kiko`), from the tuning's table: anyone named, not only the
+/// people in view (Soul's R6, E r6: "Kiko … I've told him"). Hers are not listed. `Kiko — she/her`, in the table's order.
+pub(crate) fn named_pronouns(text: &str, tuning: &Tuning, own: &str) -> Vec<String> {
+    let tokens: BTreeSet<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect();
+    tuning.pronouns.iter().filter(|(id, _)| id.as_str() != own && tokens.contains(&localpart(id).to_lowercase())).map(|(id, pronouns)| format!("{} \u{2014} {pronouns}", capitalized(localpart(id)))).collect()
+}
+
 fn pronoun_line(inputs: &Inputs, tuning: &Tuning) -> Option<String> {
-    let parts: Vec<String> = people_in_view(inputs, tuning).iter().map(|(label, id)| format!("{label} \u{2014} {}", tuning.pronouns.get(id).map_or(UNKNOWN_PRONOUNS, String::as_str))).collect();
+    let parts: Vec<String> = people_in_view(inputs, tuning).iter().map(|line| format!("{} \u{2014} {}", label_of(line, inputs), tuning.pronouns.get(&line.sender).map_or(UNKNOWN_PRONOUNS, String::as_str))).collect();
     (!parts.is_empty()).then(|| clip(&format!("- pronouns: {}", parts.join("; ")), ALSO_HERE_BYTES))
 }
 
@@ -1126,6 +1673,20 @@ fn direct(inputs: &Inputs, room: &str) -> bool {
     room.starts_with('!') || inputs.room.direct.iter().any(|direct| direct == room)
 }
 
+/// Who reads a direct message she posts in, by name, oldest speaker first: the others its lines show in it (`members`), each
+/// as a line of theirs names them (`name_of`).
+fn readers(inputs: &Inputs, room: &str) -> Vec<String> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut names = Vec::new();
+    for line in inputs.room.tail.iter().chain(&inputs.room.messages).filter(|line| line.room == room && line.sender != inputs.people.own_sender) {
+        if !seen.contains(&line.sender.as_str()) {
+            seen.push(&line.sender);
+            names.push(name_of(line, inputs));
+        }
+    }
+    names
+}
+
 /// Everyone a room's lines show in it but her, keyed as her bonds key people. Matrix tells her body no membership, so a
 /// member who never spoke in the lines she has is not counted.
 fn members(inputs: &Inputs, room: &str) -> BTreeSet<String> {
@@ -1167,74 +1728,506 @@ fn sentence(part: &str) -> String {
 /// The pronouns of a person nobody listed.
 const UNKNOWN_PRONOUNS: &str = "they/them";
 
-fn minutes(now: DateTime<Utc>, at_ms: u64) -> i64 {
-    let at = i64::try_from(at_ms).ok().and_then(DateTime::<Utc>::from_timestamp_millis).unwrap_or(now);
-    (now - at).num_minutes().max(0)
+
+// ---------------------------------------------------------------------------------------------
+// Her body.
+
+/// `word` with its first letter upper-cased.
+pub(crate) fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map_or_else(String::new, |first| format!("{}{}", first.to_uppercase(), chars.as_str()))
+}
+
+/// What this turn can do, in words, from the affordances alone (map 16.6, 16.18): the body section's turn line and the
+/// Interpreter's "What she can do here" are this text. It ends with "nothing she does here builds, changes or ships
+/// anything" exactly when no affordance writes (`Affordance::writes`): a derived sentence, never a constant.
+pub(crate) fn turn_words(can: &[Affordance], her: Forms) -> String {
+    let has = |affordance: Affordance| can.contains(&affordance);
+    let clauses = [
+        if has(Affordance::Perceive) { format!("the room reaches {} as typed lines", her.obj) } else { format!("no room reaches {}", her.obj) },
+        if has(Affordance::Speak) { format!("{} can answer in the turn's room by typing lines of {} own, any of which can reply to one of the room's lines, which the room then shows above it with who wrote it", her.subj, her.poss) } else { format!("{} can say nothing", her.subj) },
+    ];
+    let clauses: Vec<String> = clauses
+        .into_iter()
+        .chain(has(Affordance::Suggest).then(|| format!("{} can leave Self a note", her.subj)))
+        .chain(has(Affordance::Read).then(|| format!("{} can read what {} thought reaches for: {} own mind, what moved in {} domain, the public GameCult repos, and a web address in front of {}", her.subj, her.poss, her.poss, her.poss, her.obj)))
+        .collect();
+    #[cfg(test)]
+    let clauses: Vec<String> = clauses.into_iter().chain(has(Affordance::TestWrite).then(|| format!("{} can write", her.subj))).collect();
+    let mut words = format!("this turn {}", clauses.join(", and "));
+    if !can.iter().any(|affordance| affordance.writes()) {
+        let does = if her.s.is_empty() { "do" } else { "does" };
+        let _ = write!(words, "; nothing {} {does} here builds, changes or ships anything", her.subj);
+    }
+    words
+}
+
+/// The body section's lines, the ids they name, and the ids of the entries the guard cut.
+struct Body {
+    lines: Vec<String>,
+    ids: Vec<String>,
+    clipped: Vec<String>,
+}
+
+/// Her body as the packet carries it: a line per live sense and actuator of `embodiment` (`- sense [id] label: summary
+/// lacks`), then the turn line (`turn_words`). The turn line is always there; the entries share what `body_bytes` leaves
+/// beside it and the heading, in the state's order, and an entry that does not fit is clipped to the room left, or left
+/// out when no useful room is left; either way its id is reported as clipped. Nothing here reads guidance or the voice:
+/// the body is state and code (I16.3).
+fn body_lines(state: &Value, can: &[Affordance], her: Forms, body_bytes: usize) -> Body {
+    let turn = format!("- {}.", turn_words(can, her));
+    let heading = Section::Body.heading(her);
+    let mut room = body_bytes.saturating_sub(heading.len() + 1 + turn.len() + 1);
+    let mut body = Body { lines: Vec::new(), ids: Vec::new(), clipped: Vec::new() };
+    let entries = items(state, &["embodiment", "senses"]).iter().map(|entry| ("sense", entry)).chain(items(state, &["embodiment", "actuators"]).iter().map(|entry| ("actuator", entry)));
+    for (kind, entry) in entries.filter(|(_, entry)| live(entry)) {
+        let id = text(entry, &["id"]).to_owned();
+        let said = [text(entry, &["summary"]), text(entry, &["lacks"])].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+        let whole = one_line(&format!("- {kind} [{id}] {}: {said}", clip(text(entry, &["label"]), NAME_BYTES)));
+        // Each line costs its newline too.
+        let fits = whole.len() < room;
+        let line = if fits { whole } else { clip(&whole, room.saturating_sub(1)) };
+        if !fits {
+            body.clipped.push(id.clone());
+            if line.len() <= BODY_ENTRY_MIN {
+                continue;
+            }
+        }
+        room -= line.len() + 1;
+        body.lines.push(line);
+        body.ids.push(id);
+    }
+    body.lines.push(turn);
+    body
 }
 
 // ---------------------------------------------------------------------------------------------
 // The packet.
 
+/// The sections of a packet's context, in the order they are rendered (map 16.5, I16.4). Each heading says what kind of
+/// text its lines are; the Projector's frame says once what the headings mean. Her side of the conversation and her domain
+/// are not among them: they are in her view, after the narration, whole (`Packet::in_view`, map 16.23.1).
+#[derive(Clone, Copy)]
+enum Section {
+    /// What came of her last turn (`outcome`, map 16.16): first, so she meets it before anything else; its events only, no
+    /// quote (map 16.29.10), while her view opens with the same rows told.
+    Outcome,
+    /// The hour, her mood, the room as it stands.
+    Here,
+    /// Her senses and actuators, and what this turn can do: how the moment reaches her and how she can answer.
+    Body,
+    /// The bonds of the people present.
+    People,
+    /// Her state's notes about her: anchored thoughts, values, what she said.
+    Notes,
+}
+
+impl Section {
+    fn heading(self, her: Forms) -> String {
+        match self {
+            Self::Outcome => format!("What came of {} last turn:", her.poss),
+            Self::Here => "Here and now:".into(),
+            Self::Body => format!("{} body:", capitalized(her.poss)),
+            Self::People => format!("People here, as {} hold{} them:", her.subj, her.s),
+            Self::Notes => format!("Notes about {}, set down at another time:", her.obj),
+        }
+    }
+}
+
+/// What a bond line takes beside its summary: its id, the label and the kind (each at most `NAME_BYTES`, rarely near it)
+/// and the trust and friction words.
+const BOND_HEAD_BYTES: usize = 80;
+/// What the act of turning to her takes at the end of a bond line (map 16.21): ". Just now {name} turned to {obj}, here.",
+/// the name at most `NAME_BYTES`. The people's guard holds it, so the act never pushes the bond it belongs beside off
+/// the section.
+const TURNED_BYTES: usize = NAME_BYTES + 40;
+
+/// The guard of each section, in `Section` order (map 16.19.4, I16.8): the tuning's, and the people's derived (`people_guard`).
+/// No section's guard is another's, so no section's content can displace another's.
+fn guards(tuning: &Tuning, her: Forms) -> [usize; SECTIONS] {
+    let select = &tuning.select;
+    [select.outcome_bytes, select.here_bytes, select.body_bytes, people_guard(tuning, her), select.notes_bytes]
+}
+
+/// A moment as she reads it (Soul's R7 timestamp ledger): coarse and relative, never a clock time, so nothing she reads
+/// gives her a time to recite. "just now", "a few minutes ago", "about half an hour ago", "about an hour ago", "earlier
+/// this afternoon", "this morning", "last night", "yesterday evening", "Thursday afternoon", "13 November". Exact times
+/// stay in the records and in the Interpreter's prompt.
+pub(crate) fn coarse(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let part = part_of_day(at);
+    match (now - at).num_minutes().max(0) {
+        0..2 => "just now".to_owned(),
+        2..15 => "a few minutes ago".to_owned(),
+        15..45 => "about half an hour ago".to_owned(),
+        45..90 => "about an hour ago".to_owned(),
+        _ => match (now.date_naive() - at.date_naive()).num_days() {
+            ..=0 if at.hour() < 5 && now.hour() >= 5 => "last night".to_owned(),
+            ..=0 if part == part_of_day(now) => if part == "night" { "earlier tonight".to_owned() } else { format!("earlier this {part}") },
+            ..=0 => format!("this {part}"),
+            1 if at.hour() >= 21 => "late yesterday evening".to_owned(),
+            1 if at.hour() < 5 => "early yesterday morning".to_owned(),
+            1 => format!("yesterday {part}"),
+            2..7 => format!("{} {part}", at.format("%A")),
+            _ => at.format("%-d %B").to_string(),
+        },
+    }
+}
+
+/// `coarse` of a moment in Unix milliseconds.
+fn coarse_ms(now: DateTime<Utc>, at_ms: u64) -> String {
+    coarse(i64::try_from(at_ms).ok().and_then(DateTime::<Utc>::from_timestamp_millis).unwrap_or(now), now)
+}
+
+/// The part of the day a moment falls in, by UTC: morning, afternoon, evening or night.
+fn part_of_day(at: DateTime<Utc>) -> &'static str {
+    match at.hour() {
+        5..12 => "morning",
+        12..17 => "afternoon",
+        17..21 => "evening",
+        _ => "night",
+    }
+}
+
+/// Her domain in her view (map 16.23.1, 16.23.3, 16.23.5): every item of the window, whole, newest first, under headings
+/// that state the window: `New since {she} last looked ({time}):` for what came after her last wake, `Earlier, since
+/// {time}:` for the floor's earlier items. Never a count, never a mention of what fell out: when the whole window does not
+/// fit `domain_bytes`, the window shrinks from its old end a whole minute at a time, and the heading that holds the oldest
+/// item kept states where it now starts (`New since {time}:` once it reaches the new items). When not even the newest
+/// item fits, there is no view of her domain and the report says so. The Interpreter lists every item fetched, by id, so a
+/// reach by name to one outside her view still resolves.
+fn domain_view(inputs: &Inputs, her: Forms, room: usize) -> (Vec<DomainLine>, String, DomainShown) {
+    let mut shown = DomainShown::default();
+    let Some(digest) = inputs.domain.filter(|digest| !digest.items.is_empty()) else { return (Vec::new(), String::new(), shown) };
+    let listed: Vec<DomainLine> = digest.items.iter().enumerate().map(|(at, item)| DomainLine { id: format!("d{}", at + 1), line: item.text.clone(), about: item.about.clone() }).collect();
+    let heading = format!("{} domain, as {} look{} at it now:", capitalized(her.poss), her.subj, her.s);
+    let looked = digest.last_look.filter(|at| *at > digest.since);
+    let mut start = digest.since;
+    loop {
+        let kept: Vec<&Item> = digest.items.iter().filter(|item| item.at >= start).collect();
+        let Some(oldest) = kept.last() else {
+            shown.omitted = Some("not even the newest item fits the domain's guard");
+            shown.left_out = digest.items.len();
+            return (listed, String::new(), shown);
+        };
+        let lines = |items: &[&&Item]| items.iter().map(|item| item.text.clone()).collect::<Vec<_>>().join("\n");
+        let mut parts = vec![heading.clone()];
+        match looked {
+            Some(look) if start <= look => {
+                let (new, earlier): (Vec<&&Item>, Vec<&&Item>) = kept.iter().partition(|item| item.at > look);
+                if !new.is_empty() {
+                    parts.push(format!("New since {} last looked ({}):\n{}", her.subj, coarse(look, digest.now), lines(&new)));
+                }
+                if !earlier.is_empty() {
+                    parts.push(format!("Earlier, since {}:\n{}", coarse(start, digest.now), lines(&earlier)));
+                }
+            }
+            _ => parts.push(format!("New since {}:\n{}", coarse(start, digest.now), lines(&kept.iter().collect::<Vec<_>>()))),
+        }
+        let block = parts.join("\n");
+        if block.len() <= room {
+            shown.since = Some(start.to_rfc3339());
+            shown.left_out = digest.items.len() - kept.len();
+            return (listed, block, shown);
+        }
+        start = floor_minute(oldest.at) + chrono::Duration::minutes(1);
+    }
+}
+
+/// The people's guard: its heading and the bonds a packet shows in full, each a summary, its head, the act of turning to
+/// her, and its newline.
+pub(crate) fn people_guard(tuning: &Tuning, her: Forms) -> usize {
+    let select = &tuning.select;
+    let bond = select.bond_summary_bytes.saturating_add(BOND_HEAD_BYTES).saturating_add(TURNED_BYTES).saturating_add(1);
+    Section::People.heading(her).len().saturating_add(select.people_full.saturating_mul(bond))
+}
+
+const SECTIONS: usize = 5;
+
+/// The bytes each section of the context took as rendered, its heading included, and the sections whose guard refused a
+/// line: what `--select-only` reports. `domain` is the bytes of that part of her view (`in_view`), not of the context.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct Sections {
+    pub outcome: usize,
+    pub here: usize,
+    pub body: usize,
+    pub people: usize,
+    pub domain: usize,
+    pub notes: usize,
+    pub bound: Vec<&'static str>,
+}
+
+/// The context in headed sections, each under its own guard, which counts its heading with its lines. A heading with no
+/// lines is left out.
+struct Context {
+    sections: [(String, Vec<String>); SECTIONS],
+    guards: [usize; SECTIONS],
+    /// Each section's rendered bytes plus one: its heading and each line count their newlines.
+    used: [usize; SECTIONS],
+    /// Whether a section's guard refused a line.
+    bound: [bool; SECTIONS],
+}
+
+impl Context {
+    fn new(guards: [usize; SECTIONS], her: Forms) -> Self {
+        Self { sections: [Section::Outcome, Section::Here, Section::Body, Section::People, Section::Notes].map(|section| (section.heading(her), Vec::new())), guards, used: [0; SECTIONS], bound: [false; SECTIONS] }
+    }
+
+    fn cost(&self, section: Section, line: &str) -> usize {
+        let (heading, lines) = &self.sections[section as usize];
+        line.len() + 1 + if lines.is_empty() { heading.len() + 1 } else { 0 }
+    }
+
+    /// The bytes a section's guard has left.
+    fn room(&self, section: Section) -> usize {
+        (self.guards[section as usize] + 1).saturating_sub(self.used[section as usize])
+    }
+
+    /// How far a line is past its section's guard: 0 when it fits.
+    fn over(&self, section: Section, line: &str) -> usize {
+        self.cost(section, line).saturating_sub(self.room(section))
+    }
+
+    /// Adds a line whether or not it fits: only the hour and the mood, which the floor of `here_bytes` leaves room for,
+    /// and the body's lines, which `body_lines` held to `body_bytes` itself.
+    fn force(&mut self, section: Section, line: String) {
+        self.used[section as usize] += self.cost(section, &line);
+        self.sections[section as usize].1.push(line);
+    }
+
+    /// Adds a line if it fits its section's guard; a line that would pass it is refused whole, and the section is bound.
+    fn push(&mut self, section: Section, line: String) -> bool {
+        let fits = self.over(section, &line) == 0;
+        if fits {
+            self.force(section, line);
+        } else {
+            self.bound[section as usize] = true;
+        }
+        fits
+    }
+
+    fn render(&self) -> String {
+        self.sections.iter().filter(|(_, lines)| !lines.is_empty()).map(|(heading, lines)| format!("{heading}\n{}", lines.join("\n"))).collect::<Vec<_>>().join("\n")
+    }
+
+    fn sizes(&self) -> Sections {
+        let bytes = |section: Section| self.used[section as usize].saturating_sub(1);
+        let names = ["outcome", "here", "body", "people", "notes"];
+        Sections { outcome: bytes(Section::Outcome), here: bytes(Section::Here), body: bytes(Section::Body), people: bytes(Section::People), domain: 0, notes: bytes(Section::Notes), bound: names.into_iter().zip(self.bound).filter_map(|(name, bound)| bound.then_some(name)).collect() }
+    }
+}
+
+/// What came of her last turn, as one form renders it (`line(at, quote_max)`), under its guard: `room` bytes for the lines,
+/// each costing its newline. Quotes are clipped first: a line past the guard keeps its sentence and has its quote clipped,
+/// leaving each later line room for its sentence and the least quote. Whatever still does not fit is counted in a last
+/// line and listed in `unshown`, whole, never dropped silently (I16.11). A form with no quotes (the Projector's events)
+/// has nothing to clip, and is only counted.
+struct GuardedOutcome {
+    lines: Vec<String>,
+    unshown: Vec<String>,
+    clipped: bool,
+    bound: bool,
+}
+
+fn guarded_outcome(len: usize, line: &dyn Fn(usize, usize) -> String, room: usize, her: Forms) -> GuardedOutcome {
+    let count = |more: usize| format!("- {more} more {} from {} last turn {} not shown here.", if more == 1 { "thing" } else { "things" }, her.poss, if more == 1 { "is" } else { "are" });
+    let least: Vec<usize> = (0..len).map(|at| line(at, OUTCOME_QUOTE_MIN).len() + 1).collect();
+    let counted = |shown: usize| if shown < len { count(len - shown).len() + 1 } else { 0 };
+    // The most parts, in order, whose least lines fit beside the count of the rest.
+    let shown = (0..=len).rev().find(|&shown| least[..shown].iter().sum::<usize>() + counted(shown) <= room).unwrap_or(0);
+    let mut out = GuardedOutcome { lines: Vec::new(), unshown: Vec::new(), clipped: false, bound: shown < len };
+    let mut used = 0;
+    for at in 0..shown {
+        let reserve: usize = least[at + 1..shown].iter().sum::<usize>() + counted(shown);
+        let past = |text: &str| (used + text.len() + 1 + reserve).saturating_sub(room);
+        let mut text = line(at, usize::MAX);
+        let mut quote_max = text.len();
+        while past(&text) > 0 && quote_max > OUTCOME_QUOTE_MIN {
+            quote_max = quote_max.saturating_sub(past(&text)).max(OUTCOME_QUOTE_MIN);
+            text = line(at, quote_max);
+            (out.clipped, out.bound) = (true, true);
+        }
+        used += text.len() + 1;
+        out.lines.push(text);
+    }
+    if shown < len {
+        out.lines.push(count(len - shown));
+        out.unshown = (shown..len).map(|at| line(at, usize::MAX)).collect();
+    }
+    out
+}
+
 pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let mut draw = Draw(inputs.seed);
-    let identity = identity_of(inputs.state, tuning);
-    let (stimulus, heard, overflow) = match inputs.kind {
-        TurnKind::Chat => chat_stimulus(inputs, tuning),
-        TurnKind::Beat => (beat_stimulus(inputs, tuning), String::new(), Overflow::default()),
-        TurnKind::FollowUp => (clip(&format!("{} just found: {}", forms(inputs.state).cap_subj, inputs.observation.unwrap_or("nothing")), tuning.select.stimulus_bytes), String::new(), Overflow::default()),
-        TurnKind::Reflection => (reflection_stimulus(inputs, tuning), String::new(), Overflow::default()),
+    let (name, voice, identity_clipped) = identity_of(inputs.state, tuning);
+    let mut clipped: Vec<String> = if identity_clipped { vec!["(identity)".to_owned()] } else { Vec::new() };
+    // Who is present and who turned to her: the arrival on their own lines, and the bridges to their words, from one
+    // reading, so the two never disagree (map 16.21).
+    let present = present_people(inputs, tuning);
+    let turned = turned_to_her(inputs);
+    let (stimulus, heard, bridged, overflow, earlier_shown) = match inputs.kind {
+        TurnKind::Chat => chat_stimulus(inputs, tuning, &present, &turned),
+        TurnKind::Beat => {
+            let (stimulus, heard) = beat_pages(inputs, tuning);
+            (stimulus, heard, String::new(), Overflow::default(), Vec::new())
+        }
+        TurnKind::FollowUp => (clip(&format!("{} just found: {}", forms(inputs.state).cap_subj, inputs.observation.unwrap_or("nothing")), tuning.select.stimulus_bytes), String::new(), String::new(), Overflow::default(), Vec::new()),
+        TurnKind::Reflection => (reflection_stimulus(inputs, tuning), String::new(), String::new(), Overflow::default(), Vec::new()),
+    };
+    // What reaches her on a turn no one spoke to her, as the Projector is shown it: never the words said to her (I16.7).
+    // A follow-up's finding and a reflection's stock-take are no one's speech, and stay. A chat turn's is room state.
+    let arrival = match inputs.kind {
+        TurnKind::Chat => String::new(),
+        TurnKind::Beat => beat_contacts(inputs, tuning),
+        TurnKind::FollowUp | TurnKind::Reflection => stimulus.clone(),
     };
 
-    // The fixed slots, each bounded on its own and taken in priority order inside the context budget: the hour and the
-    // mood always, then a bond line per person present while they fit, then the names of the rest.
-    let budget = tuning.select.context_bytes.saturating_sub(identity.len());
-    let present = present_people(inputs, tuning);
+    // Each section under its own guard: here and now, the hour and the mood always, then the pronouns, the conversation
+    // and the names of the people present without a bond line; the body; a bond line per person present while they fit;
+    // the notes.
+    let her = forms(inputs.state);
+    let mut context = Context::new(guards(tuning, her), her);
+    // Her own posted lines are never what she was sent: the echo check compares against others' words only.
+    let others = |line: &RoomLine| line.sender != inputs.people.own_sender;
+    let bodies: Vec<String> = match inputs.kind {
+        TurnKind::Chat => inputs.room.messages.iter().chain(earlier_shown.iter().copied()).filter(|line| others(line)).flat_map(|line| shown_words(line, inputs.people.own_sender)).collect(),
+        TurnKind::Beat => beat_tail(inputs, tuning).iter().filter(|line| others(line)).flat_map(|line| shown_words(line, inputs.people.own_sender)).collect(),
+        TurnKind::FollowUp | TurnKind::Reflection => Vec::new(),
+    };
+    // What she may reply to (map 16.20.8 (D), K20): the lines of others in the turn's room whose words this packet shows
+    // her, oldest first, as K19's earlier lines then the new ones; a beat's tail lines. Each by a short id; the mouth's event
+    // is the actuator's handle, never shown to a model.
+    let replyable: Vec<&RoomLine> = match inputs.kind {
+        TurnKind::Chat => earlier_shown.iter().copied().chain(&inputs.room.messages).collect(),
+        TurnKind::Beat => beat_tail(inputs, tuning),
+        TurnKind::FollowUp | TurnKind::Reflection => Vec::new(),
+    };
+    let quotable: Vec<Quotable> = replyable
+        .into_iter()
+        .filter(|line| line.sender != inputs.people.own_sender && !line.event.is_empty() && Some(line.room.as_str()) == turn_room(inputs))
+        .enumerate()
+        .map(|(at, line)| Quotable { id: format!("q{}", at + 1), event: line.event.clone(), room: line.room.clone(), who: name_of(line, inputs), sender: line.sender.clone(), at_ms: line.at_ms, text: line.text.clone() })
+        .collect();
+    // What came of her last turn, first and under its own guard in each place, so nothing else can crowd it out (map
+    // 16.20.5, I16.11), in the one table's two forms (map 16.29.10): the Projector's packet opens with the events, no quote
+    // in any of them (I16.7); her view opens with the same rows told, her words verbatim.
+    let mut unshown: Vec<String> = Vec::new();
+    let mut outcome_view = String::new();
+    if let Some(outcome) = &inputs.history.last {
+        let heading = Section::Outcome.heading(her);
+        let room = tuning.select.outcome_bytes.saturating_sub(heading.len());
+        // Her domain's repos and campaigns: the only ones the Projector is told a read by name (K46).
+        let domain: Vec<String> = inputs.domain.into_iter().flat_map(|digest| &digest.items).map(|item| match &item.about {
+            About::Repo(name) | About::Campaign(name) => name.clone(),
+        }).collect();
+        let events = guarded_outcome(outcome.len(), &|at, _| outcome.event(at, her, &domain), room, her);
+        for line in events.lines {
+            context.force(Section::Outcome, line);
+        }
+        let told = guarded_outcome(outcome.len(), &|at, quote_max| outcome.told(at, her, quote_max), room, her);
+        if !told.lines.is_empty() {
+            outcome_view = format!("{heading}\n{}", told.lines.join("\n"));
+        }
+        if told.clipped {
+            clipped.push("(outcome)".to_owned());
+        }
+        context.bound[Section::Outcome as usize] = events.bound || told.bound;
+        unshown = told.unshown;
+    }
     let present_ids: BTreeSet<String> = present.iter().map(|(id, _)| id.clone()).collect();
     let bonds = items(inputs.state, &["affect", "socialBonds"]);
-    let mut fixed: Vec<String> = [Some(format!("- now: {}", inputs.now.format("%A %-d %B, %H:%M UTC"))), mood_line(inputs.state, inputs.history.previous.as_ref())].into_iter().flatten().collect();
-    let mut used: usize = fixed.iter().map(|line| line.len() + 1).sum();
+    context.force(Section::Here, format!("- now: {}, {}", inputs.now.format("%A %-d %B"), part_of_day(inputs.now)));
+    if let Some(mood) = mood_line(inputs.state, inputs.history.previous.as_ref()) {
+        context.force(Section::Here, mood);
+    }
     let mut ids = Vec::new();
+    // Her body is fixed like the hour, within its own guard: the moment is perceived through it.
+    let body = body_lines(inputs.state, inputs.affordances, her, tuning.select.body_bytes);
+    for line in body.lines {
+        context.force(Section::Body, line);
+    }
+    ids.extend(body.ids);
+    clipped.extend(body.clipped);
     let mut named = Vec::new();
     let mut private = Vec::new();
     let mut full = 0;
-    for (id, name) in &present {
+    // Whoever turned to her this turn is placed first, so a bond line's room goes to them before anyone else present.
+    let arrived = |id: &String| turned.iter().any(|(person, _)| person == id);
+    let order = present.iter().filter(|(id, _)| arrived(id)).chain(present.iter().filter(|(id, _)| !arrived(id)));
+    for (id, name) in order {
+        let turned = turned.iter().find(|(person, _)| person == id).map(|(_, place)| place.as_str());
+        // Unbonded, or no room for the bond line: named on the also-here line, with the act when there was one.
+        let also = match turned {
+            Some("here") => format!("{name}, who turned to {} just now", her.obj),
+            Some(place) => format!("{name}, who turned to {} just now, {place}", her.obj),
+            None => name.to_string(),
+        };
         match bonds.iter().find(|bond| live(bond) && inputs.people.person_of(text(bond, &["object", "id"])) == *id) {
             Some(bond) if full < tuning.select.people_full => {
                 let scope = scope(inputs, concerns(&inputs.people, bond).as_ref(), &present_ids);
-                let line = bond_line(bond, name, tuning, scope, forms(inputs.state));
-                if used + line.len() < budget {
+                if context.push(Section::People, bond_line(bond, name, tuning, scope, her, turned)) {
                     full += 1;
-                    used += line.len() + 1;
                     ids.push(text(bond, &["id"]).to_owned());
-                    fixed.push(line);
+                    if scope != Scope::Omitted && one_line(text(bond, &["summary"])).len() > tuning.select.bond_summary_bytes {
+                        clipped.push(text(bond, &["id"]).to_owned());
+                    }
                     if scope == Scope::Framed && !text(bond, &["summary"]).is_empty() {
                         private.push(one_line(text(bond, &["summary"])));
                     }
                 } else {
-                    named.push(name.clone());
+                    named.push((also, turned.is_some()));
                 }
             }
-            _ => named.push(name.clone()),
+            _ => named.push((also, turned.is_some())),
         }
     }
-    if let Some(line) = also_here(&named).filter(|line| used + line.len() < budget) {
-        used += line.len() + 1;
-        fixed.push(line);
+    let (domain, domain_view, domain_shown) = domain_view(inputs, her, tuning.select.domain_bytes);
+    // Here's room lines take its room by priority (map 16.21): the conversation, which opens with whoever turned to her
+    // here; the arrivals on the also-here line (its least line, reserved); the pronouns, clipped to what is left; the
+    // other names present. They are rendered in reading order: the pronouns, the conversation, the also-here line.
+    let conversation = conversation(inputs, tuning);
+    let reserve = if named.iter().any(|(_, turned)| *turned) { also_here(&named, 0).map_or(0, |least| least.len() + 1) } else { 0 };
+    let mut left = context.room(Section::Here);
+    let mut bound = false;
+    // A line that fits the room left, less `keep`, whole; else clipped to it when that leaves `least` bytes; else none.
+    let mut fitted = |line: Option<String>, keep: usize, least: usize| -> Option<String> {
+        let line = line?;
+        let room = left.saturating_sub(keep + 1);
+        let fit = if line.len() <= room {
+            line
+        } else {
+            bound = true;
+            if room < least {
+                return None;
+            }
+            clip(&line, room)
+        };
+        left -= fit.len() + 1;
+        Some(fit)
+    };
+    let talk = fitted(conversation.room, reserve, usize::MAX);
+    let pronouns = fitted(pronoun_line(inputs, tuning), reserve, PRONOUNS_LEAST);
+    let also = also_here(&named, left.saturating_sub(1));
+    for line in [pronouns, talk, also].into_iter().flatten() {
+        context.push(Section::Here, line);
     }
-    if tuning.select.group_state
-        && let Some(line) = group_line(inputs, tuning).filter(|line| used + line.len() < budget)
-    {
-        used += line.len() + 1;
-        fixed.push(line);
-    }
-    if let Some(line) = pronoun_line(inputs, tuning).filter(|line| used + line.len() < budget) {
-        used += line.len() + 1;
-        fixed.push(line);
-    }
+    context.bound[Section::Here as usize] |= bound;
 
     // What the room is touching: the content words of what was said there, and of a follow-up's finding.
     let touching: BTreeSet<String> = inputs.room.messages.iter().chain(&inputs.room.tail).map(|line| line.text.as_str()).chain(inputs.observation).flat_map(content_words).collect();
-    let pool = candidates(inputs, tuning, &present_ids, &touching);
+    let (mut noted, pool): (Vec<Candidate>, Vec<Candidate>) = candidates(inputs, tuning, &present_ids, &touching).into_iter().partition(|candidate| candidate.pool == Pool::ShortTerm);
+    // Her unresolved short-term notes, every one, before the draw and outside it (T6: drawn, a note about the person
+    // waking her was listed on 17 of 38 such wakes in R18), each whole as every item is, under the notes' guard. Past
+    // the guard the rest are left out of this wake and the notes section is bound: the notes least about who is here,
+    // least important and least touched by the room go first, and nothing is drawn after them.
+    noted.sort_by(|a, b| b.log_score.total_cmp(&a.log_score));
+    let mut taken: Vec<Candidate> = Vec::new();
+    let mut fits = true;
+    for candidate in noted {
+        fits = fits && context.push(Section::Notes, candidate.line.clone());
+        if fits {
+            taken.push(candidate);
+        }
+    }
     // Gumbel-top-k over log(score)/T orders the candidates as sampling without replacement from the softmax would; each
     // is then included with a probability its score sets, so a cap is a maximum, never a target.
     let temperature = tuning.select.temperature;
@@ -1248,30 +2241,48 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
         .collect();
     keyed.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-    let mut taken: Vec<Candidate> = Vec::new();
-    for (_, include, candidate) in keyed {
+    for (_, include, candidate) in keyed.into_iter().filter(|_| fits) {
         if !include || taken.iter().filter(|kept| kept.pool == candidate.pool).count() >= cap_of(candidate.pool, tuning) {
             continue;
         }
-        if used + candidate.line.len() + 1 > budget {
-            continue;
+        // Length-neutral (I16.5): the fill stops at the first candidate that would pass the budget, so a shorter item with
+        // a lower score never takes a longer one's place.
+        if !context.push(Section::Notes, candidate.line.clone()) {
+            break;
         }
-        used += candidate.line.len() + 1;
         taken.push(candidate);
     }
     taken.sort_by_key(|candidate| candidate.pool);
+    // The same lines, the same bytes, rendered by pool rather than in the order the draw took them.
+    context.sections[Section::Notes as usize].1 = taken.iter().map(|candidate| candidate.line.clone()).collect();
     // The lens is drawn from what the packet holds: never a want, a memory or a wondering it does not carry.
-    let present_names: Vec<String> = present.iter().map(|(_, name)| name.clone()).collect();
+    let present_names: Vec<Who> = present.iter().map(|(_, name)| name.clone()).collect();
     let lens = draw_lens(&tuning.lens, &present_names, &taken, &mut draw);
-    let mut lines = fixed;
-    lines.extend(taken.iter().map(|candidate| candidate.line.clone()));
+    let present_names: Vec<String> = present_names.iter().map(Who::to_string).collect();
     ids.extend(taken.iter().map(|candidate| candidate.id.clone()));
     private.extend(taken.iter().filter_map(|candidate| candidate.private.clone()));
-    let bodies = match inputs.kind {
-        TurnKind::Chat => inputs.room.messages.iter().map(|line| line.text.clone()).collect(),
-        TurnKind::Beat => beat_tail(inputs, tuning).iter().map(|line| line.text.clone()).collect(),
-        TurnKind::FollowUp | TurnKind::Reflection => Vec::new(),
-    };
+    clipped.extend(taken.iter().filter(|candidate| candidate.clipped).map(|candidate| candidate.id.clone()));
+    // What she may add to: her last turn's lines, in the turn's room only.
+    let here = turn_room(inputs);
+    let amendable = inputs.history.last.iter()
+        .flat_map(|last| &last.posted)
+        .filter(|posted| Some(posted.room.as_str()) == here)
+        .enumerate()
+        .map(|(at, posted)| Amendable { id: format!("a{}", at + 1), event: posted.event.clone(), room: posted.room.clone(), text: posted.text.clone() })
+        .collect();
+    // Her short-term notes shown, by id, for the Interpreter (map 16.35.4): the only memories a turn can settle, so a
+    // crystallized memory is never offered as one (T6).
+    let memories = taken.iter().filter(|candidate| candidate.pool == Pool::ShortTerm).enumerate().map(|(at, candidate)| Remembered { id: format!("m{}", at + 1), entry: candidate.id.clone(), words: candidate.words.clone() }).collect();
     let selected = taken.into_iter().map(|candidate| Pick { id: candidate.id, pool: candidate.pool, log_score: candidate.log_score }).collect();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, identity, context: lines.join("\n"), stimulus, heard, overflow, present: present_names, ids, selected, forms: forms(inputs.state), people: people_in_view(inputs, tuning), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), bodies, private }
+    // Her view (map 16.23.1, 16.29.10): what came of her last turn, then her side of the conversation (map 16.24.1), then
+    // her domain; the room follows them in what she reads (`narrate::read_after`).
+    let exchange_view = inputs.exchange.map(|exchange| exchange::render(exchange, her, tuning.select.exchange_bytes, inputs.now)).unwrap_or_default();
+    let already_read = inputs.exchange.map(|exchange| exchange.tried.clone()).unwrap_or_default();
+    let refused_reads = inputs.exchange.map(|exchange| exchange.refused.clone()).unwrap_or_default();
+    let in_view = [outcome_view.as_str(), exchange_view.as_str(), domain_view.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let mut sections = context.sizes();
+    sections.domain = domain_view.len();
+    let now_ms = u64::try_from(inputs.now.timestamp_millis()).unwrap_or_default();
+    let readers = here.filter(|room| room_kind(inputs, room) == RoomKind::Direct).map(|room| readers(inputs, room)).unwrap_or_default();
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning).iter().map(|line| (name_of(line, inputs), line.sender.clone())).collect(), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), readers, bodies, private, clipped, amendable, quotable, domain, domain_shown, in_view, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, refused_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown, memories }
 }

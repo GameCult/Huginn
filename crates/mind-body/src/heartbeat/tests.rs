@@ -15,6 +15,7 @@ use huginn_mind::PipelineSelectionPage;
 use tempfile::TempDir;
 
 use super::*;
+use crate::persona::Trace;
 use crate::address::addresses;
 use crate::control::{Brake, ControlState, SwarmState};
 use crate::testkit::{Fixed, Recording, TestMind, at, reference};
@@ -117,6 +118,8 @@ struct MemStore {
     traces: RefCell<Vec<PollTrace>>,
     addressing: RefCell<Option<Addressing>>,
     addressing_saves: Cell<u32>,
+    /// `save` into the order a launcher's `start` logs into.
+    log: std::rc::Rc<RefCell<Vec<&'static str>>>,
 }
 
 impl Store for MemStore {
@@ -125,6 +128,7 @@ impl Store for MemStore {
     }
 
     fn save(&self, state: &HeartbeatState) -> Result<()> {
+        self.log.borrow_mut().push("save");
         *self.state.borrow_mut() = Some(state.clone());
         Ok(())
     }
@@ -169,11 +173,40 @@ fn delivery(seq: u64, sender: &str, text: &str, mentions: &[&str]) -> ChatDelive
     }
 }
 
+/// A line in a room where a Mind spoke just before it: the floor is not open to anyone.
+fn quiet(line: ChatDelivery) -> ChatDelivery {
+    ChatDelivery { context: vec![crate::chat_client::ContextLine { sender: "@ann:chat".into(), text: "x".into(), at_unix_ms: 0 }], ..line }
+}
+
 const ANN: usize = 0;
 const BOB: usize = 1;
 const NAMES: [&str; 2] = ["ann", "bob"];
 
+/// A Persona's trace as the poll reads it: the records her drain wrote, or none readable.
+#[derive(Default)]
+struct FakeTrace {
+    rows: RefCell<Vec<serde_json::Value>>,
+    unreadable: Cell<bool>,
+}
+
+impl Trace for FakeTrace {
+    fn record(&self, _: &str, record: &serde_json::Value) -> Result<()> {
+        self.rows.borrow_mut().push(record.clone());
+        Ok(())
+    }
+}
+
+impl TraceView for FakeTrace {
+    fn records(&self) -> Result<Vec<serde_json::Value>> {
+        if self.unreadable.get() {
+            bail!("her trace is unreadable");
+        }
+        Ok(self.rows.borrow().clone())
+    }
+}
+
 struct Rig {
+    traces: Vec<FakeTrace>,
     minds: Vec<TestMind>,
     calls: Vec<Cell<u32>>,
     admits: Cell<u32>,
@@ -190,6 +223,7 @@ struct Rig {
 impl Rig {
     fn new() -> Box<Self> {
         Box::new(Self {
+            traces: vec![FakeTrace::default(), FakeTrace::default()],
             minds: vec![TestMind::seeded_as("ann"), TestMind::seeded_as("bob")],
             calls: vec![Cell::new(0), Cell::new(0)],
             admits: Cell::new(0),
@@ -223,14 +257,14 @@ impl Rig {
             .zip(&self.calls)
             .map(|(inner, calls)| Counting { inner, calls, admits: &self.admits, stewardship_reads: &self.stewardship_reads, stewardship_down: &self.stewardship_down })
             .collect();
-        let seats: Vec<Seat> = self.config.personas.iter().enumerate().map(|(index, who)| Seat { who: who.clone(), mind: &ports[index], chat: &self.chats[index] }).collect();
+        let seats: Vec<Seat> = self.config.personas.iter().enumerate().map(|(index, who)| Seat { who: who.clone(), mind: &ports[index], chat: &self.chats[index], trace: &self.traces[index] }).collect();
         let organs = Organs { seats: &seats, control: &self.control, launcher: &self.launcher, clock: &self.clock, store: &self.store };
         poll(&organs, &self.config).unwrap()
     }
 
     /// The stored state, made if there is none, changed by `change`.
     fn with_state(&self, change: impl FnOnce(&mut HeartbeatState)) {
-        let mut state = self.store.state.borrow().clone().unwrap_or(HeartbeatState { last_beat_at: DateTime::<Utc>::UNIX_EPOCH, handled_mentions: vec![], last_turn_at: BTreeMap::new() });
+        let mut state = self.store.state.borrow().clone().unwrap_or(HeartbeatState { last_beat_at: DateTime::<Utc>::UNIX_EPOCH, handled_mentions: vec![], last_turn_at: BTreeMap::new(), owed_starts: BTreeMap::new() });
         change(&mut state);
         *self.store.state.borrow_mut() = Some(state);
     }
@@ -260,6 +294,20 @@ impl Rig {
     /// Her unit ends, as her turn would.
     fn end_unit(&self, who: usize) {
         self.launcher.kill_as(&Slug(NAMES[who].into()), RunTurn::PersonaTurn);
+    }
+
+    /// Her turn finished: her unit ends, her trace holds the pending lines decided and her drain acked them, so her chat holds none of it.
+    fn finish_turn(&self, who: usize) {
+        self.end_unit(who);
+        let held: Vec<String> = self.chats[who].deliveries.borrow().iter().map(|line| line.event_id.clone()).collect();
+        self.traces[who].rows.borrow_mut().push(serde_json::json!({ "held": held, "at": self.now().to_rfc3339() }));
+        self.chats[who].deliveries.borrow_mut().clear();
+    }
+
+    /// Her turn failed: her unit ends, her trace holds a failed record, and her chat still holds the lines.
+    fn fail_turn(&self, who: usize) {
+        self.end_unit(who);
+        self.traces[who].rows.borrow_mut().push(serde_json::json!({ "failed": "the connector did not answer: unavailable", "outage": true, "at": self.now().to_rfc3339() }));
     }
 
     /// Her unit is active.
@@ -382,7 +430,7 @@ fn the_operator_naming_a_persona_wakes_her_at_once_off_the_beat_and_once_per_mes
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "the beat has just fallen, and the operator does not wait for the next");
     assert_eq!(rig.store.state.borrow().as_ref().unwrap().last_beat_at, rig.now(), "an off-beat wake does not move the beat");
     // Her turn ends without acking; the same message does not wake her again.
-    rig.end_unit(BOB);
+    rig.finish_turn(BOB);
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] });
     assert_eq!(rig.launched(), vec![Slug("bob".into())]);
     // A tag in m.mentions counts as naming.
@@ -391,11 +439,13 @@ fn the_operator_naming_a_persona_wakes_her_at_once_off_the_beat_and_once_per_mes
 }
 
 #[test]
-fn another_mind_naming_a_persona_wakes_her_once_off_the_beat() {
+fn another_mind_tagging_a_persona_wakes_her_once_off_the_beat_and_a_name_in_prose_does_not() {
     let rig = quiet_rig();
     rig.say(BOB, delivery(1, "@ann:chat", "Bob, a word", &[]));
-    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a Mind of the roster wakes her at once");
-    rig.end_unit(BOB);
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a name in a Mind's prose wakes no one");
+    rig.say(BOB, delivery(2, "@ann:chat", "a word", &["@bob:chat"]));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a Mind of the roster tagging her wakes her at once");
+    rig.finish_turn(BOB);
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "the same message polled again wakes nobody");
 }
 
@@ -408,16 +458,13 @@ fn a_mind_naming_no_one_or_herself_wakes_nobody() {
 }
 
 #[test]
-fn a_member_naming_a_persona_wakes_nobody_off_the_beat_but_counts_as_full_urgency_on_it() {
+fn a_member_naming_a_persona_wakes_her_at_once() {
     let rig = Rig::new();
     rig.turn(ANN, 1000);
     rig.turn(BOB, 90);
     rig.beat_fell();
     rig.say(BOB, delivery(1, "@member:chat", "Bob, are you there?", &[]));
-    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a member does not start a turn");
-    rig.advance(900);
-    // Bob waited 990 s x ten for the member addressing him; Ann waited 1900 s x one: Bob wins the beat.
-    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] });
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a member addressing her wakes her off the beat");
     assert_eq!(rig.store.traces.borrow().last().unwrap().instances[BOB].urgency_permille, 1000);
 }
 
@@ -427,8 +474,8 @@ fn a_member_message_naming_nobody_of_hers_scores_nobody() {
     rig.turn(ANN, 1000);
     rig.turn(BOB, 90);
     rig.beat_fell();
-    rig.say(BOB, delivery(1, "@member:chat", "good morning, swarm", &[]));
-    rig.say(BOB, delivery(2, "@member:chat", "is BDS green?", &[]));
+    rig.say(BOB, quiet(delivery(1, "@member:chat", "good morning, swarm", &[])));
+    rig.say(BOB, quiet(delivery(2, "@member:chat", "is BDS green?", &[])));
     rig.advance(900);
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "BDS is nobody's here: no one stewards it");
 }
@@ -451,7 +498,7 @@ fn the_operator_naming_a_project_untagged_wakes_its_idle_steward_once_off_the_be
     steward(&rig, ANN, "GameCult/BadDaySimulator", &["BDS"]);
     rig.say(ANN, delivery(1, "@op:chat", "BDS is down", &[]));
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
-    rig.end_unit(ANN);
+    rig.finish_turn(ANN);
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "the same message polled again wakes nobody");
     rig.say(ANN, delivery(2, "@op:chat", "BDSX is down", &[]));
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a substring of a name is not the name");
@@ -473,20 +520,18 @@ fn a_listed_name_wakes_on_its_exact_spelling_only_and_a_derived_name_in_any_case
 }
 
 #[test]
-fn another_mind_naming_a_project_wakes_its_steward_and_a_member_scores_her_without_waking_her() {
+fn a_member_naming_a_project_wakes_its_steward_and_a_mind_naming_it_in_prose_does_not() {
     let rig = quiet_rig();
     steward(&rig, BOB, "GameCult/BadDaySimulator", &["BDS"]);
     rig.say(BOB, delivery(1, "@ann:chat", "BDS needs a look", &[]));
-    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a Mind of the roster naming her project wakes her");
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a Mind's prose naming her project wakes no one");
     let rig = Rig::new();
     rig.turn(ANN, 1000);
     rig.turn(BOB, 90);
     steward(&rig, BOB, "GameCult/BadDaySimulator", &["BDS"]);
     rig.beat_fell();
     rig.say(BOB, delivery(1, "@member:chat", "is BDS green?", &[]));
-    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a member does not start a turn");
-    rig.advance(900);
-    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "the member's naming scores her at full urgency");
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a member naming her project wakes her");
 }
 
 #[test]
@@ -512,7 +557,7 @@ fn the_heartbeat_writes_the_table_it_read_and_only_when_it_changed() {
     rig.poll();
     assert_eq!(rig.store.addressing_saves.get(), 1, "the roster is written at the first poll");
     assert!(!addresses(&table_row(&rig, "@bob:chat"), &delivery(9, "@op:chat", "BDS is down", &[])), "nothing pending, nothing read: no project name yet");
-    rig.say(BOB, delivery(1, "@member:chat", "hello", &[]));
+    rig.say(BOB, quiet(delivery(1, "@member:chat", "hello", &[])));
     rig.poll();
     assert_eq!(rig.store.addressing_saves.get(), 2);
     assert!(addresses(&table_row(&rig, "@bob:chat"), &delivery(9, "@op:chat", "BDS is down", &[])));
@@ -525,7 +570,7 @@ fn the_heartbeat_writes_the_table_it_read_and_only_when_it_changed() {
 fn a_failed_stewardship_read_keeps_her_last_read_names_and_roster_names_when_none_are_stored() {
     let rig = quiet_rig();
     steward(&rig, BOB, "GameCult/BadDaySimulator", &["BDS"]);
-    rig.say(BOB, delivery(1, "@member:chat", "hello", &[]));
+    rig.say(BOB, quiet(delivery(1, "@member:chat", "hello", &[])));
     rig.poll();
     rig.stewardship_down.set(true);
     rig.say(BOB, delivery(2, "@op:chat", "BDS is down", &[]));
@@ -625,7 +670,7 @@ fn trace_at(seconds: i64, tempo_s: u32) -> PollTrace {
 }
 
 fn state_at(milliseconds: i64) -> HeartbeatState {
-    HeartbeatState { last_beat_at: crate::testkit::at(milliseconds), handled_mentions: vec!["ann:e1".into()], last_turn_at: BTreeMap::from([("ann".to_string(), crate::testkit::at(3))]) }
+    HeartbeatState { last_beat_at: crate::testkit::at(milliseconds), handled_mentions: vec!["ann:e1".into()], last_turn_at: BTreeMap::from([("ann".to_string(), crate::testkit::at(3))]), owed_starts: BTreeMap::new() }
 }
 
 #[test]
@@ -668,7 +713,7 @@ fn a_state_written_before_the_cut_reads_with_no_turns() {
     cache.pull_all_backing_stores().unwrap();
     cache.put(STATE_KEY, &StateBeforeTheCut { last_beat_at: crate::testkit::at(7), handled_mentions: vec!["ann:e1".into()] }).unwrap();
     let state = FileStore::new(&path).load().unwrap().expect("the old state reads");
-    assert_eq!(state, HeartbeatState { last_beat_at: crate::testkit::at(7), handled_mentions: vec!["ann:e1".into()], last_turn_at: BTreeMap::new() });
+    assert_eq!(state, HeartbeatState { last_beat_at: crate::testkit::at(7), handled_mentions: vec!["ann:e1".into()], last_turn_at: BTreeMap::new(), owed_starts: BTreeMap::new() });
 }
 
 #[test]
@@ -699,7 +744,7 @@ fn the_file_store_reads_back_the_addressing_it_wrote_to_the_view() {
 }
 
 /// Matrix's word that a message is her DM, a tag or a reply wakes her off the beat from the operator; a notice or an edit never does,
-/// whatever its basis, and a stranger's direct message is delivered but wakes no one.
+/// whatever its basis, and a member's direct message wakes her too.
 #[test]
 fn matrixs_addressing_facts_wake_her_off_the_beat_only_on_a_message_from_the_roster() {
     use crate::chat_client::{Basis, Form};
@@ -722,5 +767,640 @@ fn matrixs_addressing_facts_wake_her_off_the_beat_only_on_a_message_from_the_ros
     }
     let rig = quiet_rig();
     rig.say(BOB, with(1, "@stranger:chat", Some(Basis::Direct), Form::Message));
-    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "the sender gate stays: a stranger's DM is delivered and wakes no one off the beat");
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a member's direct message wakes her: no sender gate");
+}
+
+/// The fact the live poll lacked: a member's unaddressed line in a room named for a repo she stewards wakes her, and the same line
+/// in a room named for nothing of hers does not.
+#[test]
+fn a_member_line_in_a_room_named_for_her_repo_wakes_her_off_the_beat() {
+    let rig = quiet_rig();
+    steward(&rig, BOB, "GameCult/Swarm", &["Zed"]);
+    rig.say(BOB, quiet(ChatDelivery { room_alias: "#elsewhere:chat".into(), ..delivery(1, "@member:chat", "what a day", &[]) }));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a public room that is not hers wakes her only by address");
+    rig.say(BOB, delivery(2, "@member:chat", "what a day", &[]));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "#swarm is named for her repo");
+}
+
+/// The wake rule over the facts the poll builds: the pending deliveries and their context, as Bob (`@bob:chat`) reads them.
+mod wake_rule {
+    use super::*;
+    use crate::chat_client::ContextLine;
+
+    const DAY: u64 = 86_400_000;
+    const MINUTE: u64 = 60_000;
+
+    fn bob() -> Addressee {
+        Addressee::new("@bob:chat", ["Bob"])
+    }
+
+    fn minds() -> Vec<String> {
+        vec!["@ann:chat".into(), "@bob:chat".into()]
+    }
+
+    fn said(sender: &str, at: u64) -> ContextLine {
+        ContextLine { sender: sender.into(), text: "x".into(), at_unix_ms: at }
+    }
+
+    /// What the poll concludes for one delivery (its context is its own); `own` are her rooms.
+    fn woken(line: &ChatDelivery, speaker: Speaker, own: &[&str]) -> Option<WakeCause> {
+        let own: Vec<String> = own.iter().map(|room| (*room).to_owned()).collect();
+        // The open floor is the caller's, narrowed to the pick (`floor_to`): these lines are judged without it.
+        let facts = LineFacts { open_floor: false, ..pending_facts(&[line], "@bob:chat", &minds(), &own)[0] };
+        wakes(&bob(), line, speaker, facts)
+    }
+
+    /// Four alternating Mind lines, the last of them `ago` before `at`, a minute apart.
+    fn four_minds(at: u64, ago: u64) -> Vec<ContextLine> {
+        (0..4).map(|index| said(if index % 2 == 0 { "@ann:chat" } else { "@bob:chat" }, at - ago - (4 - index) * MINUTE)).collect()
+    }
+
+    fn tag(room: &str, at: u64, context: Vec<ContextLine>) -> ChatDelivery {
+        ChatDelivery { room_alias: room.into(), at_unix_ms: at, context, ..delivery(1, "@ann:chat", "a word", &["@bob:chat"]) }
+    }
+
+    #[test]
+    fn a_minds_tag_wakes_her_after_a_silence_in_a_room_no_human_speaks_in() {
+        let now = 2 * DAY;
+        let old = four_minds(now, now - 10 * MINUTE);
+        assert_eq!(woken(&tag("#minds:chat", now, old.clone()), Speaker::Mind, &[]), Some(WakeCause::AddressedByMind), "four Mind lines two days ago are no run now");
+        let reply = ChatDelivery { basis: Some(Basis::Reply), is_direct: true, room_alias: "!dm:chat".into(), context: old, at_unix_ms: now, ..delivery(2, "@ann:chat", "a word", &[]) };
+        assert_eq!(woken(&reply, Speaker::Mind, &[]), Some(WakeCause::AddressedByMind), "a Mind-to-Mind DM reply the same");
+    }
+
+    #[test]
+    fn the_backstop_is_four_mind_lines_in_a_row_within_the_exchange_window() {
+        let now = 3 * DAY;
+        let three = four_minds(now, MINUTE)[1..].to_vec();
+        assert_eq!(woken(&tag("#minds:chat", now, three), Speaker::Mind, &[]), Some(WakeCause::AddressedByMind), "three before it still wake");
+        assert_eq!(woken(&tag("#minds:chat", now, four_minds(now, MINUTE)), Speaker::Mind, &[]), None, "four in a row wake no one");
+        let after = |ago: u64| woken(&tag("#minds:chat", now, four_minds(now, ago)), Speaker::Mind, &[]);
+        assert_eq!(after(29 * MINUTE), None, "the last of the four came exactly a window before: the run stands");
+        assert_eq!(after(29 * MINUTE + 1), Some(WakeCause::AddressedByMind), "a moment longer and it is over");
+    }
+
+    #[test]
+    fn a_minds_reply_or_tag_wakes_her_with_no_matrix_mention() {
+        for basis in [Basis::Reply, Basis::Tag] {
+            let line = ChatDelivery { basis: Some(basis), ..delivery(1, "@ann:chat", "a word", &[]) };
+            assert_eq!(woken(&line, Speaker::Mind, &[]), Some(WakeCause::AddressedByMind), "{basis:?}");
+        }
+        assert_eq!(woken(&delivery(1, "@ann:chat", "a word", &[]), Speaker::Mind, &[]), None, "no mention, no basis");
+    }
+
+    #[test]
+    fn only_a_new_message_wakes_her_on_every_path() {
+        let own = ["#swarm:chat"];
+        let exchange = ChatDelivery { room_alias: "#general:chat".into(), at_unix_ms: 10 * MINUTE, context: vec![said("@bob:chat", 5 * MINUTE)], ..delivery(3, "@member:chat", "fixed", &[]) };
+        assert_eq!(woken(&exchange, Speaker::Member, &[]), Some(WakeCause::Human), "as a message, the line is in her exchange");
+        assert_eq!(woken(&delivery(2, "@ci-bot:chat", "build green", &[]), Speaker::Member, &own), Some(WakeCause::Human), "and in her project room");
+        for form in [Form::Edit, Form::Notice] {
+            let formed = |line: ChatDelivery| ChatDelivery { form, ..line };
+            assert_eq!(woken(&formed(ChatDelivery { is_direct: true, room_alias: "!dm:chat".into(), ..delivery(1, "@member:chat", "fixed", &[]) }), Speaker::Member, &[]), None, "{form:?} in a DM");
+            assert_eq!(woken(&formed(delivery(2, "@ci-bot:chat", "build green", &[])), Speaker::Member, &own), None, "{form:?} in her project room");
+            assert_eq!(woken(&formed(exchange.clone()), Speaker::Member, &[]), None, "{form:?} in her exchange");
+            assert_eq!(woken(&formed(delivery(4, "@member:chat", "Bob?", &["@bob:chat"])), Speaker::Member, &[]), None, "{form:?} naming her");
+            assert_eq!(woken(&formed(delivery(5, "@ann:chat", "a word", &["@bob:chat"])), Speaker::Mind, &[]), None, "{form:?} from a Mind carrying her mention");
+        }
+        let rig = quiet_rig();
+        steward(&rig, BOB, "GameCult/Swarm", &[]);
+        rig.say(BOB, ChatDelivery { form: Form::Notice, ..delivery(1, "@ci-bot:chat", "build green", &[]) });
+        rig.say(BOB, ChatDelivery { form: Form::Edit, is_direct: true, room_alias: "!dm:chat".into(), ..delivery(2, "@member:chat", "fixed", &[]) });
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "off the beat, a notice and an edit start no turn");
+    }
+
+    #[test]
+    fn a_direct_message_wakes_her_as_addressed_by_the_one_check_in_is_for() {
+        let dm = ChatDelivery { is_direct: true, room_alias: "!dm:chat".into(), ..delivery(1, "@member:chat", "psst", &[]) };
+        assert_eq!(woken(&dm, Speaker::Member, &[]), Some(WakeCause::AddressedByHuman));
+    }
+
+    pub(super) fn general(seq: u64, sender: &str, text: &str) -> ChatDelivery {
+        ChatDelivery { room_alias: "#general:chat".into(), at_unix_ms: now_ms() + 1000 * seq, ..delivery(seq, sender, text, &[]) }
+    }
+
+    /// The rig's clock, in the unit the lines carry: a line said just now is within the exchange window of it.
+    pub(super) fn now_ms() -> u64 {
+        u64::try_from(at(1_000_000).timestamp_millis()).unwrap()
+    }
+
+
+    pub(super) fn said_in_general(rig: &Rig, line: ChatDelivery) {
+        for who in [ANN, BOB] {
+            rig.say(who, line.clone());
+        }
+    }
+
+    #[test]
+    fn a_member_naming_her_untagged_in_a_public_room_wakes_her() {
+        assert_eq!(woken(&general(1, "@member:chat", "Bob, can you look at this?"), Speaker::Member, &[]), Some(WakeCause::AddressedByHuman));
+    }
+
+    #[test]
+    fn a_newcomers_open_hello_wakes_exactly_one_mind_the_one_the_pick_names() {
+        let rig = quiet_rig();
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "never-tied waits break to the lowest slug, as the beat's pick does");
+        let rig = quiet_rig();
+        rig.turn(ANN, 5);
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "the longer waiter takes it");
+        rig.finish_turn(BOB);
+        rig.advance(1);
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "once per line: the Mind who took it is not woken again and no other is picked for it");
+    }
+
+    #[test]
+    fn the_lines_a_wake_is_for_are_recorded_before_her_unit_starts_and_lapse_when_it_does_not_start() {
+        let mut rig = quiet_rig();
+        rig.launcher.log = rig.store.log.clone();
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        rig.store.log.borrow_mut().clear();
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+        let log = rig.store.log.borrow().clone();
+        assert_eq!(log.iter().position(|step| *step == "start").and_then(|start| log[..start].iter().position(|step| *step == "save")), Some(0), "her state held the claim when her unit started: {log:?}");
+        let state = rig.store.state.borrow().clone().unwrap();
+        assert_eq!(woken_for(&state, "ann"), vec![state.handled_mentions[0].split_once(':').unwrap().1.to_owned()], "the line is hers");
+        let rig = quiet_rig();
+        rig.launcher.fail.set(true);
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] });
+        rig.launcher.fail.set(false);
+        rig.advance(1);
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "nothing was taken: the claim of a start that did not happen lapsed, and the hello is judged afresh");
+        let state = rig.store.state.borrow().clone().unwrap();
+        assert!(woken_for(&state, "bob").is_empty() && woken_for(&state, "ann").len() == 1, "one claim, hers: {:?}", state.handled_mentions);
+    }
+
+    #[test]
+    fn a_wake_is_for_the_line_that_woke_her_and_the_floor_lines_she_took_and_for_nothing_twice() {
+        assert_eq!(claimed(Some("$a"), &["$b".into(), "$a".into()]), vec!["$a".to_owned(), "$b".to_owned()]);
+        assert_eq!(claimed(None, &["$b".into()]), vec!["$b".to_owned()], "the beat's wake names no line of its own");
+        assert!(claimed(None, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_second_hello_after_that_mind_answered_wakes_no_extra_mind() {
+        let rig = quiet_rig();
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+        rig.finish_turn(ANN);
+        rig.advance(60);
+        let answered = vec![crate::chat_client::ContextLine { sender: "@ann:chat".into(), text: "welcome".into(), at_unix_ms: now_ms() + 1500 }];
+        said_in_general(&rig, ChatDelivery { context: answered, ..general(2, "@other:chat", "me too, hello") });
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "she is in the exchange she opened; Bob is not picked for a line a Mind has answered the room on");
+        let rig = quiet_rig();
+        let answered = vec![crate::chat_client::ContextLine { sender: "@ann:chat".into(), text: "welcome".into(), at_unix_ms: now_ms() + 1500 }];
+        rig.say(BOB, ChatDelivery { context: answered, ..general(2, "@other:chat", "me too, hello") });
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a Mind who was not in the exchange is not woken by it");
+        let rig = quiet_rig();
+        rig.say(BOB, ChatDelivery { context: vec![crate::chat_client::ContextLine { sender: "@ann:chat".into(), text: "welcome".into(), at_unix_ms: now_ms() + 1500 }], ..general(3, "@other:chat", "Bob, you too?") });
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "unless the line addresses her");
+    }
+
+    #[test]
+    fn every_open_line_a_mind_took_in_one_wake_is_taken_and_a_line_tagging_anyone_is_not_open() {
+        let rig = quiet_rig();
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        said_in_general(&rig, general(2, "@other:chat", "hello, I am new too"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+        rig.finish_turn(ANN);
+        rig.advance(1);
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "her one turn took both lines: Bob is not picked for the second");
+        let rig = quiet_rig();
+        said_in_general(&rig, ChatDelivery { mentions: vec!["@alice:chat".into()], ..general(3, "@newcomer:chat", "hello alice") });
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a line that tags a person is not the floor's");
+    }
+
+    #[test]
+    fn a_start_that_fails_passes_the_hello_to_the_next_of_the_pick_in_the_same_poll() {
+        let rig = quiet_rig();
+        *rig.launcher.fail_for.borrow_mut() = Some(Slug("ann".into()));
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "Ann wins the pick, her unit will not start, and Bob takes the line in the same poll");
+        assert!(rig.notes().iter().any(|note| note.contains("start failed")), "the refusal is still said");
+        rig.finish_turn(BOB);
+        for poll in 0..10 {
+            rig.advance(1);
+            assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "poll {poll}: Bob took it; Ann's broken unit is not tried for it again");
+        }
+    }
+
+    #[test]
+    fn when_every_start_fails_the_line_is_tried_once_per_mind_and_then_waits() {
+        let rig = quiet_rig();
+        rig.launcher.fail.set(true);
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] });
+        rig.launcher.fail.set(false);
+        rig.advance(1);
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "nothing was taken, so the next poll picks again from the top");
+    }
+
+    #[test]
+    fn the_beat_does_not_give_a_hello_one_mind_took_to_a_second_mind() {
+        let rig = Rig::new();
+        rig.turn(ANN, 5000);
+        rig.turn(BOB, 4000);
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "the beat is due: Ann takes the floor and the beat does not wake Bob on the same line");
+        rig.advance(1);
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "nor a poll later, Ann still in her turn, while the line is within the exchange window");
+        rig.advance(31 * 60);
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a Mind that holds only an old taken line is woken by the beat like any other");
+    }
+
+    #[test]
+    fn an_old_hello_whose_taken_key_was_forgotten_wakes_no_one_and_the_keys_are_bounded() {
+        let rig = quiet_rig();
+        let old: Vec<String> = (0..70).map(|at| format!("$old{at}")).collect();
+        rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": old, "at": rig.now().to_rfc3339() }));
+        rig.with_state(|state| state.handled_mentions = (0..70).map(|at| format!("ann:$old{at}")).collect());
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+        assert_eq!(rig.store.state.borrow().as_ref().unwrap().handled_mentions.len(), MENTIONS_KEPT, "the handled keys keep their bound");
+        rig.finish_turn(ANN);
+        rig.with_state(|state| state.handled_mentions.clear());
+        rig.advance(31 * 60);
+        rig.beat_fell();
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "the line is older than the window: no key to remember it, and it is no one's to take");
+    }
+
+    #[test]
+    fn a_minds_line_in_another_room_does_not_close_this_rooms_floor() {
+        let rig = quiet_rig();
+        let elsewhere = ChatDelivery { room_alias: "#random:chat".into(), at_unix_ms: now_ms() - 1000, ..delivery(9, "@ann:chat", "something", &[]) };
+        rig.say(ANN, elsewhere);
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "Ann spoke in #random, not in #general: she is still a candidate for the hello");
+    }
+
+    #[test]
+    fn a_busy_or_braked_mind_is_never_picked_for_the_floor_and_a_line_to_a_busy_mind_is_not_the_floor() {
+        let rig = quiet_rig();
+        rig.in_a_turn(ANN);
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "Ann is in a turn: Bob takes it");
+        let rig = quiet_rig();
+        rig.control.braked.borrow_mut().push("ann".into());
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "Ann is braked: Bob takes it");
+        let rig = quiet_rig();
+        rig.in_a_turn(BOB);
+        said_in_general(&rig, general(1, "@newcomer:chat", "Bob, hello?"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "a line that names Bob is Bob's, even while he is busy: Ann is not picked for it");
+    }
+
+    #[test]
+    fn the_lines_the_heartbeat_woke_her_for_are_read_from_her_own_handled_keys() {
+        let rig = quiet_rig();
+        said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+        let state = rig.store.state.borrow().clone().unwrap();
+        assert_eq!(woken_for(&state, "ann"), vec!["$e1".to_owned()], "the hello that woke her");
+        assert!(woken_for(&state, "bob").is_empty(), "not the Mind who was not woken for it");
+    }
+
+    #[test]
+    fn a_minds_own_line_a_notice_an_edit_a_tag_or_an_operator_opens_no_floor() {
+        for (line, why) in [
+            (general(1, "@ann:chat", "hello everyone!"), "a Mind's line"),
+            (ChatDelivery { form: Form::Notice, ..general(2, "@newcomer:chat", "hello everyone!") }, "a notice"),
+            (ChatDelivery { form: Form::Edit, ..general(3, "@newcomer:chat", "hello everyone!") }, "an edit"),
+            (general(4, "@op:chat", "hello everyone!"), "the operator's line (a member's alone opens it)"),
+        ] {
+            let rig = quiet_rig();
+            said_in_general(&rig, line);
+            assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "{why}");
+        }
+        let rig = quiet_rig();
+        said_in_general(&rig, ChatDelivery { mentions: vec!["@bob:chat".into()], ..general(5, "@newcomer:chat", "hello") });
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a line that tags one Mind is hers alone, not the floor's");
+        let rig = quiet_rig();
+        steward(&rig, BOB, "GameCult/Swarm", &["Zed"]);
+        said_in_general(&rig, general(6, "@newcomer:chat", "is Zed down?"));
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "a line that names a project belongs to its steward, not the floor");
+    }
+
+    #[test]
+    fn the_open_floor_is_judged_the_same_from_the_pending_lines_and_from_the_simulators_room() {
+        // Never-acted Minds of the roster, eligible: the pick breaks to the lowest slug, in both.
+        let who = |slug: &str, eligible: bool| (Addressee::new(&format!("@{slug}:chat"), [slug]), tempo::Standing { slug: slug.into(), eligible, waited_s: None, last_turn_ms: None, topic_permille: 0, addressed_by_member: false });
+        let (zed, ann) = (who("zed", true), who("ann", true));
+        let line = general(1, "@newcomer:chat", "hello everyone!");
+        fn hear<'a>(minds: &[&'a (Addressee, tempo::Standing)], open: &[bool], line: &ChatDelivery) -> Vec<Hearer<'a>> {
+            minds.iter().zip(open).map(|(mind, open)| Hearer { addressee: &mind.0, delivery: line.clone(), open: *open, standing: mind.1.clone() }).collect()
+        }
+        assert_eq!(floor_to(&hear(&[&zed, &ann], &[true, true], &line), Speaker::Member, BEAT_S), Some(1), "ann sorts before zed");
+        assert_eq!(floor_to(&hear(&[&zed, &ann], &[true, false], &line), Speaker::Member, BEAT_S), Some(0), "a Mind for whom a Mind has spoken in the room is not a candidate");
+        let busy = who("ann", false);
+        assert_eq!(floor_to(&hear(&[&zed, &busy], &[true, true], &line), Speaker::Member, BEAT_S), Some(0), "a busy Mind is not picked");
+        assert_eq!(floor_to(&hear(&[&zed, &ann], &[true, true], &line), Speaker::Mind, BEAT_S), None);
+    }
+    #[test]
+    fn the_exchange_holds_to_the_millisecond_of_the_window() {
+        let window = 30 * MINUTE;
+        let line = |sender, at_ms| FactLine { sender, room: "#general:chat", at_ms };
+        let in_exchange = |gap: u64| line_facts(&[line("@bob:chat", 0), line("@member:chat", gap)], "@bob:chat", &minds(), &[], window)[1].in_exchange;
+        assert!(in_exchange(window), "a line exactly one window after hers is in her exchange");
+        assert!(!in_exchange(window + 1));
+    }
+
+    #[test]
+    fn the_mind_run_lapses_after_a_silence_longer_than_the_window_and_not_before() {
+        let window = 30 * MINUTE;
+        let line = |sender, at_ms| FactLine { sender, room: "#minds:chat", at_ms };
+        let run = |gap: u64| {
+            let lines = [line("@ann:chat", 0), line("@bob:chat", MINUTE), line("@ann:chat", 2 * MINUTE), line("@bob:chat", 3 * MINUTE), line("@ann:chat", 3 * MINUTE + gap)];
+            line_facts(&lines, "@bob:chat", &minds(), &[], window)[4].mind_run
+        };
+        assert_eq!(run(window), 4, "a silence of exactly the window keeps the run");
+        assert_eq!(run(window + 1), 0, "a longer one ends it, in a room no human speaks in");
+    }
+
+    #[test]
+    fn her_own_rooms_are_read_from_her_mind_as_the_poll_reads_them_and_an_unreadable_mind_is_an_error() {
+        let rig = quiet_rig();
+        steward(&rig, BOB, "GameCult/Swarm", &[]);
+        // Her mind refuses another instance's stewardship (ForeignInstance), so the poll's and the drain's readers cannot disagree on instance.
+        let aliases = ["#SWARM:chat", "#general:chat", "!dm:chat"];
+        let rooms = |down: bool| {
+            let (calls, admits, reads, stewardship_down) = (Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(down));
+            own_rooms_among(&Counting { inner: &rig.minds[BOB], calls: &calls, admits: &admits, stewardship_reads: &reads, stewardship_down: &stewardship_down }, aliases)
+        };
+        assert_eq!(rooms(false).unwrap(), vec!["#SWARM:chat".to_owned()]);
+        assert!(rooms(true).is_err(), "unread is an error the caller reports, not no rooms");
+        rig.say(BOB, ChatDelivery { ..delivery(1, "@member:chat", "what a day", &[]) });
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "the poll reads the same room as hers");
+    }
+}
+
+/// Soul R21 p1, pinned: a line the poll woke her for whose turn then failed stays pending, and the next poll wakes her for it again; it
+/// does not wait for an unrelated start. Once her turn finishes the line (the drain acked it) she is not woken for it again.
+#[test]
+fn a_line_whose_turn_failed_wakes_her_again_on_the_next_poll_and_a_finished_one_does_not() {
+    let rig = quiet_rig();
+    rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+    rig.in_a_turn(ANN);
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "her unit is running: the claim stands");
+    rig.end_unit(ANN);
+    rig.advance(120);
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "her turn left the line pending: she is woken for it again");
+    rig.finish_turn(ANN);
+    rig.advance(120);
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "the drain acked it: once per message holds");
+}
+
+/// A crash between the save of the claim and the start of her unit leaves a key and no turn.
+#[test]
+fn a_claim_saved_before_a_start_that_never_happened_does_not_strand_the_line() {
+    let rig = quiet_rig();
+    rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
+    rig.with_state(|state| state.handled_mentions.push("ann:$e1".into()));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+}
+
+#[test]
+fn a_hello_whose_takers_turn_failed_is_not_barred_from_the_other_minds() {
+    let rig = quiet_rig();
+    wake_rule::said_in_general(&rig, wake_rule::general(1, "@newcomer:chat", "hello everyone!"));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+    rig.end_unit(ANN);
+    rig.advance(60);
+    *rig.launcher.fail_for.borrow_mut() = Some(Slug("ann".into()));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "Ann's turn failed and her unit will not start: Bob takes the hello");
+}
+
+/// The binding the live unit reads: the file store gives back the lines the poll recorded for her, and only hers.
+#[test]
+fn the_file_store_view_reads_the_lines_the_poll_recorded_for_her() {
+    let dir = TempDir::new().unwrap();
+    let store = FileStore::new(dir.path().join("heartbeat.cc"));
+    assert!(HeartbeatView::woken_for(&store, "ann").unwrap().is_empty(), "no state yet: no claims");
+    store.save(&HeartbeatState { last_beat_at: at(0), handled_mentions: vec!["ann:$e1".into(), "bob:$e2".into(), "ann:$e3".into()], last_turn_at: BTreeMap::new(), owed_starts: BTreeMap::new() }).unwrap();
+    assert_eq!(HeartbeatView::woken_for(&store, "ann").unwrap(), ["$e1", "$e3"]);
+    assert_eq!(HeartbeatView::woken_for(&store, "bob").unwrap(), ["$e2"]);
+}
+
+/// An unreadable state is an error to the drain, never no claims.
+#[test]
+fn the_file_store_view_fails_on_an_unreadable_state() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("heartbeat.cc");
+    std::fs::write(&path, b"not a cultcache file").unwrap();
+    assert!(HeartbeatView::woken_for(&FileStore::new(path), "ann").is_err());
+}
+
+/// Soul s4 release-regives-answered-hello: she decided the hello, but an older room's failed turn holds the ack below it, so it is
+/// still pending in her queue. Her trace says it is hers and done; the poll does not read "still pending" as "her turn left it".
+#[test]
+fn a_hello_she_decided_whose_ack_is_held_is_not_given_to_a_second_mind() {
+    let rig = quiet_rig();
+    wake_rule::said_in_general(&rig, wake_rule::general(1, "@newcomer:chat", "hello everyone!"));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+    rig.end_unit(ANN);
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "at": rig.now().to_rfc3339() }));
+    assert!(!rig.chats[ANN].deliveries.borrow().is_empty(), "the ack is held: the hello is still in her queue");
+    for _ in 0..5 {
+        rig.advance(60);
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "decided by her trace: not hers again, not Bob's");
+    }
+}
+
+/// A line her trace holds decided is not woken for again however long the mouth keeps it; one it does not hold is.
+#[test]
+fn only_her_trace_decides_whether_a_line_is_woken_for() {
+    let rig = quiet_rig();
+    rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+    rig.end_unit(ANN);
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "at": rig.now().to_rfc3339() }));
+    rig.advance(120);
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "decided");
+    rig.say(ANN, delivery(2, "@op:chat", "Ann, again", &[]));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "a new line is not");
+}
+
+/// A trace the poll cannot read decides nothing: she is not woken on a guess, and the poll says so.
+#[test]
+fn an_unreadable_trace_wakes_no_one_and_is_noted() {
+    let rig = quiet_rig();
+    rig.traces[ANN].unreadable.set(true);
+    rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] });
+    assert!(rig.notes().iter().any(|note| note.contains("trace unread")), "{:?}", rig.notes());
+}
+
+/// Soul s4 outage-rewake-floods-records: a wake whose turn failed is waited out, 20 s doubling with each failure in a row her trace
+/// holds, up to the beat, instead of failing every poll.
+#[test]
+fn a_wake_that_failed_is_waited_out_by_the_failures_in_a_row_up_to_the_beat() {
+    let rig = quiet_rig();
+    rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+    for run in 1..=9u32 {
+        rig.fail_turn(ANN);
+        let wait = (20i64 << (run - 1)).min(i64::from(BEAT_S));
+        rig.advance(wait - 1);
+        rig.beat_fell();
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "failure {run}: still waiting out {wait} s");
+        rig.advance(1);
+        rig.beat_fell();
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "failure {run}: {wait} s passed");
+    }
+    assert_eq!(rig.launched().len(), 10);
+    rig.finish_turn(ANN);
+    rig.advance(1);
+    rig.beat_fell();
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "decided: the run ends");
+}
+
+/// A Mind that is waiting out failures passes the open floor on, as one whose start failed does.
+#[test]
+fn a_mind_waiting_out_failures_passes_the_hello_to_the_other() {
+    let rig = quiet_rig();
+    rig.fail_turn(ANN);
+    wake_rule::said_in_general(&rig, wake_rule::general(1, "@newcomer:chat", "hello everyone!"));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] });
+}
+
+/// Soul's p5: a hello she decided whose send is owed is decided; her claim stands when her unit ends, and no second Mind is given it:
+/// the poll starts her, for the send, and no one else.
+#[test]
+fn a_hello_she_decided_whose_send_is_owed_is_not_given_to_a_second_mind() {
+    let rig = quiet_rig();
+    wake_rule::said_in_general(&rig, wake_rule::general(1, "@newcomer:chat", "hello everyone!"));
+    rig.poll();
+    rig.end_unit(ANN);
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "#general:chat", "text": "hi" }], "at": rig.now().to_rfc3339() }));
+    rig.advance(60);
+    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+    assert_eq!(launched, vec![Slug("ann".into())], "she is started for her owed send, and no one is given the hello");
+    assert_eq!(rig.store.state.borrow().clone().unwrap().handled_mentions, ["ann:$e1"], "her claim stands");
+}
+
+/// Soul's S12: a claim survives a trace that cannot be read, so the line is not given on a guess.
+#[test]
+fn a_claim_survives_a_trace_that_cannot_be_read() {
+    let rig = quiet_rig();
+    wake_rule::said_in_general(&rig, wake_rule::general(1, "@newcomer:chat", "hello everyone!"));
+    rig.poll();
+    rig.end_unit(ANN);
+    rig.traces[ANN].unreadable.set(true);
+    rig.advance(60);
+    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+    assert_eq!(launched, vec![]);
+    assert_eq!(rig.store.state.borrow().clone().unwrap().handled_mentions, ["ann:$e1"]);
+}
+
+/// Soul's p7: the beat waits out a Mind's failed wakes as the poll does.
+#[test]
+fn the_beat_does_not_start_a_mind_that_is_cooling() {
+    let rig = quiet_rig();
+    rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
+    rig.poll();
+    rig.fail_turn(ANN);
+    rig.advance(5);
+    let now = rig.now();
+    rig.with_state(|state| {
+        state.last_beat_at = now - Duration::seconds(i64::from(BEAT_S) + 1);
+        state.last_turn_at.insert("bob".into(), now);
+    });
+    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+    assert!(!launched.iter().any(|slug| slug.0 == "ann"), "{launched:?}");
+}
+
+/// Soul's q3 and s8 held-sibling-restart-storm: her answer was decided and its send is owed (the answer was lost), her unit ended and nothing new arrives. The
+/// next poll starts her, and only her, so the send is retried well inside the 30 minutes a homeserver remembers its id, in a quiet room, with the beat's turn
+/// on the far side of the first poll. A start that leaves it owed is waited out like a failed wake, 20 s doubling to the beat, by the poll's own count of them:
+/// over the 30 minutes a homeserver remembers an id, of one-minute polls, she is started 7 times, not 29.
+#[test]
+fn t_l3_an_owed_send_with_nothing_new_starts_her_at_the_next_poll_and_no_one_else() {
+    let rig = quiet_rig();
+    rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
+    rig.poll();
+    rig.end_unit(ANN);
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
+    let mut starts: Vec<i64> = Vec::new();
+    for minute in 1..=29 {
+        rig.advance(60);
+        let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+        assert!(launched.iter().all(|slug| slug.0 == "ann" || slug.0 == "bob" && minute >= 15), "minute {minute}: {launched:?}");
+        if launched.iter().any(|slug| slug.0 == "ann") {
+            starts.push(minute);
+        }
+        rig.end_unit(ANN);
+    }
+    assert_eq!(starts.first(), Some(&1), "her, at the first poll after it was owed: {starts:?}");
+    assert_eq!(starts, [1, 2, 3, 5, 8, 14, 25], "20 s doubling to the beat, and still retried inside the dedupe window at minute 25");
+}
+
+/// Soul s7 unwritable-owed-wakes-every-poll. A trace that takes no writes (her state disk full) carries no failed record, so the poll's backoff cannot
+/// read one: the poll's own count of starts it made that left the send owed backs it off instead, and a send settled ends the count.
+#[test]
+fn t_l3_a_trace_that_takes_no_writes_is_still_backed_off_by_the_polls_own_count_of_starts_that_left_a_send_owed() {
+    let rig = quiet_rig();
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
+    let started = |rig: &Rig| {
+        let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+        launched.iter().any(|slug| slug.0 == "ann")
+    };
+    assert!(started(&rig), "the first start for the send");
+    rig.end_unit(ANN);
+    rig.advance(10);
+    assert!(!started(&rig), "ten seconds after a start that left it owed");
+    rig.advance(11);
+    assert!(started(&rig), "20 s later");
+    rig.end_unit(ANN);
+    rig.advance(30);
+    assert!(!started(&rig), "the second doubles it to 40 s");
+    // The send settles: her trace holds its record rewritten, posted, and the count ends.
+    rig.traces[ANN].rows.borrow_mut()[0] = serde_json::json!({ "held": ["$e1"], "posted": [{ "event": "$sent-1", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() });
+    rig.advance(1);
+    assert!(!started(&rig), "nothing is owed");
+    assert!(rig.store.state.borrow().as_ref().is_some_and(|state| state.owed_starts.is_empty()), "the count of starts for a send owed ended with it");
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e2"], "owed": [{ "id": "l$e2:s0", "room": "!op", "text": "Again." }], "at": rig.now().to_rfc3339() }));
+    rig.advance(1);
+    assert!(started(&rig), "a new send owed starts her at the next poll: the count began again");
+}
+
+/// The owed send's start waits out her failed wakes like any other start: an outage is not retried every poll.
+#[test]
+fn t_l3_an_owed_send_waits_out_her_failed_wakes() {
+    let rig = quiet_rig();
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
+    rig.fail_turn(ANN);
+    rig.advance(5);
+    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+    assert!(launched.is_empty(), "cooling: {launched:?}");
+    rig.advance(i64::from(BEAT_S));
+    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+    assert!(launched.iter().any(|slug| slug.0 == "ann"), "{launched:?}");
+}
+
+/// A send owed and settled starts no one.
+#[test]
+fn t_l3_a_send_settled_starts_no_one() {
+    let rig = quiet_rig();
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "posted": [{ "event": "$sent-1", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
+    rig.advance(60);
+    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+    assert!(launched.is_empty(), "{launched:?}");
+}
+
+/// Soul s7 pins-on-new-lines. A line that wakes her and her trace does not hold decided starts her by the wake rule, which writes the claim for
+/// the line; the owed waker is for a poll with nothing waking her, and does not take its place.
+#[test]
+fn t_l3_a_new_waking_line_is_woken_for_by_the_wake_rule_even_while_a_send_is_owed() {
+    let rig = quiet_rig();
+    rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
+    rig.poll();
+    rig.end_unit(ANN);
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
+    rig.say(ANN, delivery(2, "@op:chat", "Ann, again", &[]));
+    rig.advance(60);
+    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+    assert_eq!(launched, vec![Slug("ann".into())]);
+    assert!(rig.store.state.borrow().clone().unwrap().handled_mentions.contains(&"ann:$e2".to_owned()), "the new line's claim is written: the wake rule started her");
 }

@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use cultnet_rs::{CultNetMessage, CultNetRawDocumentRecord, CultNetRawPayloadEncoding, CultNetRudpSocketTransportConnection, CultNetRudpSocketTransportOptions};
-use mind_body::chat_client::{self, ReplyLink, ReplyViolation, Basis, Form, ChatRefusal, MouthRefused, Refusal, REFUSAL, ACK, Chat, ChatAck, ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, DirectOutcome, FetchOutcome, FETCH_RECEIPT, FETCH_REQUEST, ReceiptMode, OPEN_DIRECT_RECEIPT, OPEN_DIRECT_REQUEST, ChatPending, ChatPendingRequest, ChatRead, ChatSendReceipt, ChatSendRequest, PENDING, PENDING_REQUEST, PENDING_REQUEST_V1, PENDING_REQUEST_V4, PENDING_V1, PENDING_V2, PENDING_V4, READ, SEND_RECEIPT, SEND_REQUEST};
+use mind_body::chat_client::{self, ReplyLink, ReplyViolation, Basis, Form, ChatRefusal, MouthRefused, Refusal, REFUSAL, ACK, Chat, ChatAck, ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, DirectOutcome, FetchOutcome, FETCH_RECEIPT, FETCH_REQUEST, ReceiptMode, OPEN_DIRECT_RECEIPT, OPEN_DIRECT_REQUEST, ChatPending, ChatPendingRequest, ChatRead, ChatSendReceipt, ChatSendRequest, PENDING, PENDING_REQUEST, PENDING_REQUEST_V1, PENDING_REQUEST_V4, PENDING_V1, PENDING_V2, PENDING_V4, READ, SEND_RECEIPT, SEND_REQUEST, SEND_REQUEST_V3};
 use mind_body::chat_rudp::{RudpChat, connection_id};
 
 const ACK_BYTES: &[u8] = include_bytes!("fixtures/persona-chat-v1/gamecult.persona.chat_ack.v1.msgpack");
@@ -131,6 +131,7 @@ fn serve(key: &str, bind: &str, pending_kind: &'static str, pending_bytes: &'sta
                 }
                 PENDING_REQUEST_V1 if pending_kind != PENDING && for_eureka(&chat_client::decode::<ChatPendingRequest>(&document.payload).unwrap().persona) => Some(answer(pending_kind, "eureka", pending_bytes)),
                 SEND_REQUEST if for_eureka(&chat_client::decode::<ChatSendRequest>(&document.payload).unwrap().persona) => Some(answer(SEND_RECEIPT, &document.record_key, SEND_RECEIPT_BYTES)),
+                SEND_REQUEST_V3 => Some(answer(SEND_RECEIPT, &document.record_key, &chat_client::encode(&ChatSendReceipt { request_id: document.record_key.clone(), event_id: None, refusal: Some(Refusal::ResendUnknown), newer: vec![] }).unwrap())),
                 OPEN_DIRECT_REQUEST if for_eureka(&chat_client::decode::<ChatOpenDirectRequest>(&document.payload).unwrap().persona) => Some(answer(open.0, open.1.unwrap_or(&document.record_key), open.2)),
                 FETCH_REQUEST if for_eureka(&chat_client::decode::<ChatFetchRequest>(&document.payload).unwrap().persona) => Some(if open.0 == REFUSAL { answer(open.0, open.1.unwrap_or(&document.record_key), open.2) } else { answer(FETCH_RECEIPT, &document.record_key, FETCH_POSTED_BYTES) }),
                 _ => None,
@@ -209,7 +210,7 @@ fn a_request_the_mouth_does_not_answer_ends_in_an_error_not_a_hang() {
     let mouth = mouth(KEY);
     let chat = client(&mouth, KEY, "someone-else", Duration::from_millis(600));
     assert!(chat.pending(0).is_err(), "the mouth answers only its own Persona");
-    let sent = ChatSendRequest { request_id: "r".into(), persona: "someone-else".into(), room_alias: "#a:b".into(), text: "x".into(), basis: None };
+    let sent = ChatSendRequest { request_id: "r".into(), persona: "someone-else".into(), room_alias: "#a:b".into(), text: "x".into(), basis: None, resend: false };
     assert!(chat.send(&sent).is_err());
 }
 
@@ -232,7 +233,7 @@ fn a_client_recovers_from_a_restarted_mouth_on_its_next_call() {
 fn a_send_that_timed_out_is_not_repeated_by_the_client() {
     let mouth = mouth(KEY);
     let chat = client(&mouth, KEY, "someone-else", Duration::from_millis(600));
-    let sent = ChatSendRequest { request_id: "r-1".into(), persona: "someone-else".into(), room_alias: "#a:b".into(), text: "x".into(), basis: None };
+    let sent = ChatSendRequest { request_id: "r-1".into(), persona: "someone-else".into(), room_alias: "#a:b".into(), text: "x".into(), basis: None, resend: false };
     assert!(chat.send(&sent).is_err());
     chat.ack(1).unwrap();
     let sends: Vec<_> = mouth.seen.lock().unwrap().iter().filter(|(kind, _)| kind == SEND_REQUEST).map(|(_, payload)| chat_client::decode::<ChatSendRequest>(payload).unwrap().request_id).collect();
@@ -462,4 +463,22 @@ fn a_fetch_refusal_of_another_reason_or_naming_another_persona_is_not_heard_as_n
     let mouth = opening_with((REFUSAL, Some("eureka"), Box::leak(other.into_boxed_slice())));
     let error = client(&mouth, KEY, "eureka", Duration::from_secs(20)).fetch(&request).unwrap_err();
     assert!(error.downcast_ref::<MouthRefused>().is_none(), "the payload names another Persona: {error}");
+}
+
+/// Soul s8 pins-on-the-wire. A resend crosses the wire as the v3 kind, not the v2 one a mouth would treat as a first send, and the mouth's refusal of it,
+/// `ResendUnknown`, decodes; a first send is the v2 kind.
+#[test]
+fn a_resend_crosses_real_rudp_as_the_v3_kind_and_the_mouths_resend_unknown_decodes() {
+    let mouth = mouth(KEY);
+    let chat = client(&mouth, KEY, "eureka", Duration::from_secs(5));
+    let mut request = chat_client::decode::<ChatSendRequest>(SEND_REQUEST_BYTES).unwrap();
+    request.resend = true;
+    let receipt = chat.send(&request).unwrap();
+    assert_eq!(receipt.refusal, Some(Refusal::ResendUnknown), "the v3 kind reached the mouth and its refusal decoded: {receipt:?}");
+    request.resend = false;
+    assert_eq!(chat.send(&request).unwrap().refusal, None, "a first send is the v2 kind");
+    assert_eq!(kinds_seen(&mouth), [SEND_REQUEST_V3, SEND_REQUEST]);
+    for refusal in Refusal::ALL {
+        assert_eq!(chat_client::decode::<ChatSendReceipt>(&chat_client::encode(&ChatSendReceipt { request_id: "r".into(), event_id: None, refusal: Some(refusal), newer: vec![] }).unwrap()).unwrap().refusal, Some(refusal), "{} decodes", refusal.name());
+    }
 }

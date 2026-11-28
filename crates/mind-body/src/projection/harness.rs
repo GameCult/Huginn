@@ -4,7 +4,10 @@
 //! - A **room fixture** (`mind-persona project --room <file>`) is a TOML file standing in for the mouth and the room tail:
 //!   her Matrix id, the rooms, the messages with who said them, when and where, and which were new to her, plus a mocked
 //!   clock and a mocked "last heard from" table. The fixture is a `MouthReader`, so `project` reads it exactly as it reads
-//!   the mouth, and whether a message is for her is still `address::is_for`, over the fixture's names.
+//!   the mouth, and whether a message is for her is still `address::is_for`, over the fixture's names. Its optional
+//!   `[domain]` is what a read of her domain returned (`domain::DomainFacts`: repos and their pull requests, campaigns and
+//!   what was ruled under them, repos skipped), so a re-test renders her domain without the forge or her mind; its
+//!   `[[read]]` entries are her recorded reads (map 16.22.3), so a re-test reads by intent without them either.
 //! - A **batch** (`--batch <plan>`) runs `project` once per state, scenario and sample and writes one Markdown report.
 //! - A **simulation** (`--simulate <plan>`, `simulate.rs`) runs the cast of the swarm in turn in one simulated room.
 //!
@@ -22,9 +25,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::narrate::{Model, distinct_2};
-use super::{MouthReader, Organs, PersonaSource, Request, Through, TurnKind, project};
+use super::{DomainFacts, DomainSource, MouthReader, Organs, PersonaSource, ReadFixture, ReadSource, Request, Through, TurnKind, project};
 use crate::address::{Addressee, localpart};
-use crate::chat_client::{Basis, ChatDelivery, ChatPending, Form, TailLine};
+use crate::chat_client::{Basis, ChatDelivery, ChatPending, Form, REPLY_EXCERPT_CHARS, ReplyLink, ReplyTo, TailLine};
 use crate::heartbeat::{Addressing, HeartbeatView};
 
 pub use super::simulate::simulate;
@@ -174,6 +177,16 @@ impl Line {
         }
     }
 
+    /// The line it replies to, as the mouth quotes it (a `chat_pending.v4` delivery's `reply_to`, and a tail line's under
+    /// Bifrost B3): the event, its sender and its words up to the mouth's excerpt limit. Every Matrix client shows that
+    /// original, with its sender, above the reply (map 16.20.8 (D)); the simulated room shows it the same way.
+    fn reply_link(&self, lines: &[Line]) -> ReplyLink {
+        match self.reply_to.and_then(|at| lines.get(at).map(|replied| (at, replied))) {
+            Some((at, replied)) => ReplyLink::Quote(ReplyTo { event_id: format!("$fixture-{at}"), sender: replied.from.clone(), excerpt: Some(replied.says.chars().take(REPLY_EXCERPT_CHARS).collect()), at_cap: replied.says.chars().count() >= REPLY_EXCERPT_CHARS }),
+            None => ReplyLink::Absent,
+        }
+    }
+
     pub(crate) fn delivery(&self, index: usize, viewer: &str, lines: &[Line]) -> ChatDelivery {
         ChatDelivery {
             seq: index as u64 + 1,
@@ -190,7 +203,7 @@ impl Line {
             image: None,
             basis: self.basis(viewer, lines),
             form: Form::Message,
-            reply_to: Default::default(),
+            reply_to: self.reply_link(lines),
         }
     }
 }
@@ -204,7 +217,7 @@ pub(crate) fn pending_for(lines: &[Line], viewer: &str, rooms: &[String], new: i
         .iter()
         .enumerate()
         .filter(|(_, line)| hers(line))
-        .map(|(at, line)| TailLine { room: line.room.clone(), event_id: format!("$fixture-{at}"), at_unix_ms: line.at_ms, sender: line.from.clone(), form: Form::Message, basis: line.basis(viewer, lines), body: line.says.clone() })
+        .map(|(at, line)| TailLine { room: line.room.clone(), event_id: format!("$fixture-{at}"), at_unix_ms: line.at_ms, sender: line.from.clone(), form: Form::Message, basis: line.basis(viewer, lines), body: line.says.clone(), reply_to: line.reply_link(lines) })
         .collect();
     let tail = tail[tail.len().saturating_sub(TAIL_LINES)..].to_vec();
     ChatPending { persona: localpart(viewer).to_owned(), deliveries, tail: Some(tail), tail_gaps: vec![] }
@@ -232,6 +245,10 @@ struct FixtureFile {
     last_heard: BTreeMap<String, String>,
     #[serde(default, rename = "message")]
     messages: Vec<Message>,
+    #[serde(default)]
+    domain: Option<DomainFacts>,
+    #[serde(default, rename = "read")]
+    reads: Option<ReadFixture>,
 }
 
 /// A mocked room: it stands in for the mouth and the room tail, the clock, and who is who.
@@ -248,6 +265,8 @@ pub struct Fixture {
     pub minds: Vec<String>,
     pub last_heard: Vec<(String, u64)>,
     lines: Vec<Line>,
+    domain: Option<DomainFacts>,
+    reads: Option<ReadFixture>,
 }
 
 impl Fixture {
@@ -281,13 +300,24 @@ impl Fixture {
             lines.push(Line::of(message, at, Some(&file.her), index)?);
         }
         let last_heard = file.last_heard.iter().map(|(id, when)| Ok((id.clone(), unix_ms(file.now - ago(when)?)))).collect::<Result<_>>()?;
-        Ok(Self { her: file.her, names: file.names, kind: file.kind, now: file.now, here: file.here, operators: file.operators, minds: file.minds, last_heard, lines })
+        Ok(Self { her: file.her, names: file.names, kind: file.kind, now: file.now, here: file.here, operators: file.operators, minds: file.minds, last_heard, lines, domain: file.domain, reads: file.reads })
     }
 
     /// Her addressee, as the heartbeat's table would carry it, when the fixture names her: her handle and its names.
     /// None leaves `project` her own names.
     pub fn addressee(&self) -> Option<&dyn HeartbeatView> {
         (!self.names.is_empty()).then_some(self as &dyn HeartbeatView)
+    }
+
+    /// What a read of her domain returned, when the fixture says (`[domain]`); none leaves the packet without the section.
+    pub fn domain(&self) -> Option<&dyn DomainSource> {
+        self.domain.as_ref().map(|facts| facts as &dyn DomainSource)
+    }
+
+    /// Her recorded reads, when the fixture records any (`[[read]]`: kind, target, and the text or why it fails); none, and
+    /// she cannot read this turn.
+    pub fn reads(&self) -> Option<&dyn ReadSource> {
+        self.reads.as_ref().map(|reads| reads as &dyn ReadSource)
     }
 }
 
@@ -334,6 +364,10 @@ pub fn fixture_request(harness: &Harness, fixture: &Fixture, state: Option<Value
         last_heard: fixture.last_heard.clone(),
         recent: vec![],
         own_rooms: vec![],
+        woken_for: vec![],
+        last_outcome: None,
+        last_wake: None,
+        records: vec![],
     }
 }
 
@@ -396,7 +430,7 @@ pub fn batch(harness: &Harness, plan_path: &Path) -> Result<String> {
         for (scenario_name, fixture) in &scenarios {
             for sample in 0..plan.samples {
                 let seed = plan.seed.wrapping_add(sample as u64);
-                let organs = Organs { persona: harness.persona, chat: Some(fixture), addressing: fixture.addressee(), model: harness.model };
+                let organs = Organs { persona: harness.persona, chat: Some(fixture), addressing: fixture.addressee(), model: harness.model, domain: fixture.domain(), reads: fixture.reads() };
                 let request = fixture_request(harness, fixture, state.clone(), seed, Some(1), plan.through);
                 let report = project(&organs, &request, fixture.now).unwrap_or_else(|fault| json!({ "error": format!("{fault:#}") }));
                 cases.push(json!({ "state": state_name, "scenario": scenario_name, "sample": sample + 1, "seed": seed, "report": report }));
@@ -424,7 +458,7 @@ fn batch_markdown(plan_path: &Path, plan: &BatchFile, cases: &[Value]) -> String
         let _ = writeln!(out, "- instance: `{}`; tuning: {} (`{}`)", report["instance"].as_str().unwrap_or_default(), report["tuning"]["source"].as_str().unwrap_or_default(), report["tuning"]["sha256"].as_str().unwrap_or_default());
         let _ = writeln!(out, "- Projector model: `{}`; Persona model: `{}`", report["model"].as_str().unwrap_or("none"), report["persona_model"].as_str().unwrap_or("none"));
     }
-    let _ = writeln!(out, "- would-say lines are the double-quoted spans of her prose: a preview of what the Interpreter (C3b) will quote, not its decision");
+    let _ = writeln!(out, "- spoke counts the cases where the Interpreter sent a draft of hers");
     let _ = writeln!(out, "- read-only: no put, no trace, no send; the mouth is the fixture\n");
 
     // The summary: each state by scenario, then the states' voices against each other.
@@ -460,9 +494,12 @@ fn batch_markdown(plan_path: &Path, plan: &BatchFile, cases: &[Value]) -> String
         let packet = &report["packet"];
         let _ = writeln!(out, "- lens: `{}`; present: {}; room: {}", packet["lens"], packet["present"], report["room"]);
         let _ = writeln!(out, "\n<details><summary>packet</summary>\n");
-        fenced(&mut out, "identity", packet["identity"].as_str().unwrap_or_default());
+        fenced(&mut out, "name", packet["name"].as_str().unwrap_or_default());
+        fenced(&mut out, "voice, the Projector's alone", packet["voice"].as_str().unwrap_or_default());
         fenced(&mut out, "context", packet["context"].as_str().unwrap_or_default());
         fenced(&mut out, "stimulus", packet["stimulus"].as_str().unwrap_or_default());
+        fenced(&mut out, "arrival, the Projector's view on a turn no one spoke to her", packet["arrival"].as_str().unwrap_or_default());
+        fenced(&mut out, "speaking, the Persona's and the Interpreter's", packet["speaking"].as_str().unwrap_or_default());
         fenced(&mut out, "heard", packet["heard"].as_str().unwrap_or_default());
         let _ = writeln!(out, "</details>\n");
         turn_markdown(&mut out, render_of(case));
@@ -471,7 +508,7 @@ fn batch_markdown(plan_path: &Path, plan: &BatchFile, cases: &[Value]) -> String
     out
 }
 
-/// One render's narration, prose, would-say lines, word counts and usage.
+/// One render's narration, prose, the Interpreter's decision, word counts and usage.
 pub(crate) fn turn_markdown(out: &mut String, render: &Value) {
     if let Some(failed) = render["failed"].as_str() {
         let _ = writeln!(out, "**Projector call failed:** {failed}
@@ -501,11 +538,25 @@ Usage: {}
         quoted(out, persona["prose"].as_str().unwrap_or_default());
     }
     interpreter_markdown(out, &render["interpreter"]);
-    let _ = writeln!(out, "Usage: projector {}; persona {}; interpreter {}\n", usage_line(&render["usage"]), usage_line(&persona["usage"]), usage_line(&render["interpreter"]["usage"]));
+    let _ = writeln!(out, "Usage: projector {}; persona {}; interpreter {}\n", usage_line(&render["usage"]), usage_line(&persona["usage"]), usage_line(&calls_usage(&render["interpreter"])));
 }
 
-/// The Interpreter's speech decision: each line said with its room, mentions, reply target and the span of her prose it
-/// rests on; each line refused, with why; its gaps. None when the render did not run through the Interpreter.
+/// The Interpreter's usage over a wake: every call in its `calls`, summed field by field (map 16.25.7, Low 6). None when
+/// it made no call.
+fn calls_usage(decision: &Value) -> Value {
+    let calls: Vec<&Value> = decision["calls"].as_array().into_iter().flatten().map(|call| &call["usage"]).filter(|usage| usage.is_object()).collect();
+    if calls.is_empty() {
+        return Value::Null;
+    }
+    let mut sum = serde_json::Map::new();
+    for field in USAGE_FIELDS {
+        sum.insert(field.to_owned(), calls.iter().map(|usage| usage[field].as_u64().unwrap_or(0)).sum::<u64>().into());
+    }
+    Value::Object(sum)
+}
+
+/// The Interpreter's speech decision: each line said with its room, mentions, reply target and the draft it is; each
+/// line refused, with why; its gaps. None when the render did not run through the Interpreter.
 pub(crate) fn interpreter_markdown(out: &mut String, decision: &Value) {
     if decision.is_null() {
         return;
@@ -521,19 +572,40 @@ pub(crate) fn interpreter_markdown(out: &mut String, decision: &Value) {
         let _ = writeln!(out, "**Interpreter: said**\n");
         for line in &said {
             let mentions = line["mentions"].as_array().map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-            let reply = line["reply_to"].as_str().map_or_else(String::new, |id| format!("; reply to {id}"));
+            let reply = line["in_reply_to"]["who"].as_str().map_or_else(String::new, |who| format!("; replying to {who}'s line {}", line["in_reply_to"]["id"].as_str().unwrap_or_default()));
             let _ = writeln!(out, "- in {}{}{}: {}", line["room"].as_str().unwrap_or_default(), if mentions.is_empty() { String::new() } else { format!(", mentioning {mentions}") }, reply, line["text"].as_str().unwrap_or_default());
-            let spans: Vec<String> = line["rests_on"].as_array().into_iter().flatten().map(|span| format!("\"{}\"", span["quote"].as_str().unwrap_or_default())).collect();
-            let _ = writeln!(out, "  - her words: {}", spans.join(" + "));
+            let _ = writeln!(out, "  - draft {}", line["rests_on"]["draft"]);
         }
         out.push('\n');
     }
+    for line in decision["amended"].as_array().into_iter().flatten() {
+        let _ = writeln!(out, "- added to her line {} in {} (draft {}): {}", line["target"].as_str().unwrap_or_default(), line["room"].as_str().unwrap_or_default(), line["draft"], line["added"].as_str().unwrap_or_default());
+    }
+    for note in decision["suggestions"].as_array().into_iter().flatten() {
+        let about = note["about"].as_str().map_or_else(String::new, |about| format!(", from {about}"));
+        let _ = writeln!(out, "- note to Self ({}{about}, draft {}): {}", note["kind"].as_str().unwrap_or_default(), note["draft"], note["text"].as_str().unwrap_or_default());
+    }
     for line in decision["refused"].as_array().into_iter().flatten() {
-        let what = line["text"].as_str().map_or_else(|| line["spans"].to_string(), str::to_owned);
-        let _ = writeln!(out, "- refused ({}): {what}", line["why"].as_str().unwrap_or_default());
+        let what = line["text"].as_str().map_or_else(|| format!("draft {}", line["draft"]), str::to_owned);
+        let _ = writeln!(out, "- refused {} ({}): {what}", line["act"].as_str().unwrap_or("draft"), line["why"].as_str().unwrap_or_default());
     }
     for gap in decision["gaps"].as_array().into_iter().flatten() {
         let _ = writeln!(out, "- gap: {gap}");
+    }
+    // An answer asked again once, off the contract (map 16.35.3).
+    if let Some(failed) = decision["retried"]["failed"].as_str() {
+        let _ = writeln!(out, "- retried: {failed}");
+    }
+    // Her reads this wake (map 16.22.3): what, why, and whether it returned; never the content, which her prose shows.
+    for read in decision["reads"].as_array().into_iter().flatten() {
+        let how = if read["ok"] == true { format!("{} bytes", read["bytes"]) } else { format!("failed: {}", read["failure"].as_str().unwrap_or_default()) };
+        let _ = writeln!(out, "- read {} ({how}), reaching from: {}", read["what"].as_str().unwrap_or_default(), read["quote"].as_str().unwrap_or_default());
+    }
+    for refused in decision["read_refused"].as_array().into_iter().flatten() {
+        let _ = writeln!(out, "- read refused ({}): {}", refused["why"].as_str().unwrap_or_default(), refused["read"]);
+    }
+    if let Some(cap) = decision["read_ended"].as_str() {
+        let _ = writeln!(out, "- reading ended at its cap: {cap}");
     }
     out.push('\n');
 }

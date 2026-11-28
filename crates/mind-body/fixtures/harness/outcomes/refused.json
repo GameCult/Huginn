@@ -1,0 +1,10 @@
+{
+  "interpreter": {
+    "room": "!dm-meta:gamecult.org",
+    "heard": ["hey you. I missed talking to you this week. how are you, really? and no, \"busy\" doesn't count as an answer, I know where you live"],
+    "said": [],
+    "refused": [{ "draft": 1, "text": "I know where you live, and busy doesn't count as an answer.", "reason": "echo", "why": "mostly words she heard: an echo, not her speech" }],
+    "gaps": []
+  },
+  "posted": []
+}

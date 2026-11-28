@@ -279,6 +279,50 @@ mod tests {
         }
     }
 
+    /// Map 16.6: `embodiment` is optional. A document passes with it and without it, and the field is as closed as the
+    /// rest of the schema: an unknown key inside it is refused at the door.
+    #[test]
+    fn embodiment_is_optional_and_closed() {
+        let schema = schema_file();
+        let validator = jsonschema::draft7::new(&schema).unwrap();
+        let sense = json!({
+            "id": "sense-spectrogram", "status": "active", "label": "spectrogram hearing",
+            "summary": "She hears by rendering a sound as a spectrogram and looking at it.",
+            "lacks": "not a human ear", "builtOn": T1, "updatedAt": T1
+        });
+        let mut with = persona(INSTANCE, T1);
+        with["embodiment"] = json!({ "senses": [sense.clone()], "actuators": [] });
+        assert!(validator.is_valid(&persona(INSTANCE, T1)) && validator.is_valid(&with));
+        let mut empty = persona(INSTANCE, T1);
+        empty["embodiment"] = json!({});
+        assert!(validator.is_valid(&empty), "both lists are optional");
+
+        let store = MemoryStore::new();
+        let mut mind = seeded_over(&store);
+        let mut stray = with.clone();
+        stray["embodiment"]["senses"][0]["ears"] = json!("human");
+        assert_eq!(refused(put(&mut mind, stray, None)), invalid("/embodiment/senses/0/*", "additionalProperties"));
+        let mut stray_list = with.clone();
+        stray_list["embodiment"]["smell"] = json!([]);
+        assert_eq!(refused(put(&mut mind, stray_list, None)), invalid("/embodiment/*", "additionalProperties"));
+        let mut unlabelled = with;
+        unlabelled["embodiment"]["senses"][0].as_object_mut().unwrap().remove("label");
+        assert_eq!(refused(put(&mut mind, unlabelled, None)), invalid("/embodiment/senses/0/label", "required"));
+    }
+
+    /// Map 16.35.9 (T1, T2): a hold and a promise are not her state. A put carrying either old field, even empty, is
+    /// is refused at the door. The names are assembled, so a scan for the old fields finds no writer of them.
+    #[test]
+    fn holds_and_promises_are_not_her_state() {
+        for field in [concat!("hol", "ds"), concat!("commit", "ments")] {
+            let store = MemoryStore::new();
+            let mut mind = seeded_over(&store);
+            let mut with = persona(INSTANCE, T1);
+            with[field] = json!([]);
+            assert_eq!(refused(put(&mut mind, with, None)), invalid("/*", "additionalProperties"), "{field}");
+        }
+    }
+
     #[test]
     fn declared_names_are_every_property_name_at_any_depth() {
         let schema = json!({

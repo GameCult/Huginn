@@ -36,6 +36,8 @@ pub const ACK: &str = "gamecult.persona.chat_ack.v1";
 pub const READ: &str = "gamecult.persona.chat_read.v1";
 pub const SEND_REQUEST: &str = "gamecult.persona.chat_send_request.v2";
 pub const SEND_RECEIPT: &str = "gamecult.persona.chat_send_receipt.v2";
+/// A send that repeats an earlier one: the v2 tuple plus `resend`, answered with the v2 receipt.
+pub const SEND_REQUEST_V3: &str = "gamecult.persona.chat_send_request.v3";
 /// Her request that the mouth open a DM with a person, and its answer.
 pub const OPEN_DIRECT_REQUEST: &str = "gamecult.persona.chat_open_direct_request.v1";
 pub const OPEN_DIRECT_RECEIPT: &str = "gamecult.persona.chat_open_direct_receipt.v1";
@@ -94,6 +96,11 @@ pub struct ReplyTo {
     pub event_id: String,
     pub sender: String,
     pub excerpt: Option<String>,
+    /// Whether the excerpt as sent reached `REPLY_EXCERPT_CHARS`, the mouth's cap: the line may run on past it, cut wherever the
+    /// cap fell. A line of exactly the cap reads as cut too; the mouth says nothing that tells the two apart. Read off the decode,
+    /// never sent.
+    #[serde(skip)]
+    pub at_cap: bool,
 }
 
 /// How a reply link out of the mouth's contract fails it, first by tuple order. A class and nothing the mouth sent, so no path can echo
@@ -311,11 +318,11 @@ impl<'de> Deserialize<'de> for ReplyLink {
                     (Some(Element::Text(event_id)), _, _) if !event_id_shape(&event_id) => Self::Dropped(ReplyViolation::BadEventId),
                     (Some(Element::Text(_)), Some(Element::Text(sender)), _) if !matrix_user_id(&sender) => Self::Dropped(ReplyViolation::BadSenderId),
                     (Some(Element::Text(event_id)), Some(Element::Text(sender)), Some(excerpt)) => match excerpt {
-                        Element::Nil => Self::Quote(ReplyTo { event_id, sender, excerpt: None }),
+                        Element::Nil => Self::Quote(ReplyTo { event_id, sender, excerpt: None, at_cap: false }),
                         Element::Text(text) if text.chars().take(REPLY_EXCERPT_CHARS + 1).count() > REPLY_EXCERPT_CHARS => Self::Dropped(ReplyViolation::ExcerptTooLong),
                         Element::Text(text) => {
-                            let shown = without_invisible(&text);
-                            Self::Quote(ReplyTo { event_id, sender, excerpt: if shown.is_empty() { None } else { Some(shown) } })
+                            let (shown, at_cap) = (without_invisible(&text), text.chars().count() == REPLY_EXCERPT_CHARS);
+                            Self::Quote(ReplyTo { event_id, sender, excerpt: if shown.is_empty() { None } else { Some(shown) }, at_cap })
                         }
                         _ => Self::Dropped(ReplyViolation::ExcerptNotText),
                     },
@@ -455,8 +462,10 @@ pub struct ChatPending {
     pub tail_gaps: Vec<String>,
 }
 
-/// One line of the room tail: `[room, event_id, at_unix_ms, sender, form, basis, body]`. `room` is the configured alias (the room id
-/// for a DM); `basis` is what Matrix says on the event itself, none being unproven; `body` is untrusted text clipped by the mouth.
+/// One line of the room tail: `[room, event_id, at_unix_ms, sender, form, basis, body, reply_to]`. `room` is the configured alias (the
+/// room id for a DM); `basis` is what Matrix says on the event itself, none being unproven; `body` is untrusted text clipped by the
+/// mouth; `reply_to` is the event the line replies to, quoted as a delivery's is (Bifrost B3, map 16.20.10 K20). A mouth that sends
+/// seven fields sends no reply links, and every line reads as replying to nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailLine {
     pub room: String,
@@ -466,6 +475,8 @@ pub struct TailLine {
     pub form: Form,
     pub basis: Option<Basis>,
     pub body: String,
+    #[serde(default, skip_serializing_if = "ReplyLink::sends_nothing")]
+    pub reply_to: ReplyLink,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -496,15 +507,24 @@ pub enum Refusal {
     PersonaMismatch,
     UnknownRoom,
     EmptyText,
+    /// The PUT was attempted and not answered (timed out, 5xx, 429): the event may exist.
     SendFailed,
+    /// The mouth attempted no PUT (its start, a room join or a head read failed first): the send is certainly not posted.
+    NotSent,
     UnknownPersona,
     /// A send with a basis found the room had moved past it: the receipt names what moved it.
     RoomMoved,
+    /// A resend the mouth cannot vouch for: it did not attempt that request id for this Persona and room within its resend window (forgotten,
+    /// too old, lost in a restart). It posted nothing now, and whether the first try posted is unknown.
+    ResendUnknown,
     /// The mouth does not serve this document kind. Answers an open-direct request only: a send receipt never carries it.
     UnknownKind,
 }
 
 impl Refusal {
+    /// Every kind the mouth names.
+    pub const ALL: [Self; 10] = [Self::Brake, Self::PersonaMismatch, Self::UnknownRoom, Self::EmptyText, Self::SendFailed, Self::NotSent, Self::UnknownPersona, Self::RoomMoved, Self::ResendUnknown, Self::UnknownKind];
+
     /// The mouth's spelling: a MessagePack string, whatever the codec does with unit variants.
     pub fn name(self) -> &'static str {
         match self {
@@ -513,11 +533,43 @@ impl Refusal {
             Self::UnknownRoom => "UnknownRoom",
             Self::EmptyText => "EmptyText",
             Self::SendFailed => "SendFailed",
+            Self::NotSent => "NotSent",
             Self::UnknownPersona => "UnknownPersona",
             Self::RoomMoved => "RoomMoved",
+            Self::ResendUnknown => "ResendUnknown",
             Self::UnknownKind => "UnknownKind",
         }
     }
+}
+
+impl Refusal {
+    /// What the mouth's refusal says of a send, which a settled send needs, by whether the send is a repeat of one already handed to the mouth (`resend`). It
+    /// says the homeserver was not heard, so the event may exist and the send stays owed (`NoAnswer`); that the mouth attempted no PUT, so the send is certainly
+    /// not posted and goes out as a first send later (`NotSent`); that an earlier try's outcome cannot be told, so the send is never repeated (`Unknown`); or that the
+    /// mouth declined before it put anything (`Declined`), which for a repeat says nothing of the earlier try, whose outcome stays unknown. The match
+    /// names every kind, so a new one has to be placed.
+    pub(crate) fn reading(self, resend: bool) -> Reading {
+        match self {
+            // The mouth's PUT timed out or the homeserver answered 5xx or 429: the event may have been persisted, and the same id is safe to repeat.
+            Self::SendFailed => Reading::NoAnswer,
+            // The mouth made no PUT: nothing can have been posted.
+            Self::NotSent => Reading::NotSent,
+            // A resend the mouth does not remember attempting: the first try may have posted, and the id can no longer be told from a new line.
+            Self::ResendUnknown => Reading::Unknown,
+            // The mouth's checks that come before its vouch for a resend, and `RoomMoved`, which a resend skips.
+            Self::Brake | Self::PersonaMismatch | Self::UnknownRoom | Self::EmptyText | Self::UnknownPersona | Self::RoomMoved | Self::UnknownKind if resend => Reading::Unknown,
+            Self::Brake | Self::PersonaMismatch | Self::UnknownRoom | Self::EmptyText | Self::UnknownPersona | Self::RoomMoved | Self::UnknownKind => Reading::Declined,
+        }
+    }
+}
+
+/// How a send's settlement reads a refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reading {
+    Declined,
+    NoAnswer,
+    NotSent,
+    Unknown,
 }
 
 impl Serialize for Refusal {
@@ -529,7 +581,7 @@ impl Serialize for Refusal {
 impl<'de> Deserialize<'de> for Refusal {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let name = String::deserialize(deserializer)?;
-        [Self::Brake, Self::PersonaMismatch, Self::UnknownRoom, Self::EmptyText, Self::SendFailed, Self::UnknownPersona, Self::RoomMoved, Self::UnknownKind]
+        Self::ALL
             .into_iter()
             .find(|refusal| refusal.name() == name)
             .ok_or_else(|| serde::de::Error::custom("the mouth named a refusal this side does not know"))
@@ -567,7 +619,9 @@ pub struct SendBasis {
 }
 
 /// A send. `request_id` is the mouth's transaction id, so a repeat of the same
-/// id is the same send. No `basis` is her choice standing: the mouth checks nothing.
+/// id is the same send. No `basis` is her choice standing: the mouth checks nothing. `resend` says this repeats an earlier send
+/// under the same id: the mouth does not check its basis (the decision was made against the first try's), and the homeserver answers
+/// with the first try's event if it was made. It is on the wire only when true, as the sixth field of the v3 request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSendRequest {
     pub request_id: String,
@@ -575,6 +629,8 @@ pub struct ChatSendRequest {
     pub room_alias: String,
     pub text: String,
     pub basis: Option<SendBasis>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resend: bool,
 }
 
 /// The mouth's answer to a send: the event it made, or why it did not. `newer` names the events that moved the
