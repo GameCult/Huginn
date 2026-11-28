@@ -100,7 +100,7 @@ pub(crate) struct Taken {
 /// One turn: `decide`, then `deliver`.
 pub(crate) fn take(organs: &Organs, request: &Request, actuator: &dyn Actuator, key: &str, now: DateTime<Utc>) -> Taken {
     let mut taken = decide(organs, request, key, now);
-    deliver(actuator, &mut taken.record, Pass::Within, &mut BTreeSet::new(), &mut |_| true);
+    deliver(actuator, &mut taken.record, Pass::Within, now, &mut BTreeSet::new(), &mut |_| true);
     taken
 }
 
@@ -171,20 +171,21 @@ fn unmark(send: &mut Value) {
 /// `Pass::Past` (the record is older than the homeserver remembers an id) makes no send: each send handed over is recorded in `unknown_sends`, neither
 /// posted nor refused, and she is told it may or may not have gone out; each not handed over is refused as not sent, which is all that is known. `stalled`
 /// holds the rooms whose earlier send got no answer, was not sent or went unknown in this start: nothing is sent into them after it, so her lines never
-/// arrive out of order and none goes in before she is told, and a send held back stays owed.
-pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, pass: Pass, stalled: &mut BTreeSet<String>, ahead: &mut dyn FnMut(&Value) -> bool) {
+/// arrive out of order and none goes in before she is told, and a send held back stays owed. Each send this call settles unknown or refused is
+/// stamped `at: now`, once: the stamp is what says whether she has been told (`untold`), and a record rewritten later keeps it.
+pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, pass: Pass, now: DateTime<Utc>, stalled: &mut BTreeSet<String>, ahead: &mut dyn FnMut(&Value) -> bool) {
     let owed: Vec<Value> = record["owed"].as_array().cloned().unwrap_or_default();
     let mut still = Vec::new();
     for (index, mut send) in owed.iter().cloned().enumerate() {
         let (room, text) = (send["room"].as_str().unwrap_or_default().to_owned(), send["text"].as_str().unwrap_or_default().to_owned());
         let reply = send["in_reply_to"].as_str().map(str::to_owned);
         let refusal = |why: &str| match reply.as_deref() {
-            Some(event) => json!({ "room": room, "text": text, "in_reply_to": event, "refusal": why }),
-            None => json!({ "room": room, "text": text, "refusal": why }),
+            Some(event) => json!({ "room": room, "text": text, "in_reply_to": event, "refusal": why, "at": now.to_rfc3339() }),
+            None => json!({ "room": room, "text": text, "refusal": why, "at": now.to_rfc3339() }),
         };
         let mentions: Vec<String> = send["mentions"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
         let unknown_send = |record: &mut Value, stalled: &mut BTreeSet<String>| {
-            let unknown = json!({ "room": room, "text": text });
+            let unknown = json!({ "room": room, "text": text, "at": now.to_rfc3339() });
             match record["unknown_sends"].as_array_mut() {
                 Some(unknowns) => unknowns.push(unknown),
                 None => record["unknown_sends"] = json!([unknown]),
@@ -302,25 +303,33 @@ pub(crate) fn owes(records: &[Value]) -> bool {
     records.iter().any(owes_send)
 }
 
-/// The sends her trace shows unknown (`unknown_sends`) that no real turn of hers has followed since: each a `{room, text}`, told once, at her
-/// next real turn. A record is rewritten when its sends are settled, so it is told by when it was (`unknown_at`), not by where it sits in the
-/// trace. A real turn is a record that decided something: a failed turn, a record that only set lines aside and a rewrite that settled a
-/// send are none.
-fn unknown(records: &[Value]) -> Vec<Value> {
-    let at = |record: &Value, field: &str| record[field].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
-    let last_wake = records.iter().filter(|record| record.get("failed").is_none() && record.get("set_aside").is_none()).filter_map(|record| at(record, "at")).max();
+/// What her trace holds that she has not been told, from whichever record holds it: each send unknown (`unknown_sends`) or refused
+/// (`refused_sends`), each line set aside and each put refused, as `{kind, ..}` rows. The one derivation of it. An item is told at her next
+/// real turn, once: it carries the stamp it was given when it was made (`at`, set once and kept when the record is rewritten), and it is
+/// untold while no real turn of hers has started after it. A real turn is a record that decided something: a failed turn and a record that only
+/// set lines aside are none, and a rewrite keeps its `at`, so where a record sits in the trace decides nothing.
+fn untold(records: &[Value]) -> Vec<Value> {
+    let at = |stamp: &Value| stamp.as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+    let last_start = records.iter().filter(|record| record.get("failed").is_none() && record.get("set_aside").is_none()).filter_map(|record| at(&record["at"])).max();
+    let fresh = |stamp: &Value| at(stamp).is_some_and(|made| last_start.is_none_or(|start| start <= made));
     let mut told = Vec::new();
     for record in records.iter().filter(|record| record.get("failed").is_none()) {
-        if at(record, "unknown_at").is_some_and(|gave| last_wake.is_none_or(|wake| wake < gave)) {
-            told.extend(record["unknown_sends"].as_array().into_iter().flatten().map(|sent| json!({ "room": sent["room"], "text": sent["text"] })));
+        for (kind, field) in [("unknown", "unknown_sends"), ("unsent", "refused_sends")] {
+            told.extend(record[field].as_array().into_iter().flatten().filter(|sent| fresh(&sent["at"])).map(|sent| json!({ "kind": kind, "room": sent["room"], "text": sent["text"] })));
+        }
+        if fresh(&record["at"]) {
+            told.extend(record["set_aside"].as_array().into_iter().flatten().map(|line| json!({ "kind": "set_aside", "room": line["room"], "sender": line["sender"], "text": line["text"] })));
+        }
+        if record.get("put_refused").is_some() && fresh(&record["put_refused_at"]) {
+            told.push(json!({ "kind": "not_kept" }));
         }
     }
     told
 }
 
-/// The rooms of the sends her trace shows unknown and not yet told (`unknown`): no newer line goes into them until a real turn of hers has told her.
+/// The rooms of the sends her trace shows unknown and not yet told (`untold`): no newer line goes into them until a real turn of hers has told her.
 pub(crate) fn untold_rooms(records: &[Value]) -> BTreeSet<String> {
-    unknown(records).iter().filter_map(|sent| sent["room"].as_str().map(str::to_owned)).collect()
+    untold(records).iter().filter(|item| item["kind"] == "unknown").filter_map(|item| item["room"].as_str().map(str::to_owned)).collect()
 }
 
 /// Her `records`, oldest first, read.
@@ -331,9 +340,9 @@ pub(crate) fn history(records: &[Value]) -> Past {
     recent.drain(..recent.len().saturating_sub(RECENT));
     Past {
         last_outcome: records.last().cloned().map(|mut last| {
-            let unknown = unknown(records);
-            if !unknown.is_empty() {
-                last["unknown"] = json!(unknown);
+            let untold = untold(records);
+            if !untold.is_empty() {
+                last["untold"] = json!(untold);
             }
             last
         }),

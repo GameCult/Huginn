@@ -303,11 +303,16 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     }
     let mut outcome = Outcome::default();
     let decision = &record["interpreter"];
-    // Sends no answer was got for within the homeserver's memory of their ids, since her last real turn: told as lines that may or may not
-    // have gone out, whatever record they sit in.
-    for unknown in record["unknown"].as_array().into_iter().flatten() {
-        if let Some(text) = words_of(&unknown["text"]) {
-            outcome.parts.push(Part::Unknown { room: words(&unknown["room"]), text });
+    // What her trace holds that she has not been told, whatever record holds it (`turn::untold`, the one derivation): a send that may or may not
+    // have gone out, a send refused or never made, a line set aside, a put refused. No other place tells these.
+    for item in record["untold"].as_array().into_iter().flatten() {
+        let room = words(&item["room"]);
+        match (item["kind"].as_str(), words_of(&item["text"])) {
+            (Some("unknown"), Some(text)) => outcome.parts.push(Part::Unknown { room, text }),
+            (Some("unsent"), Some(text)) => outcome.parts.push(Part::Unsent { room, text, reach: false }),
+            (Some("set_aside"), text) => outcome.parts.push(Part::SetAside { room, line: words(&item["sender"]).zip(text) }),
+            (Some("not_kept"), _) => outcome.parts.push(Part::NotKept),
+            _ => outcome.omitted.push(format!("an untold item she cannot be told truly: {item}")),
         }
     }
     let failed = record.get("failed").is_some() || decision.get("failed").is_some();
@@ -319,15 +324,9 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
         outcome.parts.push(Part::Failed);
         return Some(outcome);
     }
-    // A record the drain wrote when it set lines aside carries no decision: it says only which rooms' lines it left.
-    for set_aside in record["set_aside"].as_array().into_iter().flatten() {
-        outcome.parts.push(Part::SetAside { room: words(&set_aside["room"]), line: words(&set_aside["sender"]).zip(words_of(&set_aside["text"])) });
-    }
+    // A record the drain wrote when it set lines aside carries no decision.
     if record.get("set_aside").is_some() {
         return Some(outcome);
-    }
-    if record.get("put_refused").is_some() {
-        outcome.parts.push(Part::NotKept);
     }
     let room = words(&decision["room"]);
     // A draft refused as an echo is shown by no row: the echo's line quotes none of it, and a gap naming it quotes nothing.
@@ -345,20 +344,14 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     }
     // The row that tells each draft that did not go out, by its number (K63): a reach naming the draft is a clause of it.
     let mut rows: Vec<(&Value, usize)> = Vec::new();
-    // A said line is told by its receipt; one the actuator refused (T6) by the row of a line that did not go out, which
-    // `settle` holds to the receipts; one with neither is not told, and reported.
-    let refused_send = |line: &Value| record["refused_sends"].as_array().into_iter().flatten().any(|refused| refused["room"] == line["room"] && refused["text"] == line["text"]);
-    // A line whose send is unknown is told by `unknown`, from the record that settled it; its own record shows no receipt and no refusal.
-    let unknown_send = |line: &Value| record["unknown_sends"].as_array().into_iter().flatten().any(|sent| sent["room"] == line["room"] && sent["text"] == line["text"]);
+    // A said line is told by its receipt; one the actuator refused (T6) or left unknown by `untold`, from the record that settled it; one with
+    // none of these is not told, and reported.
+    let settled_send = |line: &Value| ["refused_sends", "unknown_sends"].iter().any(|field| record[*field].as_array().into_iter().flatten().any(|sent| sent["room"] == line["room"] && sent["text"] == line["text"]));
     for line in decision["said"].as_array().into_iter().flatten() {
         let went = receipts.iter().any(|posted| Some(posted.room.as_str()) == line["room"].as_str() && Some(posted.text.as_str()) == line["text"].as_str());
         match (went, words_of(&line["text"])) {
             (true, _) => {}
-            (false, Some(text)) if refused_send(line) => {
-                rows.push((&line["rests_on"]["draft"], outcome.parts.len()));
-                outcome.parts.push(Part::Unsent { room: words(&line["room"]), text, reach: false });
-            }
-            (false, _) if unknown_send(line) => {}
+            (false, _) if settled_send(line) => {}
             (false, _) => outcome.omitted.push(format!("a line said with no receipt that it went out: {}", line["text"])),
         }
     }
@@ -427,7 +420,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
         };
         // A reach in a line the decision said and no receipt shows went out: whether it reached the room is unknown, so
         // she is told neither that nothing happened nor that it did (I16.10), as the line itself is not told.
-        let unreceipted = |text: &str| decision["said"].as_array().into_iter().flatten().any(|line| line["text"].as_str() == Some(text) && !refused_send(line));
+        let unreceipted = |text: &str| decision["said"].as_array().into_iter().flatten().any(|line| line["text"].as_str() == Some(text));
         match (quote, sent) {
             (_, Some(at)) => {
                 unbacked.push(at);

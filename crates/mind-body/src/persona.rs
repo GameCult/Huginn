@@ -314,15 +314,9 @@ fn strikes(records: &[Value], event: &str) -> usize {
 }
 
 /// The write ahead of a send handed to the mouth: the record, its `handed` mark set, durable in her trace before the mouth is called. A record that
-/// cannot be written hands nothing over. An unknown already in the record carries its stamp, so a start killed after this write still tells her of it.
+/// cannot be written hands nothing over. An unknown already in the record carries its own stamp, so a start killed after this write still tells her of it.
 fn ahead<'a, C: Chat>(start: &'a Start<C>, key: &'a str) -> impl FnMut(&Value) -> bool + 'a {
-    move |record| {
-        let mut record = record.clone();
-        if record.get("unknown_sends").is_some() {
-            record["unknown_at"] = json!((start.clock)().to_rfc3339());
-        }
-        start.trace.record(key, &record).is_ok()
-    }
+    move |record| start.trace.record(key, record).is_ok()
 }
 
 fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
@@ -438,10 +432,9 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         let recorded_ms = record["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.timestamp_millis());
         let age = recorded_ms.map_or(i64::MAX, |at| (now.timestamp_millis() - at) / 1000);
         let key = record["key"].as_str().unwrap_or_default().to_owned();
-        deliver(&mouth, &mut record, if age > OWED_WINDOW_S { Pass::Past } else { Pass::Within }, &mut stalled, &mut ahead(start, &key));
+        deliver(&mouth, &mut record, if age > OWED_WINDOW_S { Pass::Past } else { Pass::Within }, now, &mut stalled, &mut ahead(start, &key));
         if let Some(unknown) = record["unknown_sends"].as_array() {
             eprintln!("mind-persona: {} owed send(s) got no answer within the time a repeat is safe, so whether they went out is unknown, and she is told at her next real turn: {unknown:?}", unknown.len());
-            record["unknown_at"] = json!(now.to_rfc3339());
         }
         if let Err(fault) = start.trace.record(record["key"].as_str().unwrap_or_default(), &record) {
             // The send stays owed in her trace, so the poll would start her again at every poll: the start fails as an outage, and the
@@ -522,12 +515,13 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
                         Err((fresh, why)) => {
                             put_refusals += 1;
                             turn.record["put_refused"] = json!(why);
+                            turn.record["put_refused_at"] = json!((start.clock)().to_rfc3339());
                             eprintln!("mind-persona: the put of turn {key} was refused twice: {why}");
                             state = fresh;
                         }
                     }
                 }
-                deliver(&mouth, &mut turn.record, Pass::Within, &mut stalled, &mut ahead(start, &record_key));
+                deliver(&mouth, &mut turn.record, Pass::Within, (start.clock)(), &mut stalled, &mut ahead(start, &record_key));
                 if turn.record.get("failed").is_none()
                     && let Err(fault) = start.trace.record(&record_key, &turn.record)
                 {

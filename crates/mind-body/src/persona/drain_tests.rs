@@ -71,6 +71,8 @@ struct FakeMouth {
     resend_unknown: Cell<bool>,
     /// The mouth vouches only for a resend of an id it was sent before, as the real one does (it remembers what it reached the PUT with).
     vouches_attempted: Cell<bool>,
+    /// Rooms where the homeserver is down before every PUT: the mouth answers `NotSent` for a send into them.
+    not_sent_rooms: RefCell<Vec<String>>,
     /// The mouth answers every send with this refusal.
     refuse: Cell<Option<crate::chat_client::Refusal>>,
     /// Every id a send came under, retries and deduped ones included.
@@ -84,6 +86,9 @@ impl Chat for Rc<FakeMouth> {
         Ok(ChatPending { persona: "eureka".into(), deliveries: self.held.borrow().iter().filter(|delivery| delivery.seq > after).take(self.page.get()).cloned().collect(), tail: Some(self.tail.borrow().clone()), tail_gaps: vec![] })
     }
     fn send(&self, request: &ChatSendRequest) -> Result<ChatSendReceipt> {
+        if self.not_sent_rooms.borrow().contains(&request.room_alias) {
+            return Ok(ChatSendReceipt { request_id: request.request_id.clone(), event_id: None, refusal: Some(crate::chat_client::Refusal::NotSent), newer: vec![] });
+        }
         let attempted = self.attempts.borrow().contains(&request.request_id);
         self.attempts.borrow_mut().push(request.request_id.clone());
         if let Some(refusal) = self.refuse.get() {
@@ -262,7 +267,7 @@ impl Rig {
         let dir = TempDir::new().unwrap();
         ControlWriter::open(dir.path().join("control.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
         SwarmWriter::open(dir.path().join("swarm.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
-        let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), down: RefCell::default(), sent: RefCell::default(), acks: RefCell::default(), reads: Cell::new(0), ack_fails: Cell::new(false), page: Cell::new(usize::MAX), tail: RefCell::default(), txn: RefCell::default(), forgot: Cell::new(false), answer_lost: Cell::new(false), resend_unknown: Cell::new(false), vouches_attempted: Cell::new(false), refuse: Cell::new(None), attempts: RefCell::default(), log: log.clone() });
+        let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), down: RefCell::default(), sent: RefCell::default(), acks: RefCell::default(), reads: Cell::new(0), ack_fails: Cell::new(false), page: Cell::new(usize::MAX), tail: RefCell::default(), txn: RefCell::default(), forgot: Cell::new(false), answer_lost: Cell::new(false), resend_unknown: Cell::new(false), vouches_attempted: Cell::new(false), refuse: Cell::new(None), attempts: RefCell::default(), not_sent_rooms: RefCell::default(), log: log.clone() });
         let store = Rc::new(FakeStore { stored: RefCell::new(control()), puts: RefCell::default(), outside: Cell::new(0), log: log.clone() });
         let trace = Rc::new(MemTrace { rows: RefCell::default(), fail_key: RefCell::default(), fail: Cell::new(false), allow: Cell::new(usize::MAX), log: log.clone() });
         Self { mouth, store, trace, log, dir, ticks: Rc::default() }
@@ -873,6 +878,69 @@ impl Model for Never {
 
 static VARIED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Soul s9 not-sent-past-window-untold. A send never handed over (the homeserver down before every PUT in its room) reaches the window while she has
+/// later turns elsewhere: it is refused as not sent, on its old record, and her words are in the prompt of her next real turn, which is not the last record's.
+#[test]
+fn t_l3_a_send_not_sent_past_the_window_is_told_at_her_next_real_turn_after_later_turns() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "hello")]);
+    rig.mouth.not_sent_rooms.borrow_mut().push(room(1));
+    rig.run(varying());
+    let owed_text = rig.trace.rows.borrow()[0].1["owed"][0]["text"].as_str().unwrap_or_default().to_owned();
+    assert!(!owed_text.is_empty());
+    rig.mouth.held.borrow_mut().push(line(2, &room(2), META, "over here"));
+    rig.run(scripted(false));
+    rig.ticks.set(rig.ticks.get() + 1800);
+    rig.run(Never);
+    assert_eq!(rig.trace.rows.borrow()[0].1["refused_sends"][0]["refusal"], "not_sent_past_the_window");
+    rig.mouth.not_sent_rooms.borrow_mut().clear();
+    rig.mouth.held.borrow_mut().push(line(3, &room(1), META, "did you get my hello?"));
+    let prompts = Rc::new(RefCell::new(Vec::new()));
+    rig.run(Spy { inner: scripted(false), prompts: prompts.clone() });
+    assert!(prompts.borrow().iter().any(|prompt| prompt.contains(&owed_text)), "her words are told at her next real turn: {:?}", prompts.borrow());
+    // Told once: the turn after has no word of it.
+    rig.mouth.held.borrow_mut().push(line(4, &room(1), META, "and now?"));
+    let later = Rc::new(RefCell::new(Vec::new()));
+    rig.run(Spy { inner: scripted(false), prompts: later.clone() });
+    assert!(!later.borrow().iter().any(|prompt| prompt.contains(&owed_text)), "told once: {:?}", later.borrow());
+}
+
+/// Soul s9 told-unknown-restamped. An unknown that has been told sits in a record that still owes a sibling; paying the sibling rewrites the record and keeps
+/// the unknown's first stamp, so it is not told again and its room is not held again.
+#[test]
+fn t_l3_a_told_unknown_keeps_its_first_stamp_when_its_record_is_rewritten() {
+    let rig = Rig::new(vec![]);
+    rig.mouth.vouches_attempted.set(true);
+    let at = Utc.timestamp_millis_opt(i64::try_from(BASE_MS).unwrap()).unwrap() - Duration::seconds(60);
+    rig.trace.rows.borrow_mut().push(("n0-t0".into(), json!({ "key": "n0-t0", "room": room(1), "held": [], "owed": [
+        { "id": "la:s0", "room": room(1), "text": "ZULU old line", "handed": true }, { "id": "la:s1", "room": room(1), "text": "YANKEE sibling" }], "posted": [], "refused_sends": [], "edited": [], "at": at.to_rfc3339() })));
+    rig.run(Never);
+    let first = rig.trace.rows.borrow()[0].1["unknown_sends"][0]["at"].clone();
+    assert!(first.is_string(), "stamped when it went unknown");
+    rig.mouth.held.borrow_mut().push(line(1, &room(1), META, "hello"));
+    let telling = Rc::new(RefCell::new(Vec::new()));
+    rig.run(Spy { inner: scripted(false), prompts: telling.clone() });
+    assert!(telling.borrow().iter().any(|prompt| prompt.contains("ZULU")), "told at her next real turn");
+    rig.run(Never);
+    let rows: Vec<Value> = rig.trace.rows.borrow().iter().map(|(_, record)| record.clone()).collect();
+    assert_eq!(rows[0]["unknown_sends"][0]["at"], first, "the rewrite that paid the sibling kept the first stamp: {}", rows[0]);
+    assert!(crate::projection::untold_rooms(&rows).is_empty(), "its room is not held again");
+    assert!(texts(&rig, &room(1)).iter().any(|text| text == "YANKEE sibling"), "the sibling was paid");
+    rig.mouth.held.borrow_mut().push(line(2, &room(1), META, "are you there?"));
+    let again = Rc::new(RefCell::new(Vec::new()));
+    rig.run(Spy { inner: scripted(false), prompts: again.clone() });
+    assert!(!again.borrow().iter().any(|prompt| prompt.contains("ZULU")), "told once, not again after the rewrite: {:?}", again.borrow());
+}
+
+/// Soul s9 ahead-trace-failure-unpinned (mutant S1). A write ahead her trace refuses stops the mouth call: nothing is handed over that her record does not say.
+#[test]
+fn t_l3_a_write_ahead_her_trace_refuses_stops_the_mouth_call() {
+    let rig = Rig::new(vec![]);
+    unhanded_record(&rig, "n0-t0", 60, &[("l1:s0", &room(1), "hello")]);
+    rig.trace.allow.set(0);
+    assert!(matches!(rig.run(Never), Outcome::Failed(_)), "the start cannot rewrite its record");
+    assert!(rig.mouth.attempts.borrow().is_empty() && rig.mouth.sent.borrow().is_empty(), "no PUT was attempted: {:?}", rig.mouth.attempts.borrow());
+}
+
 /// A model whose words differ on every render, as a live one's do.
 fn varying() -> Scripted {
     Scripted::new(|_| format!("He nods. <typed>Answer number {}.</typed>", VARIED.fetch_add(1, std::sync::atomic::Ordering::SeqCst))).interpreting(drafted_lines)
@@ -1018,7 +1086,7 @@ fn t_l3_a_send_with_no_answer_in_the_window_is_recorded_unknown_stamped_and_not_
         let rows = rig.trace.rows.borrow();
         let record = &rows[0].1;
         assert_eq!(record["unknown_sends"][0]["room"], MINDS);
-        assert!(record["unknown_at"].is_string(), "{record}");
+        assert!(record["unknown_sends"][0]["at"].is_string(), "{record}");
         assert!(record.get("owed").is_none() && record["posted"] == json!([]) && record["refused_sends"] == json!([]), "{record}");
     }
     assert_eq!(rig.mouth.sent.borrow().len(), 1, "nothing was posted twice");
@@ -1040,7 +1108,7 @@ fn t_l3_words_in_the_room_are_never_a_receipt() {
         let record = rig.trace.rows.borrow()[0].1.clone();
         assert_eq!(record["posted"], json!([]), "{name}: the tail proves nothing: {record}");
         assert_eq!(record["unknown_sends"][0]["text"], owed, "{name}: {record}");
-        assert!(record["refused_sends"] == json!([]) && record["unknown_at"].is_string(), "{name}: {record}");
+        assert!(record["refused_sends"] == json!([]) && record["unknown_sends"][0]["at"].is_string(), "{name}: {record}");
         assert!(rig.mouth.sent.borrow().is_empty(), "{name}: past the window nothing is sent");
     }
 }
@@ -1252,10 +1320,10 @@ fn t_l3_a_resend_the_mouth_cannot_vouch_for_is_unknown_holds_its_room_and_is_tol
     rig.run(Never);
     let rows: Vec<Value> = rig.trace.rows.borrow().iter().map(|(_, record)| record.clone()).collect();
     assert_eq!(rows[0]["unknown_sends"][0]["text"], "the old line", "{}", rows[0]);
-    assert!(rows[0].get("owed").is_none() && rows[0]["refused_sends"] == json!([]) && rows[0].get("unknown_at").is_some(), "unknown, neither refused nor owed: {}", rows[0]);
+    assert!(rows[0].get("owed").is_none() && rows[0]["refused_sends"] == json!([]) && rows[0]["unknown_sends"][0].get("at").is_some(), "unknown, neither refused nor owed: {}", rows[0]);
     assert_eq!(rig.mouth.attempts.borrow().len(), 1, "the newer line was not tried in the held room: {:?}", rig.mouth.attempts.borrow());
     assert!(rows[1]["owed"].as_array().is_some_and(|owed| owed.len() == 1), "it stays owed");
-    assert!(crate::projection::history(&rows).last_outcome.is_some_and(|last| last["unknown"][0]["text"] == "the old line"), "she is told");
+    assert!(crate::projection::history(&rows).last_outcome.is_some_and(|last| last["untold"][0]["text"] == "the old line"), "she is told");
 }
 
 /// Soul s8 held-send-never-vouched. A send held back behind another's lost answer was never handed to the mouth, so it is not repeated with `resend`,
@@ -1418,5 +1486,5 @@ fn t_l3_a_write_ahead_carries_the_stamp_of_an_unknown_the_record_already_holds()
     let Outcome::Failed(_) = rig.run(Never) else { panic!("the rewrite cannot land") };
     let record = rig.trace.rows.borrow()[0].1.clone();
     assert_eq!(record["unknown_sends"][0]["text"], "one", "{record}");
-    assert!(record["unknown_at"].is_string(), "the unknown is told even if the start dies here: {record}");
+    assert!(record["unknown_sends"][0]["at"].is_string(), "the unknown is told even if the start dies here: {record}");
 }
