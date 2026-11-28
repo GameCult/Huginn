@@ -315,7 +315,7 @@ fn t_l2_drain_acks_after_decision() {
     assert_eq!(*rig.mouth.acks.borrow(), [1, 3], "each ack stops below the first waking line of a room not yet decided");
     let log = rig.log();
     let events: Vec<&str> = log.iter().map(String::as_str).filter(|event| *event != "put").collect();
-    assert_eq!(events, ["trace", "send", "trace", "ack", "trace", "send", "trace", "ack"], "each turn's record is written before its send, receipts follow, and the ack follows them: {log:?}");
+    assert_eq!(events, ["trace", "trace", "send", "trace", "ack", "trace", "trace", "send", "trace", "ack"], "each turn's record is written before its send, the send's mark just before the mouth, receipts follow, and the ack follows them: {log:?}");
     let ids: Vec<String> = rig.mouth.sent.borrow().iter().map(|request| request.request_id.clone()).collect();
     assert_eq!(ids.len(), 2);
     assert_eq!(ids, ["l$e1:s0", "l$e2:s0"], "a send is named by the line it answers");
@@ -910,7 +910,7 @@ fn t_l2_a_send_that_did_not_answer_goes_out_again_as_recorded_and_the_model_is_n
 #[test]
 fn t_l2_a_trace_that_dies_after_the_send_repeats_the_recorded_words_not_new_ones() {
     let rig = Rig::new(vec![line(1, &room(1), META, "hello")]);
-    rig.trace.allow.set(1);
+    rig.trace.allow.set(2); // the decision and the mark land; the receipts do not
     rig.run(varying());
     rig.trace.allow.set(usize::MAX);
     let first = texts(&rig, &room(1));
@@ -1032,7 +1032,7 @@ fn t_l3_words_in_the_room_are_never_a_receipt() {
     for (name, said, owed) in [("prefix", "Thanks!", "Thanks! I will read the PR tonight."), ("identical", "On it.", "On it."), ("ellipsis-only", "\u{2026}", "Anything at all."), ("clipped-real", "Thanks! I will read\u{2026}", "Thanks! I will read the PR tonight.")] {
         let rig = Rig::new(vec![line(1, &room(1), META, "hello")]);
         let at = Utc.timestamp_millis_opt(i64::try_from(BASE_MS).unwrap()).unwrap();
-        rig.trace.rows.borrow_mut().push(("n0-t0".into(), json!({ "key": "n0-t0", "room": room(1), "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": room(1), "text": owed }], "posted": [], "refused_sends": [], "at": at.to_rfc3339() })));
+        rig.trace.rows.borrow_mut().push(("n0-t0".into(), json!({ "key": "n0-t0", "room": room(1), "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": room(1), "text": owed, "handed": true }], "posted": [], "refused_sends": [], "at": at.to_rfc3339() })));
         rig.mouth.tail.borrow_mut().push(crate::chat_client::TailLine { room: room(1), event_id: "$later".into(), at_unix_ms: BASE_MS + 600_000, sender: "@eureka:gamecult.org".into(), form: Form::Message, basis: None, body: said.into(), reply_to: Default::default() });
         rig.mouth.forgot.set(true);
         rig.ticks.set(3600);
@@ -1375,7 +1375,6 @@ fn t_l3_after_an_unknown_in_her_dm_every_later_reply_posts() {
     // And again, a later line and her reply to it.
     rig.mouth.held.borrow_mut().push(line(2, &room(1), META, "are you there?"));
     rig.run(scripted(false));
-    rig.run(Never);
     let rows: Vec<Value> = rig.trace.rows.borrow().iter().map(|(_, record)| record.clone()).collect();
     let said = texts(&rig, &room(1));
     assert_eq!(said.len(), 3, "the newer line, her reply to the first line and her reply to the second: {said:?}");

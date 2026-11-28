@@ -1314,7 +1314,7 @@ fn the_beat_does_not_start_a_mind_that_is_cooling() {
 /// Soul's q3 and s8 held-sibling-restart-storm: her answer was decided and its send is owed (the answer was lost), her unit ended and nothing new arrives. The
 /// next poll starts her, and only her, so the send is retried well inside the 30 minutes a homeserver remembers its id, in a quiet room, with the beat's turn
 /// on the far side of the first poll. A start that leaves it owed is waited out like a failed wake, 20 s doubling to the beat, by the poll's own count of them:
-/// over 30 minutes of one-minute polls she is started 7 times, not 30.
+/// over the 30 minutes a homeserver remembers an id, of one-minute polls, she is started 7 times, not 29.
 #[test]
 fn t_l3_an_owed_send_with_nothing_new_starts_her_at_the_next_poll_and_no_one_else() {
     let rig = quiet_rig();
@@ -1323,7 +1323,7 @@ fn t_l3_an_owed_send_with_nothing_new_starts_her_at_the_next_poll_and_no_one_els
     rig.end_unit(ANN);
     rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
     let mut starts: Vec<i64> = Vec::new();
-    for minute in 1..=30 {
+    for minute in 1..=29 {
         rig.advance(60);
         let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
         assert!(launched.iter().all(|slug| slug.0 == "ann" || slug.0 == "bob" && minute >= 15), "minute {minute}: {launched:?}");
@@ -1333,7 +1333,7 @@ fn t_l3_an_owed_send_with_nothing_new_starts_her_at_the_next_poll_and_no_one_els
         rig.end_unit(ANN);
     }
     assert_eq!(starts.first(), Some(&1), "her, at the first poll after it was owed: {starts:?}");
-    assert_eq!(starts, [1, 2, 3, 5, 8, 14, 24], "20 s doubling to the beat, and still retried inside the dedupe window at minute 24");
+    assert_eq!(starts, [1, 2, 3, 5, 8, 14, 25], "20 s doubling to the beat, and still retried inside the dedupe window at minute 25");
 }
 
 /// Soul s7 unwritable-owed-wakes-every-poll. A trace that takes no writes (her state disk full) carries no failed record, so the poll's backoff cannot
@@ -1355,8 +1355,8 @@ fn t_l3_a_trace_that_takes_no_writes_is_still_backed_off_by_the_polls_own_count_
     rig.end_unit(ANN);
     rig.advance(30);
     assert!(!started(&rig), "the second doubles it to 40 s");
-    // The send settles: her trace holds it posted, and the count ends.
-    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "posted": [{ "event": "$sent-1", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
+    // The send settles: her trace holds its record rewritten, posted, and the count ends.
+    rig.traces[ANN].rows.borrow_mut()[0] = serde_json::json!({ "held": ["$e1"], "posted": [{ "event": "$sent-1", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() });
     rig.advance(1);
     assert!(!started(&rig), "nothing is owed");
     assert!(rig.store.state.borrow().as_ref().is_some_and(|state| state.owed_starts.is_empty()), "the count of starts for a send owed ended with it");

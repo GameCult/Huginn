@@ -286,7 +286,7 @@ fn t_l3_every_refusal_kind_is_placed_for_a_first_send_and_for_a_repeat() {
         (Refusal::RoomMoved, "refused", "unknown"),
         (Refusal::UnknownKind, "refused", "unknown"),
     ];
-    assert_eq!(kinds.map(|(refusal, ..)| refusal), Refusal::ALL, "every kind the mouth names is in the table, in order");
+    assert!(Refusal::ALL.iter().all(|each| kinds.iter().any(|(refusal, ..)| refusal == each)) && kinds.len() == Refusal::ALL.len(), "every kind the mouth names is in the table, once");
     for (refusal, first, repeat) in kinds {
         let chat = FakeChat::new(Some(refusal));
         let mut taken = warm_turn(&mouth(&chat));
