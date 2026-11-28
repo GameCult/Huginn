@@ -618,7 +618,7 @@ fn standings_of(rows: &[Row], state: &HeartbeatState, now: DateTime<Utc>, config
             let last = state.last_turn_at.get(&row.slug().0).copied();
             Standing {
                 slug: row.slug().0.clone(),
-                eligible: row.idle(),
+                eligible: row.idle() && !row.cooling(now, config.beat_s),
                 waited_s: last.map(|turn| u64::try_from((now - turn).num_seconds()).unwrap_or(0)),
                 last_turn_ms: last.map(|turn| turn.timestamp_millis()),
                 // The seam for topic subscriptions (a later cut): a Mind's nearest subscription scores her deliveries here.
@@ -904,7 +904,7 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
     let minds: Vec<String> = config.personas.iter().map(|mind| mind.matrix_id.clone()).collect();
     // A Mind whose start failed on a line the floor gave her passes it on: the next of the pick takes it in the same poll. One whose
     // last wakes failed is waited out (`cooling`) and passes the floor on likewise.
-    let mut passed_over: Vec<String> = rows.iter().filter(|row| row.cooling(now, beat_s)).map(|row| row.slug().0.clone()).collect();
+    let mut passed_over: Vec<String> = Vec::new();
     let mut tried: Vec<usize> = Vec::new();
     'floor: loop {
         let floor = floors(&rows, &state, now, config, &minds, &passed_over).won;

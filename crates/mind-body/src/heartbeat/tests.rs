@@ -1293,3 +1293,19 @@ fn a_claim_survives_a_trace_that_cannot_be_read() {
     assert_eq!(rig.store.state.borrow().clone().unwrap().handled_mentions, ["ann:$e1"]);
 }
 
+/// Soul's p7: the beat waits out a Mind's failed wakes as the poll does.
+#[test]
+fn the_beat_does_not_start_a_mind_that_is_cooling() {
+    let rig = quiet_rig();
+    rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
+    rig.poll();
+    rig.fail_turn(ANN);
+    rig.advance(5);
+    let now = rig.now();
+    rig.with_state(|state| {
+        state.last_beat_at = now - Duration::seconds(i64::from(BEAT_S) + 1);
+        state.last_turn_at.insert("bob".into(), now);
+    });
+    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+    assert!(!launched.iter().any(|slug| slug.0 == "ann"), "{launched:?}");
+}
