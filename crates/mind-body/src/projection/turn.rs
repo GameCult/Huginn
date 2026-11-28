@@ -82,7 +82,7 @@ pub(crate) struct Taken {
 /// One turn: `decide`, then `deliver`.
 pub(crate) fn take(organs: &Organs, request: &Request, actuator: &dyn Actuator, key: &str, now: DateTime<Utc>) -> Taken {
     let mut taken = decide(organs, request, key, now);
-    deliver(actuator, &mut taken.record, None);
+    deliver(actuator, &mut taken.record, false, &mut BTreeSet::new());
     taken
 }
 
@@ -135,16 +135,15 @@ pub(crate) fn decide(organs: &Organs, request: &Request, key: &str, now: DateTim
     Taken { report, record, state }
 }
 
-/// Answers, for one owed send, the event of her own line already in the room: that send's receipt.
-pub(crate) type Landed<'a> = &'a dyn Fn(&Value) -> Option<String>;
-
 /// Settles what `record` owes through `actuator`: each owed send is posted, refused (a refusal is an answer) or, when no answer
-/// came, still owed. The amendments follow once nothing
-/// is owed. A record that owes nothing is the shape the simulator and the mouth share.
+/// came, still owed. The only receipt is the mouth's answer to a send, an event id; her lines in the room's tail are never one. The
+/// amendments follow once nothing is owed. A record that owes nothing is the shape the simulator and the mouth share.
 ///
-/// With `give_up` (a record older than the homeserver remembers its ids) nothing is sent: `give_up` answers, for each owed send, the
-/// event of her own line already in the room, which is that send's receipt; a send with none is refused `owed_too_old`.
-pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, give_up: Option<Landed>) {
+/// A send is made under its recorded id, so the homeserver answers a repeat with the original event. `window_passed` (the record is older
+/// than the homeserver remembers an id) sends nothing: each owed send is recorded in `unknown_sends`, neither posted nor refused, and
+/// she is told it may or may not have gone out. `stalled` holds the rooms whose earlier send got no answer in this start: nothing is
+/// sent into them after it, so her lines never arrive out of order, and a send not sent stays owed.
+pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, window_passed: bool, stalled: &mut BTreeSet<String>) {
     let owed: Vec<Value> = record["owed"].as_array().cloned().unwrap_or_default();
     let mut still = Vec::new();
     for send in owed {
@@ -154,11 +153,25 @@ pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, give_up: Opti
             None => json!({ "room": room, "text": text, "refusal": why }),
         };
         let mentions: Vec<String> = send["mentions"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-        let sent = if let Some(landed) = give_up { landed(&send).map_or_else(|| Sent::Refused("owed_too_old".to_owned()), Sent::Posted) } else { actuator.send(send["id"].as_str().unwrap_or_default(), room, text, send["in_reply_to"].as_str(), &mentions) };
-        match sent {
+        if window_passed {
+            let unknown = json!({ "room": room, "text": text });
+            match record["unknown_sends"].as_array_mut() {
+                Some(unknowns) => unknowns.push(unknown),
+                None => record["unknown_sends"] = json!([unknown]),
+            }
+            continue;
+        }
+        if stalled.contains(room) {
+            still.push(send);
+            continue;
+        }
+        match actuator.send(send["id"].as_str().unwrap_or_default(), room, text, send["in_reply_to"].as_str(), &mentions) {
             Sent::Posted(event) => record["posted"].as_array_mut().into_iter().for_each(|posted| posted.push(json!({ "event": event, "room": room, "text": text }))),
             Sent::Refused(why) => record["refused_sends"].as_array_mut().into_iter().for_each(|refused| refused.push(refusal(&why))),
-            Sent::Lost => still.push(send),
+            Sent::Lost => {
+                stalled.insert(room.to_owned());
+                still.push(send);
+            }
         }
     }
     if still.is_empty() {
@@ -220,15 +233,22 @@ pub(crate) struct Past {
     pub last_wake: Option<DateTime<Utc>>,
 }
 
-/// The sends her trace shows given up (`owed_too_old`) that no wake of hers has followed since: each a `{room, text}`, told once, at her next
-/// wake. A record gives up when it is rewritten, so it is told by when it gave up (`gave_up_at`), not by where it sits in the trace.
-fn given_up(records: &[Value]) -> Vec<Value> {
+/// Whether any record of hers still owes a send.
+pub(crate) fn owes(records: &[Value]) -> bool {
+    records.iter().any(|record| record.get("failed").is_none() && record["owed"].as_array().is_some_and(|owed| !owed.is_empty()))
+}
+
+/// The sends her trace shows unknown (`unknown_sends`) that no real turn of hers has followed since: each a `{room, text}`, told once, at her
+/// next real turn. A record is rewritten when its sends are settled, so it is told by when it was (`unknown_at`), not by where it sits in the
+/// trace. A real turn is a record that decided something: a failed turn, a record that only set lines aside and a rewrite that settled a
+/// send are none.
+fn unknown(records: &[Value]) -> Vec<Value> {
     let at = |record: &Value, field: &str| record[field].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
-    let last_wake = records.iter().filter(|record| record.get("failed").is_none() && record.get("gave_up_at").is_none()).filter_map(|record| at(record, "at")).max();
+    let last_wake = records.iter().filter(|record| record.get("failed").is_none() && record.get("set_aside").is_none()).filter_map(|record| at(record, "at")).max();
     let mut told = Vec::new();
     for record in records.iter().filter(|record| record.get("failed").is_none()) {
-        if at(record, "gave_up_at").is_some_and(|gave| last_wake.is_none_or(|wake| wake < gave)) {
-            told.extend(record["refused_sends"].as_array().into_iter().flatten().filter(|refused| refused["refusal"] == "owed_too_old").map(|refused| json!({ "room": refused["room"], "text": refused["text"] })));
+        if at(record, "unknown_at").is_some_and(|gave| last_wake.is_none_or(|wake| wake < gave)) {
+            told.extend(record["unknown_sends"].as_array().into_iter().flatten().map(|sent| json!({ "room": sent["room"], "text": sent["text"] })));
         }
     }
     told
@@ -242,9 +262,9 @@ pub(crate) fn history(records: &[Value]) -> Past {
     recent.drain(..recent.len().saturating_sub(RECENT));
     Past {
         last_outcome: records.last().cloned().map(|mut last| {
-            let given_up = given_up(records);
-            if !given_up.is_empty() {
-                last["given_up"] = json!(given_up);
+            let unknown = unknown(records);
+            if !unknown.is_empty() {
+                last["unknown"] = json!(unknown);
             }
             last
         }),

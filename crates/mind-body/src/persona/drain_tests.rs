@@ -63,6 +63,8 @@ struct FakeMouth {
     /// The transactions the homeserver remembers, by id, and the event each made; `forgot` is its memory expiring.
     txn: RefCell<BTreeMap<String, String>>,
     forgot: Cell<bool>,
+    /// The rooms whose sends fail on the way, as a homeserver that is down does.
+    down: RefCell<Vec<String>>,
     /// The next send lands and its answer is lost on the way back.
     answer_lost: Cell<bool>,
     /// Every id a send came under, retries and deduped ones included.
@@ -77,6 +79,9 @@ impl Chat for Rc<FakeMouth> {
     }
     fn send(&self, request: &ChatSendRequest) -> Result<ChatSendReceipt> {
         self.attempts.borrow_mut().push(request.request_id.clone());
+        if self.down.borrow().contains(&request.room_alias) {
+            bail!("the homeserver did not answer");
+        }
         let remembered = self.txn.borrow().get(&request.request_id).cloned();
         if let Some(event) = remembered.filter(|_| !self.forgot.get()) {
             return Ok(ChatSendReceipt { request_id: request.request_id.clone(), event_id: Some(event), refusal: None, newer: vec![] });
@@ -242,7 +247,7 @@ impl Rig {
         let dir = TempDir::new().unwrap();
         ControlWriter::open(dir.path().join("control.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
         SwarmWriter::open(dir.path().join("swarm.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
-        let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), sent: RefCell::default(), acks: RefCell::default(), reads: Cell::new(0), ack_fails: Cell::new(false), page: Cell::new(usize::MAX), tail: RefCell::default(), txn: RefCell::default(), forgot: Cell::new(false), answer_lost: Cell::new(false), attempts: RefCell::default(), log: log.clone() });
+        let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), down: RefCell::default(), sent: RefCell::default(), acks: RefCell::default(), reads: Cell::new(0), ack_fails: Cell::new(false), page: Cell::new(usize::MAX), tail: RefCell::default(), txn: RefCell::default(), forgot: Cell::new(false), answer_lost: Cell::new(false), attempts: RefCell::default(), log: log.clone() });
         let store = Rc::new(FakeStore { stored: RefCell::new(control()), puts: RefCell::default(), outside: Cell::new(0), log: log.clone() });
         let trace = Rc::new(MemTrace { rows: RefCell::default(), fail: Cell::new(false), allow: Cell::new(usize::MAX), log: log.clone() });
         Self { mouth, store, trace, log, dir, ticks: Rc::default() }
@@ -914,10 +919,10 @@ fn t_l2_a_trace_that_cannot_be_written_sends_nothing_and_acks_nothing() {
     assert!(rig.held_seqs().is_empty());
 }
 
-/// The homeserver forgets a transaction id after 30 to 60 minutes, so a send still owed after that is given up and refused
-/// `owed_too_old`, never posted again, and the line is decided. (Soul s3 send-id-dedupe-window.)
+/// The homeserver forgets a transaction id after 30 to 60 minutes, so a send still owed after that is recorded unknown, never posted
+/// again, and the line is decided. (Soul s3 send-id-dedupe-window.)
 #[test]
-fn t_l2_a_send_owed_past_the_homeservers_memory_is_given_up_and_posts_nothing_twice() {
+fn t_l2_a_send_owed_past_the_homeservers_memory_is_unknown_and_posts_nothing_twice() {
     let rig = Rig::new(vec![line(1, &room(1), META, "hello")]);
     rig.mouth.answer_lost.set(true);
     rig.run(scripted(false));
@@ -928,7 +933,8 @@ fn t_l2_a_send_owed_past_the_homeservers_memory_is_given_up_and_posts_nothing_tw
     rig.run(Never);
     assert_eq!(rig.mouth.sent.borrow().len(), 1, "no second post, though the homeserver forgot the id");
     let record = rig.trace.rows.borrow()[0].1.clone();
-    assert_eq!(record["refused_sends"][0]["refusal"], "owed_too_old", "{record}");
+    assert_eq!(record["unknown_sends"][0]["text"], rig.mouth.sent.borrow()[0].text, "{record}");
+    assert!(record["refused_sends"].as_array().is_some_and(Vec::is_empty) && record["posted"].as_array().is_some_and(Vec::is_empty), "neither posted nor refused: {record}");
     assert!(rig.held_seqs().is_empty(), "the line is decided");
 }
 
@@ -984,41 +990,122 @@ fn t_l3_the_ack_stays_below_a_line_whose_send_is_still_owed() {
     assert_eq!(rig.held_seqs(), [1, 2], "the ack stops below the owed line though her trace holds it decided, and the line after it waits with it");
 }
 
-/// A send owed past the homeserver's memory whose line is not in the room is given up: told to her, logged, never re-asked.
+/// A send owed past the homeserver's memory is recorded unknown, stamped and logged, and never decided or sent again.
 #[test]
-fn t_l3_a_send_given_up_is_recorded_stamped_and_not_decided_again() {
+fn t_l3_a_send_with_no_answer_in_the_window_is_recorded_unknown_stamped_and_not_decided_again() {
     let rig = Rig::new(vec![line(1, MINDS, "@deru:gamecult.org", "hello all")]);
     rig.mouth.answer_lost.set(true);
     rig.run_woken(scripted(false), &["$e1"]);
-    rig.mouth.tail.borrow_mut().clear();
     rig.mouth.forgot.set(true);
     rig.ticks.set(rig.ticks.get() + 3600);
     rig.run_woken(Never, &["$e1"]);
-    let rows = rig.trace.rows.borrow();
-    let record = &rows[0].1;
-    assert_eq!(record["refused_sends"][0]["refusal"], "owed_too_old");
-    assert!(record["gave_up_at"].is_string(), "{record}");
-    assert!(record.get("owed").is_none());
+    {
+        let rows = rig.trace.rows.borrow();
+        let record = &rows[0].1;
+        assert_eq!(record["unknown_sends"][0]["room"], MINDS);
+        assert!(record["unknown_at"].is_string(), "{record}");
+        assert!(record.get("owed").is_none() && record["posted"] == json!([]) && record["refused_sends"] == json!([]), "{record}");
+    }
     assert_eq!(rig.mouth.sent.borrow().len(), 1, "nothing was posted twice");
+    assert_eq!(rig.trace.rows.borrow().len(), 1, "the line stays decided by its one record");
 }
 
-/// Soul's p8: the post landed and its receipt rewrite died; a start past the window finds her own line in the room, and the line is
-/// recorded as posted, never as refused.
+/// Soul's q1: words in the room's tail are never proof that a send posted. Her later line whose words are a prefix of the owed
+/// send's, the same words, a bare ellipsis or a clipped real line each leave the send unknown, never posted, never sent again.
 #[test]
-fn t_l3_a_send_that_landed_is_never_recorded_refused() {
+fn t_l3_words_in_the_room_are_never_a_receipt() {
+    for (name, said, owed) in [("prefix", "Thanks!", "Thanks! I will read the PR tonight."), ("identical", "On it.", "On it."), ("ellipsis-only", "\u{2026}", "Anything at all."), ("clipped-real", "Thanks! I will read\u{2026}", "Thanks! I will read the PR tonight.")] {
+        let rig = Rig::new(vec![line(1, &room(1), META, "hello")]);
+        let at = Utc.timestamp_millis_opt(i64::try_from(BASE_MS).unwrap()).unwrap();
+        rig.trace.rows.borrow_mut().push(("n0-t0".into(), json!({ "key": "n0-t0", "room": room(1), "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": room(1), "text": owed }], "posted": [], "refused_sends": [], "at": at.to_rfc3339() })));
+        rig.mouth.tail.borrow_mut().push(crate::chat_client::TailLine { room: room(1), event_id: "$later".into(), at_unix_ms: BASE_MS + 600_000, sender: "@eureka:gamecult.org".into(), form: Form::Message, basis: None, body: said.into(), reply_to: Default::default() });
+        rig.mouth.forgot.set(true);
+        rig.ticks.set(3600);
+        rig.run(Never);
+        let record = rig.trace.rows.borrow()[0].1.clone();
+        assert_eq!(record["posted"], json!([]), "{name}: the tail proves nothing: {record}");
+        assert_eq!(record["unknown_sends"][0]["text"], owed, "{name}: {record}");
+        assert!(record["refused_sends"] == json!([]) && record["unknown_at"].is_string(), "{name}: {record}");
+        assert!(rig.mouth.sent.borrow().is_empty(), "{name}: past the window nothing is sent");
+    }
+}
+
+/// Within the window a retry goes out under the recorded id, and the homeserver's answer to it, the event the first try made, is the
+/// receipt: posted with that event id, and nothing posted twice.
+#[test]
+fn t_l3_a_retry_under_the_recorded_id_is_receipted_by_the_event_the_mouth_answers_with() {
     let rig = Rig::new(vec![line(1, &room(1), META, "hello")]);
-    rig.trace.allow.set(1);
+    rig.mouth.answer_lost.set(true);
     rig.run(scripted(false));
-    assert_eq!(rig.mouth.sent.borrow().len(), 1);
-    rig.trace.allow.set(usize::MAX);
-    rig.mouth.forgot.set(true);
-    rig.ticks.set(rig.ticks.get() + 1900);
     rig.run(Never);
-    let rows = rig.trace.rows.borrow();
-    let record = &rows[0].1;
-    assert!(record["refused_sends"].as_array().is_some_and(Vec::is_empty), "{record}");
-    assert_eq!(record["posted"].as_array().map(Vec::len), Some(1), "{record}");
-    assert_eq!(rig.mouth.sent.borrow().len(), 1);
+    let record = rig.trace.rows.borrow()[0].1.clone();
+    assert_eq!(record["posted"][0]["event"], "$sent-1", "{record}");
+    assert_eq!(rig.mouth.sent.borrow().len(), 1, "one post");
+    assert_eq!(rig.mouth.attempts.borrow().len(), 2, "tried twice");
+    assert!(record.get("owed").is_none() && record.get("unknown_sends").is_none(), "{record}");
+}
+
+/// Soul's q2: a send that is unknown is told at her next real turn exactly once, even when a start set a struck line aside before
+/// that turn, and after failed wakes.
+#[test]
+fn t_l3_an_unknown_send_is_told_at_her_next_real_turn_exactly_once_though_a_line_was_set_aside_between() {
+    for aside in [false, true] {
+        let rig = Rig::new(vec![line(1, MINDS, "@deru:gamecult.org", "hello all")]);
+        rig.mouth.answer_lost.set(true);
+        rig.run_woken(scripted(false), &["$e1"]);
+        rig.mouth.forgot.set(true);
+        rig.ticks.set(rig.ticks.get() + 3600);
+        rig.run_woken(Never, &["$e1"]);
+        let records = |rig: &Rig| rig.trace.rows.borrow().iter().map(|(_, record)| record.clone()).collect::<Vec<Value>>();
+        if aside {
+            rig.mouth.held.borrow_mut().push(line(2, &room(2), META, "FAILME x"));
+            rig.run(failing(REFUSED));
+            rig.run(failing(REFUSED));
+        }
+        rig.mouth.held.borrow_mut().push(line(3, &room(3), META, "hi"));
+        rig.run(failing(REFUSED));
+        assert_eq!(set_aside(&rig), aside, "the struck line was set aside before the turn");
+        let all = records(&rig);
+        let before_turn: Vec<Value> = all.iter().filter(|record| record["room"] != json!(room(3))).cloned().collect();
+        let told = |records: &[Value]| crate::projection::history(records).last_outcome.map(|last| last["unknown"].clone());
+        assert_eq!(told(&before_turn), Some(json!([{ "room": MINDS, "text": rig.mouth.sent.borrow()[0].text }])), "aside={aside}: told at her next turn");
+        rig.run(scripted(false));
+        assert_eq!(told(&records(&rig)), Some(Value::Null), "aside={aside}: told once");
+    }
+}
+
+/// A send that got no answer holds back every later send into its room for the rest of the start, so her lines never arrive out of
+/// order; another room's sends are not held.
+#[test]
+fn t_l3_a_send_with_no_answer_holds_back_what_is_newer_in_its_room_only() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "hello")]);
+    rig.mouth.down.borrow_mut().push(room(1));
+    rig.run(varying());
+    assert_eq!(owed_of(&rig).len(), 1, "the first send is owed");
+    rig.mouth.held.borrow_mut().push(line(2, &room(1), META, "again"));
+    rig.mouth.held.borrow_mut().push(line(3, &room(2), META, "elsewhere"));
+    rig.run(varying());
+    assert_eq!(texts(&rig, &room(2)).len(), 1, "another room's send is not held");
+    assert!(texts(&rig, &room(1)).is_empty(), "nothing newer than the lost send reached its room");
+    let ids = rig.mouth.attempts.borrow().clone();
+    assert_eq!(ids.iter().filter(|id| id.starts_with("l$e1")).count(), 2, "the owed send was retried once: {ids:?}");
+    assert!(!ids.iter().any(|id| id.starts_with("l$e2")), "the newer send was not even tried in her room: {ids:?}");
+    rig.mouth.down.borrow_mut().clear();
+    rig.run(Never);
+    let order: Vec<String> = rig.mouth.sent.borrow().iter().filter(|request| request.room_alias == room(1)).map(|request| request.request_id.clone()).collect();
+    assert_eq!(order.len(), 2, "both arrive once the homeserver answers: {order:?}");
+    assert!(order[0].starts_with("l$e1") && order[1].starts_with("l$e2"), "in the order she decided them: {order:?}");
+}
+
+/// A start that only pays a send owed takes no beat turn on top of it.
+#[test]
+fn t_l3_a_start_that_paid_a_send_owed_takes_no_beat_turn() {
+    let rig = Rig::new(vec![]);
+    let at = Utc.timestamp_millis_opt(i64::try_from(BASE_MS).unwrap()).unwrap();
+    rig.trace.rows.borrow_mut().push(("n0-t0".into(), json!({ "key": "n0-t0", "room": room(1), "held": [], "owed": [{ "id": "b1-t0:s0", "room": room(1), "text": "good morning" }], "posted": [], "refused_sends": [], "at": at.to_rfc3339() })));
+    rig.run(Never);
+    assert_eq!(texts(&rig, &room(1)), ["good morning"]);
+    assert_eq!(rig.trace.rows.borrow().len(), 1, "no new record: the model was not asked");
 }
 
 /// Soul's p9: a record that cannot be written puts nothing; the retry applies her memory of the turn once.

@@ -15,7 +15,9 @@
 //! Write ahead: the record of a decision, each line's words and send id (`owed`), is durable before any of it is sent, and a record
 //! that cannot be written sends nothing. The receipts rewrite the same record. A send whose answer never came stays owed, and the next
 //! start sends it again as recorded, under the recorded id, without asking the model; one owed longer than the homeserver remembers
-//! a transaction (`OWED_WINDOW_S`) is given up instead of risking a second post. Her record is appended after the put, refused or not.
+//! a transaction (`OWED_WINDOW_S`) is recorded in `unknown_sends` instead of risking a second post, and she is told it may or may not have gone
+//! out. The only receipt is the mouth's answer to a send, an event id; words in a room's tail prove nothing. A send that got no answer holds back
+//! every later send into its room for the rest of the start. Her record is appended after the put, refused or not.
 //!
 //! The put is `persona_put` under the `updatedAt` she was read at, stamped at the put and later than the stored one (P5). A stale one (Self or Life put between) reads her
 //! again, applies the same record again and puts once more; a second refusal is `put_refused` in the record and on stderr.
@@ -44,7 +46,7 @@ use crate::address::{Addressee, addresses, is_for, localpart};
 use crate::chat_client::{Basis, Chat, ChatDelivery, TailLine};
 use crate::control::{ControlSource, Effective, HeldReason, derive};
 use crate::heartbeat::{HeartbeatView, Speaker, own_rooms, pending_facts, read_pending, wakes};
-use crate::projection::{DomainSource, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, apply_commit, decide, decided, deliver, history, owing, Landed, own_addressee as heard_as};
+use crate::projection::{DomainSource, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, apply_commit, decide, decided, deliver, history, owing, own_addressee as heard_as};
 
 /// The admitting agent's name on what her Persona admitted; `self_run::inbox` still reads her briefs by it.
 pub const AGENT: &str = "mind-persona";
@@ -290,11 +292,8 @@ pub fn carry<C: Chat>(control: &impl ControlSource, swarm: &impl ControlSource, 
 const STRIKES: usize = 2;
 
 /// How long a recorded send stays owed, in seconds: the least a homeserver remembers a transaction (Synapse `HttpTransactionCache`). Past it the
-/// same id is no longer the same send, so a repeat could post twice; the send is given up.
+/// same id is no longer the same send, so a repeat could post twice; the send is recorded unknown.
 const OWED_WINDOW_S: i64 = 1800;
-
-/// How much earlier than its record a line may be stamped and still be taken as that record's send: the mouth's clock and hers differ.
-const OWED_SKEW_MS: u64 = 60_000;
 
 /// A waking line: where it sits in the mouth's queue, and which room and event it is.
 struct Waking<'a> {
@@ -368,6 +367,8 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     let (aside, waking): (Vec<Waking>, Vec<Waking>) = waking_all.into_iter().filter(|line| !done.contains(line.event)).partition(|line| oldest_of_room.insert(line.room) && strikes(&trace, line.event) >= STRIKES);
     // The key of this start's records in her trace: how long it is, so a record that landed is never written over.
     let stem = format!("n{}", trace.len());
+    let owed: Vec<Value> = trace.iter().filter(|record| record.get("failed").is_none() && record["owed"].as_array().is_some_and(|owed| !owed.is_empty())).cloned().collect();
+    let mut stalled: BTreeSet<String> = BTreeSet::new();
     // The rooms to take a turn in, oldest waking line first; a start no line woke is the beat's.
     let mut rooms: Vec<&str> = Vec::new();
     for line in &waking {
@@ -377,7 +378,8 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     }
     rooms.truncate(TURNS_PER_START);
     let kind = if woken { TurnKind::Chat } else { TurnKind::Beat };
-    if !woken {
+    // A start that paid sends owed has done its work: the beat's turn is not taken on top of it.
+    if !woken && owed.is_empty() {
         rooms.extend(deliveries.last().map(|delivery| delivery.room_alias.as_str()).or(config.rooms.first().map(String::as_str)));
     }
     // The newest event of each room her input held: a send is refused if another sender reached the room after it.
@@ -413,26 +415,17 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
             }
         }
     };
-    // Every send her trace shows owed goes out first, in every room, as it was recorded and under the ids it was recorded with: the
-    // model is not asked again, and a post that was lost is the same post. A record older than the homeserver remembers a transaction
-    // is given up, since the same id could no longer be told from a new line; a line of hers already in the room is its receipt.
-    let owed: Vec<Value> = trace.iter().filter(|record| record.get("failed").is_none() && record["owed"].as_array().is_some_and(|owed| !owed.is_empty())).cloned().collect();
+    // Every send her trace shows owed goes out first, in every room, as it was recorded and under the ids it was recorded with: the model is
+    // not asked again, and a post that was lost is the same post, which the homeserver answers with the original event. A record older than
+    // the homeserver remembers a transaction is recorded unknown: the same id could no longer be told from a new line.
     for mut record in owed {
         let now = (start.clock)();
         let recorded_ms = record["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.timestamp_millis());
         let age = recorded_ms.map_or(i64::MAX, |at| (now.timestamp_millis() - at) / 1000);
-        let landed = |send: &Value| -> Option<String> {
-            let (room, text) = (send["room"].as_str()?, send["text"].as_str()?.trim());
-            let since = u64::try_from(recorded_ms?).unwrap_or_default().saturating_sub(OWED_SKEW_MS);
-            let tail = pending.tail.iter().flatten();
-            tail.filter(|line| line.sender == config.own_sender && line.room == room && line.at_unix_ms >= since).find(|line| !line.body.trim().is_empty() && text.starts_with(line.body.trim().trim_end_matches('…').trim())).map(|line| line.event_id.clone())
-        };
-        let give_up: Option<Landed> = (age > OWED_WINDOW_S).then_some(&landed);
-        deliver(&mouth, &mut record, give_up);
-        let given_up: Vec<&Value> = record["refused_sends"].as_array().into_iter().flatten().filter(|refused| refused["refusal"] == "owed_too_old").collect();
-        if !given_up.is_empty() {
-            eprintln!("mind-persona: {} owed send(s) were given up as too old to repeat, and are told to her at her next wake: {given_up:?}", given_up.len());
-            record["gave_up_at"] = json!(now.to_rfc3339());
+        deliver(&mouth, &mut record, age > OWED_WINDOW_S, &mut stalled);
+        if let Some(unknown) = record["unknown_sends"].as_array() {
+            eprintln!("mind-persona: {} owed send(s) got no answer within the time a repeat is safe, so whether they went out is unknown, and she is told at her next real turn: {unknown:?}", unknown.len());
+            record["unknown_at"] = json!(now.to_rfc3339());
         }
         if let Err(fault) = start.trace.record(record["key"].as_str().unwrap_or_default(), &record) {
             eprintln!("mind-persona: the record of a send owed was not rewritten: {fault:#}");
@@ -515,7 +508,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
                         }
                     }
                 }
-                deliver(&mouth, &mut turn.record, None);
+                deliver(&mouth, &mut turn.record, false, &mut stalled);
                 if turn.record.get("failed").is_none()
                     && let Err(fault) = start.trace.record(&record_key, &turn.record)
                 {

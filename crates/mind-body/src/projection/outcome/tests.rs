@@ -250,7 +250,7 @@ fn i16_10_every_lines_first_clause_is_what_its_receipt_says_reached_the_room() {
                 // "{Room} has" only on a receipt that a line went out or was added to.
                 let receipt = matches!(part, Part::Said { .. } | Part::SaidUnbacked { .. } | Part::Amended { .. });
                 assert_eq!(reached.starts_with("#minds:gamecult.org has"), receipt, "{form}: {part:?}: {reached}");
-                let unsent = matches!(part, Part::Unsent { .. }) && reached.ends_with(", and it did not go out.");
+                let unsent = (matches!(part, Part::Unsent { .. }) && reached.ends_with(", and it did not go out.")) || (matches!(part, Part::Unknown { .. }) && reached.ends_with(", and it may or may not have gone out."));
                 assert!(receipt || unsent || matches!(part, Part::NoteLeft(_)) || reached.starts_with("Nothing") || reached.starts_with("No "), "{form}: {part:?}: {reached}");
                 for claim in ["Nothing reached", "reached the room", "reached anyone", " has, from", " has a line", "now ending with", "now added to", "went out"] {
                     assert!(!rest.contains(claim), "{form}: {part:?}: only the first clause says what reached the room: {rest}");
@@ -414,6 +414,7 @@ fn variant(part: &Part) -> &'static str {
         Part::Gap { .. } => "gap",
         Part::Unfinished { .. } => "unfinished",
         Part::Unsent { .. } => "not_sent",
+        Part::Unknown { .. } => "unknown",
         Part::Amended { .. } => "amended",
         Part::NotAmended { .. } => "not_amended",
         Part::NoteLeft(_) => "note_left",
@@ -428,7 +429,7 @@ fn variant(part: &Part) -> &'static str {
     }
 }
 
-const VARIANTS: usize = 17;
+const VARIANTS: usize = 18;
 
 /// Every row kind, and every arm that renders a different sentence, with `s` in every text of a record it carries and in
 /// every read's target; and whether her told form shows those words (an echo, a held
@@ -461,6 +462,7 @@ fn fixtures(s: &str) -> Vec<(Part, bool)> {
     for refusal in [None, Some(EditRefusal::NotFound), Some(EditRefusal::NotHers), Some(EditRefusal::TooLong)] {
         out.push((Part::NotAmended { refusal, room: room(), added: w(), reach: false }, true));
     }
+    out.push((Part::Unknown { room: room(), text: w() }, true));
     out.push((Part::NoteLeft(w()), true));
     out.push((Part::NoteRefused(Refusal::Private), false));
     out.push((Part::NoteRefused(Refusal::SecondNote), false));

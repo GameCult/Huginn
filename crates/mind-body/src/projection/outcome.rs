@@ -232,6 +232,9 @@ enum Part {
     /// tells it, it was neither said, added nor left for Self, and it is no unfinished draft; or a line she said that the
     /// actuator refused (`refused_sends`, T6). No label says why: she knows her own reason. `reach` as on `Refused`.
     Unsent { room: Option<String>, text: Words, reach: bool },
+    /// A line of hers whose send got no answer within the time the homeserver remembers it: it may or may not have gone out (derived
+    /// from the trace's `unknown_sends`, never from the room's tail).
+    Unknown { room: Option<String>, text: Words },
     /// An edited receipt with no refusal: her words were added after a line of hers; `unbacked` when a
     /// `missing_affordance` gap names the addition's draft (map 16.21).
     Amended { room: String, added: Words, unbacked: bool },
@@ -300,10 +303,11 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     }
     let mut outcome = Outcome::default();
     let decision = &record["interpreter"];
-    // Sends the drain gave up (too old to repeat) since her last wake: told as lines that did not go out, whatever record they sit in.
-    for given_up in record["given_up"].as_array().into_iter().flatten() {
-        if let Some(text) = words_of(&given_up["text"]) {
-            outcome.parts.push(Part::Unsent { room: words(&given_up["room"]), text, reach: false });
+    // Sends no answer was got for within the homeserver's memory of their ids, since her last real turn: told as lines that may or may not
+    // have gone out, whatever record they sit in.
+    for unknown in record["unknown"].as_array().into_iter().flatten() {
+        if let Some(text) = words_of(&unknown["text"]) {
+            outcome.parts.push(Part::Unknown { room: words(&unknown["room"]), text });
         }
     }
     let failed = record.get("failed").is_some() || decision.get("failed").is_some();
@@ -344,6 +348,8 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     // A said line is told by its receipt; one the actuator refused (T6) by the row of a line that did not go out, which
     // `settle` holds to the receipts; one with neither is not told, and reported.
     let refused_send = |line: &Value| record["refused_sends"].as_array().into_iter().flatten().any(|refused| refused["room"] == line["room"] && refused["text"] == line["text"]);
+    // A line whose send is unknown is told by `unknown`, from the record that settled it; its own record shows no receipt and no refusal.
+    let unknown_send = |line: &Value| record["unknown_sends"].as_array().into_iter().flatten().any(|sent| sent["room"] == line["room"] && sent["text"] == line["text"]);
     for line in decision["said"].as_array().into_iter().flatten() {
         let went = receipts.iter().any(|posted| Some(posted.room.as_str()) == line["room"].as_str() && Some(posted.text.as_str()) == line["text"].as_str());
         match (went, words_of(&line["text"])) {
@@ -352,6 +358,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
                 rows.push((&line["rests_on"]["draft"], outcome.parts.len()));
                 outcome.parts.push(Part::Unsent { room: words(&line["room"]), text, reach: false });
             }
+            (false, _) if unknown_send(line) => {}
             (false, _) => outcome.omitted.push(format!("a line said with no receipt that it went out: {}", line["text"])),
         }
     }
@@ -566,6 +573,7 @@ impl Part {
             Self::Gap { .. } => "gap",
             Self::Unfinished { .. } => "unfinished draft",
             Self::Unsent { .. } => "draft that did not go out",
+            Self::Unknown { .. } => "line that may not have gone out",
             Self::NotAmended { .. } => "unmade addition",
             _ => "row",
         }
@@ -577,7 +585,7 @@ impl Part {
         match self {
             Self::Failed => 0,
             Self::SetAside { .. } | Self::NotKept => 1,
-            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::Unsent { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) | Self::ReadFailed { .. } | Self::ReadRefused { .. } => 1,
+            Self::Refused { .. } | Self::Gap { .. } | Self::Unfinished { .. } | Self::Unsent { .. } | Self::Unknown { .. } | Self::NotAmended { .. } | Self::NoteRefused(_) | Self::ReadFailed { .. } | Self::ReadRefused { .. } => 1,
             Self::SaidUnbacked { .. } | Self::Amended { unbacked: true, .. } => 2,
             Self::Said { .. } | Self::Amended { .. } | Self::NoteLeft(_) | Self::Read { .. } => 3,
             Self::BrokeAfter { .. } => 4,
@@ -612,6 +620,10 @@ impl Part {
             Self::Unsent { text, .. } => match form.words(text) {
                 Some(quote) => format!("{cap_subj} had drafted {quote}, and it did not go out."),
                 None => format!("{cap_subj} had drafted a line, and it did not go out."),
+            },
+            Self::Unknown { room, text } => match form.words(text) {
+                Some(quote) => format!("{cap_subj} said {quote} in {}, and it may or may not have gone out.", place(room)),
+                None => format!("{cap_subj} said a line in {}, and it may or may not have gone out.", place(room)),
             },
             Self::Gap { kind: GapKind::Addressee | GapKind::Elsewhere, .. } => "Nothing reached anyone.".to_owned(),
             Self::Gap { kind: GapKind::MissingAffordance, .. } => "Nothing happened.".to_owned(),
@@ -654,6 +666,7 @@ impl Part {
         match self {
             Self::Said { .. } => String::new(),
             Self::Unsent { .. } => reach.clone(),
+            Self::Unknown { .. } => String::new(),
             Self::Amended { unbacked: false, .. } => " The rest of the line is as it was.".to_owned(),
             Self::Amended { unbacked: true, .. } => format!(" The rest of the line is as it was. What {subj} added promises something {subj} {has} no way to do, now or later, and it will not happen by itself."),
             Self::SaidUnbacked { .. } => format!(" It promises something {subj} {has} no way to do, now or later, and it will not happen by itself. The line stands as {subj} wrote it; {subj} can add to it."),

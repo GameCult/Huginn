@@ -1265,7 +1265,8 @@ fn a_mind_waiting_out_failures_passes_the_hello_to_the_other() {
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] });
 }
 
-/// Soul's p5: a hello she decided whose send is owed is decided; her claim stands when her unit ends, and no second Mind is given it.
+/// Soul's p5: a hello she decided whose send is owed is decided; her claim stands when her unit ends, and no second Mind is given it:
+/// the poll starts her, for the send, and no one else.
 #[test]
 fn a_hello_she_decided_whose_send_is_owed_is_not_given_to_a_second_mind() {
     let rig = quiet_rig();
@@ -1275,7 +1276,7 @@ fn a_hello_she_decided_whose_send_is_owed_is_not_given_to_a_second_mind() {
     rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "#general:chat", "text": "hi" }], "at": rig.now().to_rfc3339() }));
     rig.advance(60);
     let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
-    assert_eq!(launched, vec![], "no one is given an owed hello");
+    assert_eq!(launched, vec![Slug("ann".into())], "she is started for her owed send, and no one is given the hello");
     assert_eq!(rig.store.state.borrow().clone().unwrap().handled_mentions, ["ann:$e1"], "her claim stands");
 }
 
@@ -1308,4 +1309,52 @@ fn the_beat_does_not_start_a_mind_that_is_cooling() {
     });
     let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
     assert!(!launched.iter().any(|slug| slug.0 == "ann"), "{launched:?}");
+}
+
+/// Soul's q3: her answer was decided and its send is owed (the answer was lost), her unit ended and nothing new arrives. The next poll
+/// starts her, and only her, so the send is retried well inside the 30 minutes a homeserver remembers its id, in a quiet room, with the
+/// beat's turn on the far side of the first poll.
+#[test]
+fn t_l3_an_owed_send_with_nothing_new_starts_her_at_the_next_poll_and_no_one_else() {
+    let rig = quiet_rig();
+    rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
+    rig.poll();
+    rig.end_unit(ANN);
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
+    rig.advance(60);
+    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+    assert_eq!(launched.iter().map(|slug| slug.0.as_str()).collect::<Vec<_>>(), ["ann"], "her, at the first poll after it was owed, and no one else");
+    // Her unit ends with the send still owed: every poll starts her again, never another Mind, until it settles.
+    for minute in 2..=25 {
+        rig.end_unit(ANN);
+        rig.advance(60);
+        let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+        assert!(launched.iter().all(|slug| slug.0 == "ann" || slug.0 == "bob" && minute >= 15), "minute {minute}: {launched:?}");
+        assert!(launched.iter().any(|slug| slug.0 == "ann"), "minute {minute}: a send owed is retried at the next poll: {launched:?}");
+    }
+    assert!(rig.started_turns().iter().filter(|(slug, _)| slug == "ann").count() >= 20, "retried inside the dedupe window, not at the beat");
+}
+
+/// The owed send's start waits out her failed wakes like any other start: an outage is not retried every poll.
+#[test]
+fn t_l3_an_owed_send_waits_out_her_failed_wakes() {
+    let rig = quiet_rig();
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
+    rig.fail_turn(ANN);
+    rig.advance(5);
+    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+    assert!(launched.is_empty(), "cooling: {launched:?}");
+    rig.advance(i64::from(BEAT_S));
+    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+    assert!(launched.iter().any(|slug| slug.0 == "ann"), "{launched:?}");
+}
+
+/// A send owed and settled starts no one.
+#[test]
+fn t_l3_a_send_settled_starts_no_one() {
+    let rig = quiet_rig();
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "posted": [{ "event": "$sent-1", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
+    rig.advance(60);
+    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+    assert!(launched.is_empty(), "{launched:?}");
 }

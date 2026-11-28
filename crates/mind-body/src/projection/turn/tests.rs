@@ -198,19 +198,31 @@ fn t_l2_a_line_is_decided_by_the_record_that_holds_it() {
     assert_eq!(decided(&records).into_iter().collect::<Vec<_>>(), ["$a", "$b", "$d"]);
 }
 
-/// A send the drain gave up is told to her at her next wake, by her words, whether or not its record is her newest; once a wake of hers
-/// follows it, it is told no more.
+/// A send whose answer never came, past the time a repeat is safe, is told to her at her next real turn as a line that may or may not
+/// have gone out, by room and her words, whether or not its record is her newest. A failed turn, a record that only set lines aside and
+/// the rewrite that settled the send are no turn of hers; once a real turn follows, it is told no more.
 #[test]
-fn t_l3_a_send_given_up_is_told_at_her_next_wake_and_once() {
+fn t_l3_an_unknown_send_is_told_at_her_next_real_turn_and_once() {
     let wake = |at: &str| json!({ "held": ["$e9"], "posted": [], "refused_sends": [], "interpreter": { "said": [] }, "at": at });
-    let given_up = json!({ "held": ["$e1"], "posted": [], "interpreter": { "said": [] }, "refused_sends": [{ "room": "#minds", "text": "welcome aboard", "refusal": "owed_too_old" }], "at": "2026-11-28T00:00:00Z", "gave_up_at": "2026-11-28T02:00:00Z" });
-    let records = vec![given_up.clone(), wake("2026-11-28T00:30:00Z")];
-    let last = history(&records).last_outcome.expect("her last record");
-    let told = outcome_of(&last).expect("an outcome").lines(forms(&json!({})));
-    assert!(told.iter().any(|line| line.contains("welcome aboard")), "{told:?}");
-    let records = vec![given_up, wake("2026-11-28T00:30:00Z"), wake("2026-11-28T03:00:00Z")];
-    let last = history(&records).last_outcome.expect("her last record");
-    assert!(last.get("given_up").is_none(), "a wake after it has told it");
+    let unknown = json!({ "held": ["$e1"], "posted": [], "interpreter": { "said": [] }, "unknown_sends": [{ "room": "#minds", "text": "welcome aboard" }], "at": "2026-11-28T00:00:00Z", "unknown_at": "2026-11-28T02:00:00Z" });
+    let told_at = |records: Vec<Value>| history(&records).last_outcome.map(|last| (last.get("unknown").cloned(), outcome_of(&last).expect("an outcome").lines(forms(&json!({})))));
+    let (list, told) = told_at(vec![unknown.clone(), wake("2026-11-28T00:30:00Z")]).expect("her last record");
+    assert!(list.is_some() && told.iter().any(|line| line.contains("welcome aboard") && line.contains("may or may not have gone out")), "{told:?}");
+    assert!(!told.iter().any(|line| line.contains("did not go out")), "never told as unsent: {told:?}");
+    for (name, between) in [("a failed turn", json!({ "failed": "x", "at": "2026-11-28T03:00:00Z" })), ("a record that set a line aside", json!({ "set_aside": [{ "room": "#a", "event": "$s", "sender": "Nibu", "text": "hi" }], "at": "2026-11-28T03:00:00Z" }))] {
+        let (list, _) = told_at(vec![unknown.clone(), wake("2026-11-28T00:30:00Z"), between]).expect("her last record");
+        assert!(list.is_some(), "{name} is no turn of hers: she is still to be told");
+    }
+    let (list, _) = told_at(vec![unknown, wake("2026-11-28T00:30:00Z"), wake("2026-11-28T03:00:00Z")]).expect("her last record");
+    assert!(list.is_none(), "a real turn after it has told it");
+}
+
+/// A trace that holds an owed send says so; a failed record's owed send and a settled one are not owed.
+#[test]
+fn t_l3_a_trace_owes_a_send_only_while_a_record_holds_it_owed() {
+    let owed = json!({ "held": [], "owed": [{ "id": "b1-t0:s0", "room": "#a", "text": "hi" }] });
+    assert!(owes(std::slice::from_ref(&owed)), "a beat's send holds no line and is owed all the same");
+    assert!(!owes(&[json!({ "held": ["$e1"], "owed": [{ "id": "x", "room": "#a", "text": "hi" }], "failed": "x" }), json!({ "held": ["$e2"], "posted": [] })]));
 }
 
 /// An owed record holds its lines decided; the ack alone reads `owing`.
@@ -219,4 +231,13 @@ fn t_l3_an_owed_record_decides_its_lines_and_owes_them_to_the_ack() {
     let records = vec![json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "#a", "text": "hi" }] }), json!({ "held": ["$e2"], "failed": "x" })];
     assert_eq!(decided(&records).into_iter().collect::<Vec<_>>(), ["$e1"]);
     assert_eq!(owing(&records).into_iter().collect::<Vec<_>>(), ["$e1"]);
+}
+
+/// The record that settled a send as unknown holds its said line with no receipt and no refusal: the line is told by `unknown`, and is
+/// not also reported as a said line with nothing to show it went out.
+#[test]
+fn t_l3_an_unknown_sends_own_record_reports_no_line_missing_its_receipt() {
+    let record = json!({ "held": ["$e1"], "posted": [], "refused_sends": [], "unknown_sends": [{ "room": "#minds", "text": "welcome aboard" }], "interpreter": { "said": [{ "room": "#minds", "text": "welcome aboard" }] }, "at": "2026-11-28T00:00:00Z", "unknown_at": "2026-11-28T02:00:00Z" });
+    let outcome = outcome_of(&record).expect("an outcome");
+    assert!(outcome.omitted.is_empty(), "{:?}", outcome.omitted);
 }
