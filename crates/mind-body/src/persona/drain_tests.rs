@@ -67,6 +67,8 @@ struct FakeMouth {
     down: RefCell<Vec<String>>,
     /// The next send lands and its answer is lost on the way back.
     answer_lost: Cell<bool>,
+    /// The mouth answers every resend `ResendUnknown`: it does not remember the id.
+    resend_unknown: Cell<bool>,
     /// Every id a send came under, retries and deduped ones included.
     attempts: RefCell<Vec<String>>,
     log: Log,
@@ -79,6 +81,9 @@ impl Chat for Rc<FakeMouth> {
     }
     fn send(&self, request: &ChatSendRequest) -> Result<ChatSendReceipt> {
         self.attempts.borrow_mut().push(request.request_id.clone());
+        if request.resend && self.resend_unknown.get() {
+            return Ok(ChatSendReceipt { request_id: request.request_id.clone(), event_id: None, refusal: Some(crate::chat_client::Refusal::ResendUnknown), newer: vec![] });
+        }
         if self.down.borrow().contains(&request.room_alias) {
             bail!("the homeserver did not answer");
         }
@@ -249,7 +254,7 @@ impl Rig {
         let dir = TempDir::new().unwrap();
         ControlWriter::open(dir.path().join("control.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
         SwarmWriter::open(dir.path().join("swarm.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
-        let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), down: RefCell::default(), sent: RefCell::default(), acks: RefCell::default(), reads: Cell::new(0), ack_fails: Cell::new(false), page: Cell::new(usize::MAX), tail: RefCell::default(), txn: RefCell::default(), forgot: Cell::new(false), answer_lost: Cell::new(false), attempts: RefCell::default(), log: log.clone() });
+        let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), down: RefCell::default(), sent: RefCell::default(), acks: RefCell::default(), reads: Cell::new(0), ack_fails: Cell::new(false), page: Cell::new(usize::MAX), tail: RefCell::default(), txn: RefCell::default(), forgot: Cell::new(false), answer_lost: Cell::new(false), resend_unknown: Cell::new(false), attempts: RefCell::default(), log: log.clone() });
         let store = Rc::new(FakeStore { stored: RefCell::new(control()), puts: RefCell::default(), outside: Cell::new(0), log: log.clone() });
         let trace = Rc::new(MemTrace { rows: RefCell::default(), fail_key: RefCell::default(), fail: Cell::new(false), allow: Cell::new(usize::MAX), log: log.clone() });
         Self { mouth, store, trace, log, dir, ticks: Rc::default() }
@@ -1216,4 +1221,21 @@ fn t_l3_the_window_is_1800_seconds_and_every_send_past_it_is_unknown_even_in_a_h
     assert!(rows[1].get("owed").is_none() && rows[0].get("owed").is_none(), "nothing past the window stays owed");
     assert!(texts(&rig, &room(1)).is_empty(), "nothing past the window was sent");
     assert_eq!(texts(&rig, &room(2)), ["inside"], "inside the window it is repeated");
+}
+
+/// A resend the mouth cannot vouch for (`ResendUnknown`) is unknown: never posted again, recorded in `unknown_sends` with the start's stamp, no newer
+/// line goes into its room, and she is told at her next real turn.
+#[test]
+fn t_l3_a_resend_the_mouth_cannot_vouch_for_is_unknown_holds_its_room_and_is_told() {
+    let rig = Rig::new(vec![]);
+    owing_record(&rig, "n0-t0", 60, &[("lold:s0", &room(1), "the old line")]);
+    owing_record(&rig, "n1-t0", 30, &[("lnew:s0", &room(1), "the newer line")]);
+    rig.mouth.resend_unknown.set(true);
+    rig.run(Never);
+    let rows: Vec<Value> = rig.trace.rows.borrow().iter().map(|(_, record)| record.clone()).collect();
+    assert_eq!(rows[0]["unknown_sends"][0]["text"], "the old line", "{}", rows[0]);
+    assert!(rows[0].get("owed").is_none() && rows[0]["refused_sends"] == json!([]) && rows[0].get("unknown_at").is_some(), "unknown, neither refused nor owed: {}", rows[0]);
+    assert_eq!(rig.mouth.attempts.borrow().len(), 1, "the newer line was not tried in the held room: {:?}", rig.mouth.attempts.borrow());
+    assert!(rows[1]["owed"].as_array().is_some_and(|owed| owed.len() == 1), "it stays owed");
+    assert!(crate::projection::history(&rows).last_outcome.is_some_and(|last| last["unknown"][0]["text"] == "the old line"), "she is told");
 }

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::commit;
 use super::{Organs, Request, project};
-use crate::chat_client::{Chat, ChatSendRequest, SendBasis};
+use crate::chat_client::{Chat, ChatSendRequest, Reading, SendBasis};
 
 /// How many of her earlier projections freshness remembers, and how many of her records a packet reads.
 const RECENT: usize = 5;
@@ -26,6 +26,8 @@ pub(crate) enum Sent {
     Posted(String),
     Refused(String),
     Lost,
+    /// The mouth cannot say whether an earlier try posted: the send is never repeated, and is recorded unknown.
+    Unknown,
 }
 
 /// Which pass over a record's owed sends this is. `First` is the turn's own, made against what she saw; `Retry` repeats what an earlier start owed, under the
@@ -68,8 +70,11 @@ impl Actuator for Mouth<'_> {
         let request = ChatSendRequest { request_id: id.to_owned(), persona: self.persona.clone(), room_alias: room.to_owned(), text: text.to_owned(), basis: Some(basis), resend };
         match self.chat.send(&request) {
             Ok(receipt) => match (receipt.event_id, receipt.refusal) {
-                (_, Some(refusal)) if refusal.is_no_answer() => Sent::Lost,
-                (_, Some(refusal)) => Sent::Refused(refusal.name().to_owned()),
+                (_, Some(refusal)) => match refusal.reading() {
+                    Reading::NoAnswer => Sent::Lost,
+                    Reading::Unknown => Sent::Unknown,
+                    Reading::Declined => Sent::Refused(refusal.name().to_owned()),
+                },
                 (Some(event), None) => Sent::Posted(event),
                 (None, None) => Sent::Refused("no_event".to_owned()),
             },
@@ -164,13 +169,16 @@ pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, pass: Pass, s
             None => json!({ "room": room, "text": text, "refusal": why }),
         };
         let mentions: Vec<String> = send["mentions"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-        if pass == Pass::Past {
+        let unknown_send = |record: &mut Value, stalled: &mut BTreeSet<String>| {
             let unknown = json!({ "room": room, "text": text });
             match record["unknown_sends"].as_array_mut() {
                 Some(unknowns) => unknowns.push(unknown),
                 None => record["unknown_sends"] = json!([unknown]),
             }
             stalled.insert(room.to_owned());
+        };
+        if pass == Pass::Past {
+            unknown_send(record, stalled);
             continue;
         }
         if stalled.contains(room) {
@@ -184,6 +192,7 @@ pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, pass: Pass, s
                 stalled.insert(room.to_owned());
                 still.push(send);
             }
+            Sent::Unknown => unknown_send(record, stalled),
         }
     }
     if still.is_empty() {

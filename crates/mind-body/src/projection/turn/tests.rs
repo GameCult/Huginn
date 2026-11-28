@@ -247,23 +247,24 @@ fn t_l3_an_unknown_sends_own_record_reports_no_line_missing_its_receipt() {
 /// put anything, which settles the send as refused.
 #[test]
 fn t_l3_a_refusal_is_no_answer_only_when_the_homeserver_was_not_heard() {
+    use crate::chat_client::Reading::{Declined, NoAnswer, Unknown};
     let kinds = [
-        (Refusal::SendFailed, true),
-        (Refusal::Brake, false),
-        (Refusal::PersonaMismatch, false),
-        (Refusal::UnknownRoom, false),
-        (Refusal::EmptyText, false),
-        (Refusal::UnknownPersona, false),
-        (Refusal::RoomMoved, false),
-        (Refusal::UnknownKind, false),
+        (Refusal::SendFailed, NoAnswer),
+        (Refusal::ResendUnknown, Unknown),
+        (Refusal::Brake, Declined),
+        (Refusal::PersonaMismatch, Declined),
+        (Refusal::UnknownRoom, Declined),
+        (Refusal::EmptyText, Declined),
+        (Refusal::UnknownPersona, Declined),
+        (Refusal::RoomMoved, Declined),
+        (Refusal::UnknownKind, Declined),
     ];
-    for (refusal, no_answer) in kinds {
+    for (refusal, reading) in kinds {
         let chat = FakeChat::new(Some(refusal));
         let taken = warm_turn(&mouth(&chat));
-        let owed = taken.record["owed"].as_array().is_some_and(|owed| !owed.is_empty());
-        let refused = taken.record["refused_sends"].as_array().is_some_and(|refused| !refused.is_empty());
-        assert_eq!((owed, refused), (no_answer, !no_answer), "{}: {}", refusal.name(), taken.record);
-        if refused {
+        let has = |field: &str| taken.record[field].as_array().is_some_and(|held| !held.is_empty());
+        assert_eq!((has("owed"), has("unknown_sends"), has("refused_sends")), (reading == NoAnswer, reading == Unknown, reading == Declined), "{}: {}", refusal.name(), taken.record);
+        if reading == Declined {
             assert_eq!(taken.record["refused_sends"][0]["refusal"], refusal.name());
         }
     }
