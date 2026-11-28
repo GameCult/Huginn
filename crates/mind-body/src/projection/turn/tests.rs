@@ -50,7 +50,7 @@ impl Chat for FakeChat {
 }
 
 fn mouth(chat: &FakeChat) -> Mouth<'_> {
-    Mouth { chat, persona: "eureka".into(), seen: BTreeMap::new(), since_unix_ms: 7, posted: vec![], counted: Default::default() }
+    Mouth { chat, persona: "eureka".into(), seen: BTreeMap::new(), since_unix_ms: 7 }
 }
 
 /// One turn from the operator-warm fixture, she saying one line in reply, through `actuator`.
@@ -75,7 +75,7 @@ fn t_l1_mouth_sends_the_text_that_went_and_records_the_receipt() {
     let taken = warm_turn(&mouth(&chat));
     let sent = chat.sent.borrow();
     assert_eq!(sent.len(), 1);
-    assert_eq!((sent[0].request_id.as_str(), sent[0].persona.as_str(), sent[0].room_alias.as_str(), sent[0].text.as_str()), (wire_id("run-t1:s0", "Missed you too, friend.").as_str(), "eureka", "!dm-meta:gamecult.org", "Missed you too, friend."));
+    assert_eq!((sent[0].request_id.as_str(), sent[0].persona.as_str(), sent[0].room_alias.as_str(), sent[0].text.as_str()), ("run-t1:s0", "eureka", "!dm-meta:gamecult.org", "Missed you too, friend."));
     assert_eq!(taken.record["posted"], json!([{ "event": "$sent-1", "room": "!dm-meta:gamecult.org", "text": "Missed you too, friend." }]));
 }
 
@@ -86,7 +86,7 @@ fn t_l2_each_send_of_a_turn_has_its_own_id_and_its_own_rooms_basis() {
     let taken = warm_turn_saying("He types. <typed>First thing.</typed> Then more. <typed>Second, and different.</typed>", &mouth_in_dm);
     let sent = chat.sent.borrow();
     let ids: Vec<String> = sent.iter().map(|request| request.request_id.clone()).collect();
-    assert_eq!(ids, [wire_id("run-t1:s0", "First thing."), wire_id("run-t1:s1", "Second, and different.")], "one id per said line, named by the turn's key, the line's place and its words");
+    assert_eq!(ids, ["run-t1:s0", "run-t1:s1"], "one id per said line, named by the turn's key and the line's place");
     assert_eq!(taken.record["posted"].as_array().unwrap().len(), 2);
     let basis = |request: &ChatSendRequest| request.basis.clone().unwrap();
     assert_eq!(basis(&sent[0]), SendBasis { seen_event_id: Some("$newest".into()), since_unix_ms: 7 }, "the basis is the room's own newest event");
@@ -162,8 +162,36 @@ fn t_l1_history_from_records() {
     let past = history(&records);
     assert_eq!(past.last_outcome.as_ref().map(|last| last["failed"].clone()), Some(json!("Overloaded")), "her last outcome is the failure");
     assert_eq!(past.last_wake.map(|wake| wake.to_rfc3339()), Some(at(6)), "a failed turn is no wake");
-    assert_eq!(past.recent.last(), Some(&vec!["m7".to_owned()]), "a failed turn still showed what it selected");
+    assert_eq!(past.recent.last(), Some(&vec!["m6".to_owned()]), "a failed turn is not in the window, so what it selected is not remembered");
     let long: Vec<Value> = (0..60).map(|at| turn(at, &[])).collect();
     assert_eq!(history(&long).records.len(), 50);
     assert_eq!(history(&long).records[0]["at"], json!(at(10)), "her last fifty, oldest first");
+}
+
+/// An outage that fails every wake is in her trace and not in her packet's window: her real turns stay in the 50 she reads, and
+/// the run of failures is what the poll backs off by. (Soul s4 outage-rewake-floods-records.)
+#[test]
+fn t_l2_failed_records_never_push_her_real_turns_out_of_the_window() {
+    let real = |n: usize| json!({ "interpreter": {}, "posted": [], "held": [format!("$e{n}")], "selected": [format!("m{n}")], "at": format!("2026-11-27T10:00:{n:02}Z") });
+    let failed = |n: usize| json!({ "failed": "the connector did not answer: unavailable", "outage": true, "at": format!("2026-11-27T11:{:02}:00Z", n % 60) });
+    let mut records: Vec<Value> = (0..3).map(real).collect();
+    records.extend((0..200).map(failed));
+    let past = history(&records);
+    assert_eq!(past.records.len(), 3, "the window holds her decided turns and no failure");
+    assert!(past.records.iter().all(|record| record.get("failed").is_none()));
+    assert_eq!(past.recent.len(), 3, "and so do her recent selections");
+    assert!(past.last_outcome.is_some_and(|last| last.get("failed").is_some()), "her last outcome may be the failure: she is told once");
+    assert_eq!(past.last_wake.map(|at| at.to_rfc3339()), Some("2026-11-27T10:00:02+00:00".to_owned()), "and her last wake is her last decision");
+}
+
+/// A record is decided when it holds its lines and owes no send; a failure decides nothing.
+#[test]
+fn t_l2_a_line_is_decided_by_a_record_that_owes_nothing() {
+    let records = vec![
+        json!({ "held": ["$a"], "owed": [{ "id": "l$a:s0", "room": "r", "text": "hi" }] }),
+        json!({ "held": ["$b"], "posted": [] }),
+        json!({ "failed": "x", "held": ["$c"] }),
+        json!({ "set_aside": [{ "event": "$d" }] }),
+    ];
+    assert_eq!(decided(&records).into_iter().collect::<Vec<_>>(), ["$b", "$d"]);
 }

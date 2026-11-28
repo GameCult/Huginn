@@ -2,26 +2,30 @@
 //! simulator's room and the live mouth are the two actuators; `take` is the one turn they share, so the simulator tests
 //! the turn the Minds take on chat. Her records are her trace: what she last did, what she showed lately, what she has
 //! said in this conversation and when she last woke are read back from them (`history`), and kept nowhere else.
+//!
+//! A turn is two steps, `decide` and `deliver`, so the live drain can make its record durable between them: the record of a
+//! decision carries every line it owes, words and send id (`owed`), and `deliver` settles them. A line is decided, for
+//! whoever asks (`decided`), when her trace holds a record of it with nothing owed.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::commit;
 use super::{Organs, Request, project};
-use crate::chat_client::{Chat, ChatSendRequest, SendBasis, TailLine};
+use crate::chat_client::{Chat, ChatSendRequest, SendBasis};
 
 /// How many of her earlier projections freshness remembers, and how many of her records a packet reads.
 const RECENT: usize = 5;
 const RECORDS: usize = 50;
 
-/// How an actuator answered a send: the event it made, or why it made none (the refusal's name).
+/// How an actuator answered a send: the event it made, why it made none (the refusal's name), or that no answer came, so the
+/// send is still owed.
 pub(crate) enum Sent {
     Posted(String),
     Refused(String),
+    Lost,
 }
 
 /// The refusal that kept an amendment out of the room, or none when it was made.
@@ -30,8 +34,8 @@ pub(crate) type Edited = Option<&'static str>;
 /// What a turn's decision reaches the world through. A refusal is an answer the record keeps, never a fault.
 pub(crate) trait Actuator {
     /// Say `text` in `room`, replying to the line `in_reply_to` and waking `mentions`, where the actuator carries them. `id`
-    /// names this send, `{key}:s{index}` of the turn's key and the line's place in what she decided: the one source of the
-    /// mouth's transaction id, so the same turn sent again is the same send and no two sends of a turn share one.
+    /// names this send, `{key}:s{index}` of the turn's key and the line's place in what she decided, and the record keeps it:
+    /// the mouth's transaction id is this id, so a send repeated from the record is the same transaction.
     fn send(&self, id: &str, room: &str, text: &str, in_reply_to: Option<&str>, mentions: &[String]) -> Sent;
     /// Add `added` to her line `event`.
     fn edit(&self, event: &str, added: &str) -> Edited;
@@ -39,7 +43,7 @@ pub(crate) trait Actuator {
 
 /// The mouth as the actuator. `chat_send_request.v2` carries no mentions and no reply link, so her line goes out plain and
 /// the receipt records the text that went, not the decision; the mouth has no edit, so an amendment is refused
-/// `no_edit_at_the_mouth` and told to her as not amended. Each send is its own transaction, the id `take` names.
+/// `no_edit_at_the_mouth` and told to her as not amended. Each send is its own transaction, the id the record names.
 pub(crate) struct Mouth<'a> {
     pub chat: &'a dyn Chat,
     pub persona: String,
@@ -47,44 +51,19 @@ pub(crate) struct Mouth<'a> {
     pub seen: BTreeMap<String, String>,
     /// When her process began.
     pub since_unix_ms: u64,
-    /// Her own lines the room tail holds that follow a line she answers now: what an earlier start of this same turn already posted
-    /// (its record did not land). A send whose words are among them is that send, and posts nothing again.
-    pub posted: Vec<TailLine>,
-    /// The `posted` lines a send has already counted, so two sends of the same words are two lines.
-    pub counted: RefCell<BTreeSet<String>>,
-}
-
-/// The first words of a line, the same head the mouth keeps of a message in a later context.
-fn head(text: &str) -> String {
-    text.trim().chars().take(200).collect()
-}
-
-/// The transaction id a send goes out under: the turn's id and a digest of the words, so a retry of the same words is the same
-/// transaction (the homeserver answers it with the event it made, for as long as it remembers), and other words are another one
-/// and never get the old event back.
-pub(crate) fn wire_id(id: &str, text: &str) -> String {
-    let digest = Sha256::digest(text.as_bytes());
-    format!("{id}.{}", digest.iter().take(4).map(|byte| format!("{byte:02x}")).collect::<String>())
 }
 
 impl Actuator for Mouth<'_> {
     fn send(&self, id: &str, room: &str, text: &str, _in_reply_to: Option<&str>, _mentions: &[String]) -> Sent {
-        // The homeserver forgets a transaction after 30 to 60 minutes (Synapse `HttpTransactionCache`), so a retry later than
-        // that would post again. Her line already in the room is the receipt: it is that send.
-        let earlier = self.posted.iter().find(|line| line.room == room && head(&line.body) == head(text) && !self.counted.borrow().contains(&line.event_id));
-        if let Some(line) = earlier {
-            self.counted.borrow_mut().insert(line.event_id.clone());
-            return Sent::Posted(line.event_id.clone());
-        }
         let basis = SendBasis { seen_event_id: self.seen.get(room).cloned(), since_unix_ms: self.since_unix_ms };
-        let request = ChatSendRequest { request_id: wire_id(id, text), persona: self.persona.clone(), room_alias: room.to_owned(), text: text.to_owned(), basis: Some(basis) };
+        let request = ChatSendRequest { request_id: id.to_owned(), persona: self.persona.clone(), room_alias: room.to_owned(), text: text.to_owned(), basis: Some(basis) };
         match self.chat.send(&request) {
             Ok(receipt) => match (receipt.event_id, receipt.refusal) {
                 (_, Some(refusal)) => Sent::Refused(refusal.name().to_owned()),
                 (Some(event), None) => Sent::Posted(event),
                 (None, None) => Sent::Refused("no_event".to_owned()),
             },
-            Err(_) => Sent::Refused("unreachable".to_owned()),
+            Err(_) => Sent::Lost,
         }
     }
 
@@ -100,10 +79,17 @@ pub(crate) struct Taken {
     pub state: Value,
 }
 
-/// One turn: `project` through the Interpreter, each said line through `actuator.send`, each amendment through
-/// `actuator.edit`, the record of what happened, and the commit's application of her proposals to her state. `key` names
-/// the turn (`<run>-t<turn>`). A failed turn sends nothing, amends nothing and applies nothing.
+/// One turn: `decide`, then `deliver`.
 pub(crate) fn take(organs: &Organs, request: &Request, actuator: &dyn Actuator, key: &str, now: DateTime<Utc>) -> Taken {
+    let mut taken = decide(organs, request, key, now);
+    deliver(actuator, &mut taken.record, false);
+    taken
+}
+
+/// The Interpreter's decision, with nothing sent: `project` through the Interpreter, the record of what she decided (each said
+/// line as an owed send under its id `{key}:s{index}`, each amendment as one to make) and the commit's application of her
+/// proposals to her state. `key` names the turn. A failed turn decided nothing and owes nothing.
+pub(crate) fn decide(organs: &Organs, request: &Request, key: &str, now: DateTime<Utc>) -> Taken {
     let report = project(organs, request, now).unwrap_or_else(|fault| json!({ "error": format!("{fault:#}") }));
     let render = &report["renders"][0];
     // Which stage's failure ended the turn, and whether the connector's typed kind made it an outage. A `project` error is no stage's:
@@ -117,25 +103,22 @@ pub(crate) fn take(organs: &Organs, request: &Request, actuator: &dyn Actuator, 
         Some(failed) => json!({ "failed": failed }),
         None => {
             // What she says is the Interpreter's decision alone.
-            let (mut posted, mut refused_sends, mut edited) = (Vec::new(), Vec::new(), Vec::new());
-            for (index, decided) in render["interpreter"]["said"].as_array().into_iter().flatten().enumerate() {
-                let room = decided["room"].as_str().unwrap_or(&here);
-                let text = decided["text"].as_str().unwrap_or_default();
-                let mentions: Vec<String> = decided["mentions"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-                let reply = decided["in_reply_to"]["event"].as_str();
-                match actuator.send(&format!("{key}:s{index}"), room, text, reply, &mentions) {
-                    Sent::Posted(event) => posted.push(json!({ "event": event, "room": room, "text": text })),
-                    Sent::Refused(refusal) => refused_sends.push(match reply {
-                        Some(event) => json!({ "room": room, "text": text, "in_reply_to": event, "refusal": refusal }),
-                        None => json!({ "room": room, "text": text, "refusal": refusal }),
-                    }),
-                }
-            }
-            for amended in render["interpreter"]["amended"].as_array().into_iter().flatten() {
-                let event = amended["event"].as_str().unwrap_or_default();
-                edited.push(json!({ "event": event, "refusal": actuator.edit(event, amended["added"].as_str().unwrap_or_default()) }));
-            }
-            json!({ "interpreter": render["interpreter"], "posted": posted, "edited": edited, "refused_sends": refused_sends })
+            let owed: Vec<Value> = render["interpreter"]["said"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(index, decided)| {
+                    let mentions: Vec<&str> = decided["mentions"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    let mut send = json!({ "id": format!("{key}:s{index}"), "room": decided["room"].as_str().unwrap_or(&here), "text": decided["text"].as_str().unwrap_or_default(), "mentions": mentions });
+                    if let Some(event) = decided["in_reply_to"]["event"].as_str() {
+                        send["in_reply_to"] = json!(event);
+                    }
+                    send
+                })
+                .collect();
+            let amend: Vec<Value> = render["interpreter"]["amended"].as_array().into_iter().flatten().map(|amended| json!({ "event": amended["event"].as_str().unwrap_or_default(), "added": amended["added"].as_str().unwrap_or_default() })).collect();
+            json!({ "interpreter": render["interpreter"], "posted": [], "edited": [], "refused_sends": [], "owed": owed, "amend": amend })
         }
     };
     // A later step of her wake that broke (a continuation or a later Interpreter call, map 16.22.3): what was decided
@@ -152,8 +135,60 @@ pub(crate) fn take(organs: &Organs, request: &Request, actuator: &dyn Actuator, 
     Taken { report, record, state }
 }
 
+/// Settles what `record` owes through `actuator`: each owed send is posted, refused (a refusal is an answer) or, when no answer
+/// came, still owed. With `give_up` nothing is sent: each owed send is refused `owed_too_old`. The amendments follow once nothing
+/// is owed. A record that owes nothing is the shape the simulator and the mouth share.
+pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, give_up: bool) {
+    let owed: Vec<Value> = record["owed"].as_array().cloned().unwrap_or_default();
+    let mut still = Vec::new();
+    for send in owed {
+        let (room, text) = (send["room"].as_str().unwrap_or_default(), send["text"].as_str().unwrap_or_default());
+        let refusal = |why: &str| match send["in_reply_to"].as_str() {
+            Some(event) => json!({ "room": room, "text": text, "in_reply_to": event, "refusal": why }),
+            None => json!({ "room": room, "text": text, "refusal": why }),
+        };
+        let mentions: Vec<String> = send["mentions"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        let sent = if give_up { Sent::Refused("owed_too_old".to_owned()) } else { actuator.send(send["id"].as_str().unwrap_or_default(), room, text, send["in_reply_to"].as_str(), &mentions) };
+        match sent {
+            Sent::Posted(event) => record["posted"].as_array_mut().into_iter().for_each(|posted| posted.push(json!({ "event": event, "room": room, "text": text }))),
+            Sent::Refused(why) => record["refused_sends"].as_array_mut().into_iter().for_each(|refused| refused.push(refusal(&why))),
+            Sent::Lost => still.push(send),
+        }
+    }
+    if still.is_empty() {
+        let amend: Vec<Value> = record["amend"].as_array().cloned().unwrap_or_default();
+        if let Some(fields) = record.as_object_mut() {
+            fields.remove("owed");
+            fields.remove("amend");
+        }
+        for amended in amend {
+            let event = amended["event"].as_str().unwrap_or_default();
+            let edit = json!({ "event": event, "refusal": actuator.edit(event, amended["added"].as_str().unwrap_or_default()) });
+            if let Some(edited) = record["edited"].as_array_mut() {
+                edited.push(edit);
+            }
+        }
+    } else {
+        record["owed"] = json!(still);
+    }
+}
+
+/// The events her trace shows she is done with: every line a record that did not fail held (`held`, the room's event ids the drain
+/// read for it) once that record owes no send, and every line set aside (`set_aside`). The one reader of "was this line decided",
+/// for the drain and the poll alike.
+pub(crate) fn decided(records: &[Value]) -> BTreeSet<&str> {
+    let mut done = BTreeSet::new();
+    for record in records.iter().filter(|record| record.get("failed").is_none() && record["owed"].as_array().is_none_or(Vec::is_empty)) {
+        done.extend(record["held"].as_array().into_iter().flatten().filter_map(Value::as_str));
+        done.extend(record["set_aside"].as_array().into_iter().flatten().filter_map(|aside| aside["event"].as_str()));
+    }
+    done
+}
+
 /// What her records say of her: her last turn's record, the ids her last projections selected, her last records and
-/// when she last woke. The one reader, over a run's list or her trace.
+/// when she last woke. The one reader, over a run's list or her trace. A failed turn is in her trace and not in her packet's
+/// window: an outage that fails every wake for an hour must not push her real turns out of it, so only her last outcome may be
+/// one.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Past {
     pub last_outcome: Option<Value>,
@@ -165,12 +200,13 @@ pub(crate) struct Past {
 /// Her `records`, oldest first, read.
 pub(crate) fn history(records: &[Value]) -> Past {
     let selected = |record: &Value| record["selected"].as_array().map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>());
-    let mut recent: Vec<Vec<String>> = records.iter().filter_map(selected).collect();
+    let real: Vec<&Value> = records.iter().filter(|record| record.get("failed").is_none()).collect();
+    let mut recent: Vec<Vec<String>> = real.iter().copied().filter_map(selected).collect();
     recent.drain(..recent.len().saturating_sub(RECENT));
     Past {
         last_outcome: records.last().cloned(),
         recent,
-        records: records[records.len().saturating_sub(RECORDS)..].to_vec(),
+        records: real[real.len().saturating_sub(RECORDS)..].iter().map(|record| (*record).clone()).collect(),
         last_wake: last_wake(records),
     }
 }
