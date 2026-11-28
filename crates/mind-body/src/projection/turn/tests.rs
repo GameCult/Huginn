@@ -399,7 +399,8 @@ fn t_l3_past_the_window_a_handed_send_is_unknown_and_one_never_handed_is_refused
     let mut record = json!({ "owed": [{ "id": "k:s0", "room": "!a:b", "text": "handed", "handed": true }, { "id": "k:s1", "room": "!c:d", "text": "never" }], "posted": [], "refused_sends": [], "edited": [] });
     deliver(&mouth(&chat), &mut record, Pass::Past, Utc::now(), &mut BTreeSet::new(), &mut |_| true);
     assert!(chat.sent.borrow().is_empty(), "nothing is made past the window");
-    assert_eq!(record["unknown_sends"], json!([{ "room": "!a:b", "text": "handed" }]));
+    assert_eq!(record["unknown_sends"].as_array().map(|sends| sends.iter().map(|sent| (sent["room"].clone(), sent["text"].clone())).collect::<Vec<_>>()), Some(vec![(json!("!a:b"), json!("handed"))]));
+    assert!(record["unknown_sends"][0]["at"].is_string() && record["refused_sends"][0]["at"].is_string(), "each is stamped when it is made: {record}");
     assert_eq!(record["refused_sends"][0]["refusal"], "not_sent_past_the_window");
     assert!(record.get("owed").is_none());
 }

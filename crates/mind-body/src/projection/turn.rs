@@ -314,7 +314,7 @@ fn untold(records: &[Value]) -> Vec<Value> {
     let fresh = |stamp: &Value| at(stamp).is_some_and(|made| last_start.is_none_or(|start| start <= made));
     let mut told = Vec::new();
     for record in records.iter().filter(|record| record.get("failed").is_none()) {
-        for (kind, field) in [("unknown", "unknown_sends"), ("unsent", "refused_sends")] {
+        for (kind, field) in [("unknown", "unknown_sends"), ("refused", "refused_sends")] {
             told.extend(record[field].as_array().into_iter().flatten().filter(|sent| fresh(&sent["at"])).map(|sent| json!({ "kind": kind, "room": sent["room"], "text": sent["text"] })));
         }
         if fresh(&record["at"]) {

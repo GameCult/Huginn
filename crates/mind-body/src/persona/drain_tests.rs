@@ -1150,7 +1150,7 @@ fn t_l3_an_unknown_send_is_told_at_her_next_real_turn_exactly_once_though_a_line
         assert_eq!(set_aside(&rig), aside, "the struck line was set aside before the turn");
         let all = records(&rig);
         let before_turn: Vec<Value> = all.iter().filter(|record| record["room"] != json!(room(3))).cloned().collect();
-        let told = |records: &[Value]| crate::projection::history(records).last_outcome.map(|last| last["unknown"].clone());
+        let told = |records: &[Value]| crate::projection::history(records).last_outcome.map(|last| last["untold"].clone());
         assert_eq!(told(&before_turn), Some(json!([{ "room": MINDS, "text": rig.mouth.sent.borrow()[0].text }])), "aside={aside}: told at her next turn");
         rig.run(scripted(false));
         assert_eq!(told(&records(&rig)), Some(Value::Null), "aside={aside}: told once");
@@ -1418,7 +1418,7 @@ fn t_l3_a_refusal_answered_to_a_resend_is_unknown_and_told_and_to_a_first_send_i
         assert!(rows[0]["refused_sends"] == json!([]) && rows[0].get("owed").is_none(), "{}: not told as unsent: {}", refusal.name(), rows[0]);
         assert_eq!(rows[1]["refused_sends"][0]["refusal"], refusal.name(), "a first send stays refused: {}", rows[1]);
         assert!(rows[1].get("unknown_sends").is_none());
-        assert!(crate::projection::history(&rows).last_outcome.is_some_and(|last| last["unknown"][0]["text"] == "handed over"), "she is told it is unknown");
+        assert!(crate::projection::history(&rows).last_outcome.is_some_and(|last| last["untold"][0]["text"] == "handed over"), "she is told it is unknown");
     }
 }
 

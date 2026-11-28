@@ -309,7 +309,7 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
         let room = words(&item["room"]);
         match (item["kind"].as_str(), words_of(&item["text"])) {
             (Some("unknown"), Some(text)) => outcome.parts.push(Part::Unknown { room, text }),
-            (Some("unsent"), Some(text)) => outcome.parts.push(Part::Unsent { room, text, reach: false }),
+            (Some("refused"), Some(text)) => outcome.parts.push(Part::Unsent { room, text, reach: false }),
             (Some("set_aside"), text) => outcome.parts.push(Part::SetAside { room, line: words(&item["sender"]).zip(text) }),
             (Some("not_kept"), _) => outcome.parts.push(Part::NotKept),
             _ => outcome.omitted.push(format!("an untold item she cannot be told truly: {item}")),
