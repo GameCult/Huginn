@@ -857,6 +857,14 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
         rows.push(row);
     }
 
+    // A claim whose turn did not finish its line is given back. A drain acks every line she decided and every line it set aside,
+    // so a line still pending in the chat of a Mind whose unit is not running is one her turn left: it failed, or died before it
+    // drained, or never started. Her key is dropped, so the line wakes her again by the ordinary rule and the open floor judges it
+    // afresh: a taken hello does not stay barred from every other Mind for the window.
+    state.handled_mentions.retain(|key| {
+        key.split_once(':').is_none_or(|(who, event)| !rows.iter().any(|row| row.slug().0 == who && row.idle() && row.pending.iter().any(|delivery| delivery.event_id == event)))
+    });
+
     let beat_s = config.beat_s;
     let mut launches: Vec<String> = Vec::new();
     let mut launched: Vec<Slug> = Vec::new();
