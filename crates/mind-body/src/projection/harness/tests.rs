@@ -83,7 +83,7 @@ impl Model for Replaying<'_> {
     fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
         self.ids.borrow_mut().push(request_id.to_owned());
         if let Some((sent, answer)) = self.bound.borrow().get(request_id) {
-            return if sent == prompt { Ok(answer.clone()) } else { Err(Failed { reason: "the connector refused the call: ReplayConflict".into(), usage: None }) };
+            return if sent == prompt { Ok(answer.clone()) } else { Err(Failed { reason: "the connector refused the call: ReplayConflict".into(), outage: false, usage: None }) };
         }
         let answer = self.inner.ask(request_id, model, prompt, schema)?;
         self.bound.borrow_mut().insert(request_id.to_owned(), (prompt.to_owned(), answer.clone()));

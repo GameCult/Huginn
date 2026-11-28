@@ -47,7 +47,6 @@ use crate::heartbeat::HeartbeatView;
 
 pub use domain::{DomainFacts, DomainSource, HttpForge, MindDomain};
 pub use narrate::{Answer, Continued, Failed, KitModel, Model, Reasoning, Spent, Turn, connector_key};
-pub(crate) use narrate::is_transient;
 pub use read::{LiveReads, ReadFailure, ReadFixture, ReadRequest, ReadSource};
 pub use select::TurnKind;
 pub(crate) use commit::apply as apply_commit;
@@ -425,7 +424,7 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
     let wake_id = wake_id(instance, tag, packet.seed);
     let answer = match model.ask(&call_id(&wake_id, "projector", 0), &tuning.projector.model, &projector_prompt(packet, tuning), None) {
         Ok(answer) => answer,
-        Err(failed) => return json!({ "seed": packet.seed, "lens": packet.lens, "selected": ids, "failed": failed.reason, "usage": failed.usage }),
+        Err(failed) => return json!({ "seed": packet.seed, "lens": packet.lens, "selected": ids, "failed": failed.reason, "outage": failed.outage, "usage": failed.usage }),
     };
     let raw = answer.text;
     let budget = word_budget(packet.kind, tuning);
@@ -450,7 +449,7 @@ fn narrate_one(model: &dyn Model, instance: &str, packet: &Packet, tuning: &tuni
     let first = match model.converse(&call_id(&wake_id, "persona", 0), &tuning.persona.model, &turns) {
         Ok(spoke) => spoke,
         Err(failed) => {
-            render["persona"] = json!({ "failed": failed.reason, "usage": failed.usage });
+            render["persona"] = json!({ "failed": failed.reason, "outage": failed.outage, "usage": failed.usage });
             return render;
         }
     };

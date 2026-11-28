@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use chrono::Utc;
 use ghostlight_persona_projection::{PersonaPrompt, build_persona_prompt};
-use model_connector::{ConnectorClient, InputItem, ProviderRequest, ReasoningEffort, StopReason, TransportDisposition, TransportEventPayload, TransportInvocation, TransportOutcome};
+use model_connector::{ConnectorClient, ConnectorClientError, FailureKind, InputItem, ProviderRequest, ReasoningEffort, Refusal, StopReason, TransportDisposition, TransportEventPayload, TransportInvocation, TransportOutcome};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -69,6 +69,10 @@ pub struct Continued {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failed {
     pub reason: String,
+    /// No answer could be had, by the connector's typed kind (`client_outage`, `refusal_outage`, `failure_outage`): not that the
+    /// request or the answer was bad. A turn that fails this way is retried on every start and charges no line a strike; every
+    /// other failure, set wherever it is made or not at all, is a strike.
+    pub outage: bool,
     pub usage: Option<Spent>,
 }
 
@@ -78,20 +82,33 @@ impl std::fmt::Display for Failed {
     }
 }
 
-/// The failures that are outages: the turn's reason (the `failed` of its record) says no answer could be had, not that the
-/// answer was bad. One list, and the only one: a turn that fails this way is retried on every start and never counts as a
-/// strike against a line; every other reason, named anywhere or not at all, does. The reasons are the ones this module
-/// writes: the connector did not answer or refused the call, or the provider failed the call with one of these kinds.
-const OUTAGE_PREFIXES: [&str; 2] = ["the connector did not answer", "the connector refused the call"];
-const OUTAGE_KINDS: [&str; 4] = ["RateLimited", "Unavailable", "Timeout", "Authentication"];
+/// The failures that are outages, by the connector's own typed kinds, each match naming every variant so a kind the connector adds
+/// is a compile error here, not a silent default. The deterministic ones (the request or its answer is what the connector
+/// refused, or its own frame bound) are strikes against the line, as is every failure that names no kind.
+pub(crate) fn client_outage(fault: &ConnectorClientError) -> bool {
+    match fault {
+        ConnectorClientError::Connection(_) | ConnectorClientError::Transport(_) => true,
+        ConnectorClientError::InvalidConfig | ConnectorClientError::FrameSize | ConnectorClientError::RequestIdTooLong => false,
+    }
+}
 
-pub(crate) fn is_transient(reason: &str) -> bool {
-    OUTAGE_PREFIXES.iter().any(|prefix| reason.starts_with(prefix)) || OUTAGE_KINDS.iter().any(|kind| reason == format!("the provider failed the call: {kind}"))
+pub(crate) fn refusal_outage(refusal: &Refusal) -> bool {
+    match refusal {
+        Refusal::Expired | Refusal::Capacity | Refusal::InFlight | Refusal::Indeterminate | Refusal::ProviderRejected => true,
+        Refusal::IdentitySubstitution | Refusal::ProviderDigestSubstitution | Refusal::ModelNotAllowed | Refusal::OutputBound | Refusal::PayloadBound | Refusal::ReplayConflict | Refusal::Malformed | Refusal::ForeignReasoningState => false,
+    }
+}
+
+pub(crate) fn failure_outage(kind: &FailureKind) -> bool {
+    match kind {
+        FailureKind::RateLimited | FailureKind::Unavailable | FailureKind::Timeout | FailureKind::Authentication => true,
+        FailureKind::ResultSize | FailureKind::InvalidRequest | FailureKind::Provider => false,
+    }
 }
 
 impl Failed {
     fn without_usage(reason: impl Into<String>) -> Self {
-        Self { reason: reason.into(), usage: None }
+        Self { reason: reason.into(), outage: false, usage: None }
     }
 }
 
@@ -169,9 +186,9 @@ impl KitModel {
         request.reasoning_effort = Some(ReasoningEffort::Low);
         let expires = u64::try_from(Utc::now().timestamp_millis()).unwrap_or_default() + INVOCATION_LIFE_MS;
         let invocation = TransportInvocation::new(&self.caller, expires, Sha256::digest(&native).into(), request).map_err(|_| Failed::without_usage("the request is not a valid connector request"))?;
-        let result = self.client.execute(&invocation).map_err(|fault| Failed::without_usage(format!("the connector did not answer: {fault}")))?;
+        let result = self.client.execute(&invocation).map_err(|fault| Failed { reason: format!("the connector did not answer: {fault}"), outage: client_outage(&fault), usage: None })?;
         match result.disposition {
-            TransportDisposition::Refused(reason) => Err(Failed::without_usage(format!("the connector refused the call: {reason:?}"))),
+            TransportDisposition::Refused(reason) => Err(Failed { reason: format!("the connector refused the call: {reason:?}"), outage: refusal_outage(&reason), usage: None }),
             TransportDisposition::Transported { events, receipt } => match receipt.outcome {
                 TransportOutcome::Completed { stop_reason: StopReason::EndTurn, usage, .. } => {
                     let (mut text, mut states) = (String::new(), Vec::new());
@@ -184,8 +201,8 @@ impl KitModel {
                     }
                     Ok(Continued { answer: Answer { text, usage: Some(spent(model, &usage)) }, states })
                 }
-                TransportOutcome::Completed { stop_reason, usage, .. } => Err(Failed { reason: format!("the model's turn ended early: {stop_reason:?}"), usage: Some(spent(model, &usage)) }),
-                TransportOutcome::Failed { kind, usage, .. } => Err(Failed { reason: format!("the provider failed the call: {kind:?}"), usage: usage.as_ref().map(|usage| spent(model, usage)) }),
+                TransportOutcome::Completed { stop_reason, usage, .. } => Err(Failed { reason: format!("the model's turn ended early: {stop_reason:?}"), outage: false, usage: Some(spent(model, &usage)) }),
+                TransportOutcome::Failed { kind, usage, .. } => Err(Failed { reason: format!("the provider failed the call: {kind:?}"), outage: failure_outage(&kind), usage: usage.as_ref().map(|usage| spent(model, usage)) }),
             },
         }
     }

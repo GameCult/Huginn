@@ -251,7 +251,7 @@ impl Model for FailingPersona {
         if prompt.starts_with(PROJECTOR_OPENING) {
             Ok(Answer { text: "The room is slow.".into(), usage: None })
         } else {
-            Err(Failed { reason: "the provider failed the call: Overloaded".into(), usage: Some(Spent { model: model.into(), input_tokens: 5, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: None }) })
+            Err(Failed { reason: "the provider failed the call: Overloaded".into(), outage: false, usage: Some(Spent { model: model.into(), input_tokens: 5, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: None }) })
         }
     }
 }
@@ -940,7 +940,7 @@ impl Model for X5Model {
     fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
         if self.failing && self.failed.get() == 0 && is_libby_speech(prompt) && prompt.contains(X5_HEIMDALL) {
             self.failed.set(1);
-            return Err(Failed { reason: "the provider failed the call: Provider".into(), usage: Some(Spent { model: model.into(), input_tokens: 8, output_tokens: 4096, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: None }) });
+            return Err(Failed { reason: "the provider failed the call: Provider".into(), outage: false, usage: Some(Spent { model: model.into(), input_tokens: 8, output_tokens: 4096, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: None }) });
         }
         self.inner.ask(request_id, model, prompt, schema)
     }
@@ -1050,7 +1050,7 @@ says = "Tobiah, what changed in GameCult/Lodur#12?"
     impl Model for BreaksLater<'_> {
         fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
             if prompt.starts_with(crate::projection::interpret::SPEECH_OPENING) && prompt.contains("Earlier in his moment") {
-                return Err(Failed { reason: "the provider failed the call: Provider".into(), usage: None });
+                return Err(Failed { reason: "the provider failed the call: Provider".into(), outage: false, usage: None });
             }
             self.0.ask(request_id, model, prompt, schema)
         }

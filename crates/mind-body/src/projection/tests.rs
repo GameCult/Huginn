@@ -1244,6 +1244,49 @@ fn a_kit_refusal_or_a_cut_short_turn_is_a_fault() {
     }
 }
 
+/// The outage is the connector's typed kind: a refusal of the request itself, over a real kit, is not one.
+#[test]
+fn a_kit_refusal_of_the_request_is_no_outage_and_a_provider_failure_is_by_its_kind() {
+    let (model, _root) = kit(Scripted::ending(StopReason::EndTurn, &["x"]), "some-other-model");
+    let refused = model.ask("id-r1", KIT_MODEL, "p", None).unwrap_err();
+    assert!(refused.reason.contains("ModelNotAllowed") && !refused.outage, "{refused:?}");
+    for (kind, outage) in [(model_connector::FailureKind::Unavailable, true), (model_connector::FailureKind::RateLimited, true), (model_connector::FailureKind::InvalidRequest, false), (model_connector::FailureKind::ResultSize, false)] {
+        let backend = Arc::new(Scripted { outcome: TransportOutcome::Failed { kind, message: "failed".into(), usage: None }, words: vec![], seen: Mutex::default() });
+        let (model, _root) = kit(backend, KIT_MODEL);
+        let failed = model.ask("id-r2", KIT_MODEL, "p", None).unwrap_err();
+        assert_eq!(failed.outage, outage, "{kind:?}: {failed:?}");
+    }
+}
+
+/// A connector that cannot be reached is an outage.
+#[test]
+fn an_unreachable_connector_is_an_outage() {
+    let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let model = KitModel::open(free, KIT_KEY.into(), INSTANCE, Duration::from_secs(1)).unwrap();
+    let failed = model.ask("id-r3", KIT_MODEL, "p", None).unwrap_err();
+    assert!(failed.reason.starts_with("the connector did not answer") && failed.outage, "{failed:?}");
+}
+
+/// Every kind the connector names, by its own type: the deterministic refusals and the frame bound are the line's.
+#[test]
+fn the_connectors_kinds_split_into_outages_and_the_lines_own_faults() {
+    use model_connector::{ConnectorClientError, FailureKind, Refusal};
+    let refusals = [
+        (Refusal::Expired, true), (Refusal::Capacity, true), (Refusal::InFlight, true), (Refusal::Indeterminate, true), (Refusal::ProviderRejected, true),
+        (Refusal::PayloadBound, false), (Refusal::OutputBound, false), (Refusal::Malformed, false), (Refusal::ModelNotAllowed, false), (Refusal::ReplayConflict, false),
+        (Refusal::IdentitySubstitution, false), (Refusal::ProviderDigestSubstitution, false), (Refusal::ForeignReasoningState, false),
+    ];
+    for (refusal, outage) in refusals {
+        assert_eq!(super::narrate::refusal_outage(&refusal), outage, "{refusal:?}");
+    }
+    let failures = [(FailureKind::RateLimited, true), (FailureKind::Unavailable, true), (FailureKind::Timeout, true), (FailureKind::Authentication, true), (FailureKind::ResultSize, false), (FailureKind::InvalidRequest, false), (FailureKind::Provider, false)];
+    for (kind, outage) in failures {
+        assert_eq!(super::narrate::failure_outage(&kind), outage, "{kind:?}");
+    }
+    assert!(super::narrate::client_outage(&ConnectorClientError::Connection(std::io::Error::other("down"))));
+    assert!(!super::narrate::client_outage(&ConnectorClientError::FrameSize) && !super::narrate::client_outage(&ConnectorClientError::RequestIdTooLong));
+}
+
 #[test]
 fn the_kit_must_be_loopback_and_no_error_carries_the_key() {
     let key = "zq7Kx-9wVtm3Pd";
@@ -1639,8 +1682,8 @@ fn a_failed_call_keeps_the_report_and_its_usage() {
             self.0.set(self.0.get() + 1);
             let usage = Some(Spent { model: model.into(), input_tokens: 100, output_tokens: 20, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: None });
             match self.0.get() {
-                3 => Err(Failed { reason: "the model's turn ended early: MaxOutputTokens".into(), usage }),
-                5 => Err(Failed { reason: "the connector did not answer".into(), usage: None }),
+                3 => Err(Failed { reason: "the model's turn ended early: MaxOutputTokens".into(), outage: false, usage }),
+                5 => Err(Failed { reason: "the connector did not answer".into(), outage: true, usage: None }),
                 _ => Ok(Answer { text: if prompt.starts_with(PROJECTOR_OPENING) { "I am here. The room is quiet.".into() } else { "A".into() }, usage }),
             }
         }

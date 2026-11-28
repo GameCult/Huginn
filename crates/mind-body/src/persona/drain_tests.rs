@@ -165,7 +165,7 @@ struct Flaky {
 impl Model for Flaky {
     fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
         if prompt.contains(self.marker) {
-            return Err(Failed { reason: self.reason.into(), usage: None });
+            return Err(Failed { reason: self.reason.into(), outage: self.reason == OUTAGE, usage: None });
         }
         self.inner.ask(request_id, model, prompt, schema)
     }
@@ -566,26 +566,33 @@ fn t_l2_an_outage_and_a_refusal_are_one_strike() {
     assert!(set_aside(&rig) && rig.held_seqs().is_empty(), "the second refusal is the second strike");
 }
 
-/// The outages are one list; every other reason, named or not, is a strike.
+/// A turn is an outage by the typed kind the failure carries, not by what its reason reads like: a connector refusal of the
+/// request itself (`PayloadBound`, `Malformed`, `ModelNotAllowed`) is the line's, and two of them set it aside.
 #[test]
-fn t_l2_the_outages_are_one_list_and_every_other_failure_is_a_strike() {
-    use crate::projection::is_transient;
-    for reason in ["the provider failed the call: RateLimited", "the provider failed the call: Unavailable", "the provider failed the call: Timeout", "the provider failed the call: Authentication", "the connector did not answer: x", "the connector refused the call: Y"] {
-        assert!(is_transient(reason), "{reason}");
+fn t_l2_a_connector_refusal_of_the_request_is_a_strike_whatever_its_reason_reads_like() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "FAILME hello")]);
+    rig.run(failing("the connector refused the call: PayloadBound"));
+    assert!(!set_aside(&rig) && rig.held_seqs() == [1], "one strike so far");
+    rig.run(failing("the connector refused the call: Malformed"));
+    assert!(!set_aside(&rig) && rig.held_seqs() == [1], "two strikes, set aside by the next start");
+    rig.run(failing(OUTAGE));
+    assert!(set_aside(&rig) && rig.held_seqs().is_empty(), "the third start sets it aside");
+}
+
+/// A tuning file that cannot be read is the body's fault, not a member's line: the start fails loudly on it, sets nothing
+/// aside however many starts it lasts, and answers the line once the file is mended.
+#[test]
+fn t_l2_a_bad_tuning_file_fails_the_start_and_strikes_no_line() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "hello")]);
+    std::fs::write(rig.dir.path().join("persona-tuning.toml"), "this is = not [valid").unwrap();
+    for _ in 0..4 {
+        assert!(matches!(rig.run(scripted(false)), Outcome::Failed(why) if why.contains("could not be set up")));
     }
-    for reason in [
-        "the answer is not the speech contract",
-        "the model's turn ended early: Refusal",
-        "the model's turn ended early: ContextWindow",
-        "the model's turn ended early: MaxOutputTokens",
-        "the provider failed the call: InvalidRequest",
-        "the provider failed the call: ResultSize",
-        "the provider failed the call: Provider",
-        "the request is not a valid connector request",
-        "something nobody has named yet",
-    ] {
-        assert!(!is_transient(reason), "{reason}");
-    }
+    assert!(!set_aside(&rig) && rig.held_seqs() == [1] && rig.mouth.sent.borrow().is_empty(), "nothing set aside, acked or sent");
+    assert!(rig.trace.rows.borrow().iter().all(|(_, record)| record.get("strike").is_none()), "no strike was charged");
+    std::fs::remove_file(rig.dir.path().join("persona-tuning.toml")).unwrap();
+    rig.run(scripted(false));
+    assert_eq!(sends_to(&rig, &room(1)), 1, "mended, she answers it");
 }
 
 /// The model refusing a turn whose input holds the poison line. Her being told of a line set aside quotes it, which is not
@@ -595,7 +602,7 @@ struct RefusesThePoisonLine(Scripted);
 impl Model for RefusesThePoisonLine {
     fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
         if prompt.contains("FAILME") && !prompt.contains("so it was set aside") {
-            return Err(Failed { reason: REFUSED.into(), usage: None });
+            return Err(Failed { reason: REFUSED.into(), outage: false, usage: None });
         }
         self.0.ask(request_id, model, prompt, schema)
     }

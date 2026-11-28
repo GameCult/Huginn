@@ -41,7 +41,7 @@ use crate::address::{Addressee, addresses, is_for, localpart};
 use crate::chat_client::{Basis, Chat, ChatDelivery, TailLine};
 use crate::control::{ControlSource, Effective, HeldReason, derive};
 use crate::heartbeat::{HeartbeatView, Speaker, own_rooms, pending_facts, read_pending, wakes};
-use crate::projection::{is_transient, DomainSource, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, apply_commit, history, own_addressee as heard_as, take};
+use crate::projection::{DomainSource, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, apply_commit, history, own_addressee as heard_as, take};
 
 /// The admitting agent's name on what her Persona admitted; `self_run::inbox` still reads her briefs by it.
 pub const AGENT: &str = "mind-persona";
@@ -284,7 +284,7 @@ fn done_events(records: &[Value]) -> BTreeSet<&str> {
     done
 }
 
-/// How many strikes her trace charges `event`: a failed turn that was not an outage (`is_transient`) charged one to the
+/// How many strikes her trace charges `event`: a failed turn that was not an outage (the connector's typed kind, `Failed::outage`) charged one to the
 /// oldest line it was waking on, the room's held turn, and to no other line it happened to share the room with.
 fn strikes(records: &[Value], event: &str) -> usize {
     records.iter().filter(|record| record["strike"] == event).count()
@@ -425,8 +425,13 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         // What the turn held, for the starts after it to read: which lines she has decided, and which she has failed on.
         turn.record["room"] = json!(room);
         turn.record["held"] = json!(deliveries.iter().filter(|delivery| delivery.room_alias == **room).map(|delivery| delivery.event_id.as_str()).collect::<Vec<_>>());
+        // A turn that could not be set up (her tuning file, her own id) is the body's fault and no line's: the start fails loudly, charges no
+        // strike and sets nothing aside. What it left pending is tried again by the next start.
+        if let Some(fault) = turn.report.get("error") {
+            return failed("the turn could not be set up", anyhow!("{}", fault.as_str().unwrap_or_default()));
+        }
         // A failure that is no outage is a strike against the oldest line this turn was waking on, and no other.
-        if turn.record["failed"].as_str().is_some_and(|reason| !is_transient(reason))
+        if turn.record.get("failed").is_some() && turn.record["outage"] != true
             && let Some(line) = waking.iter().find(|line| line.room == *room)
         {
             turn.record["strike"] = json!(line.event);

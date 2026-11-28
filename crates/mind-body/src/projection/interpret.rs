@@ -629,7 +629,7 @@ pub(crate) fn decide_in(model: &dyn Model, segment_id: &str, packet: &Packet, na
                 // A failed call names why, as the connector said it (K66): a turn cut at the output cap reads "the model's
                 // turn ended early: MaxOutputTokens".
                 calls.push(json!({ "usage": failed.usage, "retry": false, "failed": failed.reason }));
-                return json!({ "failed": failed.reason, "calls": calls, "retried": retried });
+                return json!({ "failed": failed.reason, "outage": failed.outage, "calls": calls, "retried": retried });
             }
         };
         match serde_json::from_str::<Answer>(&answer.text) {

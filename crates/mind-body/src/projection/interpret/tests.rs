@@ -1734,7 +1734,7 @@ struct CutAtCap;
 
 impl crate::projection::Model for CutAtCap {
     fn ask(&self, _request_id: &str, model: &str, _prompt: &str, _schema: Option<&str>) -> std::result::Result<crate::projection::Answer, crate::projection::Failed> {
-        Err(crate::projection::Failed { reason: "the model's turn ended early: MaxOutputTokens".into(), usage: Some(crate::projection::Spent { model: model.into(), input_tokens: 8, output_tokens: 4096, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: None }) })
+        Err(crate::projection::Failed { reason: "the model's turn ended early: MaxOutputTokens".into(), outage: false, usage: Some(crate::projection::Spent { model: model.into(), input_tokens: 8, output_tokens: 4096, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: None }) })
     }
 }
 
@@ -2141,7 +2141,7 @@ struct FailsTheRetry(Scripted);
 impl Model for FailsTheRetry {
     fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> Result<crate::projection::Answer, crate::projection::Failed> {
         if prompt.contains("notes in an earlier answer to this were refused") {
-            return Err(crate::projection::Failed { reason: "the model's turn ended early: MaxOutputTokens".into(), usage: None });
+            return Err(crate::projection::Failed { reason: "the model's turn ended early: MaxOutputTokens".into(), outage: false, usage: None });
         }
         self.0.ask(request_id, model, prompt, schema)
     }

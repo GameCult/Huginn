@@ -79,9 +79,14 @@ pub(crate) struct Taken {
 pub(crate) fn take(organs: &Organs, request: &Request, actuator: &dyn Actuator, key: &str, now: DateTime<Utc>) -> Taken {
     let report = project(organs, request, now).unwrap_or_else(|fault| json!({ "error": format!("{fault:#}") }));
     let render = &report["renders"][0];
-    let failed = report.get("error").or_else(|| render.get("failed")).or_else(|| render["persona"].get("failed")).or_else(|| render["interpreter"].get("failed")).map(|fault| fault.as_str().unwrap_or_default().to_owned());
+    // Which stage's failure ended the turn, and whether the connector's typed kind made it an outage. A `project` error is no stage's:
+    // it is the setup that is wrong (her tuning, her own id), and is no outage either.
+    let stage = [render, &render["persona"], &render["interpreter"]].into_iter().find(|part| part.get("failed").is_some());
+    let failed = report.get("error").or_else(|| stage.map(|part| &part["failed"])).map(|fault| fault.as_str().unwrap_or_default().to_owned());
+    let outage = report.get("error").is_none() && stage.is_some_and(|part| part["outage"] == true);
     let here = request.room.clone().unwrap_or_default();
     let mut record = match &failed {
+        Some(failed) if outage => json!({ "failed": failed, "outage": true }),
         Some(failed) => json!({ "failed": failed }),
         None => {
             // What she says is the Interpreter's decision alone.
