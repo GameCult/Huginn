@@ -511,7 +511,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
                 let reads = member.entry.reads.as_ref().map(|recorded| CastReads { recorded, domain: member.entry.domain.as_ref() });
                 let organs = Organs { persona: None, chat: Some(&view), addressing: Some(&names), model: harness.model, domain: member.entry.domain.as_ref().map(|facts| facts as &dyn DomainSource), reads: reads.as_ref().map(|reads| reads as &dyn ReadSource) };
                 let actuator = SimRoom { lines: &room, her: &id, name: &member.entry.name, here: &here, dm_to, cast: &cast, operators: &plan.operators, now, sent: Cell::new(0) };
-                turn::take(&organs, &request, &actuator, &key, now)
+                turn::take(&organs, &request, &actuator, &key, now, records[at].len() as u64)
             };
             lines = room.into_inner();
             let cause = cause_word(why.as_ref().map(|why| why.cause));

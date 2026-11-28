@@ -224,9 +224,9 @@ impl TraceView for TraceSnapshot {
     }
 }
 
-/// Records oldest first: by the time each carries, then by key.
+/// Records oldest first: by the place each holds in her trace (`seq`, the length the trace had when it was appended), then by the time it carries, then by key. A record with no place (one written before places were kept) comes first.
 fn ordered(rows: impl IntoIterator<Item = (String, Value)>) -> Vec<Value> {
-    let mut rows: Vec<(String, String, Value)> = rows.into_iter().map(|(key, value)| (value["at"].as_str().unwrap_or_default().to_owned(), key, value)).collect();
+    let mut rows: Vec<((u64, String), String, Value)> = rows.into_iter().map(|(key, value)| ((value["seq"].as_u64().unwrap_or_default(), value["at"].as_str().unwrap_or_default().to_owned()), key, value)).collect();
     rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     rows.into_iter().map(|(_, _, value)| value).collect()
 }
@@ -432,14 +432,14 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         let recorded_ms = record["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.timestamp_millis());
         let age = recorded_ms.map_or(i64::MAX, |at| (now.timestamp_millis() - at) / 1000);
         let key = record["key"].as_str().unwrap_or_default().to_owned();
-        deliver(&mouth, &mut record, if age > OWED_WINDOW_S { Pass::Past } else { Pass::Within }, now, &mut stalled, &mut ahead(start, &key));
+        deliver(&mouth, &mut record, if age > OWED_WINDOW_S { Pass::Past } else { Pass::Within }, trace.len() as u64, &mut stalled, &mut ahead(start, &key));
         if let Some(unknown) = record["unknown_sends"].as_array() {
             eprintln!("mind-persona: {} owed send(s) got no answer within the time a repeat is safe, so whether they went out is unknown, and she is told at her next real turn: {unknown:?}", unknown.len());
         }
         if let Err(fault) = start.trace.record(record["key"].as_str().unwrap_or_default(), &record) {
             // The send stays owed in her trace, so the poll would start her again at every poll: the start fails as an outage, and the
             // poll waits it out. The failure is recorded if the trace takes it; the outcome is the failure either way.
-            let _ = start.trace.record(&format!("{stem}-f"), &json!({ "failed": format!("the record of a send owed was not rewritten: {fault:#}"), "outage": true, "at": now.to_rfc3339() }));
+            let _ = start.trace.record(&format!("{stem}-f"), &json!({ "failed": format!("the record of a send owed was not rewritten: {fault:#}"), "outage": true, "at": now.to_rfc3339(), "seq": trace.len() }));
             return failed("the record of a send owed was not rewritten", fault);
         }
         turns += 1;
@@ -449,7 +449,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     if !aside.is_empty() {
         let lines: Vec<Value> = aside.iter().map(|line| json!({ "room": line.room, "event": line.event, "sender": line.sender, "text": line.text })).collect();
         eprintln!("mind-persona: {} waking line(s) failed {STRIKES} turns and were set aside: {lines:?}", lines.len());
-        if let Err(fault) = start.trace.record(&format!("{stem}-a"), &json!({ "set_aside": lines, "at": began.to_rfc3339() })) {
+        if let Err(fault) = start.trace.record(&format!("{stem}-a"), &json!({ "set_aside": lines, "at": began.to_rfc3339(), "seq": trace.len() })) {
             eprintln!("mind-persona: the record of the lines set aside was not appended: {fault:#}");
         }
     }
@@ -492,6 +492,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         // What the turn held, for the starts after it to read: which lines she has decided, and which she has failed on.
         turn.record["room"] = json!(room);
         turn.record["key"] = json!(record_key);
+        turn.record["seq"] = json!(records.len());
         turn.record["held"] = json!(deliveries.iter().filter(|delivery| delivery.room_alias == **room).map(|delivery| delivery.event_id.as_str()).collect::<Vec<_>>());
         // A turn that could not be set up (her tuning file, her own id) is the body's fault and no line's: the start fails loudly, charges no
         // strike and sets nothing aside. What it left pending is tried again by the next start.
@@ -515,13 +516,12 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
                         Err((fresh, why)) => {
                             put_refusals += 1;
                             turn.record["put_refused"] = json!(why);
-                            turn.record["put_refused_at"] = json!((start.clock)().to_rfc3339());
                             eprintln!("mind-persona: the put of turn {key} was refused twice: {why}");
                             state = fresh;
                         }
                     }
                 }
-                deliver(&mouth, &mut turn.record, Pass::Within, (start.clock)(), &mut stalled, &mut ahead(start, &record_key));
+                deliver(&mouth, &mut turn.record, Pass::Within, records.len() as u64 + 1, &mut stalled, &mut ahead(start, &record_key));
                 if turn.record.get("failed").is_none()
                     && let Err(fault) = start.trace.record(&record_key, &turn.record)
                 {

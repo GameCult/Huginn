@@ -20,7 +20,9 @@ fn told(record: &Value) -> (Vec<String>, Vec<String>) {
 
 /// What she is told after `record` alone is her trace: the items it holds that she has not been told come from the one derivation, not from the record's own fields.
 fn outcome_trace(record: &Value) -> Outcome {
-    crate::projection::history(std::slice::from_ref(record)).last_outcome.and_then(|last| outcome_of(&last)).expect("a record")
+    let mut record = record.clone();
+    record["seq"] = json!(0);
+    crate::projection::history(std::slice::from_ref(&record)).last_outcome.and_then(|last| outcome_of(&last)).expect("a record")
 }
 
 fn told_trace(record: &Value) -> (Vec<String>, Vec<String>) {
@@ -107,20 +109,10 @@ fn an_unfinished_draft_a_failed_turn_and_a_later_break_are_told_as_what_they_wer
     let (lines, _) = told(&record("<typed>I was about to tell you that", json!({ "say": [], "gaps": [] }), &[]));
     assert_eq!(lines, ["- Nothing of this reached #minds:gamecult.org: the turn ended before he finished writing it. He had drafted: \"I was about to tell you that\"."]);
     let failed = "- Nothing reached the room, and nothing he meant last time happened: the turn broke off, not by his choice.";
-    assert_eq!(told(&json!({ "failed": "the provider failed the call: Overloaded" })).0, [failed]);
-    assert_eq!(told(&json!({ "interpreter": { "failed": "the answer is not the speech contract" }, "posted": [] })).0, [failed]);
+    assert_eq!(told_trace(&json!({ "failed": "the provider failed the call: Overloaded" })).0, [failed]);
     let mut broke = record("<typed>Hi Nibu.</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [] }), &["Hi Nibu."]);
     broke["broke_after"] = json!("commit");
     assert_eq!(told(&broke).0, ["- #minds:gamecult.org has, from him: \"Hi Nibu.\".", "- Nothing more reached #minds:gamecult.org: the rest of that turn broke off, not by his choice."], "the receipts, then the rest of that turn broke off (C3c, 16.20.7)");
-}
-
-#[test]
-fn a_record_that_failed_and_carries_receipts_is_malformed_told_nothing_and_reported() {
-    let mut both = record("<typed>Hi Nibu.</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [] }), &["Hi Nibu."]);
-    both["failed"] = json!("the commit broke");
-    let (lines, omitted) = told(&both);
-    assert!(lines.is_empty(), "{lines:?}");
-    assert!(omitted.len() == 1 && omitted[0].contains("malformed"), "{omitted:?}");
 }
 
 #[test]
@@ -241,7 +233,7 @@ fn every_row() -> Vec<Value> {
         amended("zz", json!([])),
         note(json!([{ "kind": "idea", "draft": 1, "about": null, "private": false }, { "kind": "idea", "draft": 2, "about": null, "private": false }])),
         note(json!([{ "kind": "idea", "draft": 1, "about": null, "private": true }])),
-        json!({ "failed": "the provider failed the call: Overloaded" }),
+        json!({ "untold": [{ "kind": "failed" }] }),
         broke,
     ]
 }
@@ -642,7 +634,7 @@ fn t6_a_refused_send_is_told_as_not_gone_out() {
     let refused = |posted: Value, gaps: Value| {
         let mut record = record(&format!("<typed>{text}</typed>"), json!({ "say": [{ "draft": 1 }], "gaps": gaps }), &[]);
         record["posted"] = posted;
-        record["refused_sends"] = json!([{ "room": MINDS, "text": text, "in_reply_to": "$gone", "refusal": "reply_target_not_in_room", "at": "2026-11-27T10:00:00Z" }]);
+        record["refused_sends"] = json!([{ "room": MINDS, "text": text, "in_reply_to": "$gone", "refusal": "reply_target_not_in_room", "seq": 1 }]);
         record
     };
     let (lines, omitted) = told_trace(&refused(json!([]), json!([])));
@@ -666,10 +658,9 @@ fn t6_a_refused_send_is_told_as_not_gone_out() {
 fn a_put_refused_twice_and_a_set_aside_line_are_told_plainly() {
     let mut refused = record("<typed>Hi Nibu.</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [] }), &["Hi Nibu."]);
     refused["put_refused"] = json!("stale again");
-    refused["put_refused_at"] = json!("2026-11-27T10:00:00Z");
     assert_eq!(told_trace(&refused).0, ["- What he meant to keep from that turn was not kept.", "- #minds:gamecult.org has, from him: \"Hi Nibu.\"."], "the refusal's words are the mind's, not hers: she is told only that it was not kept");
-    let aside = json!({ "set_aside": [{ "room": MINDS, "event": "$e1", "sender": "Nibu", "text": "are you there" }], "at": "2026-11-27T10:00:00Z" });
+    let aside = json!({ "set_aside": [{ "room": MINDS, "event": "$e1", "sender": "Nibu", "text": "are you there" }]});
     assert_eq!(told_trace(&aside).0, ["- Nothing reached #minds:gamecult.org. His turn on Nibu's line \"are you there\" failed twice, so it was set aside."]);
-    let unnamed = json!({ "set_aside": [{ "room": MINDS, "event": "$e1" }], "at": "2026-11-27T10:00:00Z" });
+    let unnamed = json!({ "set_aside": [{ "room": MINDS, "event": "$e1" }]});
     assert_eq!(told_trace(&unnamed).0, ["- Nothing reached #minds:gamecult.org. His turn on a line there failed twice, so it was set aside."]);
 }

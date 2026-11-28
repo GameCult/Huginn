@@ -97,10 +97,11 @@ pub(crate) struct Taken {
     pub state: Value,
 }
 
-/// One turn: `decide`, then `deliver`.
-pub(crate) fn take(organs: &Organs, request: &Request, actuator: &dyn Actuator, key: &str, now: DateTime<Utc>) -> Taken {
+/// One turn: `decide`, then `deliver`. `seq` is the record's place in her trace: the length it had when the record was appended.
+pub(crate) fn take(organs: &Organs, request: &Request, actuator: &dyn Actuator, key: &str, now: DateTime<Utc>, seq: u64) -> Taken {
     let mut taken = decide(organs, request, key, now);
-    deliver(actuator, &mut taken.record, Pass::Within, now, &mut BTreeSet::new(), &mut |_| true);
+    taken.record["seq"] = json!(seq);
+    deliver(actuator, &mut taken.record, Pass::Within, seq + 1, &mut BTreeSet::new(), &mut |_| true);
     taken
 }
 
@@ -172,20 +173,20 @@ fn unmark(send: &mut Value) {
 /// posted nor refused, and she is told it may or may not have gone out; each not handed over is refused as not sent, which is all that is known. `stalled`
 /// holds the rooms whose earlier send got no answer, was not sent or went unknown in this start: nothing is sent into them after it, so her lines never
 /// arrive out of order and none goes in before she is told, and a send held back stays owed. Each send this call settles unknown or refused is
-/// stamped `at: now`, once: the stamp is what says whether she has been told (`untold`), and a record rewritten later keeps it.
-pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, pass: Pass, now: DateTime<Utc>, stalled: &mut BTreeSet<String>, ahead: &mut dyn FnMut(&Value) -> bool) {
+/// stamped `seq`, once, the length her trace had when it was settled: the stamp is what says whether she has been told (`untold`), and a record rewritten later keeps it.
+pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, pass: Pass, seq: u64, stalled: &mut BTreeSet<String>, ahead: &mut dyn FnMut(&Value) -> bool) {
     let owed: Vec<Value> = record["owed"].as_array().cloned().unwrap_or_default();
     let mut still = Vec::new();
     for (index, mut send) in owed.iter().cloned().enumerate() {
         let (room, text) = (send["room"].as_str().unwrap_or_default().to_owned(), send["text"].as_str().unwrap_or_default().to_owned());
         let reply = send["in_reply_to"].as_str().map(str::to_owned);
         let refusal = |why: &str| match reply.as_deref() {
-            Some(event) => json!({ "room": room, "text": text, "in_reply_to": event, "refusal": why, "at": now.to_rfc3339() }),
-            None => json!({ "room": room, "text": text, "refusal": why, "at": now.to_rfc3339() }),
+            Some(event) => json!({ "room": room, "text": text, "in_reply_to": event, "refusal": why, "seq": seq }),
+            None => json!({ "room": room, "text": text, "refusal": why, "seq": seq }),
         };
         let mentions: Vec<String> = send["mentions"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
         let unknown_send = |record: &mut Value, stalled: &mut BTreeSet<String>| {
-            let unknown = json!({ "room": room, "text": text, "at": now.to_rfc3339() });
+            let unknown = json!({ "room": room, "text": text, "seq": seq });
             match record["unknown_sends"].as_array_mut() {
                 Some(unknowns) => unknowns.push(unknown),
                 None => record["unknown_sends"] = json!([unknown]),
@@ -303,26 +304,41 @@ pub(crate) fn owes(records: &[Value]) -> bool {
     records.iter().any(owes_send)
 }
 
+/// A real turn: a record that decided something. A failed turn decided nothing, and a record that only set lines aside is no turn. The one
+/// definition, for what she is told of her last turn (`history`) and for what her trace holds untold (`untold`).
+pub(crate) fn is_real(record: &Value) -> bool {
+    record.get("failed").is_none() && record.get("set_aside").is_none()
+}
+
 /// What her trace holds that she has not been told, from whichever record holds it: each send unknown (`unknown_sends`) or refused
-/// (`refused_sends`), each line set aside and each put refused, as `{kind, ..}` rows. The one derivation of it. An item is told at her next
-/// real turn, once: it carries the stamp it was given when it was made (`at`, set once and kept when the record is rewritten), and it is
-/// untold while no real turn of hers has started after it. A real turn is a record that decided something: a failed turn and a record that only
-/// set lines aside are none, and a rewrite keeps its `at`, so where a record sits in the trace decides nothing.
+/// (`refused_sends`), each line set aside, each put refused and a failed turn (once, whatever the number), as `{kind, ..}` rows. The one derivation
+/// of it. An item is told at her next real turn, once. Time is no part of it: a record's place in her trace is `seq`, the length the trace had
+/// when it was appended, and a send settled unknown or refused carries `seq` too, the length when it was settled. An item is untold while no real
+/// turn has `seq` at or after its stamp (a turn appended after the item was made); a set-aside line, a failed turn and a put refused have the stamp
+/// one past their record's own place. A rewrite keeps `seq`, so where a record sits decides nothing, and a clock that steps back changes nothing.
 fn untold(records: &[Value]) -> Vec<Value> {
-    let at = |stamp: &Value| stamp.as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
-    let last_start = records.iter().filter(|record| record.get("failed").is_none() && record.get("set_aside").is_none()).filter_map(|record| at(&record["at"])).max();
-    let fresh = |stamp: &Value| at(stamp).is_some_and(|made| last_start.is_none_or(|start| start <= made));
+    let last_start = records.iter().filter(|record| is_real(record)).filter_map(|record| record["seq"].as_u64()).max();
+    let fresh = |stamp: Option<u64>| stamp.is_some_and(|made| last_start.is_none_or(|start| start < made));
+    let after = |record: &Value| record["seq"].as_u64().map(|place| place + 1);
     let mut told = Vec::new();
-    for record in records.iter().filter(|record| record.get("failed").is_none()) {
+    let mut failed = false;
+    for record in records {
+        if record.get("failed").is_some() {
+            failed |= fresh(after(record));
+            continue;
+        }
         for (kind, field) in [("unknown", "unknown_sends"), ("refused", "refused_sends")] {
-            told.extend(record[field].as_array().into_iter().flatten().filter(|sent| fresh(&sent["at"])).map(|sent| json!({ "kind": kind, "room": sent["room"], "text": sent["text"] })));
+            told.extend(record[field].as_array().into_iter().flatten().filter(|sent| fresh(sent["seq"].as_u64())).map(|sent| json!({ "kind": kind, "room": sent["room"], "text": sent["text"] })));
         }
-        if fresh(&record["at"]) {
+        if fresh(after(record)) {
             told.extend(record["set_aside"].as_array().into_iter().flatten().map(|line| json!({ "kind": "set_aside", "room": line["room"], "sender": line["sender"], "text": line["text"] })));
+            if record.get("put_refused").is_some() {
+                told.push(json!({ "kind": "not_kept" }));
+            }
         }
-        if record.get("put_refused").is_some() && fresh(&record["put_refused_at"]) {
-            told.push(json!({ "kind": "not_kept" }));
-        }
+    }
+    if failed {
+        told.push(json!({ "kind": "failed" }));
     }
     told
 }
@@ -339,13 +355,20 @@ pub(crate) fn history(records: &[Value]) -> Past {
     let mut recent: Vec<Vec<String>> = real.iter().copied().filter_map(selected).collect();
     recent.drain(..recent.len().saturating_sub(RECENT));
     Past {
-        last_outcome: records.last().cloned().map(|mut last| {
+        last_outcome: {
+            // What she is told of her last turn is her last real turn's record, whatever lies after it, with what her trace holds untold. When she
+            // has had no real turn, what is untold is told alone.
             let untold = untold(records);
-            if !untold.is_empty() {
-                last["untold"] = json!(untold);
+            match records.iter().rev().find(|record| is_real(record)).cloned() {
+                Some(mut last) => {
+                    if !untold.is_empty() {
+                        last["untold"] = json!(untold);
+                    }
+                    Some(last)
+                }
+                None => (!untold.is_empty()).then(|| json!({ "untold": untold })),
             }
-            last
-        }),
+        },
         recent,
         records: real[real.len().saturating_sub(RECORDS)..].iter().map(|record| (*record).clone()).collect(),
         last_wake: last_wake(records),

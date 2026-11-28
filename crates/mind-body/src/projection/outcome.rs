@@ -3,10 +3,10 @@
 //! never sees, so her next packet opens with them, first and under its own guard (`select`).
 //!
 //! `outcome_of` derives it from one turn's record, and nothing else writes it: no persona-state field, no file. The
-//! record is one of two shapes, never both (map 16.20.7): the Interpreter's decision unchanged under `interpreter`, with
+//! record is the Interpreter's decision unchanged under `interpreter`, with
 //! the actuator's receipts beside it (`posted`, each line that went out as `{event, room, text}`; `edited`;
 //! `refused_sends`, each said line the actuator refused, as `{room, text, refusal}`) and
-//! `broke_after` when a later step broke; or `failed` alone, when the turn sent nothing and broke off. The simulator
+//! `broke_after` when a later step broke. A turn that failed decided nothing and has no outcome: it is told as an untold item (`turn::untold`). The simulator
 //! builds it from a turn's report and the lines its room appended; live, it is the C3c commit's trace record, which must
 //! carry that shape.
 //!
@@ -286,17 +286,11 @@ fn words(value: &Value) -> Option<String> {
     value.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
 }
 
-/// Whether the record holds a receipt of anything having happened: a line that went out, or an edit the actuator answered.
-fn has_receipts(record: &Value) -> bool {
-    ["posted", "edited"].iter().any(|key| record[*key].as_array().is_some_and(|receipts| !receipts.is_empty()))
-}
-
 /// What came of the turn `record` records; None when there is no record. A record with nothing to tell (a chosen silence,
 /// nothing drafted, nothing reached for) is an empty outcome, and no section is rendered from it.
 ///
-/// The record is one of two shapes, never both (C3c, map 16.20.7): `failed`, when the turn sent nothing and broke off; or
-/// the decision with its receipts, and `broke_after` naming the step when a later step broke. A record with both `failed`
-/// and receipts is malformed: she is told nothing of it, and it is reported.
+/// The record is the decision with its receipts, and `broke_after` naming the step when a later step broke; a failed turn is no record of this
+/// shape (it is the `failed` untold item), and a record with no decision tells only what her trace holds untold.
 pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     if !record.is_object() {
         return None;
@@ -317,20 +311,12 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
             (Some("refused"), Some(text)) => outcome.parts.push(Part::Unsent { room, text, reach: false }),
             (Some("set_aside"), text) => outcome.parts.push(Part::SetAside { room, line: words(&item["sender"]).zip(text) }),
             (Some("not_kept"), _) => outcome.parts.push(Part::NotKept),
+            (Some("failed"), _) => outcome.parts.push(Part::Failed),
             _ => outcome.omitted.push(format!("an untold item she cannot be told truly: {item}")),
         }
     }
-    let failed = record.get("failed").is_some() || decision.get("failed").is_some();
-    if failed && has_receipts(record) {
-        outcome.omitted.push("a malformed record: it says the turn failed and carries receipts".to_owned());
-        return Some(outcome);
-    }
-    if failed {
-        outcome.parts.push(Part::Failed);
-        return Some(outcome);
-    }
-    // A record the drain wrote when it set lines aside carries no decision.
-    if record.get("set_aside").is_some() {
+    // A record with no decision (the carrier of what a trace holds untold when no real turn of hers has been) tells only its untold rows.
+    if decision.is_null() {
         return Some(outcome);
     }
     let room = words(&decision["room"]);

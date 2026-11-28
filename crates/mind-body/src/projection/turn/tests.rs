@@ -69,7 +69,7 @@ fn warm_turn_ahead(actuator: &dyn Actuator, ahead: &mut dyn FnMut(&Value) -> boo
     let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: harness.model, domain: None, reads: None };
     let request = fixture_request(&harness, &fixture, Some(control()), 3, Some(1), Through::Interpreter);
     let mut taken = decide(&organs, &request, "run-t1", fixture.now);
-    deliver(actuator, &mut taken.record, Pass::Within, Utc::now(), &mut BTreeSet::new(), ahead);
+    deliver(actuator, &mut taken.record, Pass::Within, 1, &mut BTreeSet::new(), ahead);
     taken
 }
 
@@ -81,7 +81,7 @@ fn warm_turn_saying(prose: &'static str, actuator: &dyn Actuator) -> Taken {
     let harness = harness(dir.path(), None, Some(&model));
     let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: harness.model, domain: None, reads: None };
     let request = fixture_request(&harness, &fixture, Some(control()), 3, Some(1), Through::Interpreter);
-    take(&organs, &request, actuator, "run-t1", fixture.now)
+    take(&organs, &request, actuator, "run-t1", fixture.now, 0)
 }
 
 #[test]
@@ -153,11 +153,11 @@ fn t_l1_failed_turn_record() {
     let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: harness.model, domain: None, reads: None };
     let state = control();
     let request = fixture_request(&harness, &fixture, Some(state.clone()), 3, Some(1), Through::Interpreter);
-    let taken = take(&organs, &request, &mouth(&chat), "run-t1", fixture.now);
+    let taken = take(&organs, &request, &mouth(&chat), "run-t1", fixture.now, 0);
     assert!(chat.sent.borrow().is_empty(), "a failed turn sends nothing");
     assert_eq!(taken.record["failed"].as_str(), Some("the provider failed the call: Overloaded"));
     let mut keys: Vec<&str> = taken.record.as_object().unwrap().keys().map(String::as_str).collect();
-    keys.retain(|key| !matches!(*key, "selected" | "at" | "committed"));
+    keys.retain(|key| !matches!(*key, "selected" | "at" | "committed" | "seq"));
     assert_eq!(keys, ["failed"], "the record holds the failure alone beside what every record carries");
     assert_eq!(taken.state, state, "a failed turn applies nothing");
     assert_eq!(taken.record["committed"], json!(Applied::default()));
@@ -166,16 +166,17 @@ fn t_l1_failed_turn_record() {
 #[test]
 fn t_l1_history_from_records() {
     let at = |minute: i64| (chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap() + Duration::minutes(minute)).to_rfc3339();
-    let turn = |minute: i64, ids: &[&str]| json!({ "interpreter": {}, "selected": ids, "at": at(minute) });
+    let turn = |minute: i64, ids: &[&str]| json!({ "interpreter": {}, "selected": ids, "at": at(minute), "seq": minute });
     let mut records: Vec<Value> = (0..7).map(|at| turn(at, &[&format!("m{at}")])).collect();
     assert_eq!(history(&[]), Past::default());
     let past = history(&records);
     assert_eq!(past.recent, [["m2"], ["m3"], ["m4"], ["m5"], ["m6"]], "the last five selections, oldest first");
     assert_eq!(past.last_outcome.as_ref(), records.last());
     assert_eq!(past.last_wake.map(|wake| wake.to_rfc3339()), Some(at(6)));
-    records.push(json!({ "failed": "Overloaded", "selected": ["m7"], "at": at(7) }));
+    records.push(json!({ "failed": "Overloaded", "selected": ["m7"], "at": at(7), "seq": 7 }));
     let past = history(&records);
-    assert_eq!(past.last_outcome.as_ref().map(|last| last["failed"].clone()), Some(json!("Overloaded")), "her last outcome is the failure");
+    assert_eq!(past.last_outcome.as_ref().map(|last| last["selected"].clone()), Some(json!(["m6"])), "her last outcome is her last real turn, whatever failed after it");
+    assert_eq!(past.last_outcome.as_ref().map(|last| last["untold"].clone()), Some(json!([{ "kind": "failed" }])), "and the failed turn is told through what her trace holds untold, once");
     assert_eq!(past.last_wake.map(|wake| wake.to_rfc3339()), Some(at(6)), "a failed turn is no wake");
     assert_eq!(past.recent.last(), Some(&vec!["m6".to_owned()]), "a failed turn is not in the window, so what it selected is not remembered");
     let long: Vec<Value> = (0..60).map(|at| turn(at, &[])).collect();
@@ -187,15 +188,15 @@ fn t_l1_history_from_records() {
 /// the run of failures is what the poll backs off by. (Soul s4 outage-rewake-floods-records.)
 #[test]
 fn t_l2_failed_records_never_push_her_real_turns_out_of_the_window() {
-    let real = |n: usize| json!({ "interpreter": {}, "posted": [], "held": [format!("$e{n}")], "selected": [format!("m{n}")], "at": format!("2026-11-27T10:00:{n:02}Z") });
-    let failed = |n: usize| json!({ "failed": "the connector did not answer: unavailable", "outage": true, "at": format!("2026-11-27T11:{:02}:00Z", n % 60) });
+    let real = |n: usize| json!({ "interpreter": {}, "posted": [], "held": [format!("$e{n}")], "selected": [format!("m{n}")], "at": format!("2026-11-27T10:00:{n:02}Z"), "seq": n });
+    let failed = |n: usize| json!({ "failed": "the connector did not answer: unavailable", "outage": true, "at": format!("2026-11-27T11:{:02}:00Z", n % 60), "seq": n + 3 });
     let mut records: Vec<Value> = (0..3).map(real).collect();
     records.extend((0..200).map(failed));
     let past = history(&records);
     assert_eq!(past.records.len(), 3, "the window holds her decided turns and no failure");
     assert!(past.records.iter().all(|record| record.get("failed").is_none()));
     assert_eq!(past.recent.len(), 3, "and so do her recent selections");
-    assert!(past.last_outcome.is_some_and(|last| last.get("failed").is_some()), "her last outcome may be the failure: she is told once");
+    assert!(past.last_outcome.is_some_and(|last| last.get("failed").is_none() && last["selected"] == json!(["m2"]) && last["untold"] == json!([{ "kind": "failed" }])), "her last outcome is her last real turn, with the failures told once, as one item");
     assert_eq!(past.last_wake.map(|at| at.to_rfc3339()), Some("2026-11-27T10:00:02+00:00".to_owned()), "and her last wake is her last decision");
     assert_eq!(failed_run(&records).0, 200);
     assert_eq!(failed_run(&records[..3]).0, 0);
@@ -218,47 +219,95 @@ fn t_l2_a_line_is_decided_by_the_record_that_holds_it() {
 /// the rewrite that settled the send are no turn of hers; once a real turn follows, it is told no more.
 #[test]
 fn t_l3_an_unknown_send_is_told_at_her_next_real_turn_and_once() {
-    let wake = |at: &str| json!({ "held": ["$e9"], "posted": [], "refused_sends": [], "interpreter": { "said": [] }, "at": at });
-    let unknown = json!({ "held": ["$e1"], "posted": [], "interpreter": { "said": [] }, "unknown_sends": [{ "room": "#minds", "text": "welcome aboard", "at": "2026-11-28T02:00:00Z" }], "at": "2026-11-28T00:00:00Z" });
+    let wake = |seq: u64| json!({ "held": ["$e9"], "posted": [], "refused_sends": [], "interpreter": { "said": [] }, "seq": seq });
+    let unknown = json!({ "held": ["$e1"], "posted": [], "interpreter": { "said": [] }, "unknown_sends": [{ "room": "#minds", "text": "welcome aboard", "seq": 3 }], "seq": 0 });
     let told_at = |records: Vec<Value>| history(&records).last_outcome.map(|last| (last.get("untold").cloned(), outcome_of(&last).expect("an outcome").lines(forms(&json!({})))));
-    let (list, told) = told_at(vec![unknown.clone(), wake("2026-11-28T00:30:00Z")]).expect("her last record");
+    let (list, told) = told_at(vec![unknown.clone(), wake(1)]).expect("her last record");
     assert!(list.is_some() && told.iter().any(|line| line.contains("welcome aboard") && line.contains("may or may not have gone out")), "{told:?}");
     assert!(!told.iter().any(|line| line.contains("did not go out")), "never told as unsent: {told:?}");
-    for (name, between) in [("a failed turn", json!({ "failed": "x", "at": "2026-11-28T03:00:00Z" })), ("a record that set a line aside", json!({ "set_aside": [{ "room": "#a", "event": "$s", "sender": "Nibu", "text": "hi" }], "at": "2026-11-28T03:00:00Z" }))] {
-        let (list, _) = told_at(vec![unknown.clone(), wake("2026-11-28T00:30:00Z"), between]).expect("her last record");
+    for (name, between) in [("a failed turn", json!({ "failed": "x", "seq": 4 })), ("a record that set a line aside", json!({ "set_aside": [{ "room": "#a", "event": "$s", "sender": "Nibu", "text": "hi" }], "seq": 4 }))] {
+        let (list, _) = told_at(vec![unknown.clone(), wake(1), between]).expect("her last record");
         assert!(list.is_some(), "{name} is no turn of hers: she is still to be told");
     }
-    let (list, _) = told_at(vec![unknown, wake("2026-11-28T00:30:00Z"), wake("2026-11-28T03:00:00Z")]).expect("her last record");
+    let (list, _) = told_at(vec![unknown, wake(1), wake(3)]).expect("her last record");
     assert!(list.is_none(), "a real turn after it has told it");
 }
 
 /// Everything her trace holds that she has not been told is told at her next real turn, once, whichever record holds it: an unknown send, a send
-/// refused or never made, a line set aside, a put refused. Each carries the stamp it was made with; a real turn that started after the stamp has
-/// told it, whatever the record's place in the trace, and a real turn that started before it has not.
+/// refused or never made, a line set aside, a put refused, a failed turn. A send carries the length her trace had when it was settled; the others
+/// are stamped by their record's place. A real turn whose place is at or after the stamp has told it, whatever the record's place in the trace, and
+/// an earlier turn has not.
 #[test]
 fn t_l3_every_untold_item_is_told_at_her_next_real_turn_once_from_whichever_record_holds_it() {
-    let wake = |at: &str| json!({ "held": ["$w"], "posted": [], "refused_sends": [], "interpreter": { "said": [] }, "at": at });
-    let sent = |text: &str, stamp: &str| json!({ "room": "#a", "text": text, "refusal": "not_sent_past_the_window", "at": stamp });
-    // One old record, rewritten after her later turns, holds an unknown, a refusal and a put refused, each stamped when it was made; a
-    // record that set a line aside was written at 03:00.
-    let old = json!({ "held": ["$e1"], "posted": [], "interpreter": { "said": [] }, "at": "2026-11-28T00:00:00Z",
-        "unknown_sends": [{ "room": "#a", "text": "ZULU unknown", "at": "2026-11-28T01:00:00Z" }], "refused_sends": [sent("YANKEE refused", "2026-11-28T01:00:00Z")], "put_refused": "stale", "put_refused_at": "2026-11-28T01:00:00Z" });
-    let aside = json!({ "set_aside": [{ "room": "#a", "event": "$s", "sender": "Nibu", "text": "XRAY aside" }], "at": "2026-11-28T03:00:00Z" });
-    let told = |records: Vec<Value>| history(&records).last_outcome.map(|last| outcome_of(&last).expect("an outcome").lines(forms(&json!({})))).unwrap_or_default().join("
-");
-    // Later turns of hers started before the stamps: the old record is not her last, and all four are still to be told.
-    let said = told(vec![old.clone(), wake("2026-11-28T00:30:00Z"), aside.clone(), wake("2026-11-28T00:40:00Z")]);
-    for word in ["ZULU", "YANKEE", "XRAY"] {
+    let wake = |seq: u64| json!({ "held": ["$w"], "posted": [], "refused_sends": [], "interpreter": { "said": [] }, "seq": seq });
+    let sent = |text: &str, stamp: u64| json!({ "room": "#a", "text": text, "refusal": "not_sent_past_the_window", "seq": stamp });
+    // One old record (place 2), rewritten later, holds an unknown, a refusal and a put refused: the sends settled at length 5, the put refused with
+    // the record. A record that set a line aside sits at place 3, and a failed turn at place 6.
+    let old = json!({ "held": ["$e1"], "posted": [], "interpreter": { "said": [] }, "seq": 2,
+        "unknown_sends": [{ "room": "#a", "text": "ZULU unknown", "seq": 5 }], "refused_sends": [sent("YANKEE refused", 5)], "put_refused": "stale" });
+    let aside = json!({ "set_aside": [{ "room": "#a", "event": "$s", "sender": "Nibu", "text": "XRAY aside" }], "seq": 3 });
+    let failed = json!({ "failed": "x", "seq": 6 });
+    let told = |records: Vec<Value>| history(&records).last_outcome.map(|last| outcome_of(&last).expect("an outcome").lines(forms(&json!({})))).unwrap_or_default().join("\n");
+    // Her later turns began before the stamps: every item is still to be told.
+    let said = told(vec![wake(1), old.clone(), aside.clone(), failed.clone()]);
+    for word in ["ZULU", "YANKEE", "XRAY", "not kept", "broke off"] {
         assert!(said.contains(word), "{word} is told at her next real turn though its record is not her last: {said}");
     }
-    assert!(said.contains("not kept") || said.lines().count() >= 4, "{said}");
-    // A real turn that started after every stamp has told them all, and tells nothing again.
-    let after = told(vec![old.clone(), wake("2026-11-28T00:30:00Z"), aside, wake("2026-11-28T04:00:00Z")]);
-    for word in ["ZULU", "YANKEE", "XRAY"] {
+    // A real turn that began after every stamp has told them all, and tells nothing again.
+    let after = told(vec![wake(1), aside, old.clone(), failed, wake(7)]);
+    for word in ["ZULU", "YANKEE", "XRAY", "not kept", "broke off"] {
         assert!(!after.contains(word), "{word} was told once: {after}");
     }
-    // A rewrite keeps the stamp it was given: the record is rewritten after her turn at 04:00, and nothing is told again.
-    assert!(untold_rooms(&[old, wake("2026-11-28T04:00:00Z")]).is_empty(), "a told unknown does not hold its room again");
+    // A rewrite keeps the stamp it was given, so a told unknown does not hold its room again.
+    assert!(untold_rooms(&[old, wake(7)]).is_empty(), "a told unknown does not hold its room again");
+}
+
+/// Soul s10 outcome-rows-still-positional. What she is told of her last turn is her last real turn's record, whatever is newer in her trace: a failed
+/// turn and a record that only set lines aside never hide it, and the turn that failed is told once through what her trace holds untold.
+#[test]
+fn t_l3_her_last_real_turns_outcome_is_told_though_a_failed_turn_or_a_set_aside_record_is_newer() {
+    let real = json!({ "held": ["$e1"], "posted": [{ "event": "$p1", "room": "#a", "text": "SENTLINE" }], "refused_sends": [], "interpreter": { "said": [{ "room": "#a", "text": "SENTLINE" }], "room": "#a" }, "seq": 0 });
+    let told = |records: Vec<Value>| history(&records).last_outcome.map(|last| outcome_of(&last).expect("an outcome").lines(forms(&json!({})))).unwrap_or_default().join("\n");
+    let plain = told(vec![real.clone()]);
+    assert!(plain.contains("SENTLINE"), "{plain}");
+    for newer in [json!({ "failed": "x", "outage": true, "seq": 1 }), json!({ "set_aside": [{ "room": "#a", "event": "$s", "sender": "Nibu", "text": "hi" }], "seq": 1 })] {
+        let said = told(vec![real.clone(), newer.clone()]);
+        assert!(said.contains("SENTLINE"), "her last real turn's outcome is told with {newer} newer: {said}");
+        let said = told(vec![real.clone(), newer.clone(), json!({ "failed": "y", "seq": 2 })]);
+        assert!(said.contains("SENTLINE"), "and with a failed turn after it: {said}");
+    }
+    let failed = told(vec![real.clone(), json!({ "failed": "x", "seq": 1 })]);
+    assert_eq!(failed.matches("broke off").count(), 1, "the failed turn is told: {failed}");
+    let twice = told(vec![real, json!({ "failed": "x", "seq": 1 }), json!({ "failed": "y", "seq": 2 })]);
+    assert_eq!(twice.matches("broke off").count(), 1, "however many failed, once: {twice}");
+    // Before any real turn there is nothing to tell of one, and the failure is still told.
+    let first = told(vec![json!({ "failed": "x", "seq": 0 })]);
+    assert!(first.contains("broke off") && !first.contains("SENTLINE"), "{first}");
+    assert_eq!(told(vec![]), "");
+}
+
+/// Soul s10 clock-step-back-loses-untold. What is untold is ordered by her trace's length, never by the wall clock: a clock that steps back leaves an
+/// item untold until a real turn follows it in her trace.
+#[test]
+fn t_l3_an_untold_item_survives_a_clock_stepped_back_between_starts() {
+    // The real turn at place 0 is stamped 12:00; the clock then steps back an hour, and the next start settles a send unknown on that record.
+    let wake = json!({ "held": ["$e1"], "posted": [], "interpreter": { "said": [] }, "at": "2026-11-28T12:00:00Z", "seq": 0,
+        "unknown_sends": [{ "room": "#a", "text": "ZULU unknown", "seq": 1 }] });
+    let back = json!({ "failed": "x", "outage": true, "at": "2026-11-28T11:00:00Z", "seq": 1 });
+    let records = vec![wake.clone(), back.clone()];
+    assert_eq!(untold_rooms(&records), BTreeSet::from(["#a".to_owned()]), "the unknown holds its room");
+    assert!(history(&records).last_outcome.is_some_and(|last| last["untold"][0]["text"] == "ZULU unknown"), "and she is told it");
+    // Her next real turn is stamped 11:05, still before the old record's 12:00: it follows in her trace, so it tells it.
+    let next = json!({ "held": ["$e2"], "posted": [], "interpreter": { "said": [] }, "at": "2026-11-28T11:05:00Z", "seq": 2 });
+    let records = vec![wake, back, next];
+    assert!(untold_rooms(&records).is_empty() && history(&records).last_outcome.is_some_and(|last| last.get("untold").is_none()), "told once, by that turn");
+}
+
+/// Soul s10 untold-on-failed-last-unpinned (T5). Only a send that may have gone out holds its room: a refused send is known not to have, and holds nothing.
+#[test]
+fn t_l3_only_an_unknown_send_holds_its_room_a_refused_one_does_not() {
+    let record = json!({ "interpreter": {}, "seq": 0, "unknown_sends": [{ "room": "#u", "text": "a", "seq": 1 }], "refused_sends": [{ "room": "#r", "text": "b", "refusal": "no_event", "seq": 1 }] });
+    assert_eq!(untold_rooms(&[record]), BTreeSet::from(["#u".to_owned()]));
 }
 
 /// A trace that holds an owed send says so; a failed record's owed send and a settled one are not owed.
@@ -329,7 +378,7 @@ fn t_l3_every_refusal_kind_is_placed_for_a_first_send_and_for_a_repeat() {
         let handed = FakeChat::new(Some(Refusal::SendFailed));
         taken = warm_turn(&mouth(&handed));
         let again = FakeChat::new(Some(refusal));
-        deliver(&mouth(&again), &mut taken.record, Pass::Within, Utc::now(), &mut BTreeSet::new(), &mut |_| true);
+        deliver(&mouth(&again), &mut taken.record, Pass::Within, 1, &mut BTreeSet::new(), &mut |_| true);
         assert_eq!(again.sent.borrow().iter().map(|request| request.resend).collect::<Vec<_>>(), [true], "{}: a repeat says resend", refusal.name());
         assert_eq!(settled(&taken.record), repeat, "{} to a repeat: {}", refusal.name(), taken.record);
     }
@@ -351,7 +400,7 @@ fn t_l3_a_send_never_handed_over_goes_out_as_a_first_send_and_only_a_handed_one_
     assert!(writes[0]["owed"][0]["handed"] == true && writes[0]["posted"] == json!([]), "the mark is durable before the mouth is called: {}", writes[0]);
     let id = first.sent.borrow()[0].request_id.clone();
     let again = FakeChat::new(None);
-    deliver(&mouth(&again), &mut taken.record, Pass::Within, Utc::now(), &mut BTreeSet::new(), &mut |_| panic!("a repeat is already marked, and writes nothing ahead"));
+    deliver(&mouth(&again), &mut taken.record, Pass::Within, 1, &mut BTreeSet::new(), &mut |_| panic!("a repeat is already marked, and writes nothing ahead"));
     assert_eq!(again.sent.borrow().iter().map(|request| (request.request_id.clone(), request.resend)).collect::<Vec<_>>(), [(id.clone(), true)], "the repeat is under the recorded id and says so");
     assert!(taken.record.get("owed").is_none() && taken.record["posted"][0]["event"] == "$sent-1", "{}", taken.record);
 
@@ -359,7 +408,7 @@ fn t_l3_a_send_never_handed_over_goes_out_as_a_first_send_and_only_a_handed_one_
     let never = FakeChat::new(None);
     let mut record = json!({ "owed": [{ "id": id, "room": "!a:b", "text": "hi" }], "posted": [], "refused_sends": [], "edited": [] });
     let mut marked = 0;
-    deliver(&mouth(&never), &mut record, Pass::Within, Utc::now(), &mut BTreeSet::new(), &mut |_| {
+    deliver(&mouth(&never), &mut record, Pass::Within, 1, &mut BTreeSet::new(), &mut |_| {
         marked += 1;
         true
     });
@@ -371,7 +420,7 @@ fn t_l3_a_send_never_handed_over_goes_out_as_a_first_send_and_only_a_handed_one_
     let silent = FakeChat::new(None);
     let mut record = json!({ "owed": [{ "id": "k:s0", "room": "!a:b", "text": "one" }, { "id": "k:s1", "room": "!a:b", "text": "two" }], "posted": [], "refused_sends": [], "edited": [] });
     let mut stalled = BTreeSet::new();
-    deliver(&mouth(&silent), &mut record, Pass::Within, Utc::now(), &mut stalled, &mut |_| false);
+    deliver(&mouth(&silent), &mut record, Pass::Within, 1, &mut stalled, &mut |_| false);
     assert!(silent.sent.borrow().is_empty() && stalled.contains("!a:b"), "a send whose mark cannot be written is not made");
     assert_eq!(record["owed"].as_array().map(Vec::len), Some(2));
     assert!(record["owed"].as_array().unwrap().iter().all(|send| send.get("handed").is_none()), "{record}");
@@ -384,10 +433,10 @@ fn t_l3_an_answer_with_neither_event_nor_refusal_is_refused_for_a_first_send_and
     let mut chat = FakeChat::new(None);
     chat.bare = true;
     let mut first = json!({ "owed": [{ "id": "k:s0", "room": "!a:b", "text": "one" }], "posted": [], "refused_sends": [], "edited": [] });
-    deliver(&mouth(&chat), &mut first, Pass::Within, Utc::now(), &mut BTreeSet::new(), &mut |_| true);
+    deliver(&mouth(&chat), &mut first, Pass::Within, 1, &mut BTreeSet::new(), &mut |_| true);
     assert_eq!(settled(&first), "refused", "{first}");
     let mut repeat = json!({ "owed": [{ "id": "k:s0", "room": "!a:b", "text": "one", "handed": true }], "posted": [], "refused_sends": [], "edited": [] });
-    deliver(&mouth(&chat), &mut repeat, Pass::Within, Utc::now(), &mut BTreeSet::new(), &mut |_| true);
+    deliver(&mouth(&chat), &mut repeat, Pass::Within, 1, &mut BTreeSet::new(), &mut |_| true);
     assert_eq!(settled(&repeat), "unknown", "{repeat}");
 }
 
@@ -397,10 +446,10 @@ fn t_l3_an_answer_with_neither_event_nor_refusal_is_refused_for_a_first_send_and
 fn t_l3_past_the_window_a_handed_send_is_unknown_and_one_never_handed_is_refused_as_not_sent() {
     let chat = FakeChat::new(None);
     let mut record = json!({ "owed": [{ "id": "k:s0", "room": "!a:b", "text": "handed", "handed": true }, { "id": "k:s1", "room": "!c:d", "text": "never" }], "posted": [], "refused_sends": [], "edited": [] });
-    deliver(&mouth(&chat), &mut record, Pass::Past, Utc::now(), &mut BTreeSet::new(), &mut |_| true);
+    deliver(&mouth(&chat), &mut record, Pass::Past, 1, &mut BTreeSet::new(), &mut |_| true);
     assert!(chat.sent.borrow().is_empty(), "nothing is made past the window");
     assert_eq!(record["unknown_sends"].as_array().map(|sends| sends.iter().map(|sent| (sent["room"].clone(), sent["text"].clone())).collect::<Vec<_>>()), Some(vec![(json!("!a:b"), json!("handed"))]));
-    assert!(record["unknown_sends"][0]["at"].is_string() && record["refused_sends"][0]["at"].is_string(), "each is stamped when it is made: {record}");
+    assert!(record["unknown_sends"][0]["seq"] == 1 && record["refused_sends"][0]["seq"] == 1, "each is stamped with the length her trace had when it is made: {record}");
     assert_eq!(record["refused_sends"][0]["refusal"], "not_sent_past_the_window");
     assert!(record.get("owed").is_none());
 }

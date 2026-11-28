@@ -396,7 +396,7 @@ fn t_l2_second_stale_put_is_put_refused_in_the_record() {
     assert_eq!(rig.log().iter().filter(|event| *event == "put").count(), 2, "never a third put");
     let rows = rig.trace.rows.borrow();
     assert_eq!(rows.len(), 1, "the record is appended though the put was refused");
-    assert!(rows[0].1["put_refused"].is_string() && rows[0].1["put_refused_at"].is_string(), "the refusal is stamped once, when it was made: {:?}", rows[0].1);
+    assert!(rows[0].1["put_refused"].is_string(), "the refusal is kept: {:?}", rows[0].1);
     assert_eq!(rig.log().iter().position(|event| event == "trace"), Some(0), "the record comes before the puts: {:?}", rig.log());
     assert!(rig.store.puts.borrow().is_empty(), "nothing of hers landed");
     drop(rows);
@@ -924,15 +924,15 @@ fn t_l3_a_told_unknown_keeps_its_first_stamp_when_its_record_is_rewritten() {
     rig.trace.rows.borrow_mut().push(("n0-t0".into(), json!({ "key": "n0-t0", "room": room(1), "held": [], "owed": [
         { "id": "la:s0", "room": room(1), "text": "ZULU old line", "handed": true }, { "id": "la:s1", "room": room(1), "text": "YANKEE sibling" }], "posted": [], "refused_sends": [], "edited": [], "at": at.to_rfc3339() })));
     rig.run(Never);
-    let first = rig.trace.rows.borrow()[0].1["unknown_sends"][0]["at"].clone();
-    assert!(first.is_string(), "stamped when it went unknown");
+    let first = rig.trace.rows.borrow()[0].1["unknown_sends"][0]["seq"].clone();
+    assert!(first.is_u64(), "stamped when it went unknown");
     rig.mouth.held.borrow_mut().push(line(1, &room(1), META, "hello"));
     let telling = Rc::new(RefCell::new(Vec::new()));
     rig.run(Spy { inner: scripted(false), prompts: telling.clone() });
     assert!(telling.borrow().iter().any(|prompt| prompt.contains("ZULU")), "told at her next real turn");
     rig.run(Never);
     let rows: Vec<Value> = rig.trace.rows.borrow().iter().map(|(_, record)| record.clone()).collect();
-    assert_eq!(rows[0]["unknown_sends"][0]["at"], first, "the rewrite that paid the sibling kept the first stamp: {}", rows[0]);
+    assert_eq!(rows[0]["unknown_sends"][0]["seq"], first, "the rewrite that paid the sibling kept the first stamp: {}", rows[0]);
     assert!(crate::projection::untold_rooms(&rows).is_empty(), "its room is not held again");
     assert!(texts(&rig, &room(1)).iter().any(|text| text == "YANKEE sibling"), "the sibling was paid");
     rig.mouth.held.borrow_mut().push(line(2, &room(1), META, "are you there?"));
@@ -1096,7 +1096,7 @@ fn t_l3_a_send_with_no_answer_in_the_window_is_recorded_unknown_stamped_and_not_
         let rows = rig.trace.rows.borrow();
         let record = &rows[0].1;
         assert_eq!(record["unknown_sends"][0]["room"], MINDS);
-        assert!(record["unknown_sends"][0]["at"].is_string(), "{record}");
+        assert!(record["unknown_sends"][0]["seq"].is_u64(), "{record}");
         assert!(record.get("owed").is_none() && record["posted"] == json!([]) && record["refused_sends"] == json!([]), "{record}");
     }
     assert_eq!(rig.mouth.sent.borrow().len(), 1, "nothing was posted twice");
@@ -1118,7 +1118,7 @@ fn t_l3_words_in_the_room_are_never_a_receipt() {
         let record = rig.trace.rows.borrow()[0].1.clone();
         assert_eq!(record["posted"], json!([]), "{name}: the tail proves nothing: {record}");
         assert_eq!(record["unknown_sends"][0]["text"], owed, "{name}: {record}");
-        assert!(record["refused_sends"] == json!([]) && record["unknown_sends"][0]["at"].is_string(), "{name}: {record}");
+        assert!(record["refused_sends"] == json!([]) && record["unknown_sends"][0]["seq"].is_u64(), "{name}: {record}");
         assert!(rig.mouth.sent.borrow().is_empty(), "{name}: past the window nothing is sent");
     }
 }
@@ -1162,7 +1162,7 @@ fn t_l3_an_unknown_send_is_told_at_her_next_real_turn_exactly_once_though_a_line
         let before_turn: Vec<Value> = all.iter().filter(|record| record["room"] != json!(room(3))).cloned().collect();
         let told = |records: &[Value]| crate::projection::history(records).last_outcome.map(|last| last["untold"].clone());
         let row = json!({ "kind": "unknown", "room": MINDS, "text": rig.mouth.sent.borrow()[0].text });
-        assert!(told(&before_turn).is_some_and(|rows| rows.as_array().is_some_and(|rows| rows.contains(&row) && rows.len() == 1 + usize::from(aside))), "aside={aside}: told at her next turn, with the line set aside");
+        assert!(told(&before_turn).is_some_and(|rows| rows.as_array().is_some_and(|rows| rows.contains(&row) && rows.len() == 1 + 2 * usize::from(aside))), "aside={aside}: told at her next turn, with the line set aside and the turns that failed on it");
         rig.run(scripted(false));
         assert_eq!(told(&records(&rig)), Some(Value::Null), "aside={aside}: told once");
     }
@@ -1331,7 +1331,7 @@ fn t_l3_a_resend_the_mouth_cannot_vouch_for_is_unknown_holds_its_room_and_is_tol
     rig.run(Never);
     let rows: Vec<Value> = rig.trace.rows.borrow().iter().map(|(_, record)| record.clone()).collect();
     assert_eq!(rows[0]["unknown_sends"][0]["text"], "the old line", "{}", rows[0]);
-    assert!(rows[0].get("owed").is_none() && rows[0]["refused_sends"] == json!([]) && rows[0]["unknown_sends"][0].get("at").is_some(), "unknown, neither refused nor owed: {}", rows[0]);
+    assert!(rows[0].get("owed").is_none() && rows[0]["refused_sends"] == json!([]) && rows[0]["unknown_sends"][0].get("seq").is_some(), "unknown, neither refused nor owed: {}", rows[0]);
     assert_eq!(rig.mouth.attempts.borrow().len(), 1, "the newer line was not tried in the held room: {:?}", rig.mouth.attempts.borrow());
     assert!(rows[1]["owed"].as_array().is_some_and(|owed| owed.len() == 1), "it stays owed");
     assert!(crate::projection::history(&rows).last_outcome.is_some_and(|last| last["untold"][0]["text"] == "the old line"), "she is told");
@@ -1485,6 +1485,38 @@ fn t_l3_a_held_sibling_stays_owed_unhanded_until_the_window_and_is_then_told_as_
     assert!(!crate::projection::owes(&rows) && rows[0]["refused_sends"][0]["refusal"] == "not_sent_past_the_window", "{}", rows[0]);
 }
 
+/// Soul s10 clock-step-back-loses-untold. The wall clock steps back after a real turn, and a send settled unknown in the start after is stamped by her
+/// trace's length, not by the clock: she is still to be told, her room is held until then, and her telling turn tells it once.
+#[test]
+fn t_l3_an_unknown_settled_after_the_clock_steps_back_is_still_untold_and_holds_its_room() {
+    let rig = Rig::new(vec![line(1, &room(2), META, "hi")]);
+    rig.ticks.set(5000);
+    rig.run(scripted(false));
+    rig.ticks.set(200);
+    rig.trace.rows.borrow_mut().push(("old".into(), json!({ "key": "old", "room": room(1), "held": [], "owed": [{ "id": "lz:s0", "room": room(1), "text": "ZULU stepped", "handed": true }], "posted": [], "refused_sends": [], "edited": [],
+        "at": (Utc.timestamp_millis_opt(i64::try_from(BASE_MS).unwrap()).unwrap() - Duration::seconds(3600)).to_rfc3339() })));
+    rig.run(Never);
+    let rows = |rig: &Rig| rig.trace.rows.borrow().iter().map(|(_, record)| record.clone()).collect::<Vec<Value>>();
+    assert_eq!(crate::projection::untold_rooms(&rows(&rig)), BTreeSet::from([room(1)]), "the unknown holds its room though the clock is behind her last real turn");
+    assert!(crate::projection::history(&rows(&rig)).last_outcome.is_some_and(|last| last["untold"][0]["text"] == "ZULU stepped"), "and she is to be told it");
+    rig.mouth.held.borrow_mut().push(line(2, &room(1), META, "you there?"));
+    rig.run(scripted(false));
+    assert!(crate::projection::untold_rooms(&rows(&rig)).is_empty(), "her next real turn told it");
+    assert!(crate::projection::history(&rows(&rig)).last_outcome.is_some_and(|last| last.get("untold").is_none()), "once");
+}
+
+/// Her records are read in the order they were appended, whatever the clock says: a clock that stepped back does not put a newer record first.
+#[test]
+fn t_l2_her_records_are_read_in_the_order_they_were_appended_though_the_clock_stepped_back() {
+    let rows = vec![
+        ("n1-t0".to_owned(), json!({ "seq": 4, "at": "2026-11-28T11:00:00Z" })),
+        ("n0-t0".to_owned(), json!({ "seq": 3, "at": "2026-11-28T12:00:00Z" })),
+        ("n2-t0".to_owned(), json!({ "seq": 5, "at": "2026-11-28T10:00:00Z" })),
+        ("old".to_owned(), json!({ "at": "2026-11-28T13:00:00Z" })),
+    ];
+    assert_eq!(super::ordered(rows).iter().map(|record| record["seq"].as_u64()).collect::<Vec<_>>(), [None, Some(3), Some(4), Some(5)], "a record with no place was written before places were kept, so it is first");
+}
+
 /// A start killed after a write ahead still tells her of an unknown the same record held by then: the write carries the stamp the final rewrite would.
 #[test]
 fn t_l3_a_write_ahead_carries_the_stamp_of_an_unknown_the_record_already_holds() {
@@ -1497,5 +1529,5 @@ fn t_l3_a_write_ahead_carries_the_stamp_of_an_unknown_the_record_already_holds()
     let Outcome::Failed(_) = rig.run(Never) else { panic!("the rewrite cannot land") };
     let record = rig.trace.rows.borrow()[0].1.clone();
     assert_eq!(record["unknown_sends"][0]["text"], "one", "{record}");
-    assert!(record["unknown_sends"][0]["at"].is_string(), "the unknown is told even if the start dies here: {record}");
+    assert!(record["unknown_sends"][0]["seq"].is_u64(), "the unknown is told even if the start dies here: {record}");
 }

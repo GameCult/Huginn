@@ -1117,7 +1117,7 @@ fn t_l1_sim_and_mouth_records_same_shape() {
     let request = fixture_request(&harness, &fixture, Some(control()), 3, Some(1), Through::Interpreter);
     let lines = RefCell::new(Vec::new());
     let sim = SimRoom { lines: &lines, her: TOBIAH, name: "Tobiah", here: "!dm-meta:gamecult.org", dm_to: None, cast: &[], operators: &[], now: fixture.now, sent: Cell::new(0) };
-    let simulated = take(&organs, &request, &sim, "r1-t1", fixture.now);
+    let simulated = take(&organs, &request, &sim, "r1-t1", fixture.now, 0);
     struct Chat1;
     impl crate::chat_client::Chat for Chat1 {
         fn pending(&self, _: u64) -> Result<ChatPending> {
@@ -1140,7 +1140,7 @@ fn t_l1_sim_and_mouth_records_same_shape() {
         }
     }
     let mouth = Mouth { chat: &Chat1, persona: "eureka".into(), seen: Default::default(), since_unix_ms: 0 };
-    let live = take(&organs, &request, &mouth, "r1-t1", fixture.now);
+    let live = take(&organs, &request, &mouth, "r1-t1", fixture.now, 0);
     let keys = |record: &Value| record.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
     assert_eq!(keys(&simulated.record), keys(&live.record), "one record shape, simulated or live");
     assert_eq!(lines.borrow().len(), 1, "the room appended her line");
