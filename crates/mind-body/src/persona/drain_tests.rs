@@ -1151,7 +1151,7 @@ fn t_l3_an_unknown_send_is_told_at_her_next_real_turn_exactly_once_though_a_line
         let all = records(&rig);
         let before_turn: Vec<Value> = all.iter().filter(|record| record["room"] != json!(room(3))).cloned().collect();
         let told = |records: &[Value]| crate::projection::history(records).last_outcome.map(|last| last["untold"].clone());
-        assert_eq!(told(&before_turn), Some(json!([{ "room": MINDS, "text": rig.mouth.sent.borrow()[0].text }])), "aside={aside}: told at her next turn");
+        assert_eq!(told(&before_turn), Some(json!([{ "kind": "unknown", "room": MINDS, "text": rig.mouth.sent.borrow()[0].text }])), "aside={aside}: told at her next turn");
         rig.run(scripted(false));
         assert_eq!(told(&records(&rig)), Some(Value::Null), "aside={aside}: told once");
     }
