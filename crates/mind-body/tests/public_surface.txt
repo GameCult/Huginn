@@ -180,7 +180,7 @@ mind_body::heartbeat: struct InstanceTrace # [derive (Clone , Debug , PartialEq 
 mind_body::heartbeat: struct Organs< 'a >  pub-fields[seats: & 'a [Seat < 'a >], control: & 'a dyn Control, launcher: & 'a dyn Launcher, clock: & 'a dyn Clock, store: & 'a dyn Store]
 mind_body::heartbeat: struct PersonaId # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[slug: Slug, public_name: String, handle: String, matrix_id: String, huginn: SocketAddr]
 mind_body::heartbeat: struct PollTrace # [derive (Clone , Debug , PartialEq , Eq , DatabaseEntry)] pub-fields[at: DateTime < Utc >, tempo_s: u32, instances: Vec < InstanceTrace >, launches: Vec < String >]
-mind_body::heartbeat: struct Seat< 'a >  pub-fields[who: PersonaId, mind: & 'a dyn MindPort, chat: & 'a dyn Chat, trace: & 'a dyn Trace]
+mind_body::heartbeat: struct Seat< 'a >  pub-fields[who: PersonaId, mind: & 'a dyn MindPort, chat: & 'a dyn Chat, trace: & 'a dyn TraceView]
 mind_body::launch: # [derive (Clone , Copy , Debug , PartialEq , Eq)] pub enum StopScope < 'a > { Mind (& 'a Slug) , Swarm , }
 mind_body::launch: impl Clock for SystemClock
 mind_body::launch: impl Default for SystemdLauncher
@@ -224,7 +224,7 @@ mind_body::persona: const ENV_ROOMS : & str
 mind_body::persona: const ENV_SELF_SENDER : & str
 mind_body::persona: const TURNS_PER_START : usize
 mind_body::persona: fn carry < C : Chat > (control : & impl ControlSource , swarm : & impl ControlSource , instance : & Slug , build : impl FnOnce () -> Result < Start < C > >) -> Outcome
-mind_body::persona: fn trace_lines (trace : & dyn Trace , last : usize) -> Result < Vec < String > >
+mind_body::persona: fn trace_lines (trace : & dyn TraceView , last : usize) -> Result < Vec < String > >
 mind_body::persona: impl Config
 mind_body::persona: impl Config: fn from_args (args : & [String] , usage : & str) -> Result < (Self , Vec < String >) >
 mind_body::persona: impl Config: fn from_args_and_env (args : & [String] , lookup : impl Fn (& str) -> Option < String > , usage : & str) -> Result < (Self , Vec < String >) >
@@ -234,11 +234,17 @@ mind_body::persona: impl FileTrace: fn new (path : impl Into < PathBuf >) -> Sel
 mind_body::persona: impl PersonaStore for HuginnPersonaSource
 mind_body::persona: impl Sender
 mind_body::persona: impl Trace for FileTrace
+mind_body::persona: impl TraceSnapshot
+mind_body::persona: impl TraceSnapshot: fn new (path : impl Into < PathBuf >) -> Self
+mind_body::persona: impl TraceView for FileTrace
+mind_body::persona: impl TraceView for TraceSnapshot
 mind_body::persona: impl fmt :: Display for Outcome
-mind_body::persona: pub trait Trace { fn record (& self , key : & str , record : & Value) -> Result < () > ; fn records (& self) -> Result < Vec < Value > > ; }
+mind_body::persona: pub trait Trace : TraceView { fn record (& self , key : & str , record : & Value) -> Result < () > ; }
+mind_body::persona: pub trait TraceView { fn records (& self) -> Result < Vec < Value > > ; }
 mind_body::persona: struct Config # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[rooms: Vec < String >, operators: Vec < String >, minds: Vec < String >, own_sender: String, model: String]
 mind_body::persona: struct FileTrace  pub-fields[]
 mind_body::persona: struct Start< C : Chat >  pub-fields[config: Config, persona: Box < dyn PersonaStore >, chat: C, trace: Box < dyn Trace >, addressing: Option < Box < dyn HeartbeatView > >, model: Box < dyn Model >, domain: Option < Box < dyn DomainSource > >, reads: Option < Box < dyn ReadSource > >, tuning: PathBuf, clock: Box < dyn Fn () -> DateTime < Utc > >]
+mind_body::persona: struct TraceSnapshot  pub-fields[]
 mind_body::persona: struct TurnRecord # [derive (Clone , Debug , PartialEq , DatabaseEntry)] pub-fields[value: Value]
 mind_body::projection: # [derive (Clone , Copy , Debug , Default , PartialEq , Eq , serde :: Deserialize)] # [serde (rename_all = "snake_case")] pub enum Through { # [default] Projector , Persona , Interpreter , }
 mind_body::projection: # [derive (Debug , PartialEq , Eq)] pub enum Put { Committed , Stale , Refused (String) , }

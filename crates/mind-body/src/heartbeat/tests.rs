@@ -15,6 +15,7 @@ use huginn_mind::PipelineSelectionPage;
 use tempfile::TempDir;
 
 use super::*;
+use crate::persona::Trace;
 use crate::address::addresses;
 use crate::control::{Brake, ControlState, SwarmState};
 use crate::testkit::{Fixed, Recording, TestMind, at, reference};
@@ -193,6 +194,9 @@ impl Trace for FakeTrace {
         self.rows.borrow_mut().push(record.clone());
         Ok(())
     }
+}
+
+impl TraceView for FakeTrace {
     fn records(&self) -> Result<Vec<serde_json::Value>> {
         if self.unreadable.get() {
             bail!("her trace is unreadable");
@@ -1260,3 +1264,32 @@ fn a_mind_waiting_out_failures_passes_the_hello_to_the_other() {
     wake_rule::said_in_general(&rig, wake_rule::general(1, "@newcomer:chat", "hello everyone!"));
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] });
 }
+
+/// Soul's p5: a hello she decided whose send is owed is decided; her claim stands when her unit ends, and no second Mind is given it.
+#[test]
+fn a_hello_she_decided_whose_send_is_owed_is_not_given_to_a_second_mind() {
+    let rig = quiet_rig();
+    wake_rule::said_in_general(&rig, wake_rule::general(1, "@newcomer:chat", "hello everyone!"));
+    rig.poll();
+    rig.end_unit(ANN);
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "#general:chat", "text": "hi" }], "at": rig.now().to_rfc3339() }));
+    rig.advance(60);
+    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+    assert_eq!(launched, vec![], "no one is given an owed hello");
+    assert_eq!(rig.store.state.borrow().clone().unwrap().handled_mentions, ["ann:$e1"], "her claim stands");
+}
+
+/// Soul's S12: a claim survives a trace that cannot be read, so the line is not given on a guess.
+#[test]
+fn a_claim_survives_a_trace_that_cannot_be_read() {
+    let rig = quiet_rig();
+    wake_rule::said_in_general(&rig, wake_rule::general(1, "@newcomer:chat", "hello everyone!"));
+    rig.poll();
+    rig.end_unit(ANN);
+    rig.traces[ANN].unreadable.set(true);
+    rig.advance(60);
+    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+    assert_eq!(launched, vec![]);
+    assert_eq!(rig.store.state.borrow().clone().unwrap().handled_mentions, ["ann:$e1"]);
+}
+

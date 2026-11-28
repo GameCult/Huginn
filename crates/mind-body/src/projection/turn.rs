@@ -82,7 +82,7 @@ pub(crate) struct Taken {
 /// One turn: `decide`, then `deliver`.
 pub(crate) fn take(organs: &Organs, request: &Request, actuator: &dyn Actuator, key: &str, now: DateTime<Utc>) -> Taken {
     let mut taken = decide(organs, request, key, now);
-    deliver(actuator, &mut taken.record, false);
+    deliver(actuator, &mut taken.record, None);
     taken
 }
 
@@ -135,10 +135,16 @@ pub(crate) fn decide(organs: &Organs, request: &Request, key: &str, now: DateTim
     Taken { report, record, state }
 }
 
+/// Answers, for one owed send, the event of her own line already in the room: that send's receipt.
+pub(crate) type Landed<'a> = &'a dyn Fn(&Value) -> Option<String>;
+
 /// Settles what `record` owes through `actuator`: each owed send is posted, refused (a refusal is an answer) or, when no answer
-/// came, still owed. With `give_up` nothing is sent: each owed send is refused `owed_too_old`. The amendments follow once nothing
+/// came, still owed. The amendments follow once nothing
 /// is owed. A record that owes nothing is the shape the simulator and the mouth share.
-pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, give_up: bool) {
+///
+/// With `give_up` (a record older than the homeserver remembers its ids) nothing is sent: `give_up` answers, for each owed send, the
+/// event of her own line already in the room, which is that send's receipt; a send with none is refused `owed_too_old`.
+pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, give_up: Option<Landed>) {
     let owed: Vec<Value> = record["owed"].as_array().cloned().unwrap_or_default();
     let mut still = Vec::new();
     for send in owed {
@@ -148,7 +154,7 @@ pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, give_up: bool
             None => json!({ "room": room, "text": text, "refusal": why }),
         };
         let mentions: Vec<String> = send["mentions"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-        let sent = if give_up { Sent::Refused("owed_too_old".to_owned()) } else { actuator.send(send["id"].as_str().unwrap_or_default(), room, text, send["in_reply_to"].as_str(), &mentions) };
+        let sent = if let Some(landed) = give_up { landed(&send).map_or_else(|| Sent::Refused("owed_too_old".to_owned()), Sent::Posted) } else { actuator.send(send["id"].as_str().unwrap_or_default(), room, text, send["in_reply_to"].as_str(), &mentions) };
         match sent {
             Sent::Posted(event) => record["posted"].as_array_mut().into_iter().for_each(|posted| posted.push(json!({ "event": event, "room": room, "text": text }))),
             Sent::Refused(why) => record["refused_sends"].as_array_mut().into_iter().for_each(|refused| refused.push(refusal(&why))),
@@ -173,16 +179,26 @@ pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, give_up: bool
     }
 }
 
-/// The events her trace shows she is done with: every line a record that did not fail held (`held`, the room's event ids the drain
-/// read for it) once that record owes no send, and every line set aside (`set_aside`). The one reader of "was this line decided",
-/// for the drain and the poll alike.
+/// The events her trace shows she has decided: every line a record that did not fail held (`held`, the room's event ids the drain
+/// read for it), whether its sends went out or are still owed, and every line set aside (`set_aside`). A decision is made once, when
+/// it is written; a send owed from it is delivered as recorded and the line is never decided again. The one reader of "was this
+/// line decided", for the drain and the poll alike.
 pub(crate) fn decided(records: &[Value]) -> BTreeSet<&str> {
     let mut done = BTreeSet::new();
-    for record in records.iter().filter(|record| record.get("failed").is_none() && record["owed"].as_array().is_none_or(Vec::is_empty)) {
+    for record in records.iter().filter(|record| record.get("failed").is_none()) {
         done.extend(record["held"].as_array().into_iter().flatten().filter_map(Value::as_str));
         done.extend(record["set_aside"].as_array().into_iter().flatten().filter_map(|aside| aside["event"].as_str()));
     }
     done
+}
+
+/// The events held by a decision that still owes a send: the ack never passes one.
+pub(crate) fn owing(records: &[Value]) -> BTreeSet<&str> {
+    let mut owing = BTreeSet::new();
+    for record in records.iter().filter(|record| record.get("failed").is_none() && record["owed"].as_array().is_some_and(|owed| !owed.is_empty())) {
+        owing.extend(record["held"].as_array().into_iter().flatten().filter_map(Value::as_str));
+    }
+    owing
 }
 
 /// How many records at the end of her trace are failures in a row, and when the last of them was made: what the poll backs off by.
@@ -204,6 +220,20 @@ pub(crate) struct Past {
     pub last_wake: Option<DateTime<Utc>>,
 }
 
+/// The sends her trace shows given up (`owed_too_old`) that no wake of hers has followed since: each a `{room, text}`, told once, at her next
+/// wake. A record gives up when it is rewritten, so it is told by when it gave up (`gave_up_at`), not by where it sits in the trace.
+fn given_up(records: &[Value]) -> Vec<Value> {
+    let at = |record: &Value, field: &str| record[field].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+    let last_wake = records.iter().filter(|record| record.get("failed").is_none() && record.get("gave_up_at").is_none()).filter_map(|record| at(record, "at")).max();
+    let mut told = Vec::new();
+    for record in records.iter().filter(|record| record.get("failed").is_none()) {
+        if at(record, "gave_up_at").is_some_and(|gave| last_wake.is_none_or(|wake| wake < gave)) {
+            told.extend(record["refused_sends"].as_array().into_iter().flatten().filter(|refused| refused["refusal"] == "owed_too_old").map(|refused| json!({ "room": refused["room"], "text": refused["text"] })));
+        }
+    }
+    told
+}
+
 /// Her `records`, oldest first, read.
 pub(crate) fn history(records: &[Value]) -> Past {
     let selected = |record: &Value| record["selected"].as_array().map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>());
@@ -211,7 +241,13 @@ pub(crate) fn history(records: &[Value]) -> Past {
     let mut recent: Vec<Vec<String>> = real.iter().copied().filter_map(selected).collect();
     recent.drain(..recent.len().saturating_sub(RECENT));
     Past {
-        last_outcome: records.last().cloned(),
+        last_outcome: records.last().cloned().map(|mut last| {
+            let given_up = given_up(records);
+            if !given_up.is_empty() {
+                last["given_up"] = json!(given_up);
+            }
+            last
+        }),
         recent,
         records: real[real.len().saturating_sub(RECORDS)..].iter().map(|record| (*record).clone()).collect(),
         last_wake: last_wake(records),

@@ -173,6 +173,9 @@ impl Trace for Rc<MemTrace> {
         }
         Ok(())
     }
+}
+
+impl TraceView for Rc<MemTrace> {
     fn records(&self) -> Result<Vec<Value>> {
         Ok(self.rows.borrow().iter().map(|(_, record)| record.clone()).collect())
     }
@@ -369,7 +372,7 @@ fn t_l2_second_stale_put_is_put_refused_in_the_record() {
     let rows = rig.trace.rows.borrow();
     assert_eq!(rows.len(), 1, "the record is appended though the put was refused");
     assert!(rows[0].1["put_refused"].is_string(), "{:?}", rows[0].1);
-    assert_eq!(rig.log().iter().position(|event| event == "trace"), Some(rig.log().len() - 4), "the record comes after the puts: {:?}", rig.log());
+    assert_eq!(rig.log().iter().position(|event| event == "trace"), Some(0), "the record comes before the puts: {:?}", rig.log());
     assert!(rig.store.puts.borrow().is_empty(), "nothing of hers landed");
 }
 
@@ -919,6 +922,7 @@ fn t_l2_a_send_owed_past_the_homeservers_memory_is_given_up_and_posts_nothing_tw
     rig.mouth.answer_lost.set(true);
     rig.run(scripted(false));
     assert_eq!(rig.mouth.sent.borrow().len(), 1);
+    rig.mouth.tail.borrow_mut().clear();
     rig.mouth.forgot.set(true);
     rig.ticks.set(rig.ticks.get() + 3600);
     rig.run(Never);
@@ -938,4 +942,128 @@ fn t_l2_a_decided_line_pending_behind_a_failed_ack_is_not_asked_again() {
     rig.mouth.ack_fails.set(false);
     assert_eq!(rig.run(Never), Outcome::Drained { turns: 0, acked_through: Some(1), put_refused: 0 });
     assert_eq!(sends_to(&rig, &room(1)), 1);
+}
+
+fn owed_of(rig: &Rig) -> Vec<Value> {
+    rig.trace.rows.borrow().iter().filter(|(_, record)| record["owed"].as_array().is_some_and(|owed| !owed.is_empty())).map(|(_, record)| record["owed"].clone()).collect()
+}
+
+/// A hello she decided whose send answer was lost: a later start that no line woke sends it as recorded, once, and acks it.
+#[test]
+fn t_l3_an_owed_send_goes_out_at_the_next_start_whatever_woke_it() {
+    let rig = Rig::new(vec![line(1, MINDS, "@deru:gamecult.org", "hello all")]);
+    rig.mouth.answer_lost.set(true);
+    rig.run_woken(scripted(false), &["$e1"]);
+    assert_eq!((owed_of(&rig).len(), rig.held_seqs()), (1, vec![1]), "the send is owed and the ack stays below it");
+    rig.run_woken(Never, &["$e1"]);
+    assert_eq!(rig.mouth.sent.borrow().len(), 1, "one post under the one id");
+    assert!(owed_of(&rig).is_empty(), "the record settled");
+    assert!(rig.held_seqs().is_empty(), "and the line is acked once its send is");
+}
+
+/// The owed send of one room goes out in a start woken for another room only (S8), before that room's turn.
+#[test]
+fn t_l3_an_owed_send_goes_out_in_a_start_woken_for_another_room() {
+    let rig = Rig::new(vec![line(1, MINDS, "@deru:gamecult.org", "hello all")]);
+    rig.mouth.answer_lost.set(true);
+    rig.run_woken(scripted(false), &["$e1"]);
+    rig.mouth.held.borrow_mut().push(line(2, &room(1), META, "ping"));
+    rig.run(scripted(false));
+    assert!(owed_of(&rig).is_empty(), "the hello's send is settled by a start that was woken for the dm");
+    assert_eq!(rig.mouth.sent.borrow().len(), 2, "the hello's one post and the dm's answer");
+    assert!(rig.held_seqs().is_empty());
+}
+
+/// The ack never passes a line whose send is still owed, however the start was woken.
+#[test]
+fn t_l3_the_ack_stays_below_a_line_whose_send_is_still_owed() {
+    let rig = Rig::new(vec![line(1, MINDS, "@deru:gamecult.org", "hello all"), line(2, &room(1), META, "ping")]);
+    rig.mouth.answer_lost.set(true);
+    rig.run_woken(scripted(false), &["$e1", "$e2"]);
+    assert_eq!(owed_of(&rig).len(), 1, "the hello's send is owed");
+    assert_eq!(rig.held_seqs(), [1, 2], "the ack stops below the owed line though her trace holds it decided, and the line after it waits with it");
+}
+
+/// A send owed past the homeserver's memory whose line is not in the room is given up: told to her, logged, never re-asked.
+#[test]
+fn t_l3_a_send_given_up_is_recorded_stamped_and_not_decided_again() {
+    let rig = Rig::new(vec![line(1, MINDS, "@deru:gamecult.org", "hello all")]);
+    rig.mouth.answer_lost.set(true);
+    rig.run_woken(scripted(false), &["$e1"]);
+    rig.mouth.tail.borrow_mut().clear();
+    rig.mouth.forgot.set(true);
+    rig.ticks.set(rig.ticks.get() + 3600);
+    rig.run_woken(Never, &["$e1"]);
+    let rows = rig.trace.rows.borrow();
+    let record = &rows[0].1;
+    assert_eq!(record["refused_sends"][0]["refusal"], "owed_too_old");
+    assert!(record["gave_up_at"].is_string(), "{record}");
+    assert!(record.get("owed").is_none());
+    assert_eq!(rig.mouth.sent.borrow().len(), 1, "nothing was posted twice");
+}
+
+/// Soul's p8: the post landed and its receipt rewrite died; a start past the window finds her own line in the room, and the line is
+/// recorded as posted, never as refused.
+#[test]
+fn t_l3_a_send_that_landed_is_never_recorded_refused() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "hello")]);
+    rig.trace.allow.set(1);
+    rig.run(scripted(false));
+    assert_eq!(rig.mouth.sent.borrow().len(), 1);
+    rig.trace.allow.set(usize::MAX);
+    rig.mouth.forgot.set(true);
+    rig.ticks.set(rig.ticks.get() + 1900);
+    rig.run(Never);
+    let rows = rig.trace.rows.borrow();
+    let record = &rows[0].1;
+    assert!(record["refused_sends"].as_array().is_some_and(Vec::is_empty), "{record}");
+    assert_eq!(record["posted"].as_array().map(Vec::len), Some(1), "{record}");
+    assert_eq!(rig.mouth.sent.borrow().len(), 1);
+}
+
+/// Soul's p9: a record that cannot be written puts nothing; the retry applies her memory of the turn once.
+#[test]
+fn t_l3_a_retry_after_a_failed_record_applies_her_proposals_once() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "hello")]);
+    rig.trace.fail.set(true);
+    rig.run(scripted(true));
+    rig.run(scripted(true));
+    assert!(rig.store.puts.borrow().is_empty(), "no put without its record");
+    rig.trace.fail.set(false);
+    rig.run(scripted(true));
+    let stored = rig.store.stored.borrow().clone();
+    let ids: Vec<&str> = stored["thoughtMemory"]["shortTerm"].as_array().into_iter().flatten().filter_map(|entry| entry["id"].as_str()).filter(|id| id.starts_with('l')).collect();
+    assert_eq!((rig.store.puts.borrow().len(), ids.len()), (1, 1), "{ids:?}");
+}
+
+/// A set-aside line is acked past only once its record landed (S10).
+#[test]
+fn t_l3_the_ack_waits_for_a_set_aside_lines_record() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "FAILME hello")]);
+    rig.run(failing(REFUSED));
+    rig.run(failing(REFUSED));
+    rig.trace.fail.set(true);
+    rig.run(failing(REFUSED));
+    assert!(!set_aside(&rig) && rig.held_seqs() == [1], "its record did not land, so the line is not acked past");
+    rig.trace.fail.set(false);
+    rig.run(failing(REFUSED));
+    assert!(set_aside(&rig) && rig.held_seqs().is_empty());
+}
+
+/// The heartbeat's reader opens nothing for write: the lock file stays absent where `records()` of the owner would make it.
+#[test]
+fn t_l3_the_snapshot_reader_creates_no_lock_file() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("persona-trace.cc");
+    let owner = FileTrace::new(&path);
+    owner.record("n0-t0", &json!({ "held": ["$e1"], "at": "2026-11-28T00:00:00Z" })).unwrap();
+    owner.record("n1-t0", &json!({ "held": ["$e2"], "at": "2026-11-28T00:01:00Z" })).unwrap();
+    let lock = dir.path().join("persona-trace.cc.lock");
+    std::fs::remove_file(&lock).unwrap();
+    let seen = TraceSnapshot::new(&path).records().unwrap();
+    assert_eq!(seen, owner.records().unwrap().into_iter().rev().rev().collect::<Vec<_>>());
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(TraceSnapshot::new(&path).records().is_ok() && !lock.exists(), "a snapshot creates no lock file");
+    assert!(TraceSnapshot::new(dir.path().join("absent.cc")).records().unwrap().is_empty());
 }

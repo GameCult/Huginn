@@ -14,7 +14,7 @@
 //! its own daemon), `MIND_PERSONA_OPERATOR` (id[,id]), `HEARTBEAT_POLL_S`,
 //! `HEARTBEAT_BEAT_S` (seconds between beats, default 1800), `BIFROST_CHAT_ENDPOINT`,
 //! `BIFROST_CHAT_KEY_FILE`, `STATE_DIRECTORY` (`heartbeat.cc` lives there) and `MIND_HEARTBEAT_TRACES`, the path of each Persona's
-//! `persona-trace.cc` with `{slug}` where her slug goes (read-only: her trace is the record of which lines she has decided).
+//! `persona-trace.cc` with `{slug}` where her slug goes (read through a lock-free snapshot, no write access: her trace is the record of which lines she has decided).
 //! The heartbeat holds no connector key.
 
 use std::net::SocketAddr;
@@ -25,7 +25,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use eureka_state::HuginnClient;
 use mind_body::chat_rudp::{RudpChat, connection_id};
 use mind_body::heartbeat::{Config, DEFAULT_BEAT_S, FileControl, FileStore, Organs, PersonaId, Seat, poll};
-use mind_body::persona::FileTrace;
+use mind_body::persona::TraceSnapshot;
 use mind_body::launch::{SystemClock, SystemdLauncher};
 use mind_body::queue::HuginnMind;
 
@@ -90,7 +90,7 @@ fn run() -> Result<()> {
     if !traces_at.contains("{slug}") {
         bail!("MIND_HEARTBEAT_TRACES names no {{slug}}");
     }
-    let traces: Vec<FileTrace> = config.personas.iter().map(|who| FileTrace::new(traces_at.replace("{slug}", &who.slug.0))).collect();
+    let traces: Vec<TraceSnapshot> = config.personas.iter().map(|who| TraceSnapshot::new(traces_at.replace("{slug}", &who.slug.0))).collect();
     let seats: Vec<Seat> = config
         .personas
         .iter()

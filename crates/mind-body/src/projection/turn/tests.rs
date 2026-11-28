@@ -186,14 +186,37 @@ fn t_l2_failed_records_never_push_her_real_turns_out_of_the_window() {
     assert_eq!(failed_run(&records[..3]).0, 0);
 }
 
-/// A record is decided when it holds its lines and owes no send; a failure decides nothing.
+/// A record decides the lines it held, owed or settled; a failure decides nothing.
 #[test]
-fn t_l2_a_line_is_decided_by_a_record_that_owes_nothing() {
+fn t_l2_a_line_is_decided_by_the_record_that_holds_it() {
     let records = vec![
         json!({ "held": ["$a"], "owed": [{ "id": "l$a:s0", "room": "r", "text": "hi" }] }),
         json!({ "held": ["$b"], "posted": [] }),
         json!({ "failed": "x", "held": ["$c"] }),
         json!({ "set_aside": [{ "event": "$d" }] }),
     ];
-    assert_eq!(decided(&records).into_iter().collect::<Vec<_>>(), ["$b", "$d"]);
+    assert_eq!(decided(&records).into_iter().collect::<Vec<_>>(), ["$a", "$b", "$d"]);
+}
+
+/// A send the drain gave up is told to her at her next wake, by her words, whether or not its record is her newest; once a wake of hers
+/// follows it, it is told no more.
+#[test]
+fn t_l3_a_send_given_up_is_told_at_her_next_wake_and_once() {
+    let wake = |at: &str| json!({ "held": ["$e9"], "posted": [], "refused_sends": [], "interpreter": { "said": [] }, "at": at });
+    let given_up = json!({ "held": ["$e1"], "posted": [], "interpreter": { "said": [] }, "refused_sends": [{ "room": "#minds", "text": "welcome aboard", "refusal": "owed_too_old" }], "at": "2026-11-28T00:00:00Z", "gave_up_at": "2026-11-28T02:00:00Z" });
+    let records = vec![given_up.clone(), wake("2026-11-28T00:30:00Z")];
+    let last = history(&records).last_outcome.expect("her last record");
+    let told = outcome_of(&last).expect("an outcome").lines(forms(&json!({})));
+    assert!(told.iter().any(|line| line.contains("welcome aboard")), "{told:?}");
+    let records = vec![given_up, wake("2026-11-28T00:30:00Z"), wake("2026-11-28T03:00:00Z")];
+    let last = history(&records).last_outcome.expect("her last record");
+    assert!(last.get("given_up").is_none(), "a wake after it has told it");
+}
+
+/// An owed record holds its lines decided; the ack alone reads `owing`.
+#[test]
+fn t_l3_an_owed_record_decides_its_lines_and_owes_them_to_the_ack() {
+    let records = vec![json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "#a", "text": "hi" }] }), json!({ "held": ["$e2"], "failed": "x" })];
+    assert_eq!(decided(&records).into_iter().collect::<Vec<_>>(), ["$e1"]);
+    assert_eq!(owing(&records).into_iter().collect::<Vec<_>>(), ["$e1"]);
 }

@@ -35,7 +35,7 @@ use crate::address::{Addressee, Name, is_for, project_names};
 use crate::chat_client::{Basis, Chat, ChatDelivery, ChatPending, Form};
 use crate::control::{ControlSource, Effective, FileSource, HeldReason, SwarmEffective, read_effective, read_envelope, set_mode_world_readable};
 use crate::launch::{Clock, Launcher};
-use crate::persona::Trace;
+use crate::persona::TraceView;
 use crate::projection::{decided, failed_run};
 use crate::queue::{MindPort, headers, in_force, of_kind};
 use crate::tempo::{self, Standing};
@@ -387,7 +387,7 @@ pub struct Seat<'a> {
     pub mind: &'a dyn MindPort,
     pub chat: &'a dyn Chat,
     /// Her trace, read-only: the one record of which lines she has decided.
-    pub trace: &'a dyn Trace,
+    pub trace: &'a dyn TraceView,
 }
 
 pub struct Organs<'a> {

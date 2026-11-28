@@ -300,6 +300,12 @@ pub(crate) fn outcome_of(record: &Value) -> Option<Outcome> {
     }
     let mut outcome = Outcome::default();
     let decision = &record["interpreter"];
+    // Sends the drain gave up (too old to repeat) since her last wake: told as lines that did not go out, whatever record they sit in.
+    for given_up in record["given_up"].as_array().into_iter().flatten() {
+        if let Some(text) = words_of(&given_up["text"]) {
+            outcome.parts.push(Part::Unsent { room: words(&given_up["room"]), text, reach: false });
+        }
+    }
     let failed = record.get("failed").is_some() || decision.get("failed").is_some();
     if failed && has_receipts(record) {
         outcome.omitted.push("a malformed record: it says the turn failed and carries receipts".to_owned());
