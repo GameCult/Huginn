@@ -93,7 +93,7 @@ fn t_l2_each_send_of_a_turn_has_its_own_id_and_its_own_rooms_basis() {
     let elsewhere = Mouth { seen: BTreeMap::from([("#other:gamecult.org".to_owned(), "$elsewhere".to_owned())]), ..mouth(&chat) };
     drop(sent);
     chat.sent.borrow_mut().clear();
-    let _ = elsewhere.send("k:s0", "!dm-meta:gamecult.org", "hi", None, &[]);
+    let _ = elsewhere.send("k:s0", "!dm-meta:gamecult.org", "hi", None, &[], false);
     assert_eq!(basis(&chat.sent.borrow()[0]), SendBasis { seen_event_id: None, since_unix_ms: 7 }, "another room's newest event is not this room's basis");
 }
 
@@ -240,4 +240,46 @@ fn t_l3_an_unknown_sends_own_record_reports_no_line_missing_its_receipt() {
     let record = json!({ "held": ["$e1"], "posted": [], "refused_sends": [], "unknown_sends": [{ "room": "#minds", "text": "welcome aboard" }], "interpreter": { "said": [{ "room": "#minds", "text": "welcome aboard" }] }, "at": "2026-11-28T00:00:00Z", "unknown_at": "2026-11-28T02:00:00Z" });
     let outcome = outcome_of(&record).expect("an outcome");
     assert!(outcome.omitted.is_empty(), "{:?}", outcome.omitted);
+}
+
+/// Soul s7 mouth-no-answer-recorded-refused. Every refusal kind the mouth names is placed: `SendFailed` says the homeserver was not heard
+/// (the PUT timed out or was answered 5xx), so the event may exist and the send stays owed; each other kind is the mouth declining before it
+/// put anything, which settles the send as refused.
+#[test]
+fn t_l3_a_refusal_is_no_answer_only_when_the_homeserver_was_not_heard() {
+    let kinds = [
+        (Refusal::SendFailed, true),
+        (Refusal::Brake, false),
+        (Refusal::PersonaMismatch, false),
+        (Refusal::UnknownRoom, false),
+        (Refusal::EmptyText, false),
+        (Refusal::UnknownPersona, false),
+        (Refusal::RoomMoved, false),
+        (Refusal::UnknownKind, false),
+    ];
+    for (refusal, no_answer) in kinds {
+        let chat = FakeChat::new(Some(refusal));
+        let taken = warm_turn(&mouth(&chat));
+        let owed = taken.record["owed"].as_array().is_some_and(|owed| !owed.is_empty());
+        let refused = taken.record["refused_sends"].as_array().is_some_and(|refused| !refused.is_empty());
+        assert_eq!((owed, refused), (no_answer, !no_answer), "{}: {}", refusal.name(), taken.record);
+        if refused {
+            assert_eq!(taken.record["refused_sends"][0]["refusal"], refusal.name());
+        }
+    }
+}
+
+/// A send the turn makes is a first try and says so; one repeated from the record under its id is a resend and says that, so the mouth does
+/// not hold it to the basis of the first try. The second try of a send whose first got no answer is answered with the event.
+#[test]
+fn t_l3_a_first_send_carries_no_resend_flag_and_every_repeat_does() {
+    let first = FakeChat::new(Some(Refusal::SendFailed));
+    let mut taken = warm_turn(&mouth(&first));
+    assert_eq!(first.sent.borrow().iter().map(|request| request.resend).collect::<Vec<_>>(), [false], "a first send");
+    let id = first.sent.borrow()[0].request_id.clone();
+    let again = FakeChat::new(None);
+    deliver(&mouth(&again), &mut taken.record, Pass::Retry, &mut BTreeSet::new());
+    let repeats = again.sent.borrow();
+    assert_eq!(repeats.iter().map(|request| (request.request_id.clone(), request.resend)).collect::<Vec<_>>(), [(id, true)], "the repeat is under the recorded id and says so");
+    assert!(taken.record.get("owed").is_none() && taken.record["posted"][0]["event"] == "$sent-1", "{}", taken.record);
 }

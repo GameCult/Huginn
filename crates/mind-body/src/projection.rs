@@ -50,7 +50,7 @@ pub use narrate::{Answer, Continued, Failed, KitModel, Model, Reasoning, Spent, 
 pub use read::{LiveReads, ReadFailure, ReadFixture, ReadRequest, ReadSource};
 pub use select::TurnKind;
 pub(crate) use commit::apply as apply_commit;
-pub(crate) use turn::{Mouth, Taken, decide, decided, deliver, failed_run, history, owes, owing};
+pub(crate) use turn::{Mouth, Pass, Taken, decide, decided, deliver, failed_run, history, owes, owing};
 pub use tuning::{TUNING_FILE, TUNING_ROOT};
 
 use narrate::{cap_prose, cap_words, distinct_2, field_names, heard_overlap, judge_prompt, judged, offers_options, persona_prompt, projector_prompt, word_budget, words};

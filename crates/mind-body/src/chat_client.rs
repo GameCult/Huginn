@@ -36,6 +36,8 @@ pub const ACK: &str = "gamecult.persona.chat_ack.v1";
 pub const READ: &str = "gamecult.persona.chat_read.v1";
 pub const SEND_REQUEST: &str = "gamecult.persona.chat_send_request.v2";
 pub const SEND_RECEIPT: &str = "gamecult.persona.chat_send_receipt.v2";
+/// A send that repeats an earlier one: the v2 tuple plus `resend`, answered with the v2 receipt.
+pub const SEND_REQUEST_V3: &str = "gamecult.persona.chat_send_request.v3";
 /// Her request that the mouth open a DM with a person, and its answer.
 pub const OPEN_DIRECT_REQUEST: &str = "gamecult.persona.chat_open_direct_request.v1";
 pub const OPEN_DIRECT_RECEIPT: &str = "gamecult.persona.chat_open_direct_receipt.v1";
@@ -529,6 +531,19 @@ impl Refusal {
     }
 }
 
+impl Refusal {
+    /// Whether the refusal says the mouth got no answer from the homeserver, so the send may or may not have been made. Every other kind
+    /// is an answer: the mouth declined before it put anything. The match names every kind, so a new one has to be placed.
+    pub(crate) fn is_no_answer(self) -> bool {
+        match self {
+            // The mouth's PUT timed out or the homeserver answered 5xx or 429: the event may have been persisted.
+            Self::SendFailed => true,
+            // `RoomMoved` cannot answer a resend, which skips the basis check.
+            Self::Brake | Self::PersonaMismatch | Self::UnknownRoom | Self::EmptyText | Self::UnknownPersona | Self::RoomMoved | Self::UnknownKind => false,
+        }
+    }
+}
+
 impl Serialize for Refusal {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.name())
@@ -576,7 +591,9 @@ pub struct SendBasis {
 }
 
 /// A send. `request_id` is the mouth's transaction id, so a repeat of the same
-/// id is the same send. No `basis` is her choice standing: the mouth checks nothing.
+/// id is the same send. No `basis` is her choice standing: the mouth checks nothing. `resend` says this repeats an earlier send
+/// under the same id: the mouth does not check its basis (the decision was made against the first try's), and the homeserver answers
+/// with the first try's event if it was made. It is on the wire only when true, as the sixth field of the v3 request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSendRequest {
     pub request_id: String,
@@ -584,6 +601,8 @@ pub struct ChatSendRequest {
     pub room_alias: String,
     pub text: String,
     pub basis: Option<SendBasis>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resend: bool,
 }
 
 /// The mouth's answer to a send: the event it made, or why it did not. `newer` names the events that moved the

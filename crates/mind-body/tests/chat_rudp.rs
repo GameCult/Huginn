@@ -209,7 +209,7 @@ fn a_request_the_mouth_does_not_answer_ends_in_an_error_not_a_hang() {
     let mouth = mouth(KEY);
     let chat = client(&mouth, KEY, "someone-else", Duration::from_millis(600));
     assert!(chat.pending(0).is_err(), "the mouth answers only its own Persona");
-    let sent = ChatSendRequest { request_id: "r".into(), persona: "someone-else".into(), room_alias: "#a:b".into(), text: "x".into(), basis: None };
+    let sent = ChatSendRequest { request_id: "r".into(), persona: "someone-else".into(), room_alias: "#a:b".into(), text: "x".into(), basis: None, resend: false };
     assert!(chat.send(&sent).is_err());
 }
 
@@ -232,7 +232,7 @@ fn a_client_recovers_from_a_restarted_mouth_on_its_next_call() {
 fn a_send_that_timed_out_is_not_repeated_by_the_client() {
     let mouth = mouth(KEY);
     let chat = client(&mouth, KEY, "someone-else", Duration::from_millis(600));
-    let sent = ChatSendRequest { request_id: "r-1".into(), persona: "someone-else".into(), room_alias: "#a:b".into(), text: "x".into(), basis: None };
+    let sent = ChatSendRequest { request_id: "r-1".into(), persona: "someone-else".into(), room_alias: "#a:b".into(), text: "x".into(), basis: None, resend: false };
     assert!(chat.send(&sent).is_err());
     chat.ack(1).unwrap();
     let sends: Vec<_> = mouth.seen.lock().unwrap().iter().filter(|(kind, _)| kind == SEND_REQUEST).map(|(_, payload)| chat_client::decode::<ChatSendRequest>(payload).unwrap().request_id).collect();

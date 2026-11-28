@@ -28,6 +28,15 @@ pub(crate) enum Sent {
     Lost,
 }
 
+/// Which pass over a record's owed sends this is. `First` is the turn's own, made against what she saw; `Retry` repeats what an earlier start owed, under the
+/// recorded id, and says so to the mouth (`resend`); `Past` is a start that finds the record older than the homeserver remembers an id.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pass {
+    First,
+    Retry,
+    Past,
+}
+
 /// The refusal that kept an amendment out of the room, or none when it was made.
 pub(crate) type Edited = Option<&'static str>;
 
@@ -36,7 +45,7 @@ pub(crate) trait Actuator {
     /// Say `text` in `room`, replying to the line `in_reply_to` and waking `mentions`, where the actuator carries them. `id`
     /// names this send, `{key}:s{index}` of the turn's key and the line's place in what she decided, and the record keeps it:
     /// the mouth's transaction id is this id, so a send repeated from the record is the same transaction.
-    fn send(&self, id: &str, room: &str, text: &str, in_reply_to: Option<&str>, mentions: &[String]) -> Sent;
+    fn send(&self, id: &str, room: &str, text: &str, in_reply_to: Option<&str>, mentions: &[String], resend: bool) -> Sent;
     /// Add `added` to her line `event`.
     fn edit(&self, event: &str, added: &str) -> Edited;
 }
@@ -54,11 +63,12 @@ pub(crate) struct Mouth<'a> {
 }
 
 impl Actuator for Mouth<'_> {
-    fn send(&self, id: &str, room: &str, text: &str, _in_reply_to: Option<&str>, _mentions: &[String]) -> Sent {
+    fn send(&self, id: &str, room: &str, text: &str, _in_reply_to: Option<&str>, _mentions: &[String], resend: bool) -> Sent {
         let basis = SendBasis { seen_event_id: self.seen.get(room).cloned(), since_unix_ms: self.since_unix_ms };
-        let request = ChatSendRequest { request_id: id.to_owned(), persona: self.persona.clone(), room_alias: room.to_owned(), text: text.to_owned(), basis: Some(basis) };
+        let request = ChatSendRequest { request_id: id.to_owned(), persona: self.persona.clone(), room_alias: room.to_owned(), text: text.to_owned(), basis: Some(basis), resend };
         match self.chat.send(&request) {
             Ok(receipt) => match (receipt.event_id, receipt.refusal) {
+                (_, Some(refusal)) if refusal.is_no_answer() => Sent::Lost,
                 (_, Some(refusal)) => Sent::Refused(refusal.name().to_owned()),
                 (Some(event), None) => Sent::Posted(event),
                 (None, None) => Sent::Refused("no_event".to_owned()),
@@ -82,7 +92,7 @@ pub(crate) struct Taken {
 /// One turn: `decide`, then `deliver`.
 pub(crate) fn take(organs: &Organs, request: &Request, actuator: &dyn Actuator, key: &str, now: DateTime<Utc>) -> Taken {
     let mut taken = decide(organs, request, key, now);
-    deliver(actuator, &mut taken.record, false, &mut BTreeSet::new());
+    deliver(actuator, &mut taken.record, Pass::First, &mut BTreeSet::new());
     taken
 }
 
@@ -139,11 +149,11 @@ pub(crate) fn decide(organs: &Organs, request: &Request, key: &str, now: DateTim
 /// came, still owed. The only receipt is the mouth's answer to a send, an event id; her lines in the room's tail are never one. The
 /// amendments follow once nothing is owed. A record that owes nothing is the shape the simulator and the mouth share.
 ///
-/// A send is made under its recorded id, so the homeserver answers a repeat with the original event. `window_passed` (the record is older
+/// A send is made under its recorded id, so the homeserver answers a repeat with the original event. `Pass::Past` (the record is older
 /// than the homeserver remembers an id) sends nothing: each owed send is recorded in `unknown_sends`, neither posted nor refused, and
 /// she is told it may or may not have gone out. `stalled` holds the rooms whose earlier send got no answer in this start: nothing is
 /// sent into them after it, so her lines never arrive out of order, and a send not sent stays owed.
-pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, window_passed: bool, stalled: &mut BTreeSet<String>) {
+pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, pass: Pass, stalled: &mut BTreeSet<String>) {
     let owed: Vec<Value> = record["owed"].as_array().cloned().unwrap_or_default();
     let mut still = Vec::new();
     for send in owed {
@@ -153,7 +163,7 @@ pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, window_passed
             None => json!({ "room": room, "text": text, "refusal": why }),
         };
         let mentions: Vec<String> = send["mentions"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-        if window_passed {
+        if pass == Pass::Past {
             let unknown = json!({ "room": room, "text": text });
             match record["unknown_sends"].as_array_mut() {
                 Some(unknowns) => unknowns.push(unknown),
@@ -165,7 +175,7 @@ pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, window_passed
             still.push(send);
             continue;
         }
-        match actuator.send(send["id"].as_str().unwrap_or_default(), room, text, send["in_reply_to"].as_str(), &mentions) {
+        match actuator.send(send["id"].as_str().unwrap_or_default(), room, text, send["in_reply_to"].as_str(), &mentions, pass == Pass::Retry) {
             Sent::Posted(event) => record["posted"].as_array_mut().into_iter().for_each(|posted| posted.push(json!({ "event": event, "room": room, "text": text }))),
             Sent::Refused(why) => record["refused_sends"].as_array_mut().into_iter().for_each(|refused| refused.push(refusal(&why))),
             Sent::Lost => {

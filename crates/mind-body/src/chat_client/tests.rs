@@ -200,7 +200,7 @@ fn a_refusal_is_the_mouths_bytes_and_a_typed_name() {
 
 #[test]
 fn a_send_and_its_receipt_are_the_mouths_bytes() {
-    let request = |basis: Option<SendBasis>| ChatSendRequest { request_id: "req-1".into(), persona: "eureka".into(), room_alias: "#swarm:gamecult.org".into(), text: "hi".into(), basis };
+    let request = |basis: Option<SendBasis>| ChatSendRequest { request_id: "req-1".into(), persona: "eureka".into(), room_alias: "#swarm:gamecult.org".into(), text: "hi".into(), basis, resend: false };
     golden(NIL_BASIS_BYTES, &request(None));
     golden(SEEN_AND_SINCE_BYTES, &request(Some(SendBasis { seen_event_id: Some("$seen".into()), since_unix_ms: 1_793_698_425_998 })));
     golden(SINCE_ONLY_BYTES, &request(Some(SendBasis { seen_event_id: None, since_unix_ms: 1_793_698_425_998 })));
@@ -667,4 +667,17 @@ fn invisible_cells_that_render_as_nothing_are_stripped_from_the_excerpt() {
     }
     assert_eq!(excerpt_of("\u{2800}\u{3164}"), None);
     assert_eq!(excerpt_of("a\u{00A0}b").as_deref(), Some("a\u{00A0}b"), "NBSP stays");
+}
+
+/// The v3 send is the v2 tuple plus `resend` (Bifrost `sendRequestV3Tuple`), and a first try stays the v2 tuple the mouth has always read.
+#[test]
+fn a_resend_is_the_v2_tuple_plus_one_boolean_and_a_first_send_is_the_v2_tuple() {
+    let first = ChatSendRequest { request_id: "req-1".into(), persona: "eureka".into(), room_alias: "#swarm:gamecult.org".into(), text: "hi".into(), basis: None, resend: false };
+    let again = ChatSendRequest { resend: true, ..first.clone() };
+    let fields = |request: &ChatSendRequest| decode::<Vec<serde_json::Value>>(&encode(request).unwrap()).unwrap();
+    assert_eq!(fields(&first).len(), 5);
+    let sent = fields(&again);
+    assert_eq!((sent.len(), &sent[5]), (6, &serde_json::Value::Bool(true)));
+    assert_eq!(decode::<ChatSendRequest>(&encode(&again).unwrap()).unwrap(), again);
+    assert_eq!(decode::<ChatSendRequest>(&encode(&first).unwrap()).unwrap(), first, "a v2 tuple reads as a first send");
 }

@@ -46,7 +46,7 @@ use crate::address::{Addressee, addresses, is_for, localpart};
 use crate::chat_client::{Basis, Chat, ChatDelivery, TailLine};
 use crate::control::{ControlSource, Effective, HeldReason, derive};
 use crate::heartbeat::{HeartbeatView, Speaker, own_rooms, pending_facts, read_pending, wakes};
-use crate::projection::{DomainSource, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, apply_commit, decide, decided, deliver, history, owing, own_addressee as heard_as};
+use crate::projection::{DomainSource, HuginnPersonaSource, Model, Mouth, Organs, Pass, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, apply_commit, decide, decided, deliver, history, owing, own_addressee as heard_as};
 
 /// The admitting agent's name on what her Persona admitted; `self_run::inbox` still reads her briefs by it.
 pub const AGENT: &str = "mind-persona";
@@ -422,7 +422,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         let now = (start.clock)();
         let recorded_ms = record["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.timestamp_millis());
         let age = recorded_ms.map_or(i64::MAX, |at| (now.timestamp_millis() - at) / 1000);
-        deliver(&mouth, &mut record, age > OWED_WINDOW_S, &mut stalled);
+        deliver(&mouth, &mut record, if age > OWED_WINDOW_S { Pass::Past } else { Pass::Retry }, &mut stalled);
         if let Some(unknown) = record["unknown_sends"].as_array() {
             eprintln!("mind-persona: {} owed send(s) got no answer within the time a repeat is safe, so whether they went out is unknown, and she is told at her next real turn: {unknown:?}", unknown.len());
             record["unknown_at"] = json!(now.to_rfc3339());
@@ -508,7 +508,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
                         }
                     }
                 }
-                deliver(&mouth, &mut turn.record, false, &mut stalled);
+                deliver(&mouth, &mut turn.record, Pass::First, &mut stalled);
                 if turn.record.get("failed").is_none()
                     && let Err(fault) = start.trace.record(&record_key, &turn.record)
                 {
