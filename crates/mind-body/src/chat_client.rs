@@ -507,7 +507,10 @@ pub enum Refusal {
     PersonaMismatch,
     UnknownRoom,
     EmptyText,
+    /// The PUT was attempted and not answered (timed out, 5xx, 429): the event may exist.
     SendFailed,
+    /// The mouth attempted no PUT (its start, a room join or a head read failed first): the send is certainly not posted.
+    NotSent,
     UnknownPersona,
     /// A send with a basis found the room had moved past it: the receipt names what moved it.
     RoomMoved,
@@ -519,6 +522,9 @@ pub enum Refusal {
 }
 
 impl Refusal {
+    /// Every kind the mouth names.
+    pub const ALL: [Self; 10] = [Self::Brake, Self::PersonaMismatch, Self::UnknownRoom, Self::EmptyText, Self::SendFailed, Self::NotSent, Self::UnknownPersona, Self::RoomMoved, Self::ResendUnknown, Self::UnknownKind];
+
     /// The mouth's spelling: a MessagePack string, whatever the codec does with unit variants.
     pub fn name(self) -> &'static str {
         match self {
@@ -527,6 +533,7 @@ impl Refusal {
             Self::UnknownRoom => "UnknownRoom",
             Self::EmptyText => "EmptyText",
             Self::SendFailed => "SendFailed",
+            Self::NotSent => "NotSent",
             Self::UnknownPersona => "UnknownPersona",
             Self::RoomMoved => "RoomMoved",
             Self::ResendUnknown => "ResendUnknown",
@@ -536,16 +543,21 @@ impl Refusal {
 }
 
 impl Refusal {
-    /// What the mouth's refusal says of a send, which a settled send needs: the mouth declined before it put anything (`Declined`), it got no answer from
-    /// the homeserver so the event may exist and the send is repeated (`NoAnswer`), or it cannot say whether an earlier try posted and the send is
-    /// never repeated (`Unknown`). The match names every kind, so a new one has to be placed.
-    pub(crate) fn reading(self) -> Reading {
+    /// What the mouth's refusal says of a send, which a settled send needs, by whether the send is a repeat of one already handed to the mouth (`resend`). It
+    /// says the homeserver was not heard, so the event may exist and the send stays owed (`NoAnswer`); that the mouth attempted no PUT, so the send is certainly
+    /// not posted and goes out as a first send later (`NotSent`); that an earlier try's outcome cannot be told, so the send is never repeated (`Unknown`); or that the
+    /// mouth declined before it put anything (`Declined`), which for a repeat says nothing of the earlier try, whose outcome stays unknown. The match
+    /// names every kind, so a new one has to be placed.
+    pub(crate) fn reading(self, resend: bool) -> Reading {
         match self {
             // The mouth's PUT timed out or the homeserver answered 5xx or 429: the event may have been persisted, and the same id is safe to repeat.
             Self::SendFailed => Reading::NoAnswer,
+            // The mouth made no PUT: nothing can have been posted.
+            Self::NotSent => Reading::NotSent,
             // A resend the mouth does not remember attempting: the first try may have posted, and the id can no longer be told from a new line.
             Self::ResendUnknown => Reading::Unknown,
-            // `RoomMoved` cannot answer a resend, which skips the basis check.
+            // The mouth's checks that come before its vouch for a resend, and `RoomMoved`, which a resend skips.
+            Self::Brake | Self::PersonaMismatch | Self::UnknownRoom | Self::EmptyText | Self::UnknownPersona | Self::RoomMoved | Self::UnknownKind if resend => Reading::Unknown,
             Self::Brake | Self::PersonaMismatch | Self::UnknownRoom | Self::EmptyText | Self::UnknownPersona | Self::RoomMoved | Self::UnknownKind => Reading::Declined,
         }
     }
@@ -556,6 +568,7 @@ impl Refusal {
 pub(crate) enum Reading {
     Declined,
     NoAnswer,
+    NotSent,
     Unknown,
 }
 
@@ -568,7 +581,7 @@ impl Serialize for Refusal {
 impl<'de> Deserialize<'de> for Refusal {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let name = String::deserialize(deserializer)?;
-        [Self::Brake, Self::PersonaMismatch, Self::UnknownRoom, Self::EmptyText, Self::SendFailed, Self::UnknownPersona, Self::RoomMoved, Self::ResendUnknown, Self::UnknownKind]
+        Self::ALL
             .into_iter()
             .find(|refusal| refusal.name() == name)
             .ok_or_else(|| serde::de::Error::custom("the mouth named a refusal this side does not know"))

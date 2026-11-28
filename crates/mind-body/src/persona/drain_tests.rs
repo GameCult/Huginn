@@ -69,6 +69,10 @@ struct FakeMouth {
     answer_lost: Cell<bool>,
     /// The mouth answers every resend `ResendUnknown`: it does not remember the id.
     resend_unknown: Cell<bool>,
+    /// The mouth vouches only for a resend of an id it was sent before, as the real one does (it remembers what it reached the PUT with).
+    vouches_attempted: Cell<bool>,
+    /// The mouth answers every send with this refusal.
+    refuse: Cell<Option<crate::chat_client::Refusal>>,
     /// Every id a send came under, retries and deduped ones included.
     attempts: RefCell<Vec<String>>,
     log: Log,
@@ -80,8 +84,12 @@ impl Chat for Rc<FakeMouth> {
         Ok(ChatPending { persona: "eureka".into(), deliveries: self.held.borrow().iter().filter(|delivery| delivery.seq > after).take(self.page.get()).cloned().collect(), tail: Some(self.tail.borrow().clone()), tail_gaps: vec![] })
     }
     fn send(&self, request: &ChatSendRequest) -> Result<ChatSendReceipt> {
+        let attempted = self.txn.borrow().contains_key(&request.request_id) || self.down.borrow().contains(&request.room_alias) && self.attempts.borrow().contains(&request.request_id);
         self.attempts.borrow_mut().push(request.request_id.clone());
-        if request.resend && self.resend_unknown.get() {
+        if let Some(refusal) = self.refuse.get() {
+            return Ok(ChatSendReceipt { request_id: request.request_id.clone(), event_id: None, refusal: Some(refusal), newer: vec![] });
+        }
+        if request.resend && (self.resend_unknown.get() || self.vouches_attempted.get() && !attempted) {
             return Ok(ChatSendReceipt { request_id: request.request_id.clone(), event_id: None, refusal: Some(crate::chat_client::Refusal::ResendUnknown), newer: vec![] });
         }
         if self.down.borrow().contains(&request.room_alias) {
@@ -254,7 +262,7 @@ impl Rig {
         let dir = TempDir::new().unwrap();
         ControlWriter::open(dir.path().join("control.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
         SwarmWriter::open(dir.path().join("swarm.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
-        let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), down: RefCell::default(), sent: RefCell::default(), acks: RefCell::default(), reads: Cell::new(0), ack_fails: Cell::new(false), page: Cell::new(usize::MAX), tail: RefCell::default(), txn: RefCell::default(), forgot: Cell::new(false), answer_lost: Cell::new(false), resend_unknown: Cell::new(false), attempts: RefCell::default(), log: log.clone() });
+        let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), down: RefCell::default(), sent: RefCell::default(), acks: RefCell::default(), reads: Cell::new(0), ack_fails: Cell::new(false), page: Cell::new(usize::MAX), tail: RefCell::default(), txn: RefCell::default(), forgot: Cell::new(false), answer_lost: Cell::new(false), resend_unknown: Cell::new(false), vouches_attempted: Cell::new(false), refuse: Cell::new(None), attempts: RefCell::default(), log: log.clone() });
         let store = Rc::new(FakeStore { stored: RefCell::new(control()), puts: RefCell::default(), outside: Cell::new(0), log: log.clone() });
         let trace = Rc::new(MemTrace { rows: RefCell::default(), fail_key: RefCell::default(), fail: Cell::new(false), allow: Cell::new(usize::MAX), log: log.clone() });
         Self { mouth, store, trace, log, dir, ticks: Rc::default() }
@@ -1162,10 +1170,20 @@ fn t_l3_the_snapshot_reader_creates_no_lock_file() {
     assert!(TraceSnapshot::new(dir.path().join("absent.cc")).records().unwrap().is_empty());
 }
 
-/// A record of hers as written ahead, owing `sends` (id, room, text), `age_s` seconds before the rig's clock begins.
+/// A record of hers owing `sends` (id, room, text), each handed to the mouth, `age_s` seconds before the rig's clock begins: what an attempt whose answer
+/// did not come leaves.
 fn owing_record(rig: &Rig, key: &str, age_s: i64, sends: &[(&str, &str, &str)]) {
+    owing_record_as(rig, key, age_s, sends, true);
+}
+
+/// The same record as written ahead, with no send yet handed to the mouth: what a start killed before its first send leaves.
+fn unhanded_record(rig: &Rig, key: &str, age_s: i64, sends: &[(&str, &str, &str)]) {
+    owing_record_as(rig, key, age_s, sends, false);
+}
+
+fn owing_record_as(rig: &Rig, key: &str, age_s: i64, sends: &[(&str, &str, &str)], handed: bool) {
     let at = Utc.timestamp_millis_opt(i64::try_from(BASE_MS).unwrap()).unwrap() - Duration::seconds(age_s);
-    let owed: Vec<Value> = sends.iter().map(|(id, room, text)| json!({ "id": id, "room": room, "text": text })).collect();
+    let owed: Vec<Value> = sends.iter().map(|(id, room, text)| if handed { json!({ "id": id, "room": room, "text": text, "handed": true }) } else { json!({ "id": id, "room": room, "text": text }) }).collect();
     rig.trace.rows.borrow_mut().push((key.into(), json!({ "key": key, "room": sends[0].1, "held": [], "owed": owed, "posted": [], "refused_sends": [], "edited": [], "at": at.to_rfc3339() })));
 }
 
@@ -1238,4 +1256,99 @@ fn t_l3_a_resend_the_mouth_cannot_vouch_for_is_unknown_holds_its_room_and_is_tol
     assert_eq!(rig.mouth.attempts.borrow().len(), 1, "the newer line was not tried in the held room: {:?}", rig.mouth.attempts.borrow());
     assert!(rows[1]["owed"].as_array().is_some_and(|owed| owed.len() == 1), "it stays owed");
     assert!(crate::projection::history(&rows).last_outcome.is_some_and(|last| last["unknown"][0]["text"] == "the old line"), "she is told");
+}
+
+/// Soul s8 held-send-never-vouched. A send held back behind another's lost answer was never handed to the mouth, so it is not repeated with `resend`,
+/// which the mouth vouches for only for an id it reached the PUT with: it goes out as a first send, with its basis, and so does one whose start was killed
+/// before its first send. Only the send handed over is repeated. Her later replies in the room go out, none turning unknown behind it.
+#[test]
+fn t_l3_a_send_never_handed_over_goes_out_as_a_first_send_and_every_later_reply_posts() {
+    let rig = Rig::new(vec![]);
+    rig.mouth.vouches_attempted.set(true);
+    // Her two-line answer: the first send was handed over and its answer lost (the homeserver has it), the second was held back in the stalled room.
+    rig.trace.rows.borrow_mut().push(("n0-t0".into(), json!({ "key": "n0-t0", "room": room(1), "held": [], "owed": [
+        { "id": "l1:s0", "room": room(1), "text": "one", "handed": true }, { "id": "l1:s1", "room": room(1), "text": "two" }], "posted": [], "refused_sends": [], "edited": [],
+        "at": (Utc.timestamp_millis_opt(i64::try_from(BASE_MS).unwrap()).unwrap() - Duration::seconds(30)).to_rfc3339() })));
+    rig.mouth.txn.borrow_mut().insert("l1:s0".into(), "$ev-0".into());
+    // And a start killed before its first send, in another room.
+    unhanded_record(&rig, "n1-t0", 20, &[("l2:s0", &room(2), "killed before it went")]);
+    rig.run(Never);
+    let rows: Vec<Value> = rig.trace.rows.borrow().iter().map(|(_, record)| record.clone()).collect();
+    assert!(rows.iter().all(|record| record.get("unknown_sends").is_none() && record["refused_sends"] == json!([]) && record.get("owed").is_none()), "all settled, none unknown: {rows:?}");
+    assert_eq!(rows[0]["posted"].as_array().map(Vec::len), Some(2), "{}", rows[0]);
+    let requests = rig.mouth.sent.borrow();
+    assert_eq!(requests.iter().map(|request| (request.request_id.as_str(), request.resend, request.basis.is_some())).collect::<Vec<_>>(), [("l1:s1", false, true), ("l2:s0", false, true)], "the unhanded sends went out as first sends with their basis, and the handed one was answered with the original event");
+    drop(requests);
+    // Her later replies in the room: each posts.
+    for turn in 0..2 {
+        rig.mouth.held.borrow_mut().push(line(turn + 1, &room(1), META, "next"));
+        rig.run(scripted(false));
+    }
+    assert_eq!(texts(&rig, &room(1)).len(), 3, "the held reply and each later one: {:?}", texts(&rig, &room(1)));
+    assert!(rig.trace.rows.borrow().iter().all(|(_, record)| record.get("unknown_sends").is_none()), "no reply turned unknown");
+}
+
+/// The mark is written ahead of the attempt: the trace holds the send handed over before the mouth is called, so a start killed after the call repeats it
+/// as a resend, which the mouth vouches for. Without the write the send could not be told from one never attempted.
+#[test]
+fn t_l3_the_mark_is_in_her_trace_before_the_mouth_is_called_and_a_killed_start_repeats_as_a_resend() {
+    let rig = Rig::new(vec![]);
+    rig.mouth.vouches_attempted.set(true);
+    unhanded_record(&rig, "n0-t0", 20, &[("l1:s0", &room(1), "hello")]);
+    // One write lands (the mark), then the trace takes no more, as a process killed after the mouth was called: the rewrite after the send never lands.
+    rig.trace.allow.set(1);
+    rig.log.borrow_mut().clear();
+    let Outcome::Failed(_) = rig.run(Never) else { panic!("the rewrite after the send cannot land") };
+    assert_eq!(rig.log(), ["trace", "send"], "the mark landed, then the mouth was called");
+    assert_eq!(rig.trace.rows.borrow()[0].1["owed"][0]["handed"], true);
+    rig.trace.allow.set(usize::MAX);
+    rig.run(Never);
+    let requests = rig.mouth.sent.borrow();
+    assert_eq!(requests.len(), 1, "posted once: the repeat is answered with the original event");
+    assert!(rig.trace.rows.borrow()[0].1["unknown_sends"].is_null(), "{}", rig.trace.rows.borrow()[0].1);
+    assert_eq!(rig.mouth.attempts.borrow().len(), 2);
+    assert!(rig.trace.rows.borrow()[0].1["posted"][0]["event"].is_string());
+}
+
+/// Soul s8 sendfailed-before-put-unvouched. A mouth that attempted no PUT (`NotSent`) says the send is certainly not posted: the mark is cleared, the room held,
+/// the send stays owed, and it goes out later as a first send, which a mouth that vouches only for what it attempted accepts.
+#[test]
+fn t_l3_a_send_the_mouth_attempted_nothing_for_goes_out_later_as_a_first_send() {
+    let rig = Rig::new(vec![]);
+    rig.mouth.vouches_attempted.set(true);
+    unhanded_record(&rig, "n0-t0", 20, &[("l1:s0", &room(1), "hello"), ("l1:s1", &room(1), "and more")]);
+    rig.mouth.refuse.set(Some(crate::chat_client::Refusal::NotSent));
+    rig.run(Never);
+    {
+        let rows = rig.trace.rows.borrow();
+        let owed = rows[0].1["owed"].as_array().expect("still owed");
+        assert_eq!(owed.len(), 2, "both stay owed");
+        assert!(owed.iter().all(|send| send.get("handed").is_none()), "not handed over: {}", rows[0].1);
+        assert!(rows[0].1.get("unknown_sends").is_none() && rows[0].1["refused_sends"] == json!([]), "neither unknown nor refused");
+    }
+    assert_eq!(rig.mouth.attempts.borrow().len(), 1, "the room is held after it: the second send is not tried");
+    rig.mouth.refuse.set(None);
+    rig.run(Never);
+    let rows = rig.trace.rows.borrow();
+    assert!(rows[0].1.get("owed").is_none() && rows[0].1.get("unknown_sends").is_none(), "{}", rows[0].1);
+    assert_eq!(rig.mouth.sent.borrow().iter().map(|request| (request.request_id.as_str(), request.resend)).collect::<Vec<_>>(), [("l1:s0", false), ("l1:s1", false)], "both posted as first sends, in order");
+}
+
+/// Soul s8 declined-on-resend-told-unsent. A refusal answered to a repeat of a send that was handed over says nothing of the earlier try, which may have
+/// posted: it is recorded unknown and she is told so, never that it did not go out. A refusal to a first send stays a refusal.
+#[test]
+fn t_l3_a_refusal_answered_to_a_resend_is_unknown_and_told_and_to_a_first_send_is_a_refusal() {
+    for refusal in [crate::chat_client::Refusal::Brake, crate::chat_client::Refusal::UnknownRoom, crate::chat_client::Refusal::PersonaMismatch, crate::chat_client::Refusal::EmptyText, crate::chat_client::Refusal::RoomMoved] {
+        let rig = Rig::new(vec![]);
+        owing_record(&rig, "n0-t0", 20, &[("l1:s0", &room(1), "handed over")]);
+        unhanded_record(&rig, "n1-t0", 10, &[("l2:s0", &room(2), "never handed")]);
+        rig.mouth.refuse.set(Some(refusal));
+        rig.run(Never);
+        let rows: Vec<Value> = rig.trace.rows.borrow().iter().map(|(_, record)| record.clone()).collect();
+        assert_eq!(rows[0]["unknown_sends"][0]["text"], "handed over", "{}: {}", refusal.name(), rows[0]);
+        assert!(rows[0]["refused_sends"] == json!([]) && rows[0].get("owed").is_none(), "{}: not told as unsent: {}", refusal.name(), rows[0]);
+        assert_eq!(rows[1]["refused_sends"][0]["refusal"], refusal.name(), "a first send stays refused: {}", rows[1]);
+        assert!(rows[1].get("unknown_sends").is_none());
+        assert!(crate::projection::history(&rows).last_outcome.is_some_and(|last| last["unknown"][0]["text"] == "handed over"), "she is told it is unknown");
+    }
 }

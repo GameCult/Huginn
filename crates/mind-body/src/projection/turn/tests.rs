@@ -2,7 +2,7 @@ use std::cell::RefCell;
 
 use anyhow::{Result, bail};
 use chrono::Duration;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
 use crate::chat_client::{ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, ChatPending, ChatRead, ChatSendReceipt, Refusal};
@@ -55,7 +55,20 @@ fn mouth(chat: &FakeChat) -> Mouth<'_> {
 
 /// One turn from the operator-warm fixture, she saying one line in reply, through `actuator`.
 fn warm_turn(actuator: &dyn Actuator) -> Taken {
-    warm_turn_saying("He smiles at the screen, then types. <typed>Missed you too, friend.</typed>", actuator)
+    warm_turn_ahead(actuator, &mut |_| true)
+}
+
+/// The same, with the write ahead of each send handed to `ahead`.
+fn warm_turn_ahead(actuator: &dyn Actuator, ahead: &mut dyn FnMut(&Value) -> bool) -> Taken {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Scripted::new(move |_| "He smiles at the screen, then types. <typed>Missed you too, friend.</typed>".into());
+    let fixture = room("operator-warm.toml");
+    let harness = harness(dir.path(), None, Some(&model));
+    let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: harness.model, domain: None, reads: None };
+    let request = fixture_request(&harness, &fixture, Some(control()), 3, Some(1), Through::Interpreter);
+    let mut taken = decide(&organs, &request, "run-t1", fixture.now);
+    deliver(actuator, &mut taken.record, Pass::Within, &mut BTreeSet::new(), ahead);
+    taken
 }
 
 /// The same turn, her prose being `prose`.
@@ -242,47 +255,110 @@ fn t_l3_an_unknown_sends_own_record_reports_no_line_missing_its_receipt() {
     assert!(outcome.omitted.is_empty(), "{:?}", outcome.omitted);
 }
 
-/// Soul s7 mouth-no-answer-recorded-refused. Every refusal kind the mouth names is placed: `SendFailed` says the homeserver was not heard
-/// (the PUT timed out or was answered 5xx), so the event may exist and the send stays owed; each other kind is the mouth declining before it
-/// put anything, which settles the send as refused.
-#[test]
-fn t_l3_a_refusal_is_no_answer_only_when_the_homeserver_was_not_heard() {
-    use crate::chat_client::Reading::{Declined, NoAnswer, Unknown};
-    let kinds = [
-        (Refusal::SendFailed, NoAnswer),
-        (Refusal::ResendUnknown, Unknown),
-        (Refusal::Brake, Declined),
-        (Refusal::PersonaMismatch, Declined),
-        (Refusal::UnknownRoom, Declined),
-        (Refusal::EmptyText, Declined),
-        (Refusal::UnknownPersona, Declined),
-        (Refusal::RoomMoved, Declined),
-        (Refusal::UnknownKind, Declined),
-    ];
-    for (refusal, reading) in kinds {
-        let chat = FakeChat::new(Some(refusal));
-        let taken = warm_turn(&mouth(&chat));
-        let has = |field: &str| taken.record[field].as_array().is_some_and(|held| !held.is_empty());
-        assert_eq!((has("owed"), has("unknown_sends"), has("refused_sends")), (reading == NoAnswer, reading == Unknown, reading == Declined), "{}: {}", refusal.name(), taken.record);
-        if reading == Declined {
-            assert_eq!(taken.record["refused_sends"][0]["refusal"], refusal.name());
-        }
+/// What a record says became of its one send: still owed (`owed`, or `owed, handed` when the mouth may have attempted it), unknown or refused.
+fn settled(record: &Value) -> String {
+    let held = |field: &str| record[field].as_array().is_some_and(|held| !held.is_empty());
+    match (held("owed"), held("unknown_sends"), held("refused_sends"), held("posted")) {
+        (true, false, false, false) if record["owed"][0]["handed"] == true => "owed, handed".into(),
+        (true, false, false, false) => "owed".into(),
+        (false, true, false, false) => "unknown".into(),
+        (false, false, true, false) => "refused".into(),
+        (false, false, false, true) => "posted".into(),
+        _ => format!("not one thing: {record}"),
     }
 }
 
-/// A send the turn makes is a first try and says so; one repeated from the record under its id is a resend and says that, so the mouth does
-/// not hold it to the basis of the first try. The second try of a send whose first got no answer is answered with the event.
+/// Every refusal kind the mouth names is placed, for a first send and for a repeat of a send already handed to the mouth. `SendFailed` says the PUT
+/// was attempted and not answered, so the send stays owed, handed over. `NotSent` says no PUT was attempted: a first send is owed again as not handed
+/// over, so it goes out as a first send later; a repeat keeps its mark, since the earlier try is no less unknown. `ResendUnknown` is unknown. Each other
+/// kind is the mouth declining before it put anything: a first send is refused, and a repeat is unknown, since the earlier try may have posted.
 #[test]
-fn t_l3_a_first_send_carries_no_resend_flag_and_every_repeat_does() {
+fn t_l3_every_refusal_kind_is_placed_for_a_first_send_and_for_a_repeat() {
+    let kinds = [
+        (Refusal::SendFailed, "owed, handed", "owed, handed"),
+        (Refusal::NotSent, "owed", "owed, handed"),
+        (Refusal::ResendUnknown, "unknown", "unknown"),
+        (Refusal::Brake, "refused", "unknown"),
+        (Refusal::PersonaMismatch, "refused", "unknown"),
+        (Refusal::UnknownRoom, "refused", "unknown"),
+        (Refusal::EmptyText, "refused", "unknown"),
+        (Refusal::UnknownPersona, "refused", "unknown"),
+        (Refusal::RoomMoved, "refused", "unknown"),
+        (Refusal::UnknownKind, "refused", "unknown"),
+    ];
+    assert_eq!(kinds.map(|(refusal, ..)| refusal), Refusal::ALL, "every kind the mouth names is in the table, in order");
+    for (refusal, first, repeat) in kinds {
+        let chat = FakeChat::new(Some(refusal));
+        let mut taken = warm_turn(&mouth(&chat));
+        assert_eq!(settled(&taken.record), first, "{} to a first send: {}", refusal.name(), taken.record);
+        if first == "refused" {
+            assert_eq!(taken.record["refused_sends"][0]["refusal"], refusal.name());
+        }
+        // The repeat of a send handed over: the record of one the mouth did not answer.
+        let handed = FakeChat::new(Some(Refusal::SendFailed));
+        taken = warm_turn(&mouth(&handed));
+        let again = FakeChat::new(Some(refusal));
+        deliver(&mouth(&again), &mut taken.record, Pass::Within, &mut BTreeSet::new(), &mut |_| true);
+        assert_eq!(again.sent.borrow().iter().map(|request| request.resend).collect::<Vec<_>>(), [true], "{}: a repeat says resend", refusal.name());
+        assert_eq!(settled(&taken.record), repeat, "{} to a repeat: {}", refusal.name(), taken.record);
+    }
+}
+
+/// A send the turn makes is a first try and says so, and is written ahead as handed over before the mouth hears it. One owed that was handed over is
+/// repeated under its recorded id and says resend, so the mouth does not hold it to the basis of the first try; one never handed over (held back in a
+/// stalled room, or a start killed before its first send) goes out as a first send, with its basis. A record that cannot be written ahead hands nothing over.
+#[test]
+fn t_l3_a_send_never_handed_over_goes_out_as_a_first_send_and_only_a_handed_one_is_repeated() {
     let first = FakeChat::new(Some(Refusal::SendFailed));
-    let mut taken = warm_turn(&mouth(&first));
+    let mut writes: Vec<Value> = Vec::new();
+    let mut taken = warm_turn_ahead(&mouth(&first), &mut |record| {
+        writes.push(record.clone());
+        true
+    });
     assert_eq!(first.sent.borrow().iter().map(|request| request.resend).collect::<Vec<_>>(), [false], "a first send");
+    assert_eq!(writes.len(), 1, "one write ahead of the one attempt");
+    assert!(writes[0]["owed"][0]["handed"] == true && writes[0]["posted"] == json!([]), "the mark is durable before the mouth is called: {}", writes[0]);
     let id = first.sent.borrow()[0].request_id.clone();
     let again = FakeChat::new(None);
-    deliver(&mouth(&again), &mut taken.record, Pass::Retry, &mut BTreeSet::new());
-    let repeats = again.sent.borrow();
-    assert_eq!(repeats.iter().map(|request| (request.request_id.clone(), request.resend)).collect::<Vec<_>>(), [(id, true)], "the repeat is under the recorded id and says so");
+    deliver(&mouth(&again), &mut taken.record, Pass::Within, &mut BTreeSet::new(), &mut |_| panic!("a repeat is already marked, and writes nothing ahead"));
+    assert_eq!(again.sent.borrow().iter().map(|request| (request.request_id.clone(), request.resend)).collect::<Vec<_>>(), [(id.clone(), true)], "the repeat is under the recorded id and says so");
     assert!(taken.record.get("owed").is_none() && taken.record["posted"][0]["event"] == "$sent-1", "{}", taken.record);
+
+    // A send never handed over, as a start killed before its first send leaves it: a first send, with its basis.
+    let never = FakeChat::new(None);
+    let mut record = json!({ "owed": [{ "id": id, "room": "!a:b", "text": "hi" }], "posted": [], "refused_sends": [], "edited": [] });
+    let mut marked = 0;
+    deliver(&mouth(&never), &mut record, Pass::Within, &mut BTreeSet::new(), &mut |_| {
+        marked += 1;
+        true
+    });
+    let sent = never.sent.borrow();
+    assert_eq!(sent.iter().map(|request| (request.resend, request.basis.is_some())).collect::<Vec<_>>(), [(false, true)], "first send, v2 with its basis");
+    assert_eq!(marked, 1);
+
+    // The write ahead fails: nothing is handed over, the send stays owed and unmarked, and its room is held.
+    let silent = FakeChat::new(None);
+    let mut record = json!({ "owed": [{ "id": "k:s0", "room": "!a:b", "text": "one" }, { "id": "k:s1", "room": "!a:b", "text": "two" }], "posted": [], "refused_sends": [], "edited": [] });
+    let mut stalled = BTreeSet::new();
+    deliver(&mouth(&silent), &mut record, Pass::Within, &mut stalled, &mut |_| false);
+    assert!(silent.sent.borrow().is_empty() && stalled.contains("!a:b"), "a send whose mark cannot be written is not made");
+    assert_eq!(record["owed"].as_array().map(Vec::len), Some(2));
+    assert!(record["owed"].as_array().unwrap().iter().all(|send| send.get("handed").is_none()), "{record}");
+}
+
+/// A send of a record past the window is unknown when it was handed over and refused as not sent when it was not: the first may have posted, the second
+/// cannot have.
+#[test]
+fn t_l3_past_the_window_a_handed_send_is_unknown_and_one_never_handed_is_refused_as_not_sent() {
+    let chat = FakeChat::new(None);
+    let mut record = json!({ "owed": [{ "id": "k:s0", "room": "!a:b", "text": "handed", "handed": true }, { "id": "k:s1", "room": "!c:d", "text": "never" }], "posted": [], "refused_sends": [], "edited": [] });
+    deliver(&mouth(&chat), &mut record, Pass::Past, &mut BTreeSet::new(), &mut |_| true);
+    assert!(chat.sent.borrow().is_empty(), "nothing is made past the window");
+    assert_eq!(record["unknown_sends"], json!([{ "room": "!a:b", "text": "handed" }]));
+    assert_eq!(record["refused_sends"][0]["refusal"], "not_sent_past_the_window");
+    assert!(record.get("owed").is_none());
+}
+
 }
 
 /// Soul s7 owed-predicate-split. One predicate says a record owes a send, and the poll's `owes`, the ack's `owing` and the drain's owed list

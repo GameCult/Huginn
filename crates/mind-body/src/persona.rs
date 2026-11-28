@@ -13,8 +13,10 @@
 //! nothing; the ack is cleanup, through the highest seq below the first waking line her trace does not yet hold decided.
 //!
 //! Write ahead: the record of a decision, each line's words and send id (`owed`), is durable before any of it is sent, and a record
-//! that cannot be written sends nothing. The receipts rewrite the same record. A send whose answer never came stays owed, and the next
-//! start sends it again as recorded, under the recorded id, without asking the model; one owed longer than the homeserver remembers
+//! that cannot be written sends nothing. So is each send's `handed` mark, written just before the mouth is called: the trace says exactly which sends the
+//! mouth may have attempted. The receipts rewrite the same record. A send handed over whose answer never came stays owed, and the next
+//! start repeats it as recorded, under the recorded id (`resend`), without asking the model; one never handed over (held back in a stalled room, a start
+//! killed before its first send, a mouth that attempted nothing) goes out as a first send, with its basis check. One handed over and owed longer than the homeserver remembers
 //! a transaction (`OWED_WINDOW_S`) is recorded in `unknown_sends` instead of risking a second post, and she is told it may or may not have gone
 //! out. The only receipt is the mouth's answer to a send, an event id; words in a room's tail prove nothing. A send that got no answer holds back
 //! every later send into its room for the rest of the start. Her record is appended after the put, refused or not.
@@ -311,6 +313,18 @@ fn strikes(records: &[Value], event: &str) -> usize {
     records.iter().filter(|record| record["strike"] == event).count()
 }
 
+/// The write ahead of a send handed to the mouth: the record, its `handed` mark set, durable in her trace before the mouth is called. A record that
+/// cannot be written hands nothing over. An unknown already in the record carries its stamp, so a start killed after this write still tells her of it.
+fn ahead<'a, C: Chat>(start: &'a Start<C>, key: &'a str) -> impl FnMut(&Value) -> bool + 'a {
+    move |record| {
+        let mut record = record.clone();
+        if record.get("unknown_sends").is_some() {
+            record["unknown_at"] = json!((start.clock)().to_rfc3339());
+        }
+        start.trace.record(key, &record).is_ok()
+    }
+}
+
 fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     let began = (start.clock)();
     let began_ms = u64::try_from(began.timestamp_millis()).unwrap_or_default();
@@ -423,7 +437,8 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         let now = (start.clock)();
         let recorded_ms = record["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.timestamp_millis());
         let age = recorded_ms.map_or(i64::MAX, |at| (now.timestamp_millis() - at) / 1000);
-        deliver(&mouth, &mut record, if age > OWED_WINDOW_S { Pass::Past } else { Pass::Retry }, &mut stalled);
+        let key = record["key"].as_str().unwrap_or_default().to_owned();
+        deliver(&mouth, &mut record, if age > OWED_WINDOW_S { Pass::Past } else { Pass::Within }, &mut stalled, &mut ahead(start, &key));
         if let Some(unknown) = record["unknown_sends"].as_array() {
             eprintln!("mind-persona: {} owed send(s) got no answer within the time a repeat is safe, so whether they went out is unknown, and she is told at her next real turn: {unknown:?}", unknown.len());
             record["unknown_at"] = json!(now.to_rfc3339());
@@ -512,7 +527,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
                         }
                     }
                 }
-                deliver(&mouth, &mut turn.record, Pass::First, &mut stalled);
+                deliver(&mouth, &mut turn.record, Pass::Within, &mut stalled, &mut ahead(start, &record_key));
                 if turn.record.get("failed").is_none()
                     && let Err(fault) = start.trace.record(&record_key, &turn.record)
                 {

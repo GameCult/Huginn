@@ -20,22 +20,23 @@ use crate::chat_client::{Chat, ChatSendRequest, Reading, SendBasis};
 const RECENT: usize = 5;
 const RECORDS: usize = 50;
 
-/// How an actuator answered a send: the event it made, why it made none (the refusal's name), or that no answer came, so the
-/// send is still owed.
+/// How an actuator answered a send: the event it made, why it made none (the refusal's name), that no answer came, so the
+/// send is still owed, or that it made no attempt at all.
 pub(crate) enum Sent {
     Posted(String),
     Refused(String),
     Lost,
+    /// The mouth attempted nothing: the send is certainly not posted, still owed, and goes out as a first send later.
+    NotSent,
     /// The mouth cannot say whether an earlier try posted: the send is never repeated, and is recorded unknown.
     Unknown,
 }
 
-/// Which pass over a record's owed sends this is. `First` is the turn's own, made against what she saw; `Retry` repeats what an earlier start owed, under the
-/// recorded id, and says so to the mouth (`resend`); `Past` is a start that finds the record older than the homeserver remembers an id.
+/// Which pass over a record's owed sends this is. `Within` makes the sends (a first send or a repeat, as each send's mark says); `Past` is a start that finds the
+/// record older than the homeserver remembers an id.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pass {
-    First,
-    Retry,
+    Within,
     Past,
 }
 
@@ -70,12 +71,14 @@ impl Actuator for Mouth<'_> {
         let request = ChatSendRequest { request_id: id.to_owned(), persona: self.persona.clone(), room_alias: room.to_owned(), text: text.to_owned(), basis: Some(basis), resend };
         match self.chat.send(&request) {
             Ok(receipt) => match (receipt.event_id, receipt.refusal) {
-                (_, Some(refusal)) => match refusal.reading() {
+                (_, Some(refusal)) => match refusal.reading(resend) {
                     Reading::NoAnswer => Sent::Lost,
+                    Reading::NotSent => Sent::NotSent,
                     Reading::Unknown => Sent::Unknown,
                     Reading::Declined => Sent::Refused(refusal.name().to_owned()),
                 },
                 (Some(event), None) => Sent::Posted(event),
+                (None, None) if resend => Sent::Unknown,
                 (None, None) => Sent::Refused("no_event".to_owned()),
             },
             Err(_) => Sent::Lost,
@@ -97,7 +100,7 @@ pub(crate) struct Taken {
 /// One turn: `decide`, then `deliver`.
 pub(crate) fn take(organs: &Organs, request: &Request, actuator: &dyn Actuator, key: &str, now: DateTime<Utc>) -> Taken {
     let mut taken = decide(organs, request, key, now);
-    deliver(actuator, &mut taken.record, Pass::First, &mut BTreeSet::new());
+    deliver(actuator, &mut taken.record, Pass::Within, &mut BTreeSet::new(), &mut |_| true);
     taken
 }
 
@@ -154,17 +157,21 @@ pub(crate) fn decide(organs: &Organs, request: &Request, key: &str, now: DateTim
 /// came, still owed. The only receipt is the mouth's answer to a send, an event id; her lines in the room's tail are never one. The
 /// amendments follow once nothing is owed. A record that owes nothing is the shape the simulator and the mouth share.
 ///
-/// A send is made under its recorded id, so the homeserver answers a repeat with the original event. `Pass::Past` (the record is older
-/// than the homeserver remembers an id) sends nothing: each owed send is recorded in `unknown_sends`, neither posted nor refused, and
-/// she is told it may or may not have gone out. `stalled` holds the rooms whose earlier send got no answer or went unknown in this start: nothing
-/// is sent into them after it, so her lines never arrive out of order and none goes in before she is told, and a send not sent stays owed. A send past
-/// the window is unknown whether or not its room is stalled: it cannot be repeated, so waiting would owe it for ever.
-pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, pass: Pass, stalled: &mut BTreeSet<String>) {
+/// Each send's `handed` mark says it was handed to the mouth. It is written ahead (`ahead` makes the record durable, and the send is not made when
+/// it cannot) so a record read later says exactly which sends the mouth may have attempted. A send not handed over goes out as a first send, with
+/// its basis; one handed over is repeated under its recorded id and says so (`resend`), so the homeserver answers it with the original event, and a
+/// refusal of such a repeat leaves the earlier try's outcome unknown. A mouth that attempted no PUT (`NotSent`) clears the mark this call made.
+/// `Pass::Past` (the record is older than the homeserver remembers an id) makes no send: each send handed over is recorded in `unknown_sends`, neither
+/// posted nor refused, and she is told it may or may not have gone out; each not handed over is refused as not sent, which is all that is known. `stalled`
+/// holds the rooms whose earlier send got no answer, was not sent or went unknown in this start: nothing is sent into them after it, so her lines never
+/// arrive out of order and none goes in before she is told, and a send held back stays owed.
+pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, pass: Pass, stalled: &mut BTreeSet<String>, ahead: &mut dyn FnMut(&Value) -> bool) {
     let owed: Vec<Value> = record["owed"].as_array().cloned().unwrap_or_default();
     let mut still = Vec::new();
-    for send in owed {
-        let (room, text) = (send["room"].as_str().unwrap_or_default(), send["text"].as_str().unwrap_or_default());
-        let refusal = |why: &str| match send["in_reply_to"].as_str() {
+    for (index, mut send) in owed.iter().cloned().enumerate() {
+        let (room, text) = (send["room"].as_str().unwrap_or_default().to_owned(), send["text"].as_str().unwrap_or_default().to_owned());
+        let reply = send["in_reply_to"].as_str().map(str::to_owned);
+        let refusal = |why: &str| match reply.as_deref() {
             Some(event) => json!({ "room": room, "text": text, "in_reply_to": event, "refusal": why }),
             None => json!({ "room": room, "text": text, "refusal": why }),
         };
@@ -175,21 +182,48 @@ pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, pass: Pass, s
                 Some(unknowns) => unknowns.push(unknown),
                 None => record["unknown_sends"] = json!([unknown]),
             }
-            stalled.insert(room.to_owned());
+            stalled.insert(room.clone());
         };
+        let handed = send["handed"] == true;
         if pass == Pass::Past {
-            unknown_send(record, stalled);
+            if handed {
+                unknown_send(record, stalled);
+            } else if let Some(refused) = record["refused_sends"].as_array_mut() {
+                refused.push(refusal("not_sent_past_the_window"));
+            }
             continue;
         }
-        if stalled.contains(room) {
+        if stalled.contains(&room) {
             still.push(send);
             continue;
         }
-        match actuator.send(send["id"].as_str().unwrap_or_default(), room, text, send["in_reply_to"].as_str(), &mentions, pass == Pass::Retry) {
+        if !handed {
+            // Write ahead of the attempt: what is owed now is what is still owed, this send marked, and what follows it.
+            send["handed"] = json!(true);
+            record["owed"] = json!(still.iter().chain(std::iter::once(&send)).chain(&owed[index + 1..]).collect::<Vec<_>>());
+            if !ahead(record) {
+                if let Some(fields) = send.as_object_mut() {
+                    fields.remove("handed");
+                }
+                stalled.insert(room.clone());
+                still.push(send);
+                continue;
+            }
+        }
+        match actuator.send(send["id"].as_str().unwrap_or_default(), &room, &text, reply.as_deref(), &mentions, handed) {
             Sent::Posted(event) => record["posted"].as_array_mut().into_iter().for_each(|posted| posted.push(json!({ "event": event, "room": room, "text": text }))),
             Sent::Refused(why) => record["refused_sends"].as_array_mut().into_iter().for_each(|refused| refused.push(refusal(&why))),
             Sent::Lost => {
-                stalled.insert(room.to_owned());
+                stalled.insert(room.clone());
+                still.push(send);
+            }
+            Sent::NotSent => {
+                stalled.insert(room.clone());
+                if !handed {
+                    if let Some(fields) = send.as_object_mut() {
+                    fields.remove("handed");
+                }
+                }
                 still.push(send);
             }
             Sent::Unknown => unknown_send(record, stalled),
