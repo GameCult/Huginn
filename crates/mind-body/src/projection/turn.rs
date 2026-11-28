@@ -185,6 +185,13 @@ pub(crate) fn decided(records: &[Value]) -> BTreeSet<&str> {
     done
 }
 
+/// How many records at the end of her trace are failures in a row, and when the last of them was made: what the poll backs off by.
+pub(crate) fn failed_run(records: &[Value]) -> (u32, Option<DateTime<Utc>>) {
+    let run = records.iter().rev().take_while(|record| record.get("failed").is_some()).count();
+    let at = records.last().filter(|_| run > 0).and_then(|record| record["at"].as_str()).and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.with_timezone(&Utc));
+    (u32::try_from(run).unwrap_or(u32::MAX), at)
+}
+
 /// What her records say of her: her last turn's record, the ids her last projections selected, her last records and
 /// when she last woke. The one reader, over a run's list or her trace. A failed turn is in her trace and not in her packet's
 /// window: an outage that fails every wake for an hour must not push her real turns out of it, so only her last outcome may be

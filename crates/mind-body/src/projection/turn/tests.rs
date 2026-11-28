@@ -182,6 +182,8 @@ fn t_l2_failed_records_never_push_her_real_turns_out_of_the_window() {
     assert_eq!(past.recent.len(), 3, "and so do her recent selections");
     assert!(past.last_outcome.is_some_and(|last| last.get("failed").is_some()), "her last outcome may be the failure: she is told once");
     assert_eq!(past.last_wake.map(|at| at.to_rfc3339()), Some("2026-11-27T10:00:02+00:00".to_owned()), "and her last wake is her last decision");
+    assert_eq!(failed_run(&records).0, 200);
+    assert_eq!(failed_run(&records[..3]).0, 0);
 }
 
 /// A record is decided when it holds its lines and owes no send; a failure decides nothing.

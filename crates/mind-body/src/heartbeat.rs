@@ -20,7 +20,7 @@
 //!
 //! A held swarm brake ends the poll before the mind or the mouth is touched.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -35,6 +35,8 @@ use crate::address::{Addressee, Name, is_for, project_names};
 use crate::chat_client::{Basis, Chat, ChatDelivery, ChatPending, Form};
 use crate::control::{ControlSource, Effective, FileSource, HeldReason, SwarmEffective, read_effective, read_envelope, set_mode_world_readable};
 use crate::launch::{Clock, Launcher};
+use crate::persona::Trace;
+use crate::projection::{decided, failed_run};
 use crate::queue::{MindPort, headers, in_force, of_kind};
 use crate::tempo::{self, Standing};
 
@@ -42,6 +44,8 @@ use crate::tempo::{self, Standing};
 const MENTIONS_KEPT: usize = 64;
 /// The most pages of pending chat one poll reads for one Persona.
 const PENDING_PAGES: usize = 16;
+/// How long after one failed wake the next may come, in seconds; each failure in a row doubles it, up to the beat.
+const BACKOFF_BASE_S: i64 = 20;
 /// The beat, in seconds, when `HEARTBEAT_BEAT_S` is not set.
 pub const DEFAULT_BEAT_S: u32 = 1800;
 
@@ -382,6 +386,8 @@ pub struct Seat<'a> {
     pub who: PersonaId,
     pub mind: &'a dyn MindPort,
     pub chat: &'a dyn Chat,
+    /// Her trace, read-only: the one record of which lines she has decided.
+    pub trace: &'a dyn Trace,
 }
 
 pub struct Organs<'a> {
@@ -699,6 +705,13 @@ fn row_facts(row: &Row, pending: &[&ChatDelivery], minds: &[String], taken: &[St
     facts
 }
 
+/// Whether a Mind's claim on a line stands: her turn on it is running, or her trace holds it decided. The claim of a Mind whose
+/// unit is idle and whose trace does not hold the line (her turn failed, died or never started) has lapsed; one whose trace could
+/// not be read is kept.
+fn claim_stands(rows: &[Row], who: &str, event: &str) -> bool {
+    rows.iter().find(|row| row.slug().0 == who).is_none_or(|row| !row.idle() || row.done.as_ref().is_none_or(|done| done.contains(event)))
+}
+
 /// What the open floor decides over the pending lines: per row, the events that fall to her, and whether she holds a hello
 /// another Mind has taken.
 struct Floor {
@@ -746,7 +759,7 @@ fn floors(rows: &[Row], state: &HeartbeatState, now: DateTime<Utc>, config: &Con
             if !open_line(&hearers, speaker) {
                 continue;
             }
-            let takers: Vec<&str> = state.handled_mentions.iter().filter_map(|key| key.split_once(':').filter(|(_, held)| *held == event).map(|(who, _)| who)).collect();
+            let takers: Vec<&str> = state.handled_mentions.iter().filter_map(|key| key.split_once(':').filter(|(who, held)| *held == event && claim_stands(rows, who, held)).map(|(who, _)| who)).collect();
             if !takers.is_empty() {
                 for (at, place) in &held {
                     floor.spoken_for[*at] |= raw[*at][*place].open_floor && takers.iter().any(|who| *who != rows[*at].slug().0);
@@ -771,6 +784,10 @@ struct Row<'a> {
     addressee: Addressee,
     /// Her rooms among the pending deliveries': those named for a repo she stewards, as the last poll read her stewardships.
     own_rooms: Vec<String>,
+    /// The lines her trace holds decided (`projection::decided`), as the drain reads them; none when it could not be read, and then no line is judged.
+    done: Option<BTreeSet<String>>,
+    /// How many of her last records are failures in a row, and when the last was made.
+    failures: (u32, Option<DateTime<Utc>>),
     note: String,
 }
 
@@ -781,6 +798,13 @@ impl Row<'_> {
 
     fn idle(&self) -> bool {
         self.released && !self.busy
+    }
+
+    /// A failed wake is waited out before the next: `BACKOFF_BASE_S`, doubled by each failure in a row her trace holds, to the beat.
+    fn cooling(&self, now: DateTime<Utc>, beat_s: u32) -> bool {
+        let (run, at) = self.failures;
+        let wait = BACKOFF_BASE_S.saturating_mul(1i64 << (run.saturating_sub(1)).min(30)).min(i64::from(beat_s));
+        run > 0 && at.is_some_and(|at| (now - at).num_seconds() < wait)
     }
 
     /// A member (not the operator) has a pending message that names or tags her.
@@ -833,9 +857,19 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
         // Her last-read names when the table holds her, else her roster names alone.
         let roster = Addressee::new(&seat.who.matrix_id, [seat.who.public_name.as_str(), seat.who.handle.as_str()]);
         let kept = stored_addressing.minds.iter().find(|stored| stored.matrix_id() == seat.who.matrix_id).cloned().unwrap_or_else(|| roster.clone());
-        let mut row = Row { seat, released, busy, pending: vec![], addressee: kept, own_rooms: vec![], note: String::new() };
+        let mut row = Row { seat, released, busy, pending: vec![], addressee: kept, own_rooms: vec![], done: None, failures: (0, None), note: String::new() };
         // Pending chat, read-only, for a released Mind.
         if row.released {
+            match seat.trace.records() {
+                Ok(records) => {
+                    row.done = Some(decided(&records).into_iter().map(str::to_owned).collect());
+                    row.failures = failed_run(&records);
+                }
+                Err(error) => {
+                    eventful = true;
+                    row.note = format!("trace unread: {error:#}");
+                }
+            }
             match read_pending(seat.chat) {
                 Ok(pending) => row.pending = pending.deliveries,
                 Err(_) => {
@@ -857,13 +891,9 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
         rows.push(row);
     }
 
-    // A claim whose turn did not finish its line is given back. A drain acks every line she decided and every line it set aside,
-    // so a line still pending in the chat of a Mind whose unit is not running is one her turn left: it failed, or died before it
-    // drained, or never started. Her key is dropped, so the line wakes her again by the ordinary rule and the open floor judges it
-    // afresh: a taken hello does not stay barred from every other Mind for the window.
-    state.handled_mentions.retain(|key| {
-        key.split_once(':').is_none_or(|(who, event)| !rows.iter().any(|row| row.slug().0 == who && row.idle() && row.pending.iter().any(|delivery| delivery.event_id == event)))
-    });
+    // A claim whose turn did not decide its line has lapsed, and is dropped. Her trace is the one record of what she decided: a Mind
+    // whose unit is not running and whose trace does not hold the line decided did not take it, and the open floor judges it afresh.
+    state.handled_mentions.retain(|key| key.split_once(':').is_none_or(|(who, event)| claim_stands(&rows, who, event)));
 
     let beat_s = config.beat_s;
     let mut launches: Vec<String> = Vec::new();
@@ -872,16 +902,18 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
     // Off the beat: a line that wakes her by `wakes`, once per message. It does not wait for the beat; it needs her idle and
     // released. The open floor is decided first, over every Mind's pending lines, so one Mind of the roster takes each.
     let minds: Vec<String> = config.personas.iter().map(|mind| mind.matrix_id.clone()).collect();
-    // A Mind whose start failed on a line the floor gave her passes it on: the next of the pick takes it in the same poll.
-    let mut passed_over: Vec<String> = Vec::new();
+    // A Mind whose start failed on a line the floor gave her passes it on: the next of the pick takes it in the same poll. One whose
+    // last wakes failed is waited out (`cooling`) and passes the floor on likewise.
+    let mut passed_over: Vec<String> = rows.iter().filter(|row| row.cooling(now, beat_s)).map(|row| row.slug().0.clone()).collect();
     let mut tried: Vec<usize> = Vec::new();
     'floor: loop {
         let floor = floors(&rows, &state, now, config, &minds, &passed_over).won;
         for (index, row) in rows.iter_mut().enumerate() {
-            if !row.idle() || tried.contains(&index) {
+            if !row.idle() || tried.contains(&index) || row.cooling(now, beat_s) {
                 continue;
             }
             let slug = row.slug().clone();
+            // The first line that wakes her and her trace does not hold decided: that, and only that, decides whether she is woken.
             let mentioned = {
                 let mut pending: Vec<&ChatDelivery> = row.pending.iter().collect();
                 pending.sort_by_key(|delivery| delivery.seq);
@@ -891,12 +923,12 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
                     .zip(facts)
                     .filter(|(delivery, facts)| wakes(&row.addressee, delivery, config.speaker(&row.addressee, delivery), *facts).is_some())
                     .map(|(delivery, _)| delivery.event_id.clone())
-                    .find(|event| !state.handled_mentions.contains(&format!("{}:{event}", slug.0)))
+                    .find(|event| row.done.as_ref().is_some_and(|done| !done.contains(event)))
             };
             let Some(event) = mentioned else { continue };
             tried.push(index);
-            // The wake's lines are recorded before her unit starts, so the start reads them; a start that fails gives them back.
-            let before = state.clone();
+            // The wake's lines are recorded before her unit starts, so the start reads them. A start that does not happen leaves the
+            // claim to lapse (`claim_stands`): she is neither running nor has she decided the line.
             for event in claimed(Some(&event), &floor[index]) {
                 let key = format!("{}:{event}", slug.0);
                 if !state.handled_mentions.contains(&key) {
@@ -905,17 +937,15 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
             }
             let excess = state.handled_mentions.len().saturating_sub(MENTIONS_KEPT);
             state.handled_mentions.drain(..excess);
-            state.last_turn_at.insert(slug.0.clone(), now);
             organs.store.save(&state)?;
             match wake(organs, row) {
                 Woke::Started => {
+                    state.last_turn_at.insert(slug.0.clone(), now);
                     row.busy = true;
                     launches.push(slug.0.clone());
                     launched.push(slug);
                 }
                 refused => {
-                    state = before;
-                    organs.store.save(&state)?;
                     match refused {
                         Woke::Refused(why) => row.note = why,
                         _ => row.busy = true,

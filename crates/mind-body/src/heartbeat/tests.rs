@@ -181,7 +181,28 @@ const ANN: usize = 0;
 const BOB: usize = 1;
 const NAMES: [&str; 2] = ["ann", "bob"];
 
+/// A Persona's trace as the poll reads it: the records her drain wrote, or none readable.
+#[derive(Default)]
+struct FakeTrace {
+    rows: RefCell<Vec<serde_json::Value>>,
+    unreadable: Cell<bool>,
+}
+
+impl Trace for FakeTrace {
+    fn record(&self, _: &str, record: &serde_json::Value) -> Result<()> {
+        self.rows.borrow_mut().push(record.clone());
+        Ok(())
+    }
+    fn records(&self) -> Result<Vec<serde_json::Value>> {
+        if self.unreadable.get() {
+            bail!("her trace is unreadable");
+        }
+        Ok(self.rows.borrow().clone())
+    }
+}
+
 struct Rig {
+    traces: Vec<FakeTrace>,
     minds: Vec<TestMind>,
     calls: Vec<Cell<u32>>,
     admits: Cell<u32>,
@@ -198,6 +219,7 @@ struct Rig {
 impl Rig {
     fn new() -> Box<Self> {
         Box::new(Self {
+            traces: vec![FakeTrace::default(), FakeTrace::default()],
             minds: vec![TestMind::seeded_as("ann"), TestMind::seeded_as("bob")],
             calls: vec![Cell::new(0), Cell::new(0)],
             admits: Cell::new(0),
@@ -231,7 +253,7 @@ impl Rig {
             .zip(&self.calls)
             .map(|(inner, calls)| Counting { inner, calls, admits: &self.admits, stewardship_reads: &self.stewardship_reads, stewardship_down: &self.stewardship_down })
             .collect();
-        let seats: Vec<Seat> = self.config.personas.iter().enumerate().map(|(index, who)| Seat { who: who.clone(), mind: &ports[index], chat: &self.chats[index] }).collect();
+        let seats: Vec<Seat> = self.config.personas.iter().enumerate().map(|(index, who)| Seat { who: who.clone(), mind: &ports[index], chat: &self.chats[index], trace: &self.traces[index] }).collect();
         let organs = Organs { seats: &seats, control: &self.control, launcher: &self.launcher, clock: &self.clock, store: &self.store };
         poll(&organs, &self.config).unwrap()
     }
@@ -270,10 +292,18 @@ impl Rig {
         self.launcher.kill_as(&Slug(NAMES[who].into()), RunTurn::PersonaTurn);
     }
 
-    /// Her turn finished: her unit ends and her drain acked what was pending, so her chat holds none of it.
+    /// Her turn finished: her unit ends, her trace holds the pending lines decided and her drain acked them, so her chat holds none of it.
     fn finish_turn(&self, who: usize) {
         self.end_unit(who);
+        let held: Vec<String> = self.chats[who].deliveries.borrow().iter().map(|line| line.event_id.clone()).collect();
+        self.traces[who].rows.borrow_mut().push(serde_json::json!({ "held": held, "at": self.now().to_rfc3339() }));
         self.chats[who].deliveries.borrow_mut().clear();
+    }
+
+    /// Her turn failed: her unit ends, her trace holds a failed record, and her chat still holds the lines.
+    fn fail_turn(&self, who: usize) {
+        self.end_unit(who);
+        self.traces[who].rows.borrow_mut().push(serde_json::json!({ "failed": "the connector did not answer: unavailable", "outage": true, "at": self.now().to_rfc3339() }));
     }
 
     /// Her unit is active.
@@ -877,7 +907,7 @@ mod wake_rule {
     }
 
     #[test]
-    fn the_lines_a_wake_is_for_are_recorded_before_her_unit_starts_and_given_back_when_it_does_not_start() {
+    fn the_lines_a_wake_is_for_are_recorded_before_her_unit_starts_and_lapse_when_it_does_not_start() {
         let mut rig = quiet_rig();
         rig.launcher.log = rig.store.log.clone();
         said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
@@ -891,8 +921,11 @@ mod wake_rule {
         rig.launcher.fail.set(true);
         said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
         assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] });
+        rig.launcher.fail.set(false);
+        rig.advance(1);
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "nothing was taken: the claim of a start that did not happen lapsed, and the hello is judged afresh");
         let state = rig.store.state.borrow().clone().unwrap();
-        assert!(woken_for(&state, "ann").is_empty() && woken_for(&state, "bob").is_empty(), "a start that failed claims nothing: {:?}", state.handled_mentions);
+        assert!(woken_for(&state, "bob").is_empty() && woken_for(&state, "ann").len() == 1, "one claim, hers: {:?}", state.handled_mentions);
     }
 
     #[test]
@@ -976,6 +1009,8 @@ mod wake_rule {
     #[test]
     fn an_old_hello_whose_taken_key_was_forgotten_wakes_no_one_and_the_keys_are_bounded() {
         let rig = quiet_rig();
+        let old: Vec<String> = (0..70).map(|at| format!("$old{at}")).collect();
+        rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": old, "at": rig.now().to_rfc3339() }));
         rig.with_state(|state| state.handled_mentions = (0..70).map(|at| format!("ann:$old{at}")).collect());
         said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
         assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
@@ -1151,4 +1186,77 @@ fn the_file_store_view_fails_on_an_unreadable_state() {
     let path = dir.path().join("heartbeat.cc");
     std::fs::write(&path, b"not a cultcache file").unwrap();
     assert!(HeartbeatView::woken_for(&FileStore::new(path), "ann").is_err());
+}
+
+/// Soul s4 release-regives-answered-hello: she decided the hello, but an older room's failed turn holds the ack below it, so it is
+/// still pending in her queue. Her trace says it is hers and done; the poll does not read "still pending" as "her turn left it".
+#[test]
+fn a_hello_she_decided_whose_ack_is_held_is_not_given_to_a_second_mind() {
+    let rig = quiet_rig();
+    wake_rule::said_in_general(&rig, wake_rule::general(1, "@newcomer:chat", "hello everyone!"));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+    rig.end_unit(ANN);
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "at": rig.now().to_rfc3339() }));
+    assert!(!rig.chats[ANN].deliveries.borrow().is_empty(), "the ack is held: the hello is still in her queue");
+    for _ in 0..5 {
+        rig.advance(60);
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "decided by her trace: not hers again, not Bob's");
+    }
+}
+
+/// A line her trace holds decided is not woken for again however long the mouth keeps it; one it does not hold is.
+#[test]
+fn only_her_trace_decides_whether_a_line_is_woken_for() {
+    let rig = quiet_rig();
+    rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+    rig.end_unit(ANN);
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "at": rig.now().to_rfc3339() }));
+    rig.advance(120);
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "decided");
+    rig.say(ANN, delivery(2, "@op:chat", "Ann, again", &[]));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "a new line is not");
+}
+
+/// A trace the poll cannot read decides nothing: she is not woken on a guess, and the poll says so.
+#[test]
+fn an_unreadable_trace_wakes_no_one_and_is_noted() {
+    let rig = quiet_rig();
+    rig.traces[ANN].unreadable.set(true);
+    rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] });
+    assert!(rig.notes().iter().any(|note| note.contains("trace unread")), "{:?}", rig.notes());
+}
+
+/// Soul s4 outage-rewake-floods-records: a wake whose turn failed is waited out, 20 s doubling with each failure in a row her trace
+/// holds, up to the beat, instead of failing every poll.
+#[test]
+fn a_wake_that_failed_is_waited_out_by_the_failures_in_a_row_up_to_the_beat() {
+    let rig = quiet_rig();
+    rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+    for run in 1..=9u32 {
+        rig.fail_turn(ANN);
+        let wait = (20i64 << (run - 1)).min(i64::from(BEAT_S));
+        rig.advance(wait - 1);
+        rig.beat_fell();
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "failure {run}: still waiting out {wait} s");
+        rig.advance(1);
+        rig.beat_fell();
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] }, "failure {run}: {wait} s passed");
+    }
+    assert_eq!(rig.launched().len(), 10);
+    rig.finish_turn(ANN);
+    rig.advance(1);
+    rig.beat_fell();
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "decided: the run ends");
+}
+
+/// A Mind that is waiting out failures passes the open floor on, as one whose start failed does.
+#[test]
+fn a_mind_waiting_out_failures_passes_the_hello_to_the_other() {
+    let rig = quiet_rig();
+    rig.fail_turn(ANN);
+    wake_rule::said_in_general(&rig, wake_rule::general(1, "@newcomer:chat", "hello everyone!"));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] });
 }
