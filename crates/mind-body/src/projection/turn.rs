@@ -27,7 +27,7 @@ pub(crate) enum Sent {
     Refused(String),
     Lost,
     /// The mouth attempted nothing: the send is certainly not posted, still owed, and goes out as a first send later.
-    NotSent,
+    Unattempted,
     /// The mouth cannot say whether an earlier try posted: the send is never repeated, and is recorded unknown.
     Unknown,
 }
@@ -73,7 +73,7 @@ impl Actuator for Mouth<'_> {
             Ok(receipt) => match (receipt.event_id, receipt.refusal) {
                 (_, Some(refusal)) => match refusal.reading(resend) {
                     Reading::NoAnswer => Sent::Lost,
-                    Reading::NotSent => Sent::NotSent,
+                    Reading::NotSent => Sent::Unattempted,
                     Reading::Unknown => Sent::Unknown,
                     Reading::Declined => Sent::Refused(refusal.name().to_owned()),
                 },
@@ -222,7 +222,7 @@ pub(crate) fn deliver(actuator: &dyn Actuator, record: &mut Value, pass: Pass, s
                 stalled.insert(room.clone());
                 still.push(send);
             }
-            Sent::NotSent => {
+            Sent::Unattempted => {
                 stalled.insert(room.clone());
                 if !handed {
                     unmark(&mut send);

@@ -359,8 +359,6 @@ fn t_l3_past_the_window_a_handed_send_is_unknown_and_one_never_handed_is_refused
     assert!(record.get("owed").is_none());
 }
 
-}
-
 /// Soul s7 owed-predicate-split. One predicate says a record owes a send, and the poll's `owes`, the ack's `owing` and the drain's owed list
 /// all read it: a failed record never owes, whatever it carries, and an empty `owed` owes nothing.
 #[test]
