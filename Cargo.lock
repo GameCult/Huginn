@@ -1134,6 +1134,7 @@ dependencies = [
  "toml",
  "unicode-general-category",
  "unicode-segmentation",
+ "ureq",
  "uuid",
 ]
 
