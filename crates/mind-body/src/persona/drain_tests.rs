@@ -57,17 +57,21 @@ struct FakeMouth {
     ack_fails: Cell<bool>,
     /// How many deliveries one page of `pending` holds.
     page: Cell<usize>,
+    /// The room tail: every line she sent, as the mouth would show it.
+    tail: RefCell<Vec<crate::chat_client::TailLine>>,
     log: Log,
 }
 
 impl Chat for Rc<FakeMouth> {
     fn pending(&self, after: u64) -> Result<ChatPending> {
         self.reads.set(self.reads.get() + 1);
-        Ok(ChatPending { persona: "eureka".into(), deliveries: self.held.borrow().iter().filter(|delivery| delivery.seq > after).take(self.page.get()).cloned().collect(), tail: Some(vec![]), tail_gaps: vec![] })
+        Ok(ChatPending { persona: "eureka".into(), deliveries: self.held.borrow().iter().filter(|delivery| delivery.seq > after).take(self.page.get()).cloned().collect(), tail: Some(self.tail.borrow().clone()), tail_gaps: vec![] })
     }
     fn send(&self, request: &ChatSendRequest) -> Result<ChatSendReceipt> {
         self.sent.borrow_mut().push(request.clone());
         self.log.borrow_mut().push("send".into());
+        let event = format!("$sent-{}", self.sent.borrow().len());
+        self.tail.borrow_mut().push(crate::chat_client::TailLine { room: request.room_alias.clone(), event_id: event, at_unix_ms: BASE_MS + 500 * self.sent.borrow().len() as u64, sender: "@eureka:gamecult.org".into(), form: Form::Message, basis: None, body: request.text.clone(), reply_to: Default::default() });
         Ok(ChatSendReceipt { request_id: request.request_id.clone(), event_id: Some(format!("$sent-{}", self.sent.borrow().len())), refusal: None, newer: vec![] })
     }
     fn open_direct(&self, _: &ChatOpenDirectRequest) -> Result<ChatOpenDirectReceipt> {
@@ -211,7 +215,7 @@ impl Rig {
         let dir = TempDir::new().unwrap();
         ControlWriter::open(dir.path().join("control.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
         SwarmWriter::open(dir.path().join("swarm.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
-        let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), sent: RefCell::default(), acks: RefCell::default(), reads: Cell::new(0), ack_fails: Cell::new(false), page: Cell::new(usize::MAX), log: log.clone() });
+        let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), sent: RefCell::default(), acks: RefCell::default(), reads: Cell::new(0), ack_fails: Cell::new(false), page: Cell::new(usize::MAX), tail: RefCell::default(), log: log.clone() });
         let store = Rc::new(FakeStore { stored: RefCell::new(control()), puts: RefCell::default(), outside: Cell::new(0), log: log.clone() });
         let trace = Rc::new(MemTrace { rows: RefCell::default(), fail: Cell::new(false), log: log.clone() });
         Self { mouth, store, trace, log, dir, ticks: Rc::default() }
@@ -265,7 +269,7 @@ fn t_l2_drain_acks_after_decision() {
     let log = rig.log();
     let events: Vec<&str> = log.iter().map(String::as_str).filter(|event| *event != "put").collect();
     assert_eq!(events, ["send", "trace", "ack", "send", "trace", "ack"], "each ack follows its turn's trace append: {log:?}");
-    let ids: Vec<String> = rig.mouth.sent.borrow().iter().map(|request| request.request_id.clone()).collect();
+    let ids: Vec<String> = rig.mouth.sent.borrow().iter().map(|request| base(&request.request_id)).collect();
     assert_eq!(ids.len(), 2);
     assert_eq!(ids, ["l$e1:s0", "l$e2:s0"], "a send is named by the line it answers");
     let keys: Vec<String> = rig.trace.rows.borrow().iter().map(|(key, _)| key.clone()).collect();
@@ -671,7 +675,7 @@ fn t_l2_a_reply_whose_record_did_not_land_goes_out_again_under_the_same_id() {
     rig.run(TraceDiesAfterTheFailedTurn { inner: failing(OUTAGE), trace: rig.trace.clone() });
     rig.trace.fail.set(false);
     rig.run(failing(OUTAGE));
-    let ids: std::collections::BTreeSet<String> = rig.mouth.sent.borrow().iter().filter(|request| request.room_alias == room(1)).map(|request| request.request_id.clone()).collect();
+    let ids: std::collections::BTreeSet<String> = rig.mouth.sent.borrow().iter().filter(|request| request.room_alias == room(1)).map(|request| base(&request.request_id)).collect();
     assert_eq!(ids.len(), 1, "one id for the one line: {ids:?}");
     assert_eq!(rig.held_seqs(), [1, 2], "the outage holds the ack, as it should");
 }
@@ -683,7 +687,7 @@ fn t_l2_two_beats_with_no_trace_record_do_not_share_a_send_id() {
     rig.trace.fail.set(true);
     rig.run(scripted(false));
     rig.run(scripted(false));
-    let ids: std::collections::BTreeSet<String> = rig.mouth.sent.borrow().iter().map(|request| request.request_id.clone()).collect();
+    let ids: std::collections::BTreeSet<String> = rig.mouth.sent.borrow().iter().map(|request| base(&request.request_id)).collect();
     assert_eq!(rig.mouth.sent.borrow().len(), 2, "each beat spoke");
     assert_eq!(ids.len(), 2, "under two ids: {ids:?}");
 }
@@ -736,7 +740,7 @@ fn t_l2_the_open_floor_is_hers_only_on_the_lines_the_heartbeat_woke_her_for() {
     assert!(rig.mouth.sent.borrow().iter().all(|request| request.request_id.starts_with('b')), "no line woke her: the beat's turn, answering none");
     let rig = Rig::new(hello());
     assert_eq!(rig.run_woken(scripted(false), &["$e1"]), Outcome::Drained { turns: 1, acked_through: Some(1), put_refused: 0 });
-    assert_eq!(rig.mouth.sent.borrow().iter().map(|request| request.request_id.clone()).collect::<Vec<_>>(), ["l$e1:s0"], "the heartbeat woke her for the hello: she answers it");
+    assert_eq!(rig.mouth.sent.borrow().iter().map(|request| base(&request.request_id)).collect::<Vec<_>>(), ["l$e1:s0"], "the heartbeat woke her for the hello: she answers it");
 }
 
 /// Her stewardships, as the drain reads them: read, or the mind did not answer.
@@ -775,7 +779,7 @@ fn run_with(rig: &Rig, view: Box<dyn HeartbeatView>, down: bool) -> Outcome {
 }
 
 fn sent_ids(rig: &Rig) -> Vec<String> {
-    rig.mouth.sent.borrow().iter().map(|request| request.request_id.clone()).collect()
+    rig.mouth.sent.borrow().iter().map(|request| base(&request.request_id)).collect()
 }
 
 /// Soul R21 p2: a member's untagged line in her own room, the floor closed by a Mind's line just before it; the heartbeat woke her
@@ -821,4 +825,38 @@ fn t_l2_an_unread_heartbeat_state_fails_the_start() {
     let rig = Rig::new(vec![line(1, &room(1), META, "hello")]);
     assert!(matches!(run_with(&rig, Box::new(Unread), false), Outcome::Failed(why) if why.contains("heartbeat state was not read")));
     assert!(sent_ids(&rig).is_empty() && rig.held_seqs() == [1] && rig.mouth.acks.borrow().is_empty(), "nothing sent or acked");
+}
+
+/// A send's id as the turn names it: the transaction id the mouth sent, without the digest of the words.
+fn base(id: &str) -> String {
+    id.rsplit_once('.').map_or(id, |(base, _)| base).to_owned()
+}
+
+/// A start that posted her line and then lost its record and its ack (the process died, the mouth went down) leaves the line
+/// pending; the next start is the same turn again. The homeserver forgets a transaction id after 30 to 60 minutes, so the id
+/// alone cannot keep that start from posting twice: her line in the room's tail is the receipt, and it is that send.
+#[test]
+fn t_l2_a_turn_whose_record_was_lost_posts_nothing_twice_even_when_the_homeserver_forgot() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "hello")]);
+    rig.mouth.ack_fails.set(true);
+    rig.trace.fail.set(true);
+    rig.run(scripted(false));
+    assert_eq!(rig.mouth.sent.borrow().len(), 1);
+    rig.mouth.ack_fails.set(false);
+    rig.trace.fail.set(false);
+    rig.run(scripted(false));
+    assert_eq!(rig.mouth.sent.borrow().len(), 1, "her line is already in the room: counted as sent, not posted again");
+    assert!(rig.held_seqs().is_empty(), "and the line is decided and acked");
+    let record = rig.trace.rows.borrow().last().cloned().unwrap().1;
+    assert_eq!(record["posted"][0]["event"], "$sent-1", "the record keeps the event that is in the room");
+}
+
+/// Other words are another transaction: a turn rendered again, whose first post went out under the same line, never gets the old
+/// event back for its new words.
+#[test]
+fn t_l2_a_line_rendered_again_goes_out_under_another_transaction_id() {
+    let one = crate::projection::wire_id("l$e1:s0", "Hello there, friend.");
+    assert_eq!(one, crate::projection::wire_id("l$e1:s0", "Hello there, friend."), "the same words are the same send");
+    assert_ne!(one, crate::projection::wire_id("l$e1:s0", "Hello again, friend."), "other words are another");
+    assert_ne!(one, crate::projection::wire_id("l$e1:s1", "Hello there, friend."), "and another place is another");
 }

@@ -50,7 +50,7 @@ impl Chat for FakeChat {
 }
 
 fn mouth(chat: &FakeChat) -> Mouth<'_> {
-    Mouth { chat, persona: "eureka".into(), seen: BTreeMap::new(), since_unix_ms: 7 }
+    Mouth { chat, persona: "eureka".into(), seen: BTreeMap::new(), since_unix_ms: 7, posted: vec![], counted: Default::default() }
 }
 
 /// One turn from the operator-warm fixture, she saying one line in reply, through `actuator`.
@@ -75,7 +75,7 @@ fn t_l1_mouth_sends_the_text_that_went_and_records_the_receipt() {
     let taken = warm_turn(&mouth(&chat));
     let sent = chat.sent.borrow();
     assert_eq!(sent.len(), 1);
-    assert_eq!((sent[0].request_id.as_str(), sent[0].persona.as_str(), sent[0].room_alias.as_str(), sent[0].text.as_str()), ("run-t1:s0", "eureka", "!dm-meta:gamecult.org", "Missed you too, friend."));
+    assert_eq!((sent[0].request_id.as_str(), sent[0].persona.as_str(), sent[0].room_alias.as_str(), sent[0].text.as_str()), (wire_id("run-t1:s0", "Missed you too, friend.").as_str(), "eureka", "!dm-meta:gamecult.org", "Missed you too, friend."));
     assert_eq!(taken.record["posted"], json!([{ "event": "$sent-1", "room": "!dm-meta:gamecult.org", "text": "Missed you too, friend." }]));
 }
 
@@ -85,8 +85,8 @@ fn t_l2_each_send_of_a_turn_has_its_own_id_and_its_own_rooms_basis() {
     let mouth_in_dm = Mouth { seen: BTreeMap::from([("!dm-meta:gamecult.org".to_owned(), "$newest".to_owned())]), ..mouth(&chat) };
     let taken = warm_turn_saying("He types. <typed>First thing.</typed> Then more. <typed>Second, and different.</typed>", &mouth_in_dm);
     let sent = chat.sent.borrow();
-    let ids: Vec<&str> = sent.iter().map(|request| request.request_id.as_str()).collect();
-    assert_eq!(ids, ["run-t1:s0", "run-t1:s1"], "one id per said line, named by the turn's key and the line's place");
+    let ids: Vec<String> = sent.iter().map(|request| request.request_id.clone()).collect();
+    assert_eq!(ids, [wire_id("run-t1:s0", "First thing."), wire_id("run-t1:s1", "Second, and different.")], "one id per said line, named by the turn's key, the line's place and its words");
     assert_eq!(taken.record["posted"].as_array().unwrap().len(), 2);
     let basis = |request: &ChatSendRequest| request.basis.clone().unwrap();
     assert_eq!(basis(&sent[0]), SendBasis { seen_event_id: Some("$newest".into()), since_unix_ms: 7 }, "the basis is the room's own newest event");

@@ -1139,7 +1139,7 @@ fn t_l1_sim_and_mouth_records_same_shape() {
             bail!("unused")
         }
     }
-    let mouth = Mouth { chat: &Chat1, persona: "eureka".into(), seen: Default::default(), since_unix_ms: 0 };
+    let mouth = Mouth { chat: &Chat1, persona: "eureka".into(), seen: Default::default(), since_unix_ms: 0, posted: vec![], counted: Default::default() };
     let live = take(&organs, &request, &mouth, "r1-t1", fixture.now);
     let keys = |record: &Value| record.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
     assert_eq!(keys(&simulated.record), keys(&live.record), "one record shape, simulated or live");

@@ -266,6 +266,7 @@ const STRIKES: usize = 2;
 /// A waking line: where it sits in the mouth's queue, and which room and event it is.
 struct Waking<'a> {
     seq: u64,
+    at_unix_ms: u64,
     room: &'a str,
     event: &'a str,
     /// Who sent it, as the mouth names them, and what they said.
@@ -336,7 +337,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         .iter()
         .zip(&facts)
         .filter(|(delivery, facts)| claimed.contains(&delivery.event_id) || wakes(&her, delivery, speaker(config, delivery), **facts).is_some())
-        .map(|(delivery, _)| Waking { seq: delivery.seq, room: delivery.room_alias.as_str(), event: delivery.event_id.as_str(), sender: if delivery.sender_display.is_empty() { delivery.sender.as_str() } else { delivery.sender_display.as_str() }, text: delivery.text.as_str() })
+        .map(|(delivery, _)| Waking { seq: delivery.seq, at_unix_ms: delivery.at_unix_ms, room: delivery.room_alias.as_str(), event: delivery.event_id.as_str(), sender: if delivery.sender_display.is_empty() { delivery.sender.as_str() } else { delivery.sender_display.as_str() }, text: delivery.text.as_str() })
         .collect();
     let woken = !waking_all.is_empty();
     // A line her trace shows decided is not waking again, whatever else in the queue is still stuck. The oldest line of a
@@ -367,7 +368,14 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         }
     }
     let seen = newest.into_iter().map(|(room, (_, event))| (room.to_owned(), event.to_owned())).collect();
-    let mouth = Mouth { chat: &start.chat, persona: instance.0.clone(), seen, since_unix_ms: began_ms };
+    // Her own lines in the tail that follow the line a room's turn answers: what an earlier start of that turn already posted, whose
+    // record did not land. The mouth counts them as the sends they are, so a retry after the homeserver forgot the transaction posts nothing twice.
+    let posted: Vec<TailLine> = rooms
+        .iter()
+        .filter_map(|room| waking.iter().find(|line| line.room == *room).map(|line| (*room, line.at_unix_ms)))
+        .flat_map(|(room, since)| pending.tail.iter().flatten().filter(move |tail| tail.room == room && tail.sender == config.own_sender && tail.at_unix_ms >= since).cloned())
+        .collect();
+    let mouth = Mouth { chat: &start.chat, persona: instance.0.clone(), seen, since_unix_ms: began_ms, posted, counted: Default::default() };
     let organs = Organs { persona: None, chat: Some(&start.chat), addressing: start.addressing.as_deref(), model: Some(start.model.as_ref()), domain: start.domain.as_deref(), reads: start.reads.as_deref() };
     let mut taken: Vec<Turn> = Vec::new();
     let mut acked: Option<u64> = None;

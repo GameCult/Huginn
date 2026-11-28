@@ -3,14 +3,16 @@
 //! the turn the Minds take on chat. Her records are her trace: what she last did, what she showed lately, what she has
 //! said in this conversation and when she last woke are read back from them (`history`), and kept nowhere else.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::commit;
 use super::{Organs, Request, project};
-use crate::chat_client::{Chat, ChatSendRequest, SendBasis};
+use crate::chat_client::{Chat, ChatSendRequest, SendBasis, TailLine};
 
 /// How many of her earlier projections freshness remembers, and how many of her records a packet reads.
 const RECENT: usize = 5;
@@ -45,12 +47,37 @@ pub(crate) struct Mouth<'a> {
     pub seen: BTreeMap<String, String>,
     /// When her process began.
     pub since_unix_ms: u64,
+    /// Her own lines the room tail holds that follow a line she answers now: what an earlier start of this same turn already posted
+    /// (its record did not land). A send whose words are among them is that send, and posts nothing again.
+    pub posted: Vec<TailLine>,
+    /// The `posted` lines a send has already counted, so two sends of the same words are two lines.
+    pub counted: RefCell<BTreeSet<String>>,
+}
+
+/// The first words of a line, the same head the mouth keeps of a message in a later context.
+fn head(text: &str) -> String {
+    text.trim().chars().take(200).collect()
+}
+
+/// The transaction id a send goes out under: the turn's id and a digest of the words, so a retry of the same words is the same
+/// transaction (the homeserver answers it with the event it made, for as long as it remembers), and other words are another one
+/// and never get the old event back.
+pub(crate) fn wire_id(id: &str, text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    format!("{id}.{}", digest.iter().take(4).map(|byte| format!("{byte:02x}")).collect::<String>())
 }
 
 impl Actuator for Mouth<'_> {
     fn send(&self, id: &str, room: &str, text: &str, _in_reply_to: Option<&str>, _mentions: &[String]) -> Sent {
+        // The homeserver forgets a transaction after 30 to 60 minutes (Synapse `HttpTransactionCache`), so a retry later than
+        // that would post again. Her line already in the room is the receipt: it is that send.
+        let earlier = self.posted.iter().find(|line| line.room == room && head(&line.body) == head(text) && !self.counted.borrow().contains(&line.event_id));
+        if let Some(line) = earlier {
+            self.counted.borrow_mut().insert(line.event_id.clone());
+            return Sent::Posted(line.event_id.clone());
+        }
         let basis = SendBasis { seen_event_id: self.seen.get(room).cloned(), since_unix_ms: self.since_unix_ms };
-        let request = ChatSendRequest { request_id: id.to_owned(), persona: self.persona.clone(), room_alias: room.to_owned(), text: text.to_owned(), basis: Some(basis) };
+        let request = ChatSendRequest { request_id: wire_id(id, text), persona: self.persona.clone(), room_alias: room.to_owned(), text: text.to_owned(), basis: Some(basis) };
         match self.chat.send(&request) {
             Ok(receipt) => match (receipt.event_id, receipt.refusal) {
                 (_, Some(refusal)) => Sent::Refused(refusal.name().to_owned()),
