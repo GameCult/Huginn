@@ -429,7 +429,10 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
             record["unknown_at"] = json!(now.to_rfc3339());
         }
         if let Err(fault) = start.trace.record(record["key"].as_str().unwrap_or_default(), &record) {
-            eprintln!("mind-persona: the record of a send owed was not rewritten: {fault:#}");
+            // The send stays owed in her trace, so the poll would start her again at every poll: the start fails as an outage, and the
+            // poll waits it out. The failure is recorded if the trace takes it; the outcome is the failure either way.
+            let _ = start.trace.record(&format!("{stem}-f"), &json!({ "failed": format!("the record of a send owed was not rewritten: {fault:#}"), "outage": true, "at": now.to_rfc3339() }));
+            return failed("the record of a send owed was not rewritten", fault);
         }
         turns += 1;
         settle(&mut acked);

@@ -157,6 +157,8 @@ impl PersonaStore for Rc<FakeStore> {
 
 struct MemTrace {
     rows: RefCell<Vec<(String, Value)>>,
+    /// The one record key that cannot be written, as a file that is gone read-only would be.
+    fail_key: RefCell<Option<String>>,
     /// The trace cannot be written (the state directory is full).
     fail: Cell<bool>,
     /// How many more writes land before the trace stops taking them.
@@ -166,7 +168,7 @@ struct MemTrace {
 
 impl Trace for Rc<MemTrace> {
     fn record(&self, key: &str, record: &Value) -> Result<()> {
-        if self.fail.get() || self.allow.get() == 0 {
+        if self.fail.get() || self.allow.get() == 0 || self.fail_key.borrow().as_deref() == Some(key) {
             bail!("no space left on device");
         }
         self.allow.set(self.allow.get() - 1);
@@ -249,7 +251,7 @@ impl Rig {
         SwarmWriter::open(dir.path().join("swarm.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
         let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), down: RefCell::default(), sent: RefCell::default(), acks: RefCell::default(), reads: Cell::new(0), ack_fails: Cell::new(false), page: Cell::new(usize::MAX), tail: RefCell::default(), txn: RefCell::default(), forgot: Cell::new(false), answer_lost: Cell::new(false), attempts: RefCell::default(), log: log.clone() });
         let store = Rc::new(FakeStore { stored: RefCell::new(control()), puts: RefCell::default(), outside: Cell::new(0), log: log.clone() });
-        let trace = Rc::new(MemTrace { rows: RefCell::default(), fail: Cell::new(false), allow: Cell::new(usize::MAX), log: log.clone() });
+        let trace = Rc::new(MemTrace { rows: RefCell::default(), fail_key: RefCell::default(), fail: Cell::new(false), allow: Cell::new(usize::MAX), log: log.clone() });
         Self { mouth, store, trace, log, dir, ticks: Rc::default() }
     }
 
@@ -1181,4 +1183,19 @@ fn t_l3_no_newer_line_goes_into_a_room_after_an_older_send_there_turned_unknown_
     let said = texts(&rig, &room(1));
     assert_eq!(said.len(), 2, "told, so the newer line goes in, and her turn's after it: {said:?}");
     assert_eq!(said[0], "the newer line");
+}
+
+/// Soul s7 unwritable-owed-wakes-every-poll. When the record of a send owed cannot be rewritten, the send stays owed in her trace and the
+/// poll would start her at every poll for ever: the start fails as an outage, and the failure in her trace is what the poll backs off by.
+#[test]
+fn t_l3_a_start_that_cannot_rewrite_a_record_it_owes_fails_as_an_outage_the_poll_waits_out() {
+    let rig = Rig::new(vec![]);
+    owing_record(&rig, "n0-t0", 60, &[("l1:s0", &room(1), "hello")]);
+    *rig.trace.fail_key.borrow_mut() = Some("n0-t0".into());
+    let Outcome::Failed(why) = rig.run(Never) else { panic!("the start did not fail") };
+    assert!(why.contains("not rewritten"), "{why}");
+    let records: Vec<Value> = rig.trace.rows.borrow().iter().map(|(_, record)| record.clone()).collect();
+    assert!(crate::projection::owes(&records), "the send is still owed");
+    assert_eq!(crate::projection::failed_run(&records).0, 1, "the poll backs off by a failed run: {records:?}");
+    assert!(records.last().is_some_and(|last| last["outage"] == true && last.get("strike").is_none()), "an outage, no strike: {records:?}");
 }
