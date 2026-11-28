@@ -310,9 +310,13 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     };
     let mut deliveries: Vec<&ChatDelivery> = pending.deliveries.iter().collect();
     deliveries.sort_by_key(|delivery| delivery.seq);
-    // Her rooms and her addressee, as the heartbeat reads them: the rooms named for the repos she stewards (a failed read
-    // leaves her none), and the heartbeat's table row for her.
-    let repos = start.domain.as_ref().and_then(|domain| domain.stewarded().ok()).unwrap_or_default();
+    // Her rooms and her addressee, as the heartbeat reads them: the rooms named for the repos she stewards, and the heartbeat's table
+    // row for her. Stewardships that cannot be read are no rooms she has none of: the start fails, and no line is answered as no
+    // one's or acked past on that guess.
+    let repos = match start.domain.as_ref().map(|domain| domain.stewarded()).transpose() {
+        Ok(repos) => repos.unwrap_or_default(),
+        Err(fault) => return failed("her stewardships were not read", fault),
+    };
     let own = own_rooms(repos.iter().map(String::as_str), deliveries.iter().map(|delivery| delivery.room_alias.as_str()));
     let public_name = state.get("publicName").and_then(Value::as_str).unwrap_or_default().to_owned();
     let (her, _) = heard_as(start.addressing.as_deref(), &config.own_sender, &public_name, began);
@@ -326,10 +330,12 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     for (delivery, facts) in deliveries.iter().zip(&mut facts) {
         facts.open_floor &= claimed.contains(&delivery.event_id);
     }
+    // A line the heartbeat woke her for is waking whatever this start would have derived: the poll's claim is the one derivation, and a
+    // line it keeps waking her for that this start did not answer would be a loop.
     let waking_all: Vec<Waking> = deliveries
         .iter()
         .zip(&facts)
-        .filter(|(delivery, facts)| wakes(&her, delivery, speaker(config, delivery), **facts).is_some())
+        .filter(|(delivery, facts)| claimed.contains(&delivery.event_id) || wakes(&her, delivery, speaker(config, delivery), **facts).is_some())
         .map(|(delivery, _)| Waking { seq: delivery.seq, room: delivery.room_alias.as_str(), event: delivery.event_id.as_str(), sender: if delivery.sender_display.is_empty() { delivery.sender.as_str() } else { delivery.sender_display.as_str() }, text: delivery.text.as_str() })
         .collect();
     let woken = !waking_all.is_empty();

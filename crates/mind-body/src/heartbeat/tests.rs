@@ -1132,3 +1132,23 @@ fn a_hello_whose_takers_turn_failed_is_not_barred_from_the_other_minds() {
     *rig.launcher.fail_for.borrow_mut() = Some(Slug("ann".into()));
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] }, "Ann's turn failed and her unit will not start: Bob takes the hello");
 }
+
+/// The binding the live unit reads: the file store gives back the lines the poll recorded for her, and only hers.
+#[test]
+fn the_file_store_view_reads_the_lines_the_poll_recorded_for_her() {
+    let dir = TempDir::new().unwrap();
+    let store = FileStore::new(dir.path().join("heartbeat.cc"));
+    assert!(HeartbeatView::woken_for(&store, "ann").unwrap().is_empty(), "no state yet: no claims");
+    store.save(&HeartbeatState { last_beat_at: at(0), handled_mentions: vec!["ann:$e1".into(), "bob:$e2".into(), "ann:$e3".into()], last_turn_at: BTreeMap::new() }).unwrap();
+    assert_eq!(HeartbeatView::woken_for(&store, "ann").unwrap(), ["$e1", "$e3"]);
+    assert_eq!(HeartbeatView::woken_for(&store, "bob").unwrap(), ["$e2"]);
+}
+
+/// An unreadable state is an error to the drain, never no claims.
+#[test]
+fn the_file_store_view_fails_on_an_unreadable_state() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("heartbeat.cc");
+    std::fs::write(&path, b"not a cultcache file").unwrap();
+    assert!(HeartbeatView::woken_for(&FileStore::new(path), "ann").is_err());
+}
