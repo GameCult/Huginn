@@ -220,7 +220,7 @@ pub(crate) fn decided(records: &[Value]) -> BTreeSet<&str> {
 /// The events held by a decision that still owes a send: the ack never passes one.
 pub(crate) fn owing(records: &[Value]) -> BTreeSet<&str> {
     let mut owing = BTreeSet::new();
-    for record in records.iter().filter(|record| record.get("failed").is_none() && record["owed"].as_array().is_some_and(|owed| !owed.is_empty())) {
+    for record in records.iter().filter(|record| owes_send(record)) {
         owing.extend(record["held"].as_array().into_iter().flatten().filter_map(Value::as_str));
     }
     owing
@@ -245,9 +245,15 @@ pub(crate) struct Past {
     pub last_wake: Option<DateTime<Utc>>,
 }
 
+/// Whether `record` owes a send: a record that did not fail and still holds a send in `owed`. The one place that says so, for the drain, the
+/// ack and the poll alike.
+pub(crate) fn owes_send(record: &Value) -> bool {
+    record.get("failed").is_none() && record["owed"].as_array().is_some_and(|owed| !owed.is_empty())
+}
+
 /// Whether any record of hers still owes a send.
 pub(crate) fn owes(records: &[Value]) -> bool {
-    records.iter().any(|record| record.get("failed").is_none() && record["owed"].as_array().is_some_and(|owed| !owed.is_empty()))
+    records.iter().any(owes_send)
 }
 
 /// The sends her trace shows unknown (`unknown_sends`) that no real turn of hers has followed since: each a `{room, text}`, told once, at her

@@ -283,3 +283,21 @@ fn t_l3_a_first_send_carries_no_resend_flag_and_every_repeat_does() {
     assert_eq!(repeats.iter().map(|request| (request.request_id.clone(), request.resend)).collect::<Vec<_>>(), [(id, true)], "the repeat is under the recorded id and says so");
     assert!(taken.record.get("owed").is_none() && taken.record["posted"][0]["event"] == "$sent-1", "{}", taken.record);
 }
+
+/// Soul s7 owed-predicate-split. One predicate says a record owes a send, and the poll's `owes`, the ack's `owing` and the drain's owed list
+/// all read it: a failed record never owes, whatever it carries, and an empty `owed` owes nothing.
+#[test]
+fn t_l3_one_predicate_says_a_record_owes_a_send_for_the_poll_the_ack_and_the_drain() {
+    let owed = json!([{ "id": "l$e1:s0", "room": "!a", "text": "hi" }]);
+    let records = [
+        json!({ "held": ["$failed"], "failed": "Overloaded", "owed": owed }),
+        json!({ "held": ["$empty"], "owed": [] }),
+        json!({ "held": ["$settled"], "posted": [] }),
+        json!({ "held": ["$owing"], "owed": owed }),
+    ];
+    let each: Vec<bool> = records.iter().map(owes_send).collect();
+    assert_eq!(each, [false, false, false, true]);
+    assert_eq!(owes(&records), each.contains(&true));
+    assert_eq!(owing(&records), BTreeSet::from(["$owing"]));
+    assert!(!owes(&records[..3]) && owing(&records[..3]).is_empty());
+}

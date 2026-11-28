@@ -46,7 +46,7 @@ use crate::address::{Addressee, addresses, is_for, localpart};
 use crate::chat_client::{Basis, Chat, ChatDelivery, TailLine};
 use crate::control::{ControlSource, Effective, HeldReason, derive};
 use crate::heartbeat::{HeartbeatView, Speaker, own_rooms, pending_facts, read_pending, wakes};
-use crate::projection::{DomainSource, HuginnPersonaSource, Model, Mouth, Organs, Pass, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, apply_commit, decide, decided, deliver, history, owing, untold_rooms, own_addressee as heard_as};
+use crate::projection::{DomainSource, HuginnPersonaSource, Model, Mouth, Organs, Pass, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, apply_commit, decide, decided, deliver, history, owes_send, owing, untold_rooms, own_addressee as heard_as};
 
 /// The admitting agent's name on what her Persona admitted; `self_run::inbox` still reads her briefs by it.
 pub const AGENT: &str = "mind-persona";
@@ -367,7 +367,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     let (aside, waking): (Vec<Waking>, Vec<Waking>) = waking_all.into_iter().filter(|line| !done.contains(line.event)).partition(|line| oldest_of_room.insert(line.room) && strikes(&trace, line.event) >= STRIKES);
     // The key of this start's records in her trace: how long it is, so a record that landed is never written over.
     let stem = format!("n{}", trace.len());
-    let owed: Vec<Value> = trace.iter().filter(|record| record.get("failed").is_none() && record["owed"].as_array().is_some_and(|owed| !owed.is_empty())).cloned().collect();
+    let owed: Vec<Value> = trace.iter().filter(|record| owes_send(record)).cloned().collect();
     // The rooms where a send went unknown and she has not been told: nothing newer goes in until a real turn of hers has told her.
     let mut stalled: BTreeSet<String> = untold_rooms(&trace);
     // The rooms to take a turn in, oldest waking line first; a start no line woke is the beat's.
