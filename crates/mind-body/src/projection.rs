@@ -349,6 +349,7 @@ fn packet_json(packet: &Packet) -> Value {
         "arrival": packet.arrival,
         "speaking": packet.speaking,
         "heard": packet.heard,
+        "elsewhere_shown": packet.elsewhere_shown,
     })
 }
 

@@ -303,6 +303,8 @@ pub(crate) struct Packet {
     pub bridged: String,
     /// What the other waking rooms said, verbatim, rendered for the Persona after the room: who, where and when, then the words. Empty with no other waking room.
     pub elsewhere: String,
+    /// The event of each line `elsewhere` shows: the other waking rooms' lines that fit `heard_bytes`, which are the ones she was shown.
+    pub elsewhere_shown: Vec<String>,
     /// Bytes the messages to her took past the stimulus and heard caps: verbatim beats the cap.
     pub overflow: Overflow,
     pub present: Vec<String>,
@@ -1324,15 +1326,16 @@ fn turned_to_her(inputs: &Inputs) -> Vec<(String, String)> {
 }
 
 /// What the other waking rooms said, as the Persona reads it after the room: the speaker, the room and when, then the words verbatim,
-/// newest kept within `heard_bytes`. The Projector's packet holds none of it (`turned_to_her` names who and where).
-fn elsewhere_heard(inputs: &Inputs, tuning: &Tuning) -> String {
+/// newest kept within `heard_bytes`, with the lines it shows. The Projector's packet holds none of it (`turned_to_her` names who and where).
+fn elsewhere_heard<'a>(inputs: &'a Inputs, tuning: &Tuning) -> (String, Vec<&'a RoomLine>) {
     let mut lines: Vec<&RoomLine> = inputs.room.elsewhere.iter().filter(|line| line.sender != inputs.people.own_sender).collect();
     lines.sort_by_key(|line| line.at_ms);
     let rendered: Vec<String> = lines.iter().map(|line| format!("{}, in {}, {}: {}", name_of(line, inputs), line.room, coarse_ms(inputs.now, line.at_ms), spoken(&line.text))).collect();
-    let (kept, _) = newest_that_fit(&rendered, tuning.select.heard_bytes);
-    if kept.is_empty() { String::new() } else { format!("Also, in other rooms:
+    let (kept, dropped) = newest_that_fit(&rendered, tuning.select.heard_bytes);
+    let text = if kept.is_empty() { String::new() } else { format!("Also, in other rooms:
 {}", kept.join("
-")) }
+")) };
+    (text, lines[dropped..].to_vec())
 }
 
 /// The tail lines a beat's stimulus quotes: the newest `beat_tail_lines` of others'.
@@ -2062,7 +2065,8 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     // reading, so the two never disagree (map 16.21).
     let present = present_people(inputs, tuning);
     let turned = turned_to_her(inputs);
-    let elsewhere = elsewhere_heard(inputs, tuning);
+    let (elsewhere, elsewhere_lines) = elsewhere_heard(inputs, tuning);
+    let elsewhere_shown: Vec<String> = elsewhere_lines.iter().map(|line| line.event.clone()).collect();
     let (stimulus, heard, bridged, overflow, earlier_shown) = match inputs.kind {
         TurnKind::Chat => chat_stimulus(inputs, tuning, &present, &turned),
         TurnKind::Beat => {
@@ -2283,5 +2287,5 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     sections.domain = domain_view.len();
     let now_ms = u64::try_from(inputs.now.timestamp_millis()).unwrap_or_default();
     let readers = here.filter(|room| room_kind(inputs, room) == RoomKind::Direct).map(|room| readers(inputs, room)).unwrap_or_default();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, elsewhere, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning).iter().map(|line| (name_of(line, inputs), line.sender.clone())).collect(), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), readers, bodies, private, clipped, amendable, quotable, domain, domain_shown, in_view, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, refused_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown, memories }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, elsewhere, elsewhere_shown, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning).iter().map(|line| (name_of(line, inputs), line.sender.clone())).collect(), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), readers, bodies, private, clipped, amendable, quotable, domain, domain_shown, in_view, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, refused_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown, memories }
 }

@@ -9,10 +9,14 @@
 //!
 //! Her trace alone says whether a line is decided (`projection::decided`, the reader the heartbeat's poll uses too): a line is done when a
 //! completed wake held it, or it is set aside. The mouth's pending list and its ack cursor are transport and decide nothing; the ack is cleanup,
-//! through the highest seq below the first waking line her trace does not yet hold decided. A failed wake acks nothing.
+//! through the highest seq below the first line of a waking room that her trace does not yet hold decided. A wake holds the lines she was
+//! shown: every line of the turn's room and, of the other waking rooms, those the Persona's page had room for (`Waked::elsewhere_shown`) and
+//! her own, and what is no message (a notice, an edit), which nothing shows. A failed wake acks nothing.
 //!
-//! A failed wake is in her trace and decides nothing; a failure that is no outage strikes the oldest line it was waking on, and a line two
-//! such wakes held is set aside: one `set_aside` record, the line acked past, and her next wake is told so (`outcome`). The heartbeat never acks.
+//! A failed wake is in her trace and decides nothing. The wake after one that failed for a reason that is no outage takes only the oldest
+//! waking room. A failure that is no outage, in a wake over one room, strikes that room's oldest waking line; a line two such wakes held is set
+//! aside: one `set_aside` record, the line acked past, and her next wake is told so (`outcome`). A wake over several rooms strikes nothing.
+//! The heartbeat never acks.
 //!
 //! The put (`put_applied`) is the Interpreter's, when it attaches: under the `updatedAt` she was read at, stamped at the put and later than the stored one (P5).
 //!
@@ -21,7 +25,7 @@
 //! her rooms (`render_tail`) and the turn records' store (`FileTrace`). Items no start calls yet carry an
 //! `allow(dead_code)` that the first caller removes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -33,7 +37,7 @@ use huginn_mind::{Faculty, HuginnMindResponse, MindRefusal, PersonaPutOutcome, P
 use serde_json::{Value, json};
 
 use crate::address::{Addressee, addresses, is_for, localpart};
-use crate::chat_client::{Basis, Chat, ChatDelivery, TailLine};
+use crate::chat_client::{Basis, Chat, ChatDelivery, Form, TailLine};
 use crate::control::{ControlSource, Effective, HeldReason, derive};
 use crate::heartbeat::{HeartbeatView, Speaker, own_rooms, pending_facts, read_pending, wakes};
 use crate::projection::{DomainSource, HuginnPersonaSource, Model, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, apply_commit, decided, history, wake, own_addressee as heard_as};
@@ -343,13 +347,18 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         .map(|(delivery, _)| Waking { seq: delivery.seq, room: delivery.room_alias.as_str(), event: delivery.event_id.as_str(), sender: if delivery.sender_display.is_empty() { delivery.sender.as_str() } else { delivery.sender_display.as_str() }, text: delivery.text.as_str() })
         .collect();
     let woken = !waking_all.is_empty();
-    // A line her trace shows decided is not waking again, whatever else in the queue is still stuck. The oldest line of a
-    // room with two strikes is set aside and acked past, that line only: the room's later lines are tried without it.
-    let done = decided(&trace);
     // A line her trace shows decided is not waking again, whatever else in the queue is still stuck. The oldest waking line, once
     // it has two strikes, is set aside and acked past, that line only: the others are woken for without it.
+    let done = decided(&trace);
     let mut first = true;
-    let (aside, waking): (Vec<Waking>, Vec<Waking>) = waking_all.into_iter().filter(|line| !done.contains(line.event)).partition(|line| std::mem::take(&mut first) && strikes(&trace, line.event) >= STRIKES);
+    let (aside, due): (Vec<Waking>, Vec<Waking>) = waking_all.into_iter().filter(|line| !done.contains(line.event)).partition(|line| std::mem::take(&mut first) && strikes(&trace, line.event) >= STRIKES);
+    // The rooms of every line this start owes a wake or a set-aside: the ack never passes an undecided line of theirs, shown or not.
+    let watched: BTreeSet<&str> = aside.iter().chain(&due).map(|line| line.room).collect();
+    // The wake after one that failed for a reason that is no outage takes only the oldest waking room: a failure the blend of rooms hid is
+    // found in one room alone, where it strikes that room's oldest line and no innocent room's.
+    let retreating = trace.iter().rev().find(|record| record.get("set_aside").is_none()).is_some_and(|record| record.get("failed").is_some() && record.get("outage").is_none());
+    let oldest_room = due.first().map(|line| line.room);
+    let waking: Vec<Waking> = due.into_iter().filter(|line| !retreating || Some(line.room) == oldest_room).collect();
     // The key of this start's records in her trace: how long it is, so a record that landed is never written over.
     let stem = format!("n{}", trace.len());
     // The waking rooms, oldest waking line first: the first is the wake's room and every other an arrival in it. A start no line woke is
@@ -365,8 +374,8 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         rooms.extend(deliveries.last().map(|delivery| delivery.room_alias.as_str()).or(config.rooms.first().map(String::as_str)));
     }
     let mut acked: Option<u64> = None;
-    // The ack is cleanup behind her trace and decides nothing: through the highest seq below the first line this start was to answer or set
-    // aside that her trace does not yet hold as decided. A start killed before its wake record landed does not ack past a line it did not
+    // The ack is cleanup behind her trace and decides nothing: through the highest seq below the first undecided line of a room this start owes
+    // a wake or a set-aside (taken in this wake or not). A start killed before its wake record landed does not ack past a line it did not
     // answer, and a line whose record did not land is never acked past.
     let settle = |acked: &mut Option<u64>| {
         let records = match start.trace.records() {
@@ -374,7 +383,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
             Err(fault) => return eprintln!("mind-persona: her trace was not read, so nothing is acked: {fault:#}"),
         };
         let done = decided(&records);
-        let blocked = aside.iter().chain(&waking).filter(|line| !done.contains(line.event)).map(|line| line.seq).min();
+        let blocked = deliveries.iter().filter(|delivery| watched.contains(delivery.room_alias.as_str()) && !done.contains(delivery.event_id.as_str())).map(|delivery| delivery.seq).min();
         let through = deliveries.iter().map(|delivery| delivery.seq).filter(|seq| blocked.is_none_or(|limit| *seq < limit)).max().filter(|seq| acked.is_none_or(|held| *seq > held));
         if let Some(seq) = through {
             match start.chat.ack(seq) {
@@ -435,10 +444,15 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     // completed, and the ids her projection selected.
     let key = waking.first().map_or_else(|| format!("b{began_ms}"), |line| format!("l{}", line.event));
     let record_key = format!("{stem}-w");
-    let held: Vec<&str> = deliveries.iter().filter(|delivery| rooms.contains(&delivery.room_alias.as_str())).map(|delivery| delivery.event_id.as_str()).collect();
+    let held: Vec<&str> = deliveries
+        .iter()
+        .filter(|delivery| delivery.room_alias == rooms[0] || rooms.contains(&delivery.room_alias.as_str()) && (delivery.sender == config.own_sender || delivery.form != Form::Message || waked.elsewhere_shown.contains(&delivery.event_id)))
+        .map(|delivery| delivery.event_id.as_str())
+        .collect();
     let mut record = json!({
         "key": record_key,
         "seq": records.len(),
+        "kind": kind,
         "room": rooms[0],
         "rooms": rooms,
         "held": held,
@@ -451,18 +465,23 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     });
     if let Some(fault) = &waked.failed {
         record["failed"] = json!(fault.reason);
-        // A failure that is no outage is a strike against the oldest line this wake was waking on, and no other.
+        // A failure that is no outage, in a wake over one room, is a strike against that room's oldest waking line and no other. A wake over
+        // several rooms cannot say which one failed it: it strikes nothing, and the next wake takes one room.
         if fault.outage {
             record["outage"] = json!(true);
-        } else if let Some(line) = waking.first() {
+        } else if rooms.len() == 1
+            && let Some(line) = waking.first()
+        {
             record["strike"] = json!(line.event);
         }
     }
     // The Interpreter reads (narration, prose, the lines held) here and its deltas are put through `put_applied`; the agent's turn follows it
     // (map 16.38.2, items 5): neither is built yet, so a wake changes no state and posts nothing.
     // The record is durable before anything is acked, and a record that cannot be written acks nothing: the lines are woken for again.
+    // A failed wake acks nothing: the lines it was over are woken for again, in one room if it was a blend.
     match start.trace.record(&record_key, &record) {
-        Ok(()) => settle(&mut acked),
+        Ok(()) if waked.failed.is_none() => settle(&mut acked),
+        Ok(()) => {}
         Err(fault) => eprintln!("mind-persona: the record of wake {key} was not appended, so nothing is acked: {fault:#}"),
     }
     Outcome::Drained { wakes: 1, acked_through: acked }

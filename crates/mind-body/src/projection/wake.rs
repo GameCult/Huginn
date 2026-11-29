@@ -30,6 +30,9 @@ pub(crate) struct Waked {
     /// What each call cost: `{projector, persona}`, as the connector reported it.
     pub usage: Value,
     pub failed: Option<Fault>,
+    /// The event of each line of the other waking rooms the Persona was shown (what fit `heard_bytes`): the lines of those rooms she did not see are not
+    /// held by this wake.
+    pub elsewhere_shown: Vec<String>,
     /// The whole report of the render, the packet included.
     pub report: Value,
 }
@@ -47,6 +50,7 @@ pub(crate) fn wake(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Re
         prose: persona["prose"].as_str().map(str::to_owned),
         usage: json!({ "projector": render["usage"], "persona": persona["usage"] }),
         failed,
+        elsewhere_shown: report["packet"]["elsewhere_shown"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
         report,
     })
 }
