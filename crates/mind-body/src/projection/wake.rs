@@ -50,7 +50,7 @@ pub(crate) fn wake(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Re
         prose: persona["prose"].as_str().map(str::to_owned),
         usage: json!({ "projector": render["usage"], "persona": persona["usage"] }),
         failed,
-        elsewhere_shown: report["packet"]["elsewhere_shown"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
+        elsewhere_shown: report["packet"]["shown_from_other_rooms"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
         report,
     })
 }
