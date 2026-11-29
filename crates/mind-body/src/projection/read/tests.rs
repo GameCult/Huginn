@@ -2,7 +2,6 @@
 //! her, the clip with its count, the fenced bridge, and the recorded reads a harness run performs.
 
 use super::*;
-use crate::projection::select::Forms;
 
 #[test]
 fn a_result_past_its_cap_is_clipped_with_a_count() {
