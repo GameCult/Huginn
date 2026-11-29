@@ -10,14 +10,6 @@
 //! What it gives up: multi-char typographic forms (`…` against `...`) are not folded, and fixes no longer flow between
 //! this and Ghostlight's locator.
 
-use unicode_segmentation::UnicodeSegmentation;
-
-/// A located quote: the byte range of the source it stands in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Span {
-    pub start: usize,
-    pub end: usize,
-}
 
 /// The one char typographic punctuation is compared as: curly and modifier apostrophes as `'`, curly double quotes as
 /// `"`, en and em dashes as `-`, a no-break space as a space. The one fold table of `projection/` (map 16.31.4, K52):
@@ -44,44 +36,6 @@ pub(crate) fn fold_text(text: &str) -> String {
 pub(crate) fn tokens(text: &str) -> impl Iterator<Item = String> {
     let folded = fold_text(text).to_lowercase();
     folded.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).map(str::to_owned).collect::<Vec<_>>().into_iter()
-}
-
-/// `text` folded, with the byte offset in `text` of each char of the folded text, and `text.len()` last.
-fn folded(text: &str) -> (String, Vec<usize>, Vec<usize>) {
-    let mut out = String::with_capacity(text.len());
-    let mut from: Vec<usize> = Vec::with_capacity(text.len() + 1);
-    let mut at: Vec<usize> = Vec::with_capacity(text.len() + 1);
-    for (byte, c) in text.char_indices() {
-        from.push(byte);
-        at.push(out.len());
-        out.push(fold(c));
-    }
-    from.push(text.len());
-    at.push(out.len());
-    (out, from, at)
-}
-
-/// The first occurrence of `quote` in `source`, under `fold`, that lands on a word boundary at both ends; the span is the
-/// source's bytes. An empty quote locates nowhere.
-pub(crate) fn locate(source: &str, quote: &str) -> Option<Span> {
-    let (source_folded, source_bytes, folded_bytes) = folded(source);
-    let quote = fold_text(quote);
-    let &first = quote.as_bytes().first()?;
-    let mut boundaries: Vec<usize> = source_folded.split_word_bound_indices().map(|(byte, _)| byte).collect();
-    boundaries.push(source_folded.len());
-    let haystack = source_folded.as_bytes();
-    for start in boundaries.iter().copied() {
-        if haystack.get(start) != Some(&first) || !source_folded.get(start..).is_some_and(|candidate| candidate.starts_with(quote.as_str())) {
-            continue;
-        }
-        let end = start + quote.len();
-        if boundaries.binary_search(&end).is_ok() {
-            // Both ends are char starts of the folded text (word boundaries are), so each maps to its char's source byte.
-            let back = |at: usize| folded_bytes.binary_search(&at).ok().map(|char_at| source_bytes[char_at]);
-            return Some(Span { start: back(start)?, end: back(end)? });
-        }
-    }
-    None
 }
 
 #[cfg(test)]

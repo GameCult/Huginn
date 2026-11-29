@@ -138,6 +138,9 @@ pub(crate) struct Replied {
 pub(crate) struct Room {
     pub messages: Vec<RoomLine>,
     pub tail: Vec<RoomLine>,
+    /// The lines of the other rooms this wake holds (every waking room but the turn's): the Persona reads them verbatim and the
+    /// Projector is told only who turned to her there and when (`turned_to_her`), never what was said (`persona-projector-who-not-words`).
+    pub elsewhere: Vec<RoomLine>,
     /// The room the turn is in, when it is one room.
     pub here: Option<String>,
     /// When she last heard from people, by Matrix id, beyond what the tail shows: a fixture's table (`mind-persona project
@@ -159,13 +162,6 @@ pub(crate) enum RoomKind {
 }
 
 impl RoomKind {
-    pub(crate) fn words(self) -> &'static str {
-        match self {
-            Self::Direct => "a direct message",
-            Self::Own => "her own room, open to its members",
-            Self::Public => "a public room",
-        }
-    }
 }
 
 /// What earlier turns left: the ids each of the last projections selected, oldest first, her state at her last turn
@@ -305,6 +301,8 @@ pub(crate) struct Packet {
     /// lines, verbatim; then the others' new lines, then the room's earlier lines. The same lines as `heard`, from the
     /// same selection. Empty on every other turn.
     pub bridged: String,
+    /// What the other waking rooms said, verbatim, rendered for the Persona after the room: who, where and when, then the words. Empty with no other waking room.
+    pub elsewhere: String,
     /// Bytes the messages to her took past the stimulus and heard caps: verbatim beats the cap.
     pub overflow: Overflow,
     pub present: Vec<String>,
@@ -1316,7 +1314,25 @@ fn turned_to_her(inputs: &Inputs) -> Vec<(String, String)> {
             out.push((person, if Some(line.room.as_str()) == here { "here".to_owned() } else { format!("in {}", line.room) }));
         }
     }
+    for line in inputs.room.elsewhere.iter().filter(|line| line.sender != inputs.people.own_sender).rev() {
+        let person = inputs.people.person_of(&line.sender);
+        if !out.iter().any(|(id, _)| *id == person) {
+            out.push((person, format!("in {}, {}", line.room, coarse_ms(inputs.now, line.at_ms))));
+        }
+    }
     out
+}
+
+/// What the other waking rooms said, as the Persona reads it after the room: the speaker, the room and when, then the words verbatim,
+/// newest kept within `heard_bytes`. The Projector's packet holds none of it (`turned_to_her` names who and where).
+fn elsewhere_heard(inputs: &Inputs, tuning: &Tuning) -> String {
+    let mut lines: Vec<&RoomLine> = inputs.room.elsewhere.iter().filter(|line| line.sender != inputs.people.own_sender).collect();
+    lines.sort_by_key(|line| line.at_ms);
+    let rendered: Vec<String> = lines.iter().map(|line| format!("{}, in {}, {}: {}", name_of(line, inputs), line.room, coarse_ms(inputs.now, line.at_ms), spoken(&line.text))).collect();
+    let (kept, _) = newest_that_fit(&rendered, tuning.select.heard_bytes);
+    if kept.is_empty() { String::new() } else { format!("Also, in other rooms:
+{}", kept.join("
+")) }
 }
 
 /// The tail lines a beat's stimulus quotes: the newest `beat_tail_lines` of others'.
@@ -1336,7 +1352,7 @@ fn reflection_stimulus(inputs: &Inputs, tuning: &Tuning) -> String {
 /// Projector names them (`Who`, K53).
 fn present_people(inputs: &Inputs, tuning: &Tuning) -> Vec<(String, Who)> {
     let lines: Vec<&RoomLine> = match inputs.kind {
-        TurnKind::Chat => inputs.room.messages.iter().collect(),
+        TurnKind::Chat => inputs.room.messages.iter().chain(&inputs.room.elsewhere).collect(),
         TurnKind::Beat => {
             let tail = &inputs.room.tail;
             tail[tail.len().saturating_sub(tuning.select.beat_tail_lines)..].iter().collect()
@@ -1738,28 +1754,10 @@ pub(crate) fn capitalized(word: &str) -> String {
     chars.next().map_or_else(String::new, |first| format!("{}{}", first.to_uppercase(), chars.as_str()))
 }
 
-/// What this turn can do, in words, from the affordances alone (map 16.6, 16.18): the body section's turn line and the
-/// Interpreter's "What she can do here" are this text. It ends with "nothing she does here builds, changes or ships
-/// anything" exactly when no affordance writes (`Affordance::writes`): a derived sentence, never a constant.
+/// What this turn can do, in words, from the affordances alone (map 16.6, 16.18): the body section's turn line. A derived sentence, never a constant.
 pub(crate) fn turn_words(can: &[Affordance], her: Forms) -> String {
     let has = |affordance: Affordance| can.contains(&affordance);
-    let clauses = [
-        if has(Affordance::Perceive) { format!("the room reaches {} as typed lines", her.obj) } else { format!("no room reaches {}", her.obj) },
-        if has(Affordance::Speak) { format!("{} can answer in the turn's room by typing lines of {} own, any of which can reply to one of the room's lines, which the room then shows above it with who wrote it", her.subj, her.poss) } else { format!("{} can say nothing", her.subj) },
-    ];
-    let clauses: Vec<String> = clauses
-        .into_iter()
-        .chain(has(Affordance::Suggest).then(|| format!("{} can leave Self a note", her.subj)))
-        .chain(has(Affordance::Read).then(|| format!("{} can read what {} thought reaches for: {} own mind, what moved in {} domain, the public GameCult repos, and a web address in front of {}", her.subj, her.poss, her.poss, her.poss, her.obj)))
-        .collect();
-    #[cfg(test)]
-    let clauses: Vec<String> = clauses.into_iter().chain(has(Affordance::TestWrite).then(|| format!("{} can write", her.subj))).collect();
-    let mut words = format!("this turn {}", clauses.join(", and "));
-    if !can.iter().any(|affordance| affordance.writes()) {
-        let does = if her.s.is_empty() { "do" } else { "does" };
-        let _ = write!(words, "; nothing {} {does} here builds, changes or ships anything", her.subj);
-    }
-    words
+    if has(Affordance::Perceive) { format!("this turn the room reaches {} as typed lines", her.obj) } else { format!("this turn no room reaches {}", her.obj) }
 }
 
 /// The body section's lines, the ids they name, and the ids of the entries the guard cut.
@@ -2064,6 +2062,7 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     // reading, so the two never disagree (map 16.21).
     let present = present_people(inputs, tuning);
     let turned = turned_to_her(inputs);
+    let elsewhere = elsewhere_heard(inputs, tuning);
     let (stimulus, heard, bridged, overflow, earlier_shown) = match inputs.kind {
         TurnKind::Chat => chat_stimulus(inputs, tuning, &present, &turned),
         TurnKind::Beat => {
@@ -2284,5 +2283,5 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     sections.domain = domain_view.len();
     let now_ms = u64::try_from(inputs.now.timestamp_millis()).unwrap_or_default();
     let readers = here.filter(|room| room_kind(inputs, room) == RoomKind::Direct).map(|room| readers(inputs, room)).unwrap_or_default();
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning).iter().map(|line| (name_of(line, inputs), line.sender.clone())).collect(), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), readers, bodies, private, clipped, amendable, quotable, domain, domain_shown, in_view, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, refused_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown, memories }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, context: context.render(), sections, stimulus, heard, bridged, elsewhere, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning).iter().map(|line| (name_of(line, inputs), line.sender.clone())).collect(), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), readers, bodies, private, clipped, amendable, quotable, domain, domain_shown, in_view, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, refused_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown, memories }
 }

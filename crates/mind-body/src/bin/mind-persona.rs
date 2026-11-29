@@ -21,12 +21,12 @@
 //!
 //! `mind-persona project --instance <slug> [--endpoint rudp://<ip>:<port>] [--kind chat|beat|reflection] [--in <room>]
 //! [--room <fixture.toml>] [--seed N] [--state <file>] [--last-outcome <record.json>] [--select-only | --renders K
-//! [--through projector|persona|interpreter] [--judge <state-file>]]` is the experiment tool over the Projector and the
+//! [--through projector|persona] [--judge <state-file>]]` is the experiment tool over the Projector and the
 //! Persona stage (`mind_body::projection::project`): it prints, as JSON, the packet the Select stage builds from her stored
 //! state (or `--state`, checked as a put checks its content, rules P1 to P3; P4 and P5 compare it with the stored document
 //! and are not checked), opened by what came of the turn `--last-outcome` records, and with `--renders` the Projector's
 //! narrations of K successive turns;
-//! `--through persona` adds her prose and `--through interpreter` what the Interpreter decides she says; `--judge` renders a second state too and asks
+//! `--through persona` adds her prose; `--judge` renders a second state too and asks
 //! the model which narration came from which. It writes nothing and reads no brake.
 //!
 //! Live, it reads `MIND_PERSONA_OPERATOR`, `MIND_PERSONA_MINDS` and `MIND_PERSONA_SELF_SENDER` (required), the heartbeat's
@@ -44,9 +44,8 @@
 //! Her domain (what moved lately in her stewarded repos and her campaigns, map 16.22.2) is read when `MIND_PERSONA_FORGE_URL`
 //! names the forge's API root (on Yggdrasil the loopback `http://127.0.0.1:3310`) and a daemon endpoint is given: her
 //! mind through that endpoint, which a Persona reaches at her read door, and the forge anonymously. Without either the
-//! packet has no domain section and the report says so. A room fixture's `[domain]` replaces both. With an endpoint, and
-//! `--through interpreter`, she can read what her thought reaches for (map 16.22.3): her mind through the endpoint, the
-//! forge when `MIND_PERSONA_FORGE_URL` names it, and plain-HTTP web addresses; a room fixture's `[[read]]` replaces them.
+//! packet has no domain section and the report says so. A room fixture's `[domain]` replaces both; its `[[read]]` entries record the reads
+//! the agent will perform.
 //!
 //! The tuning is `MIND_PERSONA_TUNING`, else `/etc/gamecult/minds/<instance>/persona-tuning.toml`; renders and plans need
 //! `MIND_PERSONA_CONNECTOR_ENDPOINT` (`<loopback ip>:<port>`) and the `connector-key` credential in
@@ -70,7 +69,7 @@ use mind_body::projection::{DomainSource, HttpForge, HuginnPersonaSource, KitMod
 
 const USAGE: &str = "usage: mind-persona --instance <slug> [--endpoint rudp://<ip>:<port>] [--rooms a,b] [--operator id[,id]] [--minds id[,id]] [--self-sender id]";
 const TRACE_USAGE: &str = "usage: mind-persona trace --instance <slug> [--last N]";
-const PROJECT_USAGE: &str = "usage: mind-persona project --instance <slug> [--endpoint rudp://<ip>:<port>] [--kind chat|beat|reflection] [--in <room>] [--room <fixture.toml>] [--seed N] [--state <file>] [--last-outcome <record.json>] [--select-only | --renders K [--through projector|persona|interpreter] [--judge <state-file>]] | (--batch <plan> | --simulate <plan>) --out <report.md>";
+const PROJECT_USAGE: &str = "usage: mind-persona project --instance <slug> [--endpoint rudp://<ip>:<port>] [--kind chat|beat|reflection] [--in <room>] [--room <fixture.toml>] [--seed N] [--state <file>] [--last-outcome <record.json>] [--select-only | --renders K [--through projector|persona] [--judge <state-file>]] | (--batch <plan> | --simulate <plan>) --out <report.md>";
 /// How long one call to the mind may take.
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// How long the mouth may take to answer one read.
@@ -202,7 +201,6 @@ fn run_project(args: &[String]) -> Result<String> {
                 through = match value()?.as_str() {
                     "projector" => Through::Projector,
                     "persona" => Through::Persona,
-                    "interpreter" => Through::Interpreter,
                     _ => bail!("{PROJECT_USAGE}"),
                 }
             }
@@ -294,7 +292,7 @@ fn run_project(args: &[String]) -> Result<String> {
         instance: instance.0.clone(),
         kind: kind.unwrap_or(TurnKind::Beat),
         state,
-        room: here,
+        rooms: here.into_iter().collect(),
         seed: seed.unwrap_or(seed_now),
         renders,
         judge_against: judge,

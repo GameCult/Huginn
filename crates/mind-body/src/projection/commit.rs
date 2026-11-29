@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 /// How long a resolved short-term memory is kept before the commit removes it.
 pub(crate) const RESOLVED_KEPT_DAYS: i64 = 7;
 
-/// One state change the Interpreter proposes, named by its kind on the wire (`interpret::decide_in` builds them).
+/// One state change the Interpreter proposes, named by its kind on the wire (the Interpreter builds them).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Proposal {

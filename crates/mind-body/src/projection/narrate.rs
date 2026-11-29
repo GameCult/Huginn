@@ -16,8 +16,7 @@ use model_connector::{ConnectorClient, ConnectorClientError, FailureKind, InputI
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::interpret::{DRAFT_CLOSE, DRAFT_OPEN};
-use super::select::{Forms, Packet, RoomKind, TurnKind, capitalized, named_pronouns, voiced};
+use super::select::{Forms, Packet, TurnKind, capitalized, named_pronouns, voiced};
 use super::tuning::Tuning;
 
 /// One tool-less model turn. `KitModel` is the one live owner; a test answers with recorded text.
@@ -27,40 +26,6 @@ pub trait Model {
     /// failed turn keeps whatever usage the connector reported for it.
     fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed>;
 
-    /// One turn of `model` over a conversation that ends on user text (the Persona's wake when she reads, map 16.22.3):
-    /// her prompt, then each of her segments with the reasoning states its answer handed out, then each bridge. The live
-    /// owner sends it as the conversation it is, so the connector can resume the session the last state names; this
-    /// default, for an answerer that hands out no states (a test's), asks once with the conversation as one text.
-    fn converse(&self, request_id: &str, model: &str, turns: &[Turn]) -> std::result::Result<Continued, Failed> {
-        let text: Vec<&str> = turns.iter().map(|turn| match turn {
-            Turn::User(text) => text.as_str(),
-            Turn::Assistant { text, .. } => text.as_str(),
-        }).collect();
-        self.ask(request_id, model, &text.join("\n\n"), None).map(|answer| Continued { answer, states: Vec::new() })
-    }
-}
-
-/// One item of the Persona's wake as a conversation (map 16.22.3): her prompt and each bridge are user text; each of her
-/// segments is her text with the reasoning states its answer handed out, replayed verbatim, in order, after it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Turn {
-    User(String),
-    Assistant { text: String, states: Vec<Reasoning> },
-}
-
-/// One reasoning block a turn handed out, opaque: the provider and model the receipt named, and the connector's bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Reasoning {
-    pub provider: String,
-    pub model: String,
-    pub state: Vec<u8>,
-}
-
-/// A conversation turn's answer and the reasoning states it handed out.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Continued {
-    pub answer: Answer,
-    pub states: Vec<Reasoning>,
 }
 
 /// A turn that produced no answer: why, and what it cost when the connector's receipt says (a refusal, a fault before
@@ -171,9 +136,8 @@ impl KitModel {
 }
 
 impl KitModel {
-    /// One connector turn of `model` over `input`: its text and the reasoning states it handed out, tagged with the
-    /// provider and model the receipt names.
-    fn run(&self, request_id: &str, model: &str, input: Vec<InputItem>, schema: Option<&str>) -> std::result::Result<Continued, Failed> {
+    /// One connector turn of `model` over `input`: its text.
+    fn run(&self, request_id: &str, model: &str, input: Vec<InputItem>, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
         let mut request = ProviderRequest::new(request_id, request_id, model, INSTRUCTIONS, MAX_OUTPUT_TOKENS);
         let native: Vec<u8> = input.iter().flat_map(|item| match item {
             InputItem::UserText { text } | InputItem::AssistantText { text } => text.as_bytes().to_vec(),
@@ -191,15 +155,13 @@ impl KitModel {
             TransportDisposition::Refused(reason) => Err(Failed { reason: format!("the connector refused the call: {reason:?}"), outage: refusal_outage(&reason), usage: None }),
             TransportDisposition::Transported { events, receipt } => match receipt.outcome {
                 TransportOutcome::Completed { stop_reason: StopReason::EndTurn, usage, .. } => {
-                    let (mut text, mut states) = (String::new(), Vec::new());
+                    let mut text = String::new();
                     for event in events {
-                        match event.payload {
-                            TransportEventPayload::TextDelta { text: delta } => text.push_str(&delta),
-                            TransportEventPayload::ReasoningState { state } => states.push(Reasoning { provider: receipt.provider.clone(), model: receipt.model.clone(), state }),
-                            _ => {}
+                        if let TransportEventPayload::TextDelta { text: delta } = event.payload {
+                            text.push_str(&delta);
                         }
                     }
-                    Ok(Continued { answer: Answer { text, usage: Some(spent(model, &usage)) }, states })
+                    Ok(Answer { text, usage: Some(spent(model, &usage)) })
                 }
                 TransportOutcome::Completed { stop_reason, usage, .. } => Err(Failed { reason: format!("the model's turn ended early: {stop_reason:?}"), outage: false, usage: Some(spent(model, &usage)) }),
                 TransportOutcome::Failed { kind, usage, .. } => Err(Failed { reason: format!("the provider failed the call: {kind:?}"), outage: failure_outage(&kind), usage: usage.as_ref().map(|usage| spent(model, usage)) }),
@@ -210,27 +172,9 @@ impl KitModel {
 
 impl Model for KitModel {
     fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
-        self.run(request_id, model, vec![InputItem::UserText { text: prompt.to_owned() }], schema).map(|continued| continued.answer)
+        self.run(request_id, model, vec![InputItem::UserText { text: prompt.to_owned() }], schema)
     }
 
-    /// The conversation as the connector reads it: user text, then each segment as assistant text followed by its
-    /// reasoning states, verbatim and in order, then each bridge. It ends on user text, so the connector plans a resume of
-    /// the session the last state names, or seeds a fresh one with the transcript when that state does not bind.
-    fn converse(&self, request_id: &str, model: &str, turns: &[Turn]) -> std::result::Result<Continued, Failed> {
-        if !matches!(turns.last(), Some(Turn::User(_))) {
-            return Err(Failed::without_usage("a conversation turn must end on user text"));
-        }
-        let input = turns
-            .iter()
-            .flat_map(|turn| match turn {
-                Turn::User(text) => vec![InputItem::UserText { text: text.clone() }],
-                Turn::Assistant { text, states } => std::iter::once(InputItem::AssistantText { text: text.clone() })
-                    .chain(states.iter().map(|held| InputItem::ReasoningState { provider: held.provider.clone(), model: held.model.clone(), state: held.state.clone() }))
-                    .collect(),
-            })
-            .collect();
-        self.run(request_id, model, input, None)
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -338,12 +282,8 @@ pub(crate) fn lived_stream(narration: &str, heard: &str) -> String {
 /// where she drafts or stays silent knowing who is waiting. Otherwise the cues first, then what was said, verbatim.
 pub(crate) fn read_after(packet: &Packet) -> String {
     let room = room_after(packet);
-    // What is in front of her besides the room, first (map 16.23.1); the room last.
-    match (packet.in_view.is_empty(), room.trim().is_empty()) {
-        (true, _) => room,
-        (false, true) => packet.in_view.clone(),
-        (false, false) => format!("{}\n\n{room}", packet.in_view),
-    }
+    // What is in front of her besides the room, first (map 16.23.1); the room, then what the other waking rooms said, last.
+    [packet.in_view.as_str(), room.as_str(), packet.elsewhere.as_str()].into_iter().filter(|part| !part.trim().is_empty()).collect::<Vec<_>>().join("\n\n")
 }
 
 /// The room as she reads it after the stream (`read_after`).
@@ -358,38 +298,12 @@ fn room_after(packet: &Packet) -> String {
     }
 }
 
-/// The speech form (map 16.19.1): how she sets apart the words she would type, so that the speech boundary is hers, as
-/// author, and no code reads her punctuation for it, and where what goes out goes (map 16.33.5, K62): this turn's room,
-/// whole, read by everyone in it whoever a line is to, or a note for Self. A fact of this turn's body, from the packet's
-/// room, its kind and, in a direct message, who reads it; not a rule. Code, not tuning: the form is an invariant, not an
-/// experiment knob. In her own pronouns (16.19.7).
-pub(crate) fn persona_speech_form(packet: &Packet) -> String {
-    let Forms { subj, obj, poss, s, .. } = packet.forms;
-    let goes = match (packet.room.as_deref(), packet.room_kind) {
-        (None, _) => format!("No room is open to {obj} this moment, so whatever goes out is a note for Self, which no one in a room sees."),
-        (Some(_), RoomKind::Direct) => {
-            let readers = match packet.readers.as_slice() {
-                [] => "those in it read".to_owned(),
-                [one] => format!("{one} reads"),
-                [rest @ .., last] => format!("{} and {last} read", rest.join(", ")),
-            };
-            format!("Whatever goes out from this moment goes into this direct message, whole, where only {readers} it; or it is a note for Self, which no one in the room sees.")
-        }
-        (Some(room), RoomKind::Own | RoomKind::Public) => format!("Whatever goes out from this moment goes into {room}, whole, where everyone in it reads it, whoever it is to; or it is a note for Self, which no one in the room sees."),
-    };
-    format!(
-        "When {subj} write{s} words {subj} would type, {subj} set{s} them between {DRAFT_OPEN} and {DRAFT_CLOSE}, exactly as they would be sent, and nothing else inside. Writing them is drafting, and not every draft goes out. {goes} Everything outside those marks is {poss} thought and never leaves {obj}."
-    )
-}
-
 /// The Persona stage's prompt: Ghostlight's prose-only membrane over her name and her lived stream; her voice reaches her
 /// only as the Projector rendered it (map 16.4). No field name, number, schema or instruction of hers reaches it
-/// (invariant 7). The domain guidance is code's speech form, then the tuning's setting line: Ghostlight's membrane is
-/// unchanged.
+/// (invariant 7). The domain guidance is the tuning's setting line alone: she is asked for her inner voice and for no speech, and
+/// Ghostlight's membrane is unchanged.
 pub(crate) fn persona_prompt(packet: &Packet, narration: &str, tuning: &Tuning) -> String {
-    let guidance = voiced(tuning.persona.guidance.trim(), packet.forms);
-    let form = persona_speech_form(packet);
-    let domain_guidance = if guidance.is_empty() { form } else { format!("{form}\n\n{guidance}") };
+    let domain_guidance = voiced(tuning.persona.guidance.trim(), packet.forms);
     let after = read_after(packet);
     // The pronouns of anyone named in what she reads, in view or not (Soul's R6).
     let named = named_pronouns(&format!("{narration}\n{after}"), tuning, &packet.own_sender);
@@ -399,7 +313,7 @@ pub(crate) fn persona_prompt(packet: &Packet, narration: &str, tuning: &Tuning) 
 
 /// The share of the narration's word trigrams that also appear in what she heard: a lexical overlap, cheap and blind to
 /// paraphrase, over `span::tokens`, so typographic punctuation reads as the locator reads it (K52). A metric in the
-/// narration reports, and `interpret::echo`'s measure: 0 is no shared word run.
+/// narration reports: 0 is no shared word run.
 pub(crate) fn heard_overlap(narration: &str, heard: &str) -> f64 {
     let trigrams = |text: &str| -> Vec<(String, String, String)> {
         let words: Vec<String> = super::span::tokens(text).collect();
@@ -436,63 +350,6 @@ pub(crate) fn cap_words(text: &str, max: usize) -> String {
         Some(end) if words(&within[..end]) as f64 >= SENTENCE_CUT_FLOOR * max as f64 => within[..end].to_owned(),
         _ => within.to_owned(),
     }
-}
-
-/// Her prose held to her word budget without ever ending inside a draft (map 16.19.1; Soul's R5): a cut never leaves an
-/// unclosed `<typed>` in her stream, so a continuation never runs on inside one. When the budget falls inside a draft,
-/// the prose runs on to that draft's closing mark, up to a hard ceiling of twice the budget; past the ceiling, or with no
-/// closing mark, it is cut before the draft opens, and every draft the cut leaves out is in `cut_drafts`: unfinished, cut by the
-/// cap, which she is told.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Capped {
-    pub text: String,
-    /// Whether the budget cut anything.
-    pub cut: bool,
-    pub cut_drafts: Vec<String>,
-}
-
-pub(crate) fn cap_prose(text: &str, max: usize) -> Capped {
-    let text = text.trim();
-    let Some(&over) = word_starts(text).get(max) else { return Capped { text: text.to_owned(), cut: false, cut_drafts: Vec::new() } };
-    // The draft boundary is decided on the raw text at the word cut (Soul's R6 P1), before any sentence back-off.
-    let open_at_cut = text[..over].rfind(DRAFT_OPEN).filter(|open| !text[*open..over].contains(DRAFT_CLOSE));
-    let end = match open_at_cut {
-        Some(open) => text[open..]
-            .find(DRAFT_CLOSE)
-            .map(|at| open + at + DRAFT_CLOSE.len())
-            .filter(|close| words(&text[..*close]) <= max.saturating_mul(2))
-            .unwrap_or_else(|| text[..open].trim_end().len()),
-        // Outside a draft: back off to a sentence end as `cap_words` does, never past a draft that opens before the cut, and
-        // never into a closed draft (Soul's R7): a back-off point inside one moves to its closing mark, which lies before
-        // the cut and so inside the ceiling.
-        None => {
-            let within = text[..over].trim_end();
-            match last_sentence_end(within) {
-                Some(end) if words(&within[..end]) as f64 >= SENTENCE_CUT_FLOOR * max as f64 && !within[end..].contains(DRAFT_OPEN) => {
-                    let inside = text[..end].rfind(DRAFT_OPEN).filter(|open| !text[*open..end].contains(DRAFT_CLOSE));
-                    match inside.and_then(|open| text[open..].find(DRAFT_CLOSE).map(|at| (open, open + at + DRAFT_CLOSE.len()))) {
-                        Some((_, close)) if words(&text[..close]) <= max.saturating_mul(2) => close,
-                        Some((open, _)) => text[..open].trim_end().len(),
-                        None => end,
-                    }
-                }
-                _ => within.len(),
-            }
-        }
-    };
-    // Every draft the cut leaves out, opened before the cut or after it: never dropped silently, but each told to her as
-    // cut by the length limit, its words up to her budget (Soul's R7 #10).
-    let mut cut_drafts = Vec::new();
-    let mut rest = &text[end..];
-    while let Some(open) = rest.find(DRAFT_OPEN) {
-        let body = &rest[open + DRAFT_OPEN.len()..];
-        let words = cap_words(body.split(DRAFT_CLOSE).next().unwrap_or_default(), max);
-        if !words.is_empty() {
-            cut_drafts.push(words);
-        }
-        rest = body.find(DRAFT_CLOSE).map_or("", |close| &body[close + DRAFT_CLOSE.len()..]);
-    }
-    Capped { text: text[..end].trim_end().to_owned(), cut: end < text.len(), cut_drafts }
 }
 
 /// The byte just past the last sentence end in `text`: a `.`, `!`, `?` or `…` with any closing quotes or brackets after

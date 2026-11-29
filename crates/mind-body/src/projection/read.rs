@@ -23,15 +23,11 @@ use huginn_mind::{HuginnMindRequest, HuginnMindResponse, PipelineFacts, Pipeline
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::Affordance;
-use super::domain::{About, ForgeGet, HttpForge};
-use super::select::{Forms, Packet, spoken};
+
+use super::domain::{ForgeGet, HttpForge};
+use super::select::{Forms, spoken};
 use crate::queue::{any_of, of_kind};
 
-/// The fewest words of her thought a read must quote: fewer say nothing of what she reached for.
-pub(crate) const QUOTE_MIN_WORDS: usize = 4;
-/// The fewest words of a run of the quote that locate her reach when the whole quote is not found.
-pub(crate) const SPAN_MIN_WORDS: usize = 3;
 /// The most bytes a fetched body may be before it is refused as too large, before any clipping.
 const BODY_MAX_BYTES: usize = 1024 * 1024;
 /// How many hits a recall over her mind returns, and how many rulings a campaign read shows.
@@ -41,24 +37,6 @@ const RULINGS_SHOWN: u32 = 10;
 const REPO_PULLS: usize = 10;
 /// The whole of one web read.
 const WEB_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// What she can read, as the contract names it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Kind {
-    Domain,
-    Mind,
-    Repo,
-    Web,
-}
-
-/// A read as the Interpreter names it: what kind, its target, and the words of her thought that reach for it.
-#[derive(Clone, Debug, Deserialize)]
-pub(crate) struct Asked {
-    pub(crate) kind: Kind,
-    pub(crate) target: String,
-    pub(crate) quote: String,
-}
 
 /// A read code performs, resolved from what she reached for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,12 +82,6 @@ impl ReadRequest {
         }
     }
 
-    /// What she read, in code's words for her outcome and her bridge: never a model's words (a recall's query is the
-    /// Interpreter's, so it is not repeated).
-    pub(crate) fn what(&self, her: Forms) -> String {
-        self.named().unwrap_or_else(|| format!("{} own mind", her.poss))
-    }
-
     /// `what`, for every read but one of her own mind, whose words are her pronoun's: what her outcome's told form names
     /// it by (`outcome::ReadName`).
     pub(crate) fn named(&self) -> Option<String> {
@@ -146,7 +118,7 @@ impl ReadFailure {
     }
 }
 
-/// Why a read she reached for was not performed: a rule `interpret::reading` holds, or a cap of her wake (map 16.22.3).
+/// Why a read she reached for was not performed: a rule of the read tool, or a cap of her wake (map 16.22.3).
 /// Her next outcome tells her, in these words and no model's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -219,30 +191,6 @@ pub trait ReadSource {
     fn read(&self, request: &ReadRequest, since: DateTime<Utc>) -> Result<String, ReadFailure>;
 }
 
-/// The grammar of a repo target: `GameCult/<name>`, then nothing, `/<path>`, `#<number>`, `@<hex sha>` or `?q=<words>`.
-/// Names and path segments are plain (letters, digits, `.`, `_`, `-`), with no `..`. The org is case-blind and written
-/// `GameCult`, and a search's words are spaced once (Soul's R7).
-fn repo_target(target: &str) -> Option<String> {
-    let (org, rest) = target.split_once('/')?;
-    if !org.eq_ignore_ascii_case("GameCult") {
-        return None;
-    }
-    let plain = |part: &str| !part.is_empty() && part != "." && part != ".." && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    let end = rest.find(['/', '#', '@', '?']).unwrap_or(rest.len());
-    let (name, suffix) = rest.split_at(end);
-    let suffix_ok = match suffix.chars().next() {
-        None => true,
-        // A search by her words (map 16.24.3): `?q=` and words, no mark that could reach another route.
-        Some('?') => suffix.strip_prefix("?q=").is_some_and(|words| !words.trim().is_empty() && words.len() <= 100 && !words.contains(['#', '?', '&', '/', '@']) && !words.chars().any(char::is_control)),
-        Some('/') => suffix[1..].split('/').all(plain),
-        Some('#') => !suffix[1..].is_empty() && suffix[1..].chars().all(|c| c.is_ascii_digit()),
-        Some('@') => (7..=40).contains(&suffix[1..].len()) && suffix[1..].chars().all(|c| c.is_ascii_hexdigit()),
-        Some(_) => false,
-    };
-    let suffix = suffix.strip_prefix("?q=").map_or_else(|| suffix.to_owned(), |words| format!("?q={}", words.split_whitespace().collect::<Vec<_>>().join(" ")));
-    (plain(name) && suffix_ok).then(|| format!("GameCult/{name}{suffix}"))
-}
-
 /// Words that carry no content of their own: a recall, a search or an anchor made of these alone names nothing (Soul's
 /// R7, R8). The function words, and the light verbs and fillers a thought reaches with ("want to sit", "go look").
 const STOPWORDS: [&str; 111] = [
@@ -282,113 +230,8 @@ fn search_finds(query: &str, text: &str) -> bool {
     !wanted.is_empty() && wanted.iter().all(|word| held.contains(word))
 }
 
-/// A repo target as a read, when it is one.
-pub(crate) fn repo_request(target: &str) -> Option<ReadRequest> {
-    repo_target(target.trim()).map(ReadRequest::Repo)
-}
-
-/// A read of `kind` and `target` in its own shape, reached or not (map 16.26): a repo target passes `repo_target`, a web
-/// target is one address, a recall says something. None for a domain line, which resolves only against a packet.
-pub(crate) fn well_formed(kind: Kind, target: &str) -> Option<ReadRequest> {
-    let target = target.trim();
-    match kind {
-        Kind::Repo => repo_request(target),
-        Kind::Web => ((target.starts_with("http://") || target.starts_with("https://")) && !target.contains(char::is_whitespace)).then(|| ReadRequest::Web(target.to_owned())),
-        Kind::Mind => (!target.is_empty()).then(|| ReadRequest::Mind(target.to_owned())),
-        Kind::Domain => None,
-    }
-}
-
-/// The repo a repo target names, lowercased: `GameCult/Bifrost#89` names `bifrost`. None when it is no repo target.
-pub(crate) fn repo_name(target: &str) -> Option<String> {
-    let target = repo_target(target.trim())?;
-    let rest = &target["GameCult/".len()..];
-    Some(rest[..rest.find(['/', '#', '@', '?']).unwrap_or(rest.len())].to_lowercase())
-}
-
-/// What the Interpreter named, resolved, or why not: a domain line's id must be one the packet listed; a web address must
-/// stand verbatim in her prose or in what reached her (`reached`); a repo target must be a public GameCult one; a recall
-/// must say something.
-pub(crate) fn resolve(asked: &Asked, packet: &Packet, prose: &str, reached: &[String]) -> Result<ReadRequest, &'static str> {
-    let target = asked.target.trim();
-    match asked.kind {
-        Kind::Domain if !digest_id(target) => Err("malformed_target"),
-        Kind::Domain => packet.domain.iter().find(|line| line.id == target).map(|line| match &line.about {
-            About::Repo(repo) => ReadRequest::Repo(repo.clone()),
-            About::Campaign(slug) => ReadRequest::Campaign(slug.clone()),
-        }).ok_or("no_such_domain_line"),
-        // A recall is by her own words (Soul's R7): at least two that carry content, as a run her prose has.
-        Kind::Mind => {
-            let words = word_tokens(target);
-            let said = word_tokens(prose);
-            let run = !words.is_empty() && said.windows(words.len()).any(|window| window == words.as_slice());
-            if target.len() <= 200 && words.iter().filter(|word| content(word)).count() >= 2 && run { Ok(ReadRequest::Mind(target.to_owned())) } else { Err("no_recall_words") }
-        }
-        // A digest id resolves only as a domain item, never inside a repo target (`GameCult/Bifrost#d3`, Soul's R5).
-        // A search's words must stand in her prose (map 16.24.3), as a quote must.
-        Kind::Repo => match repo_target(target) {
-            // A search is by her own words (Soul's R8): the query keeps, in its order, the words carrying content that her
-            // prose has, and searches with those; only when none remain is it refused.
-            Some(target) => match target.split_once("?q=") {
-                Some((repo, words)) => {
-                    let said = word_tokens(prose);
-                    let mut kept: Vec<String> = Vec::new();
-                    for word in word_tokens(words).into_iter().filter(|word| content(word) && said.contains(word)) {
-                        if !kept.contains(&word) {
-                            kept.push(word);
-                        }
-                    }
-                    if kept.is_empty() { Err("search_words_not_in_her_thought") } else { Ok(ReadRequest::Repo(format!("{repo}?q={}", kept.join(" ")))) }
-                }
-                None => Ok(ReadRequest::Repo(target)),
-            },
-            None if target.to_lowercase().starts_with("gamecult/") || digest_id(target) => Err("malformed_target"),
-            None => Err("not_a_gamecult_repo"),
-        },
-        Kind::Web => {
-            let url = well_formed(Kind::Web, target).is_some();
-            let reached_for = prose.contains(target) || reached.iter().any(|text| text.contains(target));
-            if url && reached_for { Ok(ReadRequest::Web(target.to_owned())) } else { Err("web_address_not_in_front_of_her") }
-        }
-    }
-}
-
-/// The one rule for what she can reach (map 16.25.5), at open and at read: a turn that can read, what she named resolved
-/// (`resolve`), and a repo only when it is named in front of her or in her domain. In front of her is her prose, her
-/// view, and what reached her (`reached`).
-pub(crate) fn reach(asked: &Asked, packet: &Packet, prose: &str, reached: &[String]) -> Result<ReadRequest, &'static str> {
-    if !packet.affordances.contains(&Affordance::Read) {
-        return Err("no_read_here");
-    }
-    let request = resolve(asked, packet, prose, reached)?;
-    if let ReadRequest::Repo(target) = &request {
-        let domain = packet.domain.iter().map(|line| line.line.as_str());
-        let in_front = [prose, packet.in_view.as_str()].into_iter().chain(reached.iter().map(String::as_str)).chain(domain);
-        if !repo_name(target).is_some_and(|repo| in_front.into_iter().any(|text| names_repo(text, &repo))) {
-            return Err("repo_not_in_front_of_her");
-        }
-    }
-    Ok(request)
-}
-
-/// Whether `text` names the repo `repo` (lowercase): as a whole repo-name token, case-blind, where a token runs over
-/// letters, digits, `-`, `.` and `_`, as a repo name does (`repo_target`), so `GameCult/gamecult-ops#125` names
-/// `gamecult-ops` and "ops" names nothing of it. A token's trailing `.`, `-` or `_` (a sentence's full stop) is not part
-/// of the name, and the org of `GameCult/<name>` names no repo. The one matcher of what repo is in front of her (map
-/// 16.25.5, 16.26), at open and at read.
-fn names_repo(text: &str, repo: &str) -> bool {
-    let text = text.to_lowercase().replace("gamecult/", " ");
-    text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '.' | '_')))
-        .filter(|token| !token.is_empty())
-        .any(|token| token == repo || token.trim_end_matches(['.', '-', '_']) == repo)
-}
-
-/// Whether `target` is a digest id: `d` and a number.
-fn digest_id(target: &str) -> bool {
-    target.strip_prefix('d').is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
-}
-
 /// `text` held to `max` bytes on a character boundary, with a counted mark of what was cut.
+#[allow(dead_code, reason = "the agent's read tool clips what it returns (A2): its first caller removes this allow")]
 pub(crate) fn clipped(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
@@ -396,22 +239,6 @@ pub(crate) fn clipped(text: &str, max: usize) -> String {
     let end = (0..=max).rev().find(|at| text.is_char_boundary(*at)).unwrap_or(0);
     format!("{}\n[{} more bytes not shown here]", &text[..end], text.len() - end)
 }
-
-/// The bridge (map 16.22.3): code's words, then the result verbatim in a fence longer than any run of backticks in it, and
-/// nothing else; or that she reached for it and could not read it, and why.
-pub(crate) fn bridge(her: Forms, what: &str, result: Result<&str, ReadFailure>) -> String {
-    match result {
-        Ok(text) => {
-            let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-            let fence = "`".repeat(longest.max(3) + 1);
-            format!("Then {} reads {what}:\n\n{fence}\n{text}\n{fence}", her.subj)
-        }
-        Err(why) => format!("Then {} reaches for {what} and cannot read it: {}.", her.subj, why.words()),
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// The fixture.
 
 /// One recorded read: its kind (`mind`, `campaign`, `repo`, `web`) and target, and the text it returns or why it fails.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

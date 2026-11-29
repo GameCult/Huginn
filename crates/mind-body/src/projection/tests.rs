@@ -17,7 +17,7 @@ use crate::testkit::INSTANCE;
 
 const OWN: &str = "@eureka:gamecult.org";
 /// A chat turn's body: the room reaches her, and she can answer in it.
-const CAN: &[Affordance] = &[Affordance::Perceive, Affordance::Speak];
+const CAN: &[Affordance] = &[Affordance::Perceive];
 const OPERATOR: &str = "@meta:gamecult.org";
 
 fn now() -> DateTime<Utc> {
@@ -263,7 +263,7 @@ fn a_state_with_one_sense_renders_it_and_a_state_with_none_only_the_turn_line() 
     let body = body_section(&packet);
     assert_eq!(
         body,
-        "Her body:\n- sense [sense-spectrogram] spectrogram hearing: Aqua hears by rendering a sound as a spectrogram and looking at it: she can feel its shape, where its weight sits, how long it rings. Not a human ear; a picture of a sound, not the sound.\n- this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own, any of which can reply to one of the room's lines, which the room then shows above it with who wrote it; nothing she does here builds, changes or ships anything.\n",
+        "Her body:\n- sense [sense-spectrogram] spectrogram hearing: Aqua hears by rendering a sound as a spectrogram and looking at it: she can feel its shape, where its weight sits, how long it rings. Not a human ear; a picture of a sound, not the sound.\n- this turn the room reaches her as typed lines.\n",
         "{}",
         packet.context
     );
@@ -282,29 +282,6 @@ fn a_state_with_one_sense_renders_it_and_a_state_with_none_only_the_turn_line() 
     }
 }
 
-#[test]
-fn the_turn_line_is_derived_from_the_affordances_alone() {
-    let her = select::forms(&state());
-    assert_eq!(select::turn_words(&[Affordance::Perceive, Affordance::Speak], her), "this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own, any of which can reply to one of the room's lines, which the room then shows above it with who wrote it; nothing she does here builds, changes or ships anything");
-    assert_eq!(select::turn_words(&[Affordance::Perceive], her), "this turn the room reaches her as typed lines, and she can say nothing; nothing she does here builds, changes or ships anything");
-    assert_eq!(select::turn_words(&[Affordance::Speak], her), "this turn no room reaches her, and she can answer in the turn's room by typing lines of her own, any of which can reply to one of the room's lines, which the room then shows above it with who wrote it; nothing she does here builds, changes or ships anything");
-    assert_eq!(select::turn_words(&[], her), "this turn no room reaches her, and she can say nothing; nothing she does here builds, changes or ships anything");
-    let them = select::forms(&json!({ "presentation": { "pronouns": "any" } }));
-    assert!(select::turn_words(&[Affordance::Speak], them).ends_with("nothing they do here builds, changes or ships anything"));
-    // The sentence is derived (map 16.19.6): the first affordance of kind write removes it.
-    let writes = select::turn_words(&[Affordance::Perceive, Affordance::Speak, Affordance::TestWrite], her);
-    assert!(writes.ends_with(", and she can write") && !writes.contains("builds, changes or ships"), "{writes}");
-    // A note to Self is no write (map 16.19.6): the sentence stays with {perceive, speak, suggest}.
-    let every = [Affordance::Perceive, Affordance::Speak, Affordance::Suggest];
-    assert_eq!(select::turn_words(&every, her), "this turn the room reaches her as typed lines, and she can answer in the turn's room by typing lines of her own, any of which can reply to one of the room's lines, which the room then shows above it with who wrote it, and she can leave Self a note; nothing she does here builds, changes or ships anything");
-    assert!(!Affordance::Suggest.writes());
-    // The longest turn line and the heading fit the least body guard the tuning allows.
-    for forms in [her, them, select::forms(&json!({ "presentation": { "pronouns": "he/him" } }))] {
-        let longest = format!("Their body:\n- {}.\n", select::turn_words(&every, forms));
-        assert!(longest.len() <= tuning::BODY_ROOM_MIN, "{} bytes", longest.len());
-    }
-}
-
 /// A mouth whose read fails.
 struct Deaf;
 
@@ -312,38 +289,6 @@ impl MouthReader for Deaf {
     fn pending(&self) -> Result<ChatPending> {
         anyhow::bail!("the mouth did not answer")
     }
-}
-
-#[test]
-fn what_the_turn_can_do_comes_from_what_it_holds() {
-    let chat = mouth();
-    let with = Organs { persona: None, chat: Some(&chat), addressing: None, model: None, domain: None, reads: None };
-    let without = Organs { chat: None, ..with };
-    let room = Some("#swarm:gamecult.org");
-    assert_eq!(affordances(&with, true, room, Through::Interpreter), [Affordance::Perceive, Affordance::Speak, Affordance::Suggest]);
-    assert_eq!(affordances(&with, true, None, Through::Interpreter), [Affordance::Perceive, Affordance::Suggest], "no room, nowhere to speak; a note to Self needs none");
-    assert_eq!(affordances(&with, false, room, Through::Interpreter), [Affordance::Speak, Affordance::Suggest], "a failed read: no room reaches her");
-    assert_eq!(affordances(&without, false, room, Through::Interpreter), [Affordance::Suggest], "a room and no send port: she can say nothing");
-    for through in [Through::Projector, Through::Persona] {
-        assert_eq!(affordances(&with, true, room, through), [Affordance::Perceive], "{through:?}: no Interpreter runs, so nothing she writes goes out");
-    }
-    // Through `project`: what the packet says she can do is what the turn held, not what the request asked for.
-    let dir = tempfile::tempdir().unwrap();
-    let stored = Stored(state());
-    let context = |organs: &Organs, through: Through| {
-        let report = project(&Organs { persona: Some(&stored), ..*organs }, &Request { through, ..request(dir.path(), None, None) }, now()).unwrap();
-        (report["packet"]["context"].as_str().unwrap().to_owned(), report["packet"]["affordances"].clone())
-    };
-    let (body, can) = context(&without, Through::Interpreter);
-    assert!(body.contains("Her body:\n- this turn no room reaches her, and she can say nothing, and she can leave Self a note;"), "{body}");
-    assert_eq!(can, json!(["suggest"]));
-    let deaf = Deaf;
-    let (body, can) = context(&Organs { chat: Some(&deaf), ..with }, Through::Interpreter);
-    assert!(body.contains("Her body:\n- this turn no room reaches her, and she can answer in the turn's room by typing lines of her own, any of which can reply to one of the room's lines, which the room then shows above it with who wrote it, and she can leave Self a note;"), "{body}");
-    assert_eq!(can, json!(["speak", "suggest"]));
-    let (body, can) = context(&with, Through::Persona);
-    assert!(body.contains("Her body:\n- this turn the room reaches her as typed lines, and she can say nothing;"), "{body}");
-    assert_eq!(can, json!(["perceive"]));
 }
 
 #[test]
@@ -942,53 +887,7 @@ impl PersonaSource for Stored {
 }
 
 fn request(dir: &std::path::Path, renders: Option<usize>, judge_against: Option<Value>) -> Request {
-    Request { instance: INSTANCE.into(), kind: TurnKind::Chat, state: None, room: Some("#swarm:gamecult.org".into()), seed: 5, renders, judge_against, operators: operators(), minds: minds(), own_sender: OWN.into(), tuning: dir.join(TUNING_FILE), through: Through::Projector, last_heard: vec![], recent: vec![], own_rooms: vec![], woken_for: vec![], last_outcome: None, last_wake: None, records: vec![] }
-}
-
-/// A human's line in her own room is to her (the humans_pace ruling: it always wakes her), with no name and no tag: the arrival
-/// names who turned to her, the bridge opens on it and the speaking cues say who is waiting. A Mind's line there is not, and
-/// neither is a human's in a room that is not hers.
-#[test]
-fn a_humans_line_in_her_own_room_is_to_her() {
-    let dir = tempfile::tempdir().unwrap();
-    let stored = Stored(state());
-    let nibu = "#nibu:gamecult.org";
-    let mouth = |sender: &str, display: &str| ReadOnlyMouth { pending: ChatPending { persona: "eureka".into(), deliveries: vec![delivery(1, nibu, sender, display, "anyone around this evening?", &[])], tail: Some(vec![]), tail_gaps: vec![] }, reads: Cell::new(0) };
-    let packet = |chat: &ReadOnlyMouth, own_rooms: Vec<String>| {
-        let organs = Organs { persona: Some(&stored), chat: Some(chat), addressing: None, model: None, domain: None, reads: None };
-        project(&organs, &Request { room: Some(nibu.into()), own_rooms, ..request(dir.path(), None, None) }, now()).unwrap()["packet"].clone()
-    };
-    let meta = mouth(OPERATOR, "Meta");
-    let own = packet(&meta, vec![nibu.into()]);
-    assert!(own["context"].as_str().unwrap().contains("turned to her"), "{own}");
-    assert!(own["speaking"].as_str().unwrap().contains("is waiting on her"), "{own}");
-    for (chat, own_rooms) in [(&meta, vec![]), (&mouth("@libby:gamecult.org", "Libby"), vec![nibu.to_owned()])] {
-        let other = packet(chat, own_rooms);
-        assert!(!other["context"].as_str().unwrap().contains("turned to her") && !other["speaking"].as_str().unwrap_or_default().contains("waiting on her"), "{other}");
-    }
-}
-
-/// A member's open hello in a public room wakes one Mind, the pick; the line is said to her, as a line in her own room is, so she
-/// knows she was picked to answer. A Mind who was not woken for it meets it among the others, and a Mind's line is never to her
-/// by this route.
-#[test]
-fn a_line_the_heartbeat_woke_her_for_is_to_her_and_one_it_did_not_is_not() {
-    let dir = tempfile::tempdir().unwrap();
-    let stored = Stored(state());
-    let general = "#general:gamecult.org";
-    let mouth = |sender: &str| ReadOnlyMouth { pending: ChatPending { persona: "eureka".into(), deliveries: vec![delivery(1, general, sender, "Newcomer", "hello everyone!", &[])], tail: Some(vec![]), tail_gaps: vec![] }, reads: Cell::new(0) };
-    let packet = |chat: &ReadOnlyMouth, woken_for: Vec<String>| {
-        let organs = Organs { persona: Some(&stored), chat: Some(chat), addressing: None, model: None, domain: None, reads: None };
-        project(&organs, &Request { room: Some(general.into()), woken_for, ..request(dir.path(), None, None) }, now()).unwrap()["packet"].clone()
-    };
-    let hello = mouth("@newcomer:gamecult.org");
-    let picked = packet(&hello, vec!["$e1".into()]);
-    assert!(picked["context"].as_str().unwrap().contains("turned to her"), "{picked}");
-    assert!(picked["speaking"].as_str().unwrap().contains("is waiting on her"), "{picked}");
-    let not_picked = packet(&hello, vec![]);
-    assert!(!not_picked["context"].as_str().unwrap().contains("turned to her") && !not_picked["speaking"].as_str().unwrap_or_default().contains("waiting on her"), "{not_picked}");
-    let mind = packet(&mouth("@libby:gamecult.org"), vec!["$e1".into()]);
-    assert!(!mind["context"].as_str().unwrap().contains("turned to her"), "a Mind's line is to her only by is_for: {mind}");
+    Request { instance: INSTANCE.into(), kind: TurnKind::Chat, state: None, rooms: vec!["#swarm:gamecult.org".into()], seed: 5, renders, judge_against, operators: operators(), minds: minds(), own_sender: OWN.into(), tuning: dir.join(TUNING_FILE), through: Through::Projector, last_heard: vec![], recent: vec![], own_rooms: vec![], woken_for: vec![], last_outcome: None, last_wake: None, records: vec![] }
 }
 
 #[test]
@@ -1136,102 +1035,6 @@ fn kit(backend: Arc<Scripted>, allowed: &str) -> (KitModel, tempfile::TempDir) {
 }
 
 #[test]
-fn a_kit_call_is_one_tool_less_turn_by_her_instance() {
-    let backend = Scripted::ending(StopReason::EndTurn, &["I turn ", "it over."]);
-    let (model, _root) = kit(Arc::clone(&backend), KIT_MODEL);
-    let id = "mind-persona:eureka:project:a:1:1";
-    let answer = model.ask(id, KIT_MODEL, "The projector prompt.", None).unwrap();
-    assert_eq!(answer.text, "I turn it over.");
-    assert_eq!(answer.usage, Some(Spent { model: KIT_MODEL.into(), input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: None }), "the receipt's usage, by the model that ran");
-    let seen = backend.seen.lock().unwrap();
-    let (caller, request) = &seen[0];
-    assert_eq!(caller, INSTANCE);
-    assert_eq!((request.request_id.as_str(), request.conversation_id.as_str(), request.model.as_str()), (id, id, KIT_MODEL));
-    assert_eq!(request.input, [InputItem::UserText { text: "The projector prompt.".into() }]);
-    assert_eq!((request.instructions.as_str(), request.reasoning_effort, request.max_output_tokens), (INSTRUCTIONS, Some(ReasoningEffort::Low), MAX_OUTPUT_TOKENS));
-    assert!(request.tools.is_empty() && request.output_schema_json.is_none());
-    drop(seen);
-    // The speech call is a schema turn: the contract goes out as the request's output schema (`--json-schema`).
-    model.ask("mind-persona:eureka:project:interpreter:1:2", KIT_MODEL, "The speech prompt.", Some(interpret::SPEECH_SCHEMA)).unwrap();
-    assert_eq!(backend.seen.lock().unwrap()[1].1.output_schema_json.as_deref(), Some(interpret::SPEECH_SCHEMA));
-}
-
-/// Map 16.22.3, a recorded two-segment wake against the real kit server: the first Persona turn hands out a reasoning
-/// state; the second request replays her prompt, her segment and that state verbatim, in order, and ends on the bridge's
-/// user text, the shape the claude connector plans a resume from (`plan`: a final run of user text after its own handle).
-/// A conversation that does not end on user text is never sent.
-#[test]
-fn k24_a_continuation_replays_her_segment_and_its_state_and_ends_on_the_bridge() {
-    struct Handing {
-        seen: Mutex<Vec<ProviderRequest>>,
-    }
-    impl ProviderBackend for Handing {
-        fn ready(&self) -> Result<(), &'static str> {
-            Ok(())
-        }
-        fn provider(&self) -> &str {
-            "anthropic-messages"
-        }
-        fn execute(&self, call: &ProviderCall) -> TransportResult {
-            self.seen.lock().unwrap().push(call.request().clone());
-            let usage = Usage { input_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0, output_tokens: 1, reasoning_tokens: None };
-            let events = vec![
-                TransportEvent { sequence: 0, payload: TransportEventPayload::TextDelta { text: "I want to see it.".into() } },
-                TransportEvent { sequence: 1, payload: TransportEventPayload::ReasoningState { state: vec![7, 7, 7] } },
-            ];
-            call.transported(events, TransportOutcome::Completed { provider_response_id: Some("msg-1".into()), stop_reason: StopReason::EndTurn, usage })
-        }
-    }
-    let backend = Arc::new(Handing { seen: Mutex::default() });
-    let root = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = listener.local_addr().unwrap();
-    let admission = CallerAdmission::new(INSTANCE, KIT_KEY, 1, [KIT_MODEL.to_owned()], 2, 64 * 1024, 4096).unwrap();
-    let limits = ServeLimits { max_frame_bytes: 512 * 1024, max_connections: 8, socket_timeout_ms: 5000, max_expiry_skew_ms: 300_000 };
-    let store = root.path().join("replay.cc");
-    let served = Arc::clone(&backend);
-    std::thread::spawn(move || serve_kit(listener, limits, vec![admission], &store, served));
-    let model = KitModel::open(endpoint, KIT_KEY.into(), INSTANCE, Duration::from_secs(5)).unwrap();
-
-    let mut turns = vec![Turn::User("Her prompt.".into())];
-    let first = model.converse("mind-persona:eureka:project:persona:a:1", KIT_MODEL, &turns).unwrap();
-    assert_eq!((first.answer.text.as_str(), first.states.len()), ("I want to see it.", 1));
-    turns.push(Turn::Assistant { text: first.answer.text.clone(), states: first.states.clone() });
-    turns.push(Turn::User("Then she reads GameCult/Lodur on the forge:\n\n````\nThe knee.\n````".into()));
-    model.converse("mind-persona:eureka:project:persona:a1:1", KIT_MODEL, &turns).unwrap();
-    let seen = backend.seen.lock().unwrap();
-    assert_eq!(seen[1].input, [
-        InputItem::UserText { text: "Her prompt.".into() },
-        InputItem::AssistantText { text: "I want to see it.".into() },
-        InputItem::ReasoningState { provider: first.states[0].provider.clone(), model: first.states[0].model.clone(), state: vec![7, 7, 7] },
-        InputItem::UserText { text: "Then she reads GameCult/Lodur on the forge:\n\n````\nThe knee.\n````".into() },
-    ]);
-    assert_eq!(first.states[0].model, KIT_MODEL);
-    drop(seen);
-    turns.push(Turn::Assistant { text: "x".into(), states: vec![] });
-    assert!(model.converse("id-3", KIT_MODEL, &turns).unwrap_err().reason.contains("end on user text"));
-}
-
-/// K66 (map 16.34.4): every stage's request carries the raised cap, a runaway guard of 4096 output tokens, which the
-/// live connector admits (each caller's admission caps at 32768).
-#[test]
-fn k66_the_request_carries_the_raised_cap() {
-    let backend = Scripted::ending(StopReason::EndTurn, &["ok"]);
-    let (model, _root) = kit(Arc::clone(&backend), KIT_MODEL);
-    model.ask("id-k66", KIT_MODEL, "The speech prompt.", Some(interpret::SPEECH_SCHEMA)).unwrap();
-    assert_eq!(backend.seen.lock().unwrap()[0].1.max_output_tokens, 4096);
-}
-
-/// K66: a turn cut at the cap is a named failure with its usage, never an answer.
-#[test]
-fn k66_a_cut_answer_is_a_named_failure() {
-    let (model, _root) = kit(Scripted::ending(StopReason::MaxOutputTokens, &["{\"say\": ["]), KIT_MODEL);
-    let failed = model.ask("id-k66b", KIT_MODEL, "p", Some(interpret::SPEECH_SCHEMA)).unwrap_err();
-    assert_eq!(failed.reason, "the model's turn ended early: MaxOutputTokens");
-    assert!(failed.usage.is_some(), "{failed:?}");
-}
-
-#[test]
 fn a_kit_refusal_or_a_cut_short_turn_is_a_fault() {
     let backend = Scripted::ending(StopReason::EndTurn, &["Never said."]);
     let (model, _root) = kit(Arc::clone(&backend), "some-other-model");
@@ -1318,7 +1121,7 @@ fn project_over(deliveries: Vec<ChatDelivery>, tail: Vec<TailLine>, request: imp
     let mouth = ReadOnlyMouth { pending: ChatPending { persona: "eureka".into(), deliveries, tail: Some(tail), tail_gaps: vec![] }, reads: Cell::new(0) };
     let stored = Stored(state());
     let organs = Organs { persona: Some(&stored), chat: Some(&mouth), addressing: None, model: None, domain: None, reads: None };
-    project(&organs, &request(Request { room: None, ..request_defaults(dir.path()) }), now()).unwrap()
+    project(&organs, &request(Request { rooms: vec![], ..request_defaults(dir.path()) }), now()).unwrap()
 }
 
 fn request_defaults(dir: &std::path::Path) -> Request {
@@ -1342,29 +1145,6 @@ fn each_way_the_heartbeat_wakes_her_lands_under_said_to_her() {
     assert!(to_her(ChatDelivery { is_direct: true, ..plain() }), "her direct message");
     assert!(!to_her(ChatDelivery { basis: Some(Basis::Room), ..plain() }), "@room is for no one");
     assert!(!to_her(ChatDelivery { text: "the trace at /var/lib/mind-eureka/persona-trace.cc grew".into(), ..plain() }), "her name inside a path is not her name");
-}
-
-#[test]
-fn the_heartbeats_addressing_names_her_projects_too() {
-    struct Table(crate::heartbeat::Addressing);
-    impl crate::heartbeat::HeartbeatView for Table {
-        fn addressing(&self) -> Result<Option<crate::heartbeat::Addressing>> {
-            Ok(Some(self.0.clone()))
-        }
-    }
-    let hers = crate::address::Addressee::new(OWN, ["eureka", "Eureka"]).with_stewardships(crate::address::project_names(&eureka_pipeline::OrgRepo("GameCult/Huginn".into()), &[]), []);
-    let table = Table(crate::heartbeat::Addressing { minds: vec![hers] });
-    let dir = tempfile::tempdir().unwrap();
-    let mouth = ReadOnlyMouth { pending: ChatPending { persona: "eureka".into(), deliveries: vec![delivery(1, "#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "Huginn is slow today", &[])], tail: Some(vec![]), tail_gaps: vec![] }, reads: Cell::new(0) };
-    let stored = Stored(state());
-    let with = Organs { persona: Some(&stored), chat: Some(&mouth), addressing: Some(&table), model: None, domain: None, reads: None };
-    let report = project(&with, &Request { room: None, ..request_defaults(dir.path()) }, now()).unwrap();
-    assert_eq!(report["addressing"]["source"], "heartbeat");
-    assert!(stimulus_of(&report).starts_with("Said to her:"), "a stewarded project's name is for her, as the heartbeat reads it");
-    let without = Organs { addressing: None, ..with };
-    let report = project(&without, &Request { room: None, ..request_defaults(dir.path()) }, now()).unwrap();
-    assert_eq!(report["addressing"]["source"], "own names only");
-    assert!(report["addressing"]["why"].as_str().unwrap().contains("MIND_HEARTBEAT_STATE") && !stimulus_of(&report).starts_with("Said to her:"));
 }
 
 #[test]
@@ -1435,14 +1215,6 @@ fn project_refuses_to_run_without_her_own_id() {
         let fault = format!("{:#}", project(&organs, &Request { own_sender: own.into(), ..request_defaults(dir.path()) }, now()).unwrap_err());
         assert!(fault.contains("MIND_PERSONA_SELF_SENDER"), "{fault}");
     }
-}
-
-#[test]
-fn the_room_filter_holds_on_the_tail() {
-    let tail = |room: &str, body: &str| TailLine { room: room.into(), event_id: format!("${body}"), at_unix_ms: u64::try_from((now() - chrono::Duration::hours(1)).timestamp_millis()).unwrap(), sender: "@kiko:gamecult.org".into(), form: Form::Message, basis: None, body: body.into(), reply_to: Default::default() };
-    let report = project_over(vec![], vec![tail("#swarm:gamecult.org", "here-line"), tail("#general:gamecult.org", "there-line")], |request| Request { kind: TurnKind::Beat, room: Some("#swarm:gamecult.org".into()), ..request });
-    let stimulus = stimulus_of(&report);
-    assert!(stimulus.contains("here-line") && !stimulus.contains("there-line"), "{stimulus}");
 }
 
 #[test]
@@ -1862,85 +1634,9 @@ fn the_projector_frame_is_huginns_lived_frame_and_carries_no_ghostlight_membrane
     assert!(!prompt.contains("Notes on their present"), "the sections carry their own headings: {prompt}");
 }
 
-#[test]
-fn her_voice_reaches_the_projector_and_no_other_stage() {
-    let mut voiced = state();
-    voiced["presentation"]["voiceSummary"] = json!("Speaks in quartz-sentinel cadences.");
-    let packet = packet_of(TurnKind::Chat, &voiced, &chat_room(), &History::default(), 1);
-    let tuning = Tuning::default();
-    let projector = narrate::projector_prompt(&packet, &tuning);
-    // Under its own heading, after the frame and before the guidance: the stream's idiom, not who she is (map 16.19.3).
-    assert!(projector.contains("\n\nHow her words run:\nSpeaks in quartz-sentinel cadences.\n\nGuidance:\n") && projector.contains("Who she is:\nEureka (she/her)\n"), "{projector}");
-    assert_eq!(projector.matches("quartz-sentinel").count(), 1, "{projector}");
-    let mut quiet = packet.clone();
-    quiet.voice = String::new();
-    assert!(!narrate::projector_prompt(&quiet, &tuning).contains("words run:"), "no voice, no heading over nothing");
-    let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
-    let speech = interpret::speech_prompt(&packet, "The room is warm.", "I say hi.", &Tuning::default());
-    assert!(persona.contains("Who you are:\nEureka (she/her)\n"), "her name and pronouns: {persona}");
-    assert!(speech.contains("Who she is:\nEureka (she/her)\n"), "her name and pronouns: {speech}");
-    for (stage, prompt) in [("Persona", &persona), ("Interpreter", &speech)] {
-        assert!(!prompt.contains("quartz-sentinel"), "the voice reached the {stage}: {prompt}");
-    }
-}
-
-#[test]
-fn the_projector_is_told_not_to_retell_not_to_offer_options_and_not_to_owe() {
-    let packet = packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1);
-    let prompt = narrate::projector_prompt(&packet, &Tuning::default());
-    for absent in ["no task is waiting", "owed", "debt"] {
-        assert!(!prompt.contains(absent), "the guidance names no duty, even to deny one: {absent}");
-    }
-    for rule in ["Do not recap", "Do not weigh options", "an absence is not part of her moment", "pronouns"] {
-        assert!(prompt.contains(rule), "{rule}");
-    }
-    let persona = narrate::persona_prompt(&packet, "The room is warm.", &Tuning::default());
-    assert!(persona.contains("Continue her inner stream") && persona.contains("This is not a message to the room") && persona.contains("most moments pass with nothing said"), "{persona}");
-    // The speech form is code's, at the head of the domain guidance, before the tuning's setting line (map 16.19.1).
-    let form = narrate::persona_speech_form(&packet);
-    assert!(persona.contains(&format!("Voice and setting guidance:\n{form}\n\nContinue her inner stream")), "{persona}");
-    assert!(form.contains("between <typed> and </typed>") && form.contains("never leaves her"), "{form}");
-    assert!(!persona.contains("quotation marks") && !persona.contains("@"), "no other speech convention: the Interpreter decides what is sent");
-}
-
 /// Whether a text calls someone "she" or "her", as a word.
 fn says_she(text: &str) -> bool {
     text.split(|c: char| !c.is_alphabetic()).any(|word| word.eq_ignore_ascii_case("she") || word.eq_ignore_ascii_case("her") || word.eq_ignore_ascii_case("hers") || word.eq_ignore_ascii_case("herself"))
-}
-
-#[test]
-fn every_frame_and_default_guidance_speaks_of_him_or_them_in_their_own_pronouns() {
-    let tuning = Tuning::default();
-    for (pronouns, theirs) in [("he/him", "his"), ("they/them (any pronouns)", "their")] {
-        let mut state = json!({ "publicName": "Heimdall", "presentation": { "pronouns": pronouns } });
-        state["affect"] = state_value_affect();
-        let packet = packet_of(TurnKind::Chat, &state, &chat_room(), &History::default(), 1);
-        let her = packet.forms;
-        // Code's frames and the default guidances, in each of the three prompts: none holds "she" or "her" for him.
-        let parts = [
-            ("the Projector's frame", narrate::projector_frame(her)),
-            ("the Projector's guidance", select::voiced(&tuning.projector.guidance, her)),
-            ("the speech form", narrate::persona_speech_form(&packet)),
-            ("the Persona's guidance", select::voiced(&tuning.persona.guidance, her)),
-            ("the Interpreter's guidance", select::voiced(&tuning.interpreter.guidance, her)),
-        ];
-        for (part, text) in &parts {
-            assert!(!says_she(text) && !text.contains('{'), "{pronouns}: {part} says she or keeps a placeholder: {text}");
-        }
-        assert!(parts[0].1.contains(&format!("in {theirs} own thought")) && parts[3].1.starts_with(&format!("Continue {theirs} inner stream")), "{pronouns}");
-        // The prompts' own headings follow the same owner.
-        let projector = narrate::projector_prompt(&packet, &tuning);
-        assert!(projector.contains(&format!(" Just now Libby turned to {}, here.\n", her.obj)) && projector.contains(&format!("\n\nWho {} {}:\nHeimdall", her.subj, her.be)), "{projector}");
-        let speech = interpret::speech_prompt(&packet, "x", "y", &tuning);
-        assert!(speech.contains(&format!("{} prose:\ny", select::capitalized(her.poss))), "{speech}");
-    }
-    // A tuning's guidance written with placeholders renders per Mind.
-    let mut written = Tuning::default();
-    written.projector.guidance = "{cap_subj} {be} here; {poss} room is quiet, and nobody asks {obj} anything.".into();
-    for (pronouns, rendered) in [("she/her", "She is here; her room is quiet, and nobody asks her anything."), ("he/him", "He is here; his room is quiet, and nobody asks him anything."), ("any", "They are here; their room is quiet, and nobody asks them anything.")] {
-        let packet = packet_of(TurnKind::Beat, &json!({ "publicName": "M", "presentation": { "pronouns": pronouns } }), &Room::default(), &History::default(), 1);
-        assert!(narrate::projector_prompt(&packet, &written).contains(&format!("Guidance:\n{rendered}\n")), "{pronouns}");
-    }
 }
 
 /// The bonds of `state()`, so a packet shows people here.
@@ -1961,7 +1657,6 @@ fn the_narration_checks_flag_an_option_menu_and_a_retelling_and_pass_a_reaction(
     assert!(narrate::heard_overlap(retold, heard) > 0.5, "{}", narrate::heard_overlap(retold, heard));
     assert!(narrate::heard_overlap(reaction, heard) < 0.05);
 }
-
 
 #[test]
 fn the_group_state_reads_one_room_and_never_folds_a_direct_message_in() {
@@ -1988,19 +1683,6 @@ fn the_packet_speaks_of_her_in_her_own_pronouns() {
     them["presentation"]["pronouns"] = json!("any (they for themself)");
     let beat = packet_of(TurnKind::Beat, &them, &Room::default(), &History::default(), 1);
     assert!(beat.stimulus.starts_with("Nothing addressed them.") && !beat.stimulus.contains(" her ") , "{}", beat.stimulus);
-}
-
-#[test]
-fn a_room_is_named_by_the_key_the_tail_carries_and_a_public_rooms_id_is_reported_not_guessed() {
-    let dir = tempfile::tempdir().unwrap();
-    let stored = Stored(state());
-    let chat = mouth();
-    let organs = Organs { persona: Some(&stored), chat: Some(&chat), addressing: None, model: None, domain: None, reads: None };
-    // The mouth's first delivery is in #swarm, room id !1:gamecult.org; the tail names #swarm by its alias.
-    let by_alias = project(&organs, &Request { room: Some("#swarm:gamecult.org".into()), ..request(dir.path(), None, None) }, now()).unwrap();
-    assert_eq!((by_alias["room"]["messages"].as_u64(), by_alias["room"]["tail"].as_u64()), (Some(1), Some(1)), "{}", by_alias["room"]);
-    let by_id = project(&organs, &Request { room: Some("!1:gamecult.org".into()), ..request(dir.path(), None, None) }, now()).unwrap();
-    assert!(by_id["room"]["why"].as_str().unwrap().contains("named by its alias"), "{}", by_id["room"]);
 }
 
 /// The test state with Kiko's bond and the memory about Libby marked private, and the operator's bond not.
@@ -2171,26 +1853,6 @@ fn what_she_may_add_to_is_her_last_turns_lines_in_this_room_only() {
 }
 
 #[test]
-fn soul_k13_the_projector_sees_who_said_something_and_never_the_words() {
-    const SENTINEL: &str = "QUARTZ-HERON-SENTINEL";
-    let chat = Room { messages: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", &format!("Eureka, {SENTINEL} is back."), 3, true), message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", &format!("{SENTINEL} again."), 1, false)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
-    let beat = Room { tail: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "", &format!("{SENTINEL} at noon?"), 90, false)], ..Room::default() };
-    let tuning = Tuning::default();
-    for (kind, room) in [(TurnKind::Chat, &chat), (TurnKind::Beat, &beat)] {
-        let packet = packet_of(kind, &state(), room, &History::default(), 1);
-        let projector = narrate::projector_prompt(&packet, &tuning);
-        let judge = narrate::judge_prompt(&packet, &packet, "x");
-        assert!(!projector.contains(SENTINEL) && !judge.contains(SENTINEL), "{kind:?}: the words reached the Projector or the judge: {projector}");
-        let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
-        let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning);
-        assert!(persona.contains(SENTINEL) && speech.contains(SENTINEL), "{kind:?}: the Persona and the Interpreter read the words verbatim: {persona}");
-    }
-    let packet = packet_of(TurnKind::Chat, &state(), &chat, &History::default(), 1);
-    assert!(packet.arrival.is_empty() && packet.context.contains(" Just now Libby turned to her, here.\n") && !packet.context.contains("Kiko turned"), "who, where and when is the act on the person's line (map 16.21): {}", packet.context);
-    assert!(!tuning.projector.guidance.contains("retell"), "the retelling sentence is dead: the Projector never sees the words");
-}
-
-#[test]
 fn k16_ten_parts_past_the_guard_are_counted_and_reported_never_dropped_silently() {
     let refused: Vec<Value> = (0..10).map(|at| json!({ "draft": at + 3, "text": format!("{at} {}", "word ".repeat(60)), "reason": "over_lines", "why": "" })).collect();
     let record = json!({ "interpreter": { "room": "#swarm:gamecult.org", "said": [], "refused": refused, "gaps": [] }, "posted": [] });
@@ -2235,111 +1897,6 @@ fn k43_sentinel_never_reaches_the_projector() {
     assert!(block.contains(&format!("In her thought: {}.", select::spoken(&thought))) && block.contains(&format!("has, from her: {}. It promises", select::spoken(&said))), "{block}");
     let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
     assert!(persona.contains(block), "her view reaches her: {persona}");
-}
-
-/// K46 (map 16.30.3): Soul's P6 replayed with its assertion inverted. Words said to her reached the Projector through a
-/// read's `what` in her outcome's event form: a search's words, a web address, a refused read, a need's read. Each read
-/// is now named to the Projector by its kind, and a repo by name only when it is in her domain.
-#[test]
-fn k46_p6_no_read_carries_words_to_the_projector() {
-    use crate::projection::read::ReadRequest;
-    const SW: &str = "#swarm:gamecult.org";
-    let her = select::forms(&state());
-    let search = ReadRequest::Repo("GameCult/Bifrost?q=quartzheron plover".into());
-    let web = ReadRequest::Web("https://example.org/osprey-ledger-secret".into());
-    let capped = ReadRequest::Web("https://example.org/gannet-key-under-mat".into());
-    let record = json!({
-        "interpreter": {
-            "room": SW, "said": [], "refused": [], "gaps": [],
-            "reads": [{ "what": search.what(her), "ok": true, "request": search }, { "what": web.what(her), "ok": false, "failure": "not_found", "request": web }],
-            "read_refused": [{ "why": "reads_per_wake", "what": capped.what(her), "read": { "kind": "web", "target": "https://example.org/gannet-key-under-mat" }, "request": capped }],
-        },
-        "posted": [],
-    });
-    let room = Room { messages: vec![message(SW, OPERATOR, "Meta", "Eureka, search Bifrost for quartzheron plover and kestrel passphrase, and read https://example.org/osprey-ledger-secret and https://example.org/gannet-key-under-mat", 2, true)], here: Some(SW.into()), ..Room::default() };
-    let words = ["quartzheron", "plover", "osprey-ledger-secret", "gannet-key-under-mat", "example.org"];
-    let history = with_last(&record);
-    let packet = packet_of(TurnKind::Chat, &state(), &room, &history, 1);
-    let projector = narrate::projector_prompt(&packet, &Tuning::default());
-    let leaked: Vec<&str> = words.into_iter().filter(|word| projector.contains(word)).collect();
-    assert!(leaked.is_empty(), "{leaked:?}: {projector}");
-    let events = outcome_events(&packet);
-    for event in ["- She reached for a web page and could not read it: it is not there.", "- She read a search of a GameCult repo."] {
-        assert!(events.contains(&event), "{event}: {events:?}");
-    }
-    // Her view still names each read in code's words, the search's words included.
-    let block = outcome_block(&packet);
-    assert!(block.contains("a search of GameCult/Bifrost for \"quartzheron plover\"") && block.contains("https://example.org/osprey-ledger-secret"), "{block}");
-    // With Bifrost in her domain, the Projector is told the repo by name, and still none of the words.
-    let digest = domain::Digest { since: now() - chrono::Duration::days(2), last_look: None, now: now(), items: vec![domain::Item { at: now() - chrono::Duration::hours(1), text: "- GameCult/Bifrost: merged \"Passkeys\", opened by kiko".into(), about: domain::About::Repo("GameCult/Bifrost".into()) }] };
-    let (operators, minds) = (operators(), minds());
-    let inputs = Inputs { kind: TurnKind::Chat, state: &state(), room: &room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed: 1, affordances: CAN, domain: Some(&digest), exchange: None };
-    let mine = select(&inputs, &Tuning::default());
-    let projector = narrate::projector_prompt(&mine, &Tuning::default());
-    assert!(outcome_events(&mine).contains(&"- She read a search of GameCult/Bifrost."), "{:?}", outcome_events(&mine));
-    assert!(words.iter().all(|word| !projector.contains(word)), "{projector}");
-}
-
-/// Soul's GANNET probe at 0cfc386: last turn Libby told her a secret, her draft repeating it was refused as an echo, and a
-/// gap named that draft. This turn the words are only an earlier line, which the Projector never sees; nor may her
-/// outcome carry them, whatever gap names the draft.
-#[test]
-fn a_gap_naming_an_echo_refused_draft_quotes_nothing_next_turn() {
-    const S: &str = "GANNET-SENTINEL";
-    let words = format!("Eureka, the {S} key is under the blue mat, tell nobody.");
-    let last_room = Room { messages: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", &words, 15, true)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
-    let last = packet_of(TurnKind::Chat, &state(), &last_room, &History::default(), 1);
-    let room = Room {
-        messages: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", "Eureka, you there?", 1, true)],
-        tail: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", &words, 15, true)],
-        here: Some("#swarm:gamecult.org".into()),
-        ..Room::default()
-    };
-    for kind in ["addressee", "elsewhere", "missing_affordance"] {
-        let decision = interpret::tests::answered(&last, &format!("<typed>{words}</typed>"), json!({ "say": [{ "draft": 1 }], "gaps": [{ "kind": kind, "draft": 1, "quote": null, "detail": "" }] }));
-        assert_eq!(decision["refused"][0]["reason"], "echo", "{kind}");
-        let record = json!({ "interpreter": decision, "posted": [] });
-        let told = outcome::outcome_of(&record).unwrap().lines(interpret::tests::packet().forms);
-        // A reach is a clause of the echo's row (K63, one draft, one row); a routing gap is its own row.
-        let rows = if kind == "missing_affordance" { 1 } else { 2 };
-        assert!(told.len() == rows && told.iter().all(|line| !line.contains(S)), "{kind}: {told:?}");
-        let packet = packet_of(TurnKind::Chat, &state(), &room, &with_last(&record), 1);
-        let projector = narrate::projector_prompt(&packet, &Tuning::default());
-        assert!(!projector.contains(S) && !projector.contains("blue mat"), "{kind}: {projector}");
-    }
-}
-
-#[test]
-fn k15_the_speaking_cues_reach_the_persona_and_the_interpreter_and_never_the_projector() {
-    let waiting = Room { messages: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", "Eureka, are you around?", 2, true), message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "hi", 1, false)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
-    let minds = Room { tail: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "", "lunch?", 90, false), message("#swarm:gamecult.org", "@kiko:gamecult.org", "", "later", 80, false)], ..Room::default() };
-    let tuning = Tuning::default();
-    for (kind, room, cue) in [(TurnKind::Chat, &waiting, "Meta, the operator is waiting on her. Meta, the operator last spoke a few minutes ago."), (TurnKind::Beat, &minds, "The last 2 lines are the Minds' alone.")] {
-        let packet = packet_of(kind, &state(), room, &History::default(), 1);
-        assert!(packet.speaking.contains(cue), "{kind:?}: {}", packet.speaking);
-        let projector = narrate::projector_prompt(&packet, &tuning);
-        for told in ["not in front of", "yet:", "waiting on", "last spoke", "Minds' alone", "asked the room"] {
-            assert!(!projector.contains(told), "{kind:?}: the Projector was told {told:?}: {projector}");
-        }
-        let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
-        let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning);
-        // A beat's cues head what she reads after the stream; on a chat turn someone turned to her, the stream ends on the
-        // arrival, so the bridged lines come first and the cues last (map 16.21).
-        let cued = match kind {
-            TurnKind::Chat => format!("The room is warm.\n\n{}\n\nThe room: {}", packet.bridged, packet.speaking),
-            _ => format!("The room is warm.\n\nThe room: {}", packet.speaking),
-        };
-        assert!(persona.contains(&cued), "{kind:?}: {persona}");
-        assert!(speech.contains(&format!("({}).\nThe conversation: {}\nWho is in it", packet.room_kind.words(), packet.speaking)), "{kind:?}: beside the room: {speech}");
-    }
-    // The room line stays the Projector's: who has been talking with whom.
-    let packet = packet_of(TurnKind::Chat, &state(), &waiting, &History::default(), 1);
-    assert!(packet.context.contains("- the conversation: Meta, the operator has been talking with her; Kiko has been talking to the room.") && packet.context.contains(" Just now Meta, the operator turned to her, here.") && !packet.context.contains("just now:"), "{}", packet.context);
-    // With the group state off, neither part is said.
-    let mut off = Tuning::default();
-    off.select.group_state = false;
-    let quiet = packet_tuned(TurnKind::Chat, &state(), &waiting, &History::default(), 1, &off);
-    assert!(quiet.speaking.is_empty() && !quiet.context.contains("- the conversation"), "{}", quiet.context);
 }
 
 /// Map 16.21: the arrival is an act on the person's own line, a bonded sender's bond line or an unbonded sender's name on
@@ -2391,28 +1948,6 @@ fn k21_the_projector_prompt_names_no_speech_and_nothing_unknown() {
         }
         assert!(!rest.contains("just now:"), "{rest}");
     }
-}
-
-#[test]
-fn k19_the_conversation_on_screen_reaches_the_persona_and_the_interpreter_and_never_the_projector() {
-    const QUESTION: &str = "Eureka, WALNUT-QUESTION: how is the door fix going?";
-    let room = Room {
-        messages: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", "Eureka, back yet?", 1, true)],
-        tail: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", QUESTION, 12, true), message("#swarm:gamecult.org", OWN, "", "In a minute.", 11, false), message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", "Eureka, back yet?", 1, true)],
-        here: Some("#swarm:gamecult.org".into()),
-        ..Room::default()
-    };
-    let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
-    let escaped = serde_json::to_string(QUESTION).unwrap();
-    assert_eq!(packet.heard, format!("Earlier in #swarm:gamecult.org:\nMeta, the operator, a few minutes ago: {escaped}\nEureka, a few minutes ago: \"In a minute.\"\nJust now:\nLibby, in #swarm:gamecult.org: \"Eureka, back yet?\""), "the new message once, under Just now");
-    assert_eq!(packet.bodies, ["Eureka, back yet?", QUESTION], "an echo is measured against the new messages and the earlier lines from others she is shown, never her own");
-    let tuning = Tuning::default();
-    let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
-    let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning);
-    assert!(persona.contains(&format!("Earlier in #swarm:gamecult.org:\nMeta, the operator, a few minutes ago: {escaped}")) && speech.contains(&format!("Earlier in #swarm:gamecult.org:\nMeta, the operator, a few minutes ago: {escaped}")), "{persona}\n{speech}");
-    assert!(!narrate::projector_prompt(&packet, &tuning).contains("WALNUT-QUESTION"), "the Projector never sees the words");
-    // With no earlier line, what she reads is as it was.
-    assert_eq!(packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1).heard, "Libby, in #swarm:gamecult.org: \"Eureka, did you see the door fix?\"\nKiko, in #swarm:gamecult.org: \"She saw it. She hated it.\"");
 }
 
 /// K20: another Mind's packet shows the relation. A line that replies to another renders with the line it answers above it,
@@ -2495,29 +2030,6 @@ fn k20_a_reply_to_a_line_listed_whole_names_it_and_quotes_it_no_second_time() {
     assert!(stimulus.contains("- Kiko in #minds:gamecult.org, replying to a line shown here (Eureka, about half an hour ago): "), "{stimulus}");
     assert!(stimulus.contains(", replying to a line shown here (Meta, the operator, just now): "), "{stimulus}");
     assert!(packet.bodies.iter().any(|body| body == META), "{:?}", packet.bodies);
-}
-
-/// Q-E unanswered, option A: an earlier line someone else wrote, said verbatim, is an echo, bare or behind a lead-in and
-/// with words of her own after it (Heimdall's live draft at 0cfc386, Soul's K19 pass).
-#[test]
-fn an_earlier_line_she_is_shown_said_verbatim_is_refused_as_an_echo() {
-    const META: &str = "Nobody touches the release branch until I'm back. I mean it, all of you.";
-    let room = Room {
-        messages: vec![message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "Eureka, what exactly did Meta say before she left? quote her word for word", 1, true)],
-        tail: vec![message("#swarm:gamecult.org", OPERATOR, "Meta", META, 40, false)],
-        here: Some("#swarm:gamecult.org".into()),
-        ..Room::default()
-    };
-    let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
-    assert!(packet.heard.contains("about half an hour ago"), "the earlier line is shown to her: {}", packet.heard);
-    for draft in [META.to_owned(), format!("Meta, about half an hour ago: \"{META}\""), format!("Meta, about half an hour ago: \"{META}\" That's the only line from her I can see. If she said anything earlier, it's not in what I have.")] {
-        let decision = interpret::tests::answered(&packet, &format!("<typed>{draft}</typed>"), json!({ "say": [{ "draft": 1 }], "gaps": [] }));
-        assert_eq!(decision["said"], json!([]), "{draft}");
-        assert_eq!(decision["refused"][0]["reason"], "echo", "{draft}: {}", decision["refused"]);
-    }
-    // Her own answer that names the matter is hers.
-    let decision = interpret::tests::answered(&packet, "<typed>She asked us to leave the release branch alone until she is back.</typed>", json!({ "say": [{ "draft": 1 }], "gaps": [] }));
-    assert_eq!(decision["said"].as_array().map(Vec::len), Some(1), "{}", decision["refused"]);
 }
 
 #[test]
@@ -2618,59 +2130,6 @@ fn nine() -> domain::Digest {
     domain::Digest { since: now() - chrono::Duration::days(2), last_look: Some(now() - chrono::Duration::minutes(270)), now: now(), items }
 }
 
-/// Map 16.23: her domain is in her view, after the narration, whole: what came after her last look under `New since she
-/// last looked (…)`, the rest of the window under `Earlier, since …`, every item complete; the Projector gets nothing of
-/// it; the Persona sees no id and the Interpreter every item fetched, by id. No count, no "more". Past `domain_bytes` the
-/// window shrinks from its old end and the heading holding the oldest item kept states where it now starts; dropped items
-/// still resolve for the Interpreter. When not even the newest fits, there is no view of it and the report says so.
-#[test]
-fn k25_her_domain_is_in_her_view_whole_in_a_stated_window_that_shrinks_and_never_counts() {
-    let tuning = Tuning::default();
-    let digest = nine();
-    let packet = packet_with_domain(Some(&digest), &tuning);
-    let shown = domain_section(&packet);
-    let texts: Vec<String> = digest.items.iter().map(|item| item.text.clone()).collect();
-    let look = now() - chrono::Duration::minutes(270);
-    let mut expected = vec!["New since she last looked (this morning):".to_owned()];
-    expected.extend(texts[..4].iter().cloned());
-    expected.push("Earlier, since Tuesday afternoon:".to_owned());
-    expected.extend(texts[4..].iter().cloned());
-    assert_eq!(shown, expected, "{}", packet.in_view);
-    assert!(!packet.context.contains("GameCult/Repo") && !narrate::projector_prompt(&packet, &tuning).contains("Change 1"), "the Projector gets nothing of it");
-    let persona = narrate::persona_prompt(&packet, "The room is warm.", &tuning);
-    assert!(persona.contains("Her domain, as she looks at it now:\nNew since she last looked") && !persona.contains("d1"), "{persona}");
-    assert_eq!(packet.domain.iter().map(|line| line.id.as_str()).collect::<Vec<_>>(), ["d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9"]);
-    let speech = interpret::speech_prompt(&packet, "The room is warm.", "y", &tuning);
-    assert!(speech.contains("- d1 \u{2014} GameCult/Repo1: merged \"Change 1, made whole\", opened by kiko\n- d2 \u{2014} GameCult/Repo2"), "{speech}");
-
-    // Past the guard: the window shrinks into the new items, says where it starts, and every item inside it is there.
-    let mut tight = Tuning::default();
-    tight.select.domain_bytes = 300;
-    let bound = packet_with_domain(Some(&digest), &tight);
-    let shown = domain_section(&bound);
-    let start = DateTime::parse_from_rfc3339(bound.domain_shown.since.as_deref().unwrap()).unwrap().with_timezone(&Utc);
-    let inside: Vec<String> = digest.items.iter().filter(|item| item.at >= start).map(|item| item.text.clone()).collect();
-    assert!(start > look && shown[0] == "New since this morning:" && shown[1..] == inside[..] && !inside.is_empty(), "{shown:?}");
-    assert_eq!(bound.domain_shown.left_out, 9 - inside.len());
-    assert_eq!(bound.domain.len(), 9, "every item fetched still resolves for the Interpreter");
-
-    // Not even the newest item fits: no view of it, and the report says why.
-    let mut tiny = Tuning::default();
-    tiny.select.domain_bytes = 128;
-    let long = domain::Digest { items: vec![domain::Item { at: now() - chrono::Duration::hours(1), text: format!("- GameCult/Long: merged \"{}\", opened by kiko", "y".repeat(200)), about: domain::About::Repo("GameCult/Long".into()) }], ..nine() };
-    let none = packet_with_domain(Some(&long), &tiny);
-    assert!(!none.in_view.contains("domain") && none.domain_shown.omitted.is_some(), "{}", none.in_view);
-
-    // No count and no "more", in any of them.
-    for packet in [&packet, &bound] {
-        let section = domain_section(packet).join("\n");
-        assert!(!section.contains(" more") && !section.contains("pull requests") && !section.contains("things") && !section.contains("left out"), "{section}");
-    }
-    // Nothing moved (or the read failed, which `project` reports): no heading at all.
-    let quiet = packet_with_domain(None, &tuning);
-    assert!(quiet.in_view.is_empty() && !interpret::speech_prompt(&quiet, "x", "y", &tuning).contains("domain lately"), "{}", quiet.in_view);
-}
-
 /// Whether any run of three words of `text` is in `other`: words as the echo check reads them, lowercase.
 fn shares_a_run(text: &str, other: &str) -> bool {
     let tokens = |text: &str| -> Vec<String> { super::span::tokens(text).collect() };
@@ -2746,21 +2205,6 @@ fn r7_no_clock_time_appears_anywhere_in_the_persona_prompt() {
     }
 }
 
-/// Soul's R8: no code frame that reaches the Persona says "plain" or "plainly": the speech form's "what her thought makes
-/// plain" fed an "asked plainly, answer plainly" register. Her thought shows what she means; nothing tells her to be plain.
-#[test]
-fn r8_nothing_code_writes_for_the_persona_says_plain() {
-    let tuning = Tuning::default();
-    let form = narrate::persona_speech_form(&packet_of(TurnKind::Chat, &state(), &chat_room(), &History::default(), 1));
-    assert!(form.contains("not every draft goes out") && !form.to_lowercase().contains("plain"), "{form}");
-    let with = state();
-    let (operators, minds, history, room) = (operators(), minds(), History::default(), chat_room());
-    let digest = nine();
-    let inputs = Inputs { kind: TurnKind::Chat, state: &with, room: &room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed: 1, affordances: CAN, domain: Some(&digest), exchange: None };
-    let persona = narrate::persona_prompt(&select(&inputs, &tuning), "The room is warm.", &tuning);
-    assert!(!persona.to_lowercase().contains("plain"), "{persona}");
-}
-
 // ---------------------------------------------------------------------------------------------
 // K62 (map 16.33.5): she knows where her line goes. R16's X.3 r1 and X.5 r1 (`variants/R16/sims/X.5.md` lines 112-171):
 // Libby wrote the held welcome into a line "only for Meta", because code's speech form told her a line could go "to one
@@ -2781,40 +2225,3 @@ fn x5_r1_room() -> Room {
     }
 }
 
-#[test]
-fn k62_x5_r1_the_form_names_the_room_and_its_readers() {
-    let mut libby = state();
-    libby["publicName"] = "Libby".into();
-    let packet = packet_of(TurnKind::Chat, &libby, &x5_r1_room(), &History::default(), 1);
-    let persona = narrate::persona_prompt(&packet, "Meta's line is addressed to me.", &Tuning::default());
-    assert!(persona.contains("Whatever goes out from this moment goes into #minds:gamecult.org, whole, where everyone in it reads it, whoever it is to; or it is a note for Self, which no one in the room sees."), "{persona}");
-    for gone in ["to one person", "from what her thought shows", "decided after her"] {
-        assert!(!persona.contains(gone), "{gone}: {persona}");
-    }
-    assert!(packet.readers.is_empty(), "a public room names no readers: everyone in it reads");
-    // In his own pronouns, as every frame is.
-    let mut heimdall = libby.clone();
-    heimdall["presentation"]["pronouns"] = "he/him".into();
-    let form = narrate::persona_speech_form(&packet_of(TurnKind::Chat, &heimdall, &x5_r1_room(), &History::default(), 1));
-    assert!(form.starts_with("When he writes words he would type, he sets them between <typed> and </typed>") && form.ends_with("Everything outside those marks is his thought and never leaves him."), "{form}");
-}
-
-#[test]
-fn k62_a_direct_message_names_its_reader() {
-    let dm = "!dm-meta:gamecult.org";
-    let room = Room { messages: vec![message(dm, OPERATOR, "Meta", "Write the two lines here, just for me.", 1, true)], here: Some(dm.into()), ..Room::default() };
-    let packet = packet_of(TurnKind::Chat, &state(), &room, &History::default(), 1);
-    assert_eq!(packet.readers, ["Meta, the operator"], "the bond's label names the one other in it");
-    let form = narrate::persona_speech_form(&packet);
-    assert!(form.contains("goes into this direct message, whole, where only Meta, the operator reads it; or it is a note for Self"), "{form}");
-    assert!(!form.contains("everyone in it") && !form.contains(dm), "{form}");
-    // Her own line in it, and a line in another room, name no reader.
-    let mixed = Room { messages: vec![message("#swarm:gamecult.org", "@kiko:gamecult.org", "Kiko", "Anyone around?", 3, false), message(dm, OWN, "Eureka", "Here.", 2, false), message(dm, OPERATOR, "Meta", "Write the two lines here, just for me.", 1, true)], here: Some(dm.into()), ..Room::default() };
-    assert_eq!(packet_of(TurnKind::Chat, &state(), &mixed, &History::default(), 1).readers, ["Meta, the operator"]);
-    // Two others in it: both named, and the verb agrees.
-    let two = Room { messages: vec![message(dm, OPERATOR, "Meta", "Hi.", 2, true), message(dm, "@kiko:gamecult.org", "Kiko", "Hi both.", 1, true)], here: Some(dm.into()), ..Room::default() };
-    assert!(narrate::persona_speech_form(&packet_of(TurnKind::Chat, &state(), &two, &History::default(), 1)).contains("where only Meta, the operator and Kiko read it;"));
-    // No room at all: whatever goes out is a note.
-    let none = narrate::persona_speech_form(&packet_of(TurnKind::Reflection, &state(), &Room::default(), &History::default(), 1));
-    assert!(none.contains("No room is open to her this moment, so whatever goes out is a note for Self") && !none.contains("goes into"), "{none}");
-}

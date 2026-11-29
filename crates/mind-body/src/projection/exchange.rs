@@ -10,7 +10,7 @@
 //! In her view: her lines, oldest first, with when and what each replied to, her additions folded into them; then each
 //! distinct thing she read once, its latest result whole, after a heading in code's words. Under `exchange_bytes`, with
 //! the shrinking window of 16.23.5: whole lines and whole results drop from the old end and the heading says since when.
-//! Nothing is counted. A read whose latest result is in her view is not performed again (`interpret::reading`).
+//! Nothing is counted. A read whose latest result is in her view is not performed again.
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;

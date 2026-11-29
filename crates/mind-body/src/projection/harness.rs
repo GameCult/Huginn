@@ -352,7 +352,7 @@ pub fn fixture_request(harness: &Harness, fixture: &Fixture, state: Option<Value
         instance: harness.instance.clone(),
         kind: fixture.kind,
         state,
-        room: fixture.here.clone(),
+        rooms: fixture.here.iter().cloned().collect(),
         seed,
         renders,
         judge_against: None,
@@ -458,17 +458,15 @@ fn batch_markdown(plan_path: &Path, plan: &BatchFile, cases: &[Value]) -> String
         let _ = writeln!(out, "- instance: `{}`; tuning: {} (`{}`)", report["instance"].as_str().unwrap_or_default(), report["tuning"]["source"].as_str().unwrap_or_default(), report["tuning"]["sha256"].as_str().unwrap_or_default());
         let _ = writeln!(out, "- Projector model: `{}`; Persona model: `{}`", report["model"].as_str().unwrap_or("none"), report["persona_model"].as_str().unwrap_or("none"));
     }
-    let _ = writeln!(out, "- spoke counts the cases where the Interpreter sent a draft of hers");
     let _ = writeln!(out, "- read-only: no put, no trace, no send; the mouth is the fixture\n");
 
     // The summary: each state by scenario, then the states' voices against each other.
-    let _ = writeln!(out, "## Summary\n\n| state | scenario | spoke | mean narration words | mean prose words |\n|---|---|---|---|---|");
+    let _ = writeln!(out, "## Summary\n\n| state | scenario | cases | mean narration words | mean prose words |\n|---|---|---|---|---|");
     for state in &plan.states {
         for scenario in &plan.scenarios {
             let mine: Vec<&Value> = cases.iter().filter(|case| case["state"] == state.name.as_str() && case["scenario"] == scenario.name.as_str()).collect();
-            let spoke = mine.iter().filter(|case| render_of(case)["interpreter"]["said"].as_array().is_some_and(|said| !said.is_empty())).count();
             let mean = |key: &dyn Fn(&Value) -> Option<u64>| mine.iter().filter_map(|case| key(render_of(case))).sum::<u64>() as f64 / mine.len().max(1) as f64;
-            let _ = writeln!(out, "| {} | {} | {spoke}/{} | {:.0} | {:.0} |", state.name, scenario.name, mine.len(), mean(&|render| render["words"].as_u64()), mean(&|render| render["persona"]["words"].as_u64()));
+            let _ = writeln!(out, "| {} | {} | {} | {:.0} | {:.0} |", state.name, scenario.name, mine.len(), mean(&|render| render["words"].as_u64()), mean(&|render| render["persona"]["words"].as_u64()));
         }
     }
     let corpora: Vec<(String, Vec<String>)> = plan.states.iter().map(|state| (state.name.clone(), cases.iter().filter(|case| case["state"] == state.name.as_str()).map(prose_of).filter(|prose| !prose.is_empty()).collect())).collect();
@@ -508,7 +506,7 @@ fn batch_markdown(plan_path: &Path, plan: &BatchFile, cases: &[Value]) -> String
     out
 }
 
-/// One render's narration, prose, the Interpreter's decision, word counts and usage.
+/// One render's narration, prose, word counts and usage.
 pub(crate) fn turn_markdown(out: &mut String, render: &Value) {
     if let Some(failed) = render["failed"].as_str() {
         let _ = writeln!(out, "**Projector call failed:** {failed}
@@ -537,77 +535,7 @@ Usage: {}
         let _ = writeln!(out, "**Her prose** ({} words{}):\n", persona["words"], if persona["cut_at_budget"] == true { ", cut at budget" } else { "" });
         quoted(out, persona["prose"].as_str().unwrap_or_default());
     }
-    interpreter_markdown(out, &render["interpreter"]);
-    let _ = writeln!(out, "Usage: projector {}; persona {}; interpreter {}\n", usage_line(&render["usage"]), usage_line(&persona["usage"]), usage_line(&calls_usage(&render["interpreter"])));
-}
-
-/// The Interpreter's usage over a wake: every call in its `calls`, summed field by field (map 16.25.7, Low 6). None when
-/// it made no call.
-fn calls_usage(decision: &Value) -> Value {
-    let calls: Vec<&Value> = decision["calls"].as_array().into_iter().flatten().map(|call| &call["usage"]).filter(|usage| usage.is_object()).collect();
-    if calls.is_empty() {
-        return Value::Null;
-    }
-    let mut sum = serde_json::Map::new();
-    for field in USAGE_FIELDS {
-        sum.insert(field.to_owned(), calls.iter().map(|usage| usage[field].as_u64().unwrap_or(0)).sum::<u64>().into());
-    }
-    Value::Object(sum)
-}
-
-/// The Interpreter's speech decision: each line said with its room, mentions, reply target and the draft it is; each
-/// line refused, with why; its gaps. None when the render did not run through the Interpreter.
-pub(crate) fn interpreter_markdown(out: &mut String, decision: &Value) {
-    if decision.is_null() {
-        return;
-    }
-    if let Some(failed) = decision["failed"].as_str() {
-        let _ = writeln!(out, "**Interpreter failed:** {failed}\n");
-        return;
-    }
-    let said = decision["said"].as_array().cloned().unwrap_or_default();
-    if said.is_empty() {
-        let _ = writeln!(out, "**Interpreter: nothing said.**\n");
-    } else {
-        let _ = writeln!(out, "**Interpreter: said**\n");
-        for line in &said {
-            let mentions = line["mentions"].as_array().map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-            let reply = line["in_reply_to"]["who"].as_str().map_or_else(String::new, |who| format!("; replying to {who}'s line {}", line["in_reply_to"]["id"].as_str().unwrap_or_default()));
-            let _ = writeln!(out, "- in {}{}{}: {}", line["room"].as_str().unwrap_or_default(), if mentions.is_empty() { String::new() } else { format!(", mentioning {mentions}") }, reply, line["text"].as_str().unwrap_or_default());
-            let _ = writeln!(out, "  - draft {}", line["rests_on"]["draft"]);
-        }
-        out.push('\n');
-    }
-    for line in decision["amended"].as_array().into_iter().flatten() {
-        let _ = writeln!(out, "- added to her line {} in {} (draft {}): {}", line["target"].as_str().unwrap_or_default(), line["room"].as_str().unwrap_or_default(), line["draft"], line["added"].as_str().unwrap_or_default());
-    }
-    for note in decision["suggestions"].as_array().into_iter().flatten() {
-        let about = note["about"].as_str().map_or_else(String::new, |about| format!(", from {about}"));
-        let _ = writeln!(out, "- note to Self ({}{about}, draft {}): {}", note["kind"].as_str().unwrap_or_default(), note["draft"], note["text"].as_str().unwrap_or_default());
-    }
-    for line in decision["refused"].as_array().into_iter().flatten() {
-        let what = line["text"].as_str().map_or_else(|| format!("draft {}", line["draft"]), str::to_owned);
-        let _ = writeln!(out, "- refused {} ({}): {what}", line["act"].as_str().unwrap_or("draft"), line["why"].as_str().unwrap_or_default());
-    }
-    for gap in decision["gaps"].as_array().into_iter().flatten() {
-        let _ = writeln!(out, "- gap: {gap}");
-    }
-    // An answer asked again once, off the contract (map 16.35.3).
-    if let Some(failed) = decision["retried"]["failed"].as_str() {
-        let _ = writeln!(out, "- retried: {failed}");
-    }
-    // Her reads this wake (map 16.22.3): what, why, and whether it returned; never the content, which her prose shows.
-    for read in decision["reads"].as_array().into_iter().flatten() {
-        let how = if read["ok"] == true { format!("{} bytes", read["bytes"]) } else { format!("failed: {}", read["failure"].as_str().unwrap_or_default()) };
-        let _ = writeln!(out, "- read {} ({how}), reaching from: {}", read["what"].as_str().unwrap_or_default(), read["quote"].as_str().unwrap_or_default());
-    }
-    for refused in decision["read_refused"].as_array().into_iter().flatten() {
-        let _ = writeln!(out, "- read refused ({}): {}", refused["why"].as_str().unwrap_or_default(), refused["read"]);
-    }
-    if let Some(cap) = decision["read_ended"].as_str() {
-        let _ = writeln!(out, "- reading ended at its cap: {cap}");
-    }
-    out.push('\n');
+    let _ = writeln!(out, "Usage: projector {}; persona {}\n", usage_line(&render["usage"]), usage_line(&persona["usage"]));
 }
 
 fn fenced(out: &mut String, label: &str, text: &str) {

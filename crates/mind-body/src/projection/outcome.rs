@@ -33,9 +33,58 @@
 use serde_json::Value;
 
 use self::form::{Form, ReadName, Words};
-use super::interpret::{GapKind, MAX_LINES, Refusal};
+use serde::Deserialize;
 use super::read::{ReadFailure, ReadRefusal, ReadRequest};
 use super::select::{Forms, capitalized};
+
+/// The most lines she says in one turn: what a record with a said line shows (`Part::reached`).
+pub(crate) const MAX_LINES: usize = 2;
+
+/// Why a draft she had cited was kept back, typed: the record's `refused[].reason`. Her next packet is keyed by it, never by text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Refusal {
+    NoRoom,
+    NoDraft,
+    Used,
+    Duplicate,
+    Echo,
+    OverLines,
+    NotAmendable,
+    NotQuotable,
+    SecondAmend,
+    SecondNote,
+    Private,
+}
+
+impl Refusal {
+    pub(crate) fn why(self) -> &'static str {
+        match self {
+            Self::NoRoom => "the turn has no room to speak in",
+            Self::NoDraft => "it names no draft she set down",
+            Self::Used => "a draft goes out once, and it already went out this turn",
+            Self::Duplicate => "the same words already went out this turn",
+            Self::Echo => "mostly words she heard: an echo, not her speech",
+            Self::OverLines => "past the lines one turn may say",
+            Self::NotAmendable => "it names no line of hers she may add to here",
+            Self::NotQuotable => "it replies to no line she may reply to here",
+            Self::SecondAmend => "one amendment a turn",
+            Self::SecondNote => "one note to Self a turn",
+            Self::Private => "it carries something she may not pass on",
+        }
+    }
+}
+
+/// What a gap is, typed from a record's `gaps[].kind`: words she meant and did not send, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GapKind {
+    Addressee,
+    Elsewhere,
+    MissingAffordance,
+    Unwritten,
+    Unresolved,
+}
 
 /// Her words in a row, and the forms a row is rendered in (K46). The text a `Words` holds is private to this module, so
 /// nothing outside it can format one: a row's sentence asks its `Form` for each slot, and the event form answers none.

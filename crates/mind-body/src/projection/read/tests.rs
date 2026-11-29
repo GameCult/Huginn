@@ -9,24 +9,6 @@ fn her() -> Forms {
 }
 
 #[test]
-fn a_repo_target_is_a_public_gamecult_repo_file_pull_request_or_commit() {
-    for good in ["GameCult/Lodur", "GameCult/Lodur/docs/plan.md", "GameCult/Lodur#12", "GameCult/Lodur@4b2c9e1", "GameCult/Aetheria-legacy"] {
-        assert_eq!(repo_target(good).as_deref(), Some(good), "{good}");
-    }
-    for bad in ["Other/Lodur", "GameCult/", "GameCult/../x", "GameCult/Lodur/../../etc", "GameCult/Lodur#x", "GameCult/Lodur@xyz", "GameCult/Lo dur", "https://eureka.gamecult.org/forge/GameCult/Lodur", "GameCult/Lodur?raw=1"] {
-        assert_eq!(repo_target(bad), None, "{bad}");
-    }
-}
-
-#[test]
-fn a_result_is_fenced_after_codes_bridge_and_a_failure_says_why() {
-    let bridge = bridge(her(), "GameCult/Lodur#12 on the forge", Ok("A body with ```code``` and ````more````."));
-    assert!(bridge.starts_with("Then she reads GameCult/Lodur#12 on the forge:\n\n`````\nA body with"), "{bridge}");
-    assert!(bridge.ends_with("````more````.\n`````"), "the fence is longer than any run inside: {bridge}");
-    assert_eq!(super::bridge(her(), "her own mind", Err(ReadFailure::Private)), "Then she reaches for her own mind and cannot read it: it is private.");
-}
-
-#[test]
 fn a_result_past_its_cap_is_clipped_with_a_count() {
     assert_eq!(clipped("short", 10), "short");
     let long = "é".repeat(10);
@@ -81,32 +63,6 @@ fn a_repo_read_lists_no_open_pull_request_by_title() {
     let text = repo_read(&forge, "GameCult/Lodur").unwrap();
     assert!(!text.contains("OPEN-PR-SENTINEL") && text.contains("- #2 Reflex: the knee bends first (merged, opened by nibu)") && text.contains("- #1 An idea let go (closed, opened by kiko)"), "{text}");
     assert!(forge.0.borrow().iter().any(|path| path.contains("pulls?state=closed")), "{:?}", forge.0.borrow());
-}
-
-/// K28 (map 16.24.3): a search of one repo's issues and pull requests by her words finds an older change by its title,
-/// and a search with nothing found is not found.
-#[test]
-fn k28_a_search_finds_an_older_change_by_her_words() {
-    assert_eq!(repo_target("GameCult/Bifrost?q=consent receipt").as_deref(), Some("GameCult/Bifrost?q=consent receipt"));
-    assert_eq!(repo_target("gamecult/Bifrost?q=consent   receipt").as_deref(), Some("GameCult/Bifrost?q=consent receipt"), "the org case-blind, the words spaced once");
-    assert_eq!(ReadRequest::Repo("GameCult/BIFROST?q=Consent  Receipt".into()).normal(), ReadRequest::Repo("gamecult/bifrost?q=consent receipt".into()).normal());
-    for bad in ["GameCult/Bifrost?q=", "GameCult/Bifrost?x=1", "GameCult/Bifrost?q=a&state=open", "GameCult/Bifrost?q=../x"] {
-        assert_eq!(repo_target(bad), None, "{bad}");
-    }
-    struct Forge(std::cell::RefCell<Vec<String>>, bool);
-    impl ForgeGet for Forge {
-        fn get(&self, path: &str) -> anyhow::Result<(u16, String)> {
-            self.0.borrow_mut().push(path.to_owned());
-            let found = if self.1 { serde_json::json!([{ "number": 89, "title": "Chat sign-in gates on a live consent receipt", "state": "closed", "pull_request": { "merged": true }, "user": { "login": "heimdall" }, "created_at": "2026-11-12T10:00:00Z" }]) } else { serde_json::json!([]) };
-            Ok((200, found.to_string()))
-        }
-    }
-    let forge = Forge(std::cell::RefCell::default(), true);
-    assert_eq!(repo_read(&forge, "GameCult/Bifrost?q=consent receipt").unwrap(), format!("- #89 Chat sign-in gates on a live consent receipt (pull request merged, opened by heimdall, 2026-11-12)
-{TITLES_ONLY}"));
-    assert_eq!(forge.0.borrow()[0], "/api/v1/repos/GameCult/Bifrost/issues?state=all&q=consent%20receipt&limit=10");
-    assert_eq!(repo_read(&Forge(std::cell::RefCell::default(), false), "GameCult/Bifrost?q=nothing here"), Err(ReadFailure::NotFound));
-    assert_eq!(ReadRequest::Repo("GameCult/Bifrost?q=consent receipt".into()).what(her()), "a search of GameCult/Bifrost for \"consent receipt\"");
 }
 
 /// Soul's R7: the fixture reads by normal form, and a search no entry records searches the titles of the repo's recorded
