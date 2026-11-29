@@ -1,5 +1,5 @@
-//! The Projector's narration, the Persona stage's continuation, and the judge that measures them: one tool-less
-//! connector call each.
+//! The Projector's narration, the Persona stage's turn, and the judge that measures them: one tool-less
+//! connector call each; and `KitModel::step`, the one call that hands back tool calls (the agent's, `agent`).
 //!
 //! `KitModel` is the stream organ's `KitProjector`, copied here when the stream was parked
 //! (`persona-only-divergence-parked`), so the Projector has one caller on the connector.
@@ -12,8 +12,8 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use chrono::Utc;
 use ghostlight_persona_projection::{PersonaPrompt, build_persona_prompt};
-use model_connector::{ConnectorClient, ConnectorClientError, FailureKind, InputItem, ProviderRequest, ReasoningEffort, Refusal, StopReason, TransportDisposition, TransportEventPayload, TransportInvocation, TransportOutcome};
-use serde::Serialize;
+use model_connector::{CacheRetention, ConnectorClient, ConnectorClientError, FailureKind, InputItem, ProviderRequest, ReasoningEffort, Refusal, StopReason, ToolDefinition, TransportDisposition, TransportEventPayload, TransportInvocation, TransportOutcome};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::select::{Forms, Packet, TurnKind, capitalized, named_pronouns, voiced};
@@ -89,7 +89,7 @@ pub struct Answer {
 }
 
 /// One turn's tokens, by the model that ran it, as the connector's receipt reports them.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spent {
     pub model: String,
     pub input_tokens: u64,
@@ -117,11 +117,46 @@ pub fn connector_key(credentials: &Path) -> Result<String> {
     Ok(key.trim().to_owned())
 }
 
-/// One tool-less connector turn by `caller` (her instance). Loopback only, as the kit is. Each call is its own
-/// conversation: nothing is carried from one to the next. The model is the tuning's, named per call.
+/// One connector call by `caller` (her instance). Loopback only, as the kit is. Each call is its own request: the
+/// conversation it carries is the caller's, and nothing is held here between calls. `ask` is its tool-less turn; `step`
+/// is the one call that hands back tool calls, the agent's (`agent`).
 pub struct KitModel {
     client: ConnectorClient,
     caller: String,
+}
+
+/// One tool call the model asked for, as the connector's transcript names it. `arguments` is the model's JSON text,
+/// unread here: the executor that owns the tool parses it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCall {
+    pub call_id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// One request of `KitModel::step`. `input` is the whole conversation, ending on user text or on a tool result; `tools`
+/// may be empty, which makes the turn tool-less. `retention` asks the provider to cache the input's prefix.
+pub struct StepRequest<'a> {
+    pub request_id: &'a str,
+    pub conversation_id: &'a str,
+    pub model: &'a str,
+    pub instructions: &'a str,
+    pub tools: &'a [ToolDefinition],
+    pub input: Vec<InputItem>,
+    pub retention: Option<CacheRetention>,
+    /// A JSON Schema object: a schema turn, answered with the structured output alone.
+    pub schema: Option<&'a str>,
+}
+
+/// What one call handed back: the items it adds to the conversation, verbatim and in order (text, tool calls and the
+/// reasoning states, replayed as they came), the text and the tool calls on their own, why it stopped, and what it cost.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stepped {
+    pub items: Vec<InputItem>,
+    pub text: String,
+    pub calls: Vec<ToolCall>,
+    pub stop: StopReason,
+    pub usage: Spent,
 }
 
 impl KitModel {
@@ -136,37 +171,58 @@ impl KitModel {
 }
 
 impl KitModel {
-    /// One connector turn of `model` over `input`: its text.
-    fn run(&self, request_id: &str, model: &str, input: Vec<InputItem>, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
-        let mut request = ProviderRequest::new(request_id, request_id, model, INSTRUCTIONS, MAX_OUTPUT_TOKENS);
-        let native: Vec<u8> = input.iter().flat_map(|item| match item {
-            InputItem::UserText { text } | InputItem::AssistantText { text } => text.as_bytes().to_vec(),
-            _ => Vec::new(),
-        }).collect();
-        request.input = input;
+    /// One connector call, whatever the model stopped on: a stop other than `EndTurn` is an answer here, with its `stop`,
+    /// for the caller to read. Tool choice is `auto`: `required` is refused on the models she runs. A refusal, a fault
+    /// before the provider and a provider failure are `Failed`, with the usage the connector reported.
+    pub fn step(&self, request: StepRequest<'_>) -> std::result::Result<Stepped, Failed> {
+        let model = request.model;
+        let native: Vec<u8> = request
+            .input
+            .iter()
+            .flat_map(|item| match item {
+                InputItem::UserText { text } | InputItem::AssistantText { text } => text.as_bytes().to_vec(),
+                InputItem::ToolCall { arguments, .. } => arguments.as_bytes().to_vec(),
+                InputItem::ToolResult { output, .. } => output.as_bytes().to_vec(),
+                InputItem::ReasoningState { .. } => Vec::new(),
+            })
+            .collect();
+        let mut provider = ProviderRequest::new(request.request_id, request.conversation_id, model, request.instructions, MAX_OUTPUT_TOKENS);
+        provider.input = request.input;
+        provider.tools = request.tools.to_vec();
+        provider.cache_retention = request.retention;
         // The claude connector passes it as `--json-schema` and returns the structured output alone; a schema turn
         // hands out no resume handle, which no schema stage here needs.
-        request.output_schema_json = schema.map(str::to_owned);
-        request.reasoning_effort = Some(ReasoningEffort::Low);
+        provider.output_schema_json = request.schema.map(str::to_owned);
+        provider.reasoning_effort = Some(ReasoningEffort::Low);
         let expires = u64::try_from(Utc::now().timestamp_millis()).unwrap_or_default() + INVOCATION_LIFE_MS;
-        let invocation = TransportInvocation::new(&self.caller, expires, Sha256::digest(&native).into(), request).map_err(|_| Failed::without_usage("the request is not a valid connector request"))?;
+        let invocation = TransportInvocation::new(&self.caller, expires, Sha256::digest(&native).into(), provider).map_err(|_| Failed::without_usage("the request is not a valid connector request"))?;
         let result = self.client.execute(&invocation).map_err(|fault| Failed { reason: format!("the connector did not answer: {fault}"), outage: client_outage(&fault), usage: None })?;
-        match result.disposition {
-            TransportDisposition::Refused(reason) => Err(Failed { reason: format!("the connector refused the call: {reason:?}"), outage: refusal_outage(&reason), usage: None }),
-            TransportDisposition::Transported { events, receipt } => match receipt.outcome {
-                TransportOutcome::Completed { stop_reason: StopReason::EndTurn, usage, .. } => {
-                    let mut text = String::new();
+        match &result.disposition {
+            TransportDisposition::Refused(reason) => Err(Failed { reason: format!("the connector refused the call: {reason:?}"), outage: refusal_outage(reason), usage: None }),
+            TransportDisposition::Transported { events, receipt } => match &receipt.outcome {
+                TransportOutcome::Completed { stop_reason, usage, .. } => {
+                    let (mut text, mut calls) = (String::new(), Vec::new());
                     for event in events {
-                        if let TransportEventPayload::TextDelta { text: delta } = event.payload {
-                            text.push_str(&delta);
+                        match &event.payload {
+                            TransportEventPayload::TextDelta { text: delta } => text.push_str(delta),
+                            TransportEventPayload::ToolCall { call_id, name, arguments } => calls.push(ToolCall { call_id: call_id.clone(), name: name.clone(), arguments: arguments.clone() }),
+                            TransportEventPayload::ReasoningState { .. } => {}
                         }
                     }
-                    Ok(Answer { text, usage: Some(spent(model, &usage)) })
+                    Ok(Stepped { items: result.transcript_items(), text, calls, stop: *stop_reason, usage: spent(model, usage) })
                 }
-                TransportOutcome::Completed { stop_reason, usage, .. } => Err(Failed { reason: format!("the model's turn ended early: {stop_reason:?}"), outage: false, usage: Some(spent(model, &usage)) }),
-                TransportOutcome::Failed { kind, usage, .. } => Err(Failed { reason: format!("the provider failed the call: {kind:?}"), outage: failure_outage(&kind), usage: usage.as_ref().map(|usage| spent(model, usage)) }),
+                TransportOutcome::Failed { kind, usage, .. } => Err(Failed { reason: format!("the provider failed the call: {kind:?}"), outage: failure_outage(kind), usage: usage.as_ref().map(|usage| spent(model, usage)) }),
             },
         }
+    }
+
+    /// A tool-less turn that must end: `step` with no tools, and any other stop is a failure that keeps its usage.
+    fn run(&self, request_id: &str, model: &str, input: Vec<InputItem>, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
+        let stepped = self.step(StepRequest { request_id, conversation_id: request_id, model, instructions: INSTRUCTIONS, tools: &[], input, retention: None, schema })?;
+        if stepped.stop != StopReason::EndTurn || !stepped.calls.is_empty() {
+            return Err(Failed { reason: format!("the model's turn ended early: {:?}", stepped.stop), outage: false, usage: Some(stepped.usage) });
+        }
+        Ok(Answer { text: stepped.text, usage: Some(stepped.usage) })
     }
 }
 

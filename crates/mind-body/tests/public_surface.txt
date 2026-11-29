@@ -259,7 +259,7 @@ mind_body::projection: pub trait MouthReader { fn pending (& self) -> Result < C
 mind_body::projection: pub trait PersonaSource { fn persona (& self) -> Result < (Value , String) > ; }
 mind_body::projection: pub trait PersonaStore : PersonaSource { fn put (& self , state : & Value , expected_updated_at : Option < & str > , session : & str) -> Result < Put > ; }
 mind_body::projection: pub use domain :: { DomainFacts , DomainSource , HttpForge , MindDomain } ;
-mind_body::projection: pub use narrate :: { Answer , Failed , KitModel , Model , Spent , connector_key } ;
+mind_body::projection: pub use narrate :: { Answer , Failed , KitModel , Model , Spent , StepRequest , Stepped , ToolCall , connector_key } ;
 mind_body::projection: pub use read :: { LiveReads , ReadFailure , ReadFixture , ReadRequest , ReadSource } ;
 mind_body::projection: pub use select :: TurnKind ;
 mind_body::projection: pub use tuning :: { TUNING_FILE , TUNING_ROOT } ;
@@ -298,13 +298,17 @@ mind_body::projection::narrate: fn connector_key (credentials : & Path) -> Resul
 mind_body::projection::narrate: impl Failed
 mind_body::projection::narrate: impl KitModel
 mind_body::projection::narrate: impl KitModel: fn open (endpoint : SocketAddr , connection_key : String , caller : & str , timeout : Duration) -> Result < Self >
+mind_body::projection::narrate: impl KitModel: fn step (& self , request : StepRequest < '_ >) -> std :: result :: Result < Stepped , Failed >
 mind_body::projection::narrate: impl Model for KitModel
 mind_body::projection::narrate: impl std :: fmt :: Display for Failed
 mind_body::projection::narrate: pub trait Model { fn ask (& self , request_id : & str , model : & str , prompt : & str , schema : Option < & str >) -> std :: result :: Result < Answer , Failed > ; }
 mind_body::projection::narrate: struct Answer # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[text: String, usage: Option < Spent >]
 mind_body::projection::narrate: struct Failed # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[reason: String, outage: bool, usage: Option < Spent >]
 mind_body::projection::narrate: struct KitModel  pub-fields[]
-mind_body::projection::narrate: struct Spent # [derive (Clone , Debug , PartialEq , Eq , Serialize)] pub-fields[model: String, input_tokens: u64, output_tokens: u64, cache_read_tokens: u64, cache_write_tokens: u64, reasoning_tokens: Option < u64 >]
+mind_body::projection::narrate: struct Spent # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[model: String, input_tokens: u64, output_tokens: u64, cache_read_tokens: u64, cache_write_tokens: u64, reasoning_tokens: Option < u64 >]
+mind_body::projection::narrate: struct StepRequest< 'a >  pub-fields[request_id: & 'a str, conversation_id: & 'a str, model: & 'a str, instructions: & 'a str, tools: & 'a [ToolDefinition], input: Vec < InputItem >, retention: Option < CacheRetention >, schema: Option < & 'a str >]
+mind_body::projection::narrate: struct Stepped # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[items: Vec < InputItem >, text: String, calls: Vec < ToolCall >, stop: StopReason, usage: Spent]
+mind_body::projection::narrate: struct ToolCall # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[call_id: String, name: String, arguments: String]
 mind_body::projection::outcome: impl Outcome
 mind_body::projection::outcome: impl Part
 mind_body::projection::outcome: impl Refusal

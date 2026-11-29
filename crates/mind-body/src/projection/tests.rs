@@ -1025,6 +1025,58 @@ fn kit(backend: Arc<Scripted>, allowed: &str) -> (KitModel, tempfile::TempDir) {
     (KitModel::open(endpoint, KIT_KEY.into(), INSTANCE, Duration::from_secs(5)).unwrap(), root)
 }
 
+/// The agent's call over a real kit: the request carries the tools, the cache retention and `auto` choice, and a model that
+/// asks for a tool comes back as its calls, its stop and the items to replay, where `ask` would call it a failure.
+#[test]
+fn a_kit_step_hands_back_tool_calls_and_the_items_to_replay() {
+    struct Calling {
+        seen: Mutex<Vec<ProviderRequest>>,
+    }
+    impl ProviderBackend for Calling {
+        fn ready(&self) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn provider(&self) -> &str {
+            "anthropic-messages"
+        }
+        fn execute(&self, call: &ProviderCall) -> TransportResult {
+            self.seen.lock().unwrap().push(call.request().clone());
+            let usage = Usage { input_tokens: 3, cache_read_tokens: 2, cache_write_tokens: 1, output_tokens: 4, reasoning_tokens: None };
+            let events = vec![
+                TransportEvent { sequence: 0, payload: TransportEventPayload::TextDelta { text: "Let me say it.".into() } },
+                TransportEvent { sequence: 1, payload: TransportEventPayload::ToolCall { call_id: "toolu_1".into(), name: "say".into(), arguments: "{\"text\":\"hi\"}".into() } },
+            ];
+            call.transported(events, TransportOutcome::Completed { provider_response_id: Some("msg-1".into()), stop_reason: StopReason::ToolUse, usage })
+        }
+    }
+    let backend = Arc::new(Calling { seen: Mutex::default() });
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let admission = CallerAdmission::new(INSTANCE, KIT_KEY, 1, [KIT_MODEL.to_owned()], 2, 64 * 1024, 4096).unwrap();
+    let limits = ServeLimits { max_frame_bytes: 512 * 1024, max_connections: 8, socket_timeout_ms: 5000, max_expiry_skew_ms: 300_000 };
+    let store = root.path().join("replay.cc");
+    let served = Arc::clone(&backend);
+    std::thread::spawn(move || serve_kit(listener, limits, vec![admission], &store, served));
+    let model = KitModel::open(endpoint, KIT_KEY.into(), INSTANCE, Duration::from_secs(5)).unwrap();
+
+    let tools = [model_connector::ToolDefinition { name: "say".into(), description: "Say a line.".into(), parameters_json: "{\"type\":\"object\"}".into() }];
+    let input = vec![InputItem::UserText { text: "She means to answer.".into() }];
+    let stepped = model.step(StepRequest { request_id: "agent-1", conversation_id: "agent-c", model: KIT_MODEL, instructions: "You act for her.", tools: &tools, input: input.clone(), retention: Some(model_connector::CacheRetention::Long), schema: None }).unwrap();
+    assert_eq!((stepped.stop, stepped.text.as_str()), (StopReason::ToolUse, "Let me say it."));
+    assert_eq!(stepped.calls, [ToolCall { call_id: "toolu_1".into(), name: "say".into(), arguments: "{\"text\":\"hi\"}".into() }]);
+    assert_eq!(stepped.items, [InputItem::AssistantText { text: "Let me say it.".into() }, InputItem::ToolCall { call_id: "toolu_1".into(), name: "say".into(), arguments: "{\"text\":\"hi\"}".into() }]);
+    assert_eq!(stepped.usage, Spent { model: KIT_MODEL.into(), input_tokens: 3, output_tokens: 4, cache_read_tokens: 2, cache_write_tokens: 1, reasoning_tokens: None });
+    {
+        let seen = backend.seen.lock().unwrap();
+        assert_eq!((seen[0].tools.clone(), seen[0].tool_choice, seen[0].cache_retention, seen[0].conversation_id.as_str()), (tools.to_vec(), model_connector::ToolChoice::Auto, Some(model_connector::CacheRetention::Long), "agent-c"));
+        assert_eq!(seen[0].input, input);
+    }
+    // The tool-less turns have no use for a tool call: the same answer is a named failure there, with its usage.
+    let failed = model.ask("id-ask", KIT_MODEL, "p", None).unwrap_err();
+    assert!(failed.reason.contains("ended early") && failed.usage.is_some(), "{failed:?}");
+}
+
 #[test]
 fn a_kit_refusal_or_a_cut_short_turn_is_a_fault() {
     let backend = Scripted::ending(StopReason::EndTurn, &["Never said."]);

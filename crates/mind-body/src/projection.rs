@@ -46,7 +46,7 @@ use crate::chat_client::{Chat, ChatPending, Form, ReplyLink};
 use crate::heartbeat::HeartbeatView;
 
 pub use domain::{DomainFacts, DomainSource, HttpForge, MindDomain};
-pub use narrate::{Answer, Failed, KitModel, Model, Spent, connector_key};
+pub use narrate::{Answer, Failed, KitModel, Model, Spent, StepRequest, Stepped, ToolCall, connector_key};
 pub use read::{LiveReads, ReadFailure, ReadFixture, ReadRequest, ReadSource};
 pub use select::TurnKind;
 pub(crate) use commit::apply as apply_commit;
