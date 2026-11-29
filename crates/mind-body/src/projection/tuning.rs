@@ -153,7 +153,19 @@ pub struct Price {
     pub input: f64,
     pub output: f64,
     pub cache_read: f64,
-    pub cache_write: f64,
+    /// A write to the 5-minute cache, and to the 1-hour cache.
+    pub cache_write_short: f64,
+    pub cache_write_long: f64,
+}
+
+impl Price {
+    /// What a million tokens written to the cache of `retention` cost.
+    pub(crate) fn cache_write(self, retention: CacheRetention) -> f64 {
+        match retention {
+            CacheRetention::Short => self.cache_write_short,
+            CacheRetention::Long => self.cache_write_long,
+        }
+    }
 }
 
 impl Default for CacheTtl {
@@ -164,8 +176,8 @@ impl Default for CacheTtl {
 
 impl Default for AgentTuning {
     fn default() -> Self {
-        // Sonnet-class at the map's prices; a cache write is priced at the one-hour rate whatever the retention, so a cap errs high.
-        let sonnet = Price { input: 2.0, output: 10.0, cache_read: 0.2, cache_write: 4.0 };
+        // Claude Sonnet 5.5 at the pricing page (platform.claude.com, 2026-11-29): $2 in, $10 out, $0.10 a cache hit, $2.50 a 5-minute write, $4 a 1-hour write.
+        let sonnet = Price { input: 2.0, output: 10.0, cache_read: 0.10, cache_write_short: 2.50, cache_write_long: 4.0 };
         Self {
             model: "claude-sonnet-5-5".into(),
             tool_calls: 8,
@@ -185,7 +197,7 @@ impl AgentTuning {
     /// The price of `model`'s tokens, USD per call: the table's entry, or the dearest entry when the model is not listed.
     pub(crate) fn price(&self, model: &str) -> Price {
         self.prices.get(model).copied().unwrap_or_else(|| {
-            self.prices.values().copied().fold(Price { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0 }, |a, b| Price { input: a.input.max(b.input), output: a.output.max(b.output), cache_read: a.cache_read.max(b.cache_read), cache_write: a.cache_write.max(b.cache_write) })
+            self.prices.values().copied().fold(Price { input: 0.0, output: 0.0, cache_read: 0.0, cache_write_short: 0.0, cache_write_long: 0.0 }, |a, b| Price { input: a.input.max(b.input), output: a.output.max(b.output), cache_read: a.cache_read.max(b.cache_read), cache_write_short: a.cache_write_short.max(b.cache_write_short), cache_write_long: a.cache_write_long.max(b.cache_write_long) })
         })
     }
 
@@ -205,7 +217,7 @@ impl AgentTuning {
             bail!("agent.prices has no entry for agent.model {}: a cap cannot be priced without one", self.model);
         }
         for (model, price) in &self.prices {
-            if ![price.input, price.output, price.cache_read, price.cache_write].iter().all(|usd| usd.is_finite() && *usd >= 0.0) {
+            if ![price.input, price.output, price.cache_read, price.cache_write_short, price.cache_write_long].iter().all(|usd| usd.is_finite() && *usd >= 0.0) {
                 bail!("agent.prices.{model} must be finite and not negative");
             }
         }

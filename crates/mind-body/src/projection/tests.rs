@@ -732,7 +732,8 @@ retention = \"short\"
 input = 5.0
 output = 25.0
 cache_read = 0.5
-cache_write = 10.0
+cache_write_short = 6.25
+cache_write_long = 10.0
 ").unwrap();
     let agent = tuning::load(&path).unwrap().tuning.agent;
     assert_eq!((agent.model.as_str(), agent.retention, agent.prices["claude-opus-5-5"].output), ("claude-opus-5-5", model_connector::CacheRetention::Short, 25.0));
@@ -773,6 +774,43 @@ fn a_value_out_of_range_refuses_the_tuning() {
         let fault = format!("{:#}", tuning::load(&path).unwrap_err());
         assert!(fault.contains(names), "{body:?}: {fault}");
     }
+}
+
+#[test]
+fn a_value_out_of_range_refuses_the_agent_tuning() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(TUNING_FILE);
+    let price = "[agent.prices.claude-sonnet-5-5]\ninput = 2.0\noutput = 10.0\ncache_read = 0.1\ncache_write_short = 2.5\ncache_write_long = 4.0\n";
+    for (body, names) in [
+        ("[agent]\nmodel = \" \"\n".to_owned(), "agent.model must name a model"),
+        ("[agent]\nmodel = \"claude-unpriced\"\n".to_owned(), "agent.prices has no entry"),
+        (price.replace("input = 2.0", "input = -1.0"), "must be finite and not negative"),
+        (price.replace("output = 10.0", "output = inf"), "must be finite and not negative"),
+        (price.replace("cache_write_long = 4.0", "cache_write_long = nan"), "must be finite and not negative"),
+        ("[agent]\ntool_calls = 0\n".to_owned(), "agent.tool_calls and agent.model_calls"),
+        ("[agent]\ntool_calls = 33\n".to_owned(), "agent.tool_calls and agent.model_calls"),
+        ("[agent]\nmodel_calls = 0\n".to_owned(), "agent.tool_calls and agent.model_calls"),
+        ("[agent]\nmodel_calls = 33\n".to_owned(), "agent.tool_calls and agent.model_calls"),
+        ("[agent]\nwake_usd = 0.0\n".to_owned(), "agent.wake_usd must be above 0"),
+        ("[agent]\nwake_usd = -1.0\n".to_owned(), "agent.wake_usd must be above 0"),
+        ("[agent]\nwake_usd = inf\n".to_owned(), "agent.wake_usd must be above 0"),
+        ("[agent]\nwake_usd = 5.5\nday_usd = 20.0\n".to_owned(), "agent.wake_usd must be above 0"),
+        ("[agent]\nday_usd = 0.0\n".to_owned(), "agent.day_usd must be above 0"),
+        ("[agent]\nday_usd = -1.0\n".to_owned(), "agent.day_usd must be above 0"),
+        ("[agent]\nday_usd = 50.5\n".to_owned(), "agent.day_usd must be above 0"),
+        ("[agent]\nwake_usd = 2.0\nday_usd = 1.0\n".to_owned(), "agent.wake_usd must be at most agent.day_usd"),
+        ("[agent]\nmax_session_tokens = 0\n".to_owned(), "agent.max_session_tokens and agent.cache_min_tokens"),
+        ("[agent]\ncache_min_tokens = 0\n".to_owned(), "agent.max_session_tokens and agent.cache_min_tokens"),
+        ("[agent.ttl_s]\nshort = 60\n".to_owned(), "agent.ttl_s must be above 60"),
+        ("[agent.ttl_s]\nlong = 60\n".to_owned(), "agent.ttl_s must be above 60"),
+    ] {
+        std::fs::write(&path, &body).unwrap();
+        let fault = format!("{:#}", tuning::load(&path).unwrap_err());
+        assert!(fault.contains(names), "{body:?}: {fault}");
+    }
+    // The edges that load: a day cap that is the wake cap, the least ttl, the most calls.
+    std::fs::write(&path, "[agent]\nwake_usd = 1.0\nday_usd = 1.0\ntool_calls = 32\nmodel_calls = 1\n\n[agent.ttl_s]\nshort = 61\nlong = 61\n").unwrap();
+    assert!(tuning::load(&path).is_ok());
 }
 
 #[test]
@@ -1001,7 +1039,7 @@ fn a_given_state_is_projected_without_reading_the_stored_one() {
 // ---------------------------------------------------------------------------------------------
 // KitModel against a real kit server (ported with it from the stream organ).
 
-use model_connector::{CallerAdmission, ProviderBackend, ProviderCall, ProviderRequest, ServeLimits, StopReason, TransportEvent, TransportEventPayload, TransportOutcome, TransportResult, Usage, serve as serve_kit};
+use model_connector::{CallerAdmission, InputItem, ProviderBackend, ProviderCall, ProviderRequest, ServeLimits, StopReason, TransportEvent, TransportEventPayload, TransportOutcome, TransportResult, Usage, serve as serve_kit};
 
 const KIT_KEY: &str = "projector-test-key";
 const KIT_MODEL: &str = "claude-haiku-5-5";
@@ -1065,7 +1103,8 @@ fn a_kit_step_hands_back_tool_calls_and_the_items_to_replay() {
             let usage = Usage { input_tokens: 3, cache_read_tokens: 2, cache_write_tokens: 1, output_tokens: 4, reasoning_tokens: None };
             let events = vec![
                 TransportEvent { sequence: 0, payload: TransportEventPayload::TextDelta { text: "Let me say it.".into() } },
-                TransportEvent { sequence: 1, payload: TransportEventPayload::ToolCall { call_id: "toolu_1".into(), name: "say".into(), arguments: "{\"text\":\"hi\"}".into() } },
+                TransportEvent { sequence: 1, payload: TransportEventPayload::ReasoningState { state: vec![7, 7, 7] } },
+                TransportEvent { sequence: 2, payload: TransportEventPayload::ToolCall { call_id: "toolu_1".into(), name: "say".into(), arguments: "{\"text\":\"hi\"}".into() } },
             ];
             call.transported(events, TransportOutcome::Completed { provider_response_id: Some("msg-1".into()), stop_reason: StopReason::ToolUse, usage })
         }
@@ -1086,7 +1125,7 @@ fn a_kit_step_hands_back_tool_calls_and_the_items_to_replay() {
     let stepped = model.step(StepRequest { request_id: "agent-1", conversation_id: "agent-c", model: KIT_MODEL, instructions: "You act for her.", tools: &tools, input: input.clone(), retention: Some(model_connector::CacheRetention::Long), schema: None }).unwrap();
     assert_eq!((stepped.stop, stepped.text.as_str()), (StopReason::ToolUse, "Let me say it."));
     assert_eq!(stepped.calls, [ToolCall { call_id: "toolu_1".into(), name: "say".into(), arguments: "{\"text\":\"hi\"}".into() }]);
-    assert_eq!(stepped.items, [InputItem::AssistantText { text: "Let me say it.".into() }, InputItem::ToolCall { call_id: "toolu_1".into(), name: "say".into(), arguments: "{\"text\":\"hi\"}".into() }]);
+    assert_eq!(stepped.items, [InputItem::AssistantText { text: "Let me say it.".into() }, InputItem::ReasoningState { provider: "anthropic-messages".into(), model: KIT_MODEL.into(), state: vec![7, 7, 7] }, InputItem::ToolCall { call_id: "toolu_1".into(), name: "say".into(), arguments: "{\"text\":\"hi\"}".into() }]);
     assert_eq!(stepped.usage, Spent { model: KIT_MODEL.into(), input_tokens: 3, output_tokens: 4, cache_read_tokens: 2, cache_write_tokens: 1, reasoning_tokens: None });
     {
         let seen = backend.seen.lock().unwrap();
@@ -1096,6 +1135,23 @@ fn a_kit_step_hands_back_tool_calls_and_the_items_to_replay() {
     // The tool-less turns have no use for a tool call: the same answer is a named failure there, with its usage.
     let failed = model.ask("id-ask", KIT_MODEL, "p", None).unwrap_err();
     assert!(failed.reason.contains("ended early") && failed.usage.is_some(), "{failed:?}");
+}
+
+#[test]
+fn a_kit_ask_is_one_tool_less_turn_by_her_instance() {
+    let backend = Scripted::ending(StopReason::EndTurn, &["I turn ", "it over."]);
+    let (model, _root) = kit(Arc::clone(&backend), KIT_MODEL);
+    let id = "mind-persona:eureka:project:a:1:1";
+    let answer = model.ask(id, KIT_MODEL, "The projector prompt.", None).unwrap();
+    assert_eq!(answer.text, "I turn it over.");
+    assert_eq!(answer.usage, Some(Spent { model: KIT_MODEL.into(), input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: None }), "the receipt's usage, by the model that ran");
+    let seen = backend.seen.lock().unwrap();
+    let (caller, request) = &seen[0];
+    assert_eq!(caller, INSTANCE);
+    assert_eq!((request.request_id.as_str(), request.conversation_id.as_str(), request.model.as_str()), (id, id, KIT_MODEL));
+    assert_eq!(request.input, [InputItem::UserText { text: "The projector prompt.".into() }]);
+    assert_eq!((request.instructions.as_str(), request.reasoning_effort, request.max_output_tokens), (super::narrate::INSTRUCTIONS, Some(model_connector::ReasoningEffort::Low), super::narrate::MAX_OUTPUT_TOKENS));
+    assert!(request.tools.is_empty() && request.output_schema_json.is_none());
 }
 
 #[test]

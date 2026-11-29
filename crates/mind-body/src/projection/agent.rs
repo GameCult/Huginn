@@ -11,7 +11,14 @@
 //! The bounds are enforced here, before each call: tool calls, model calls and spend per wake, and spend per Mind per UTC
 //! day. The day's spend is read back from her trace's `call` rows and priced by the tuning's table, so it survives a restart
 //! and no other store holds it. Past a bound the loop ends with a `cap` receipt; a call is never made past one.
+//!
+//! The day's sum fails closed. A `call` row is written before its call is made, holding the call's place in the day at the
+//! worst case (`unmetered_usd`, the wake's cap); a `settle` row after it names the usage, and the call is priced by that
+//! instead. So a trace that cannot be read, or cannot take the `call` row, makes no call; a `settle` row that cannot be
+//! written ends the wake with its call still at the worst case; and a call whose usage is not known, a failed one that
+//! reports none included, is charged the worst case and never nothing.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
@@ -56,10 +63,32 @@ pub enum Status {
 }
 
 /// One tool call's receipt: the tool, its status and its fields. There is no way to make one without a status, and the
-/// fields are private, so a receipt is built by `new` or not at all:
+/// fields are private, so a receipt is built by `new` or not at all. Each example below is complete, so that privacy is the one
+/// thing it can fail on: a literal that names every field, a read of a field and a write to one.
 ///
 /// ```compile_fail
-/// let _ = mind_body::projection::agent::Receipt { tool: "say".into(), fields: Default::default() };
+/// use mind_body::projection::agent::{Receipt, Status};
+/// let _ = Receipt { tool: "say".into(), status: Status::Ok, fields: Default::default() };
+/// ```
+///
+/// ```compile_fail
+/// use mind_body::projection::agent::{Receipt, Status};
+/// let receipt = Receipt::new("say", Status::Ok, serde_json::json!({}));
+/// let _ = receipt.status;
+/// ```
+///
+/// ```compile_fail
+/// use mind_body::projection::agent::{Receipt, Status};
+/// let mut receipt = Receipt::new("say", Status::Ok, serde_json::json!({}));
+/// receipt.status = Status::Refused;
+/// ```
+///
+/// The same lines compile once they go through the methods:
+///
+/// ```
+/// use mind_body::projection::agent::{Receipt, Status};
+/// let receipt = Receipt::new("say", Status::Ok, serde_json::json!({}));
+/// assert_eq!((receipt.tool(), receipt.status()), ("say", Status::Ok));
 /// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct Receipt {
@@ -273,7 +302,8 @@ When nothing needs doing, end your turn without acting."
 }
 
 /// Runs one agent turn. Day cap first, then the session's freshness, then the loop; see the module's text. A bug in the
-/// caller (two executors defining one tool, an empty input) is an `Err`; everything the world does is in `Turn::ended`.
+/// caller (two executors defining one tool, an empty input) is an `Err`; everything the world does, her own trace
+/// failing included, is in `Turn::ended`.
 pub fn step(agent: &Agent<'_>, wake: &Wake<'_>) -> Result<Turn> {
     if wake.input.trim().is_empty() {
         bail!("a wake with no input");
@@ -289,20 +319,26 @@ pub fn step(agent: &Agent<'_>, wake: &Wake<'_>) -> Result<Turn> {
             tools.push(definition);
         }
     }
-    let bounds = agent.bounds;
-    let digest = digest_of(&bounds.model, wake.instructions, &tools);
-    let mut run = Run { agent, wake, receipts: Vec::new(), usd: 0.0, model_calls: 0, tool_calls: 0 };
+    let digest = digest_of(&agent.bounds.model, wake.instructions, &tools);
+    let mut run = Run { agent, wake, receipts: Vec::new(), usd: 0.0, model_calls: 0, tool_calls: 0, text: String::new() };
+    let ended = drive(&mut run, &tools, &owners, &digest).unwrap_or_else(Ended::Failed);
+    Ok(run.turn(ended))
+}
 
+/// The loop. A fault in her own trace or session store is an `Err` from anywhere in it, and ends the turn: no call is made
+/// that her trace has not first been able to record (the `call` row written before it).
+fn drive(run: &mut Run<'_>, tools: &[ToolDefinition], owners: &[(String, usize)], digest: &str) -> std::result::Result<Ended, Failed> {
+    let (agent, wake) = (run.agent, run.wake);
+    let bounds = agent.bounds;
     let now = (agent.clock)();
-    let day_before = day_usd(&agent.ledger.rows()?, now, bounds);
+    let day_before = day_usd(&agent.ledger.rows().map_err(|fault| ledger_failed(&fault))?, now, bounds);
     if day_before >= bounds.day_usd {
-        let ended = run.cap(Cap::DaySpend, day_before)?;
-        return Ok(run.turn(ended, String::new()));
+        return run.cap(Cap::DaySpend, day_before);
     }
 
     // The session as it stands, or the reason it cannot be trusted.
     let kept = match agent.session.load() {
-        Ok(Some(held)) => match stale(&held, &digest, now, bounds) {
+        Ok(Some(held)) => match stale(&held, digest, now, bounds) {
             Some(why) => {
                 run.discard(why)?;
                 None
@@ -323,7 +359,6 @@ pub fn step(agent: &Agent<'_>, wake: &Wake<'_>) -> Result<Turn> {
     items.push(InputItem::UserText { text: wake.input.to_owned() });
 
     let conversation = format!("agent-{}", created_at.timestamp());
-    let mut text = String::new();
     let mut cold = false;
     let ended = loop {
         if run.model_calls >= bounds.model_calls {
@@ -336,28 +371,24 @@ pub fn step(agent: &Agent<'_>, wake: &Wake<'_>) -> Result<Turn> {
             break run.cap(Cap::DaySpend, day_before + run.usd)?;
         }
         let request_id = format!("{}-m{}", wake.id, run.model_calls + 1);
-        let answer = agent.model.step(StepRequest { request_id: &request_id, conversation_id: &conversation, model: &bounds.model, instructions: wake.instructions, tools: &tools, input: items.clone(), retention: Some(bounds.retention), schema: None });
+        // The row comes first: it holds the call's place in the day's spend at the worst case, and a trace that cannot take it is a call not made.
+        run.record(json!({ "agent": "call", "at": (agent.clock)().to_rfc3339(), "wake": wake.id, "call": request_id, "model": bounds.model }))?;
+        let answer = agent.model.step(StepRequest { request_id: &request_id, conversation_id: &conversation, model: &bounds.model, instructions: wake.instructions, tools, input: items.clone(), retention: Some(bounds.retention), schema: None });
         let stepped = match answer {
             Ok(stepped) => stepped,
             Err(failed) => {
-                if let Some(usage) = &failed.usage {
-                    run.usd += price(bounds, usage);
-                }
-                let row = json!({ "agent": "call", "at": (agent.clock)().to_rfc3339(), "wake": wake.id, "model": bounds.model, "usage": failed.usage, "failed": failed.reason });
-                if let Err(fault) = agent.ledger.append(row) {
-                    break Ended::Failed(ledger_failed(&fault));
-                }
-                break Ended::Failed(failed);
+                // A failure that reports no usage is charged at the worst case, never at nothing.
+                let usd = failed.usage.as_ref().map_or_else(|| unmetered_usd(bounds), |usage| price(bounds, usage));
+                run.usd += usd;
+                run.record(json!({ "agent": "settle", "at": (agent.clock)().to_rfc3339(), "wake": wake.id, "call": request_id, "usage": failed.usage, "usd": usd, "failed": failed.reason }))?;
+                return Ok(Ended::Failed(failed));
             }
         };
         run.model_calls += 1;
         let cost = price(bounds, &stepped.usage);
         run.usd += cost;
         let at = (agent.clock)();
-        let row = json!({ "agent": "call", "at": at.to_rfc3339(), "wake": wake.id, "model": bounds.model, "usage": stepped.usage, "usd": cost, "stop": format!("{:?}", stepped.stop) });
-        if let Err(fault) = agent.ledger.append(row) {
-            break Ended::Failed(ledger_failed(&fault));
-        }
+        run.record(json!({ "agent": "settle", "at": at.to_rfc3339(), "wake": wake.id, "call": request_id, "usage": stepped.usage, "usd": cost, "stop": format!("{:?}", stepped.stop) }))?;
         // Observed: a prefix the provider should hold was read as nothing, so the cache is gone. The wake finishes on what it has.
         if warm_prefix >= bounds.cache_min_tokens && stepped.usage.cache_read_tokens == 0 {
             cold = true;
@@ -366,23 +397,20 @@ pub fn step(agent: &Agent<'_>, wake: &Wake<'_>) -> Result<Turn> {
         last_usage = Some(stepped.usage.clone());
         items.extend(stepped.items.iter().cloned());
         if !stepped.text.is_empty() {
-            text.clone_from(&stepped.text);
+            run.text.clone_from(&stepped.text);
         }
-        let held = Session { items: items.clone(), digest: digest.clone(), retention: bounds.retention, created_at, last_call_at: at, last_usage: last_usage.clone() };
-        if let Err(fault) = agent.session.save(&held) {
-            break Ended::Failed(ledger_failed(&fault));
-        }
+        let held = |items: &[InputItem]| Session { items: items.to_vec(), digest: digest.to_owned(), retention: bounds.retention, created_at, last_call_at: at, last_usage: last_usage.clone() };
+        agent.session.save(&held(&items)).map_err(|fault| ledger_failed(&fault))?;
         match (stepped.stop, stepped.calls.is_empty()) {
             (StopReason::EndTurn, true) => break Ended::EndTurn,
             (StopReason::ToolUse, false) => {}
             (stop, _) => {
                 // A stop the loop cannot continue from, or a tool call cut short: nothing in the session can be trusted past it.
                 run.discard("stopped")?;
-                break Ended::Failed(Failed { reason: format!("the agent's turn ended early: {stop:?}"), outage: false, usage: None });
+                return Ok(Ended::Failed(Failed { reason: format!("the agent's turn ended early: {stop:?}"), outage: false, usage: None }));
             }
         }
         let mut over = false;
-        let mut broke = None;
         for call in &stepped.calls {
             let receipt = if run.tool_calls >= bounds.tool_calls {
                 over = true;
@@ -394,20 +422,11 @@ pub fn step(agent: &Agent<'_>, wake: &Wake<'_>) -> Result<Turn> {
                     None => Receipt::new(&call.name, Status::Refused, json!({ "reason": "no such tool" })),
                 }
             };
-            if let Err(fault) = run.receipt(receipt.clone()) {
-                broke = Some(Ended::Failed(ledger_failed(&fault)));
-                break;
-            }
+            // A receipt that cannot be written ends the turn with its call lacking a result in the session: the next start discards it.
+            run.receipt(receipt.clone())?;
             items.push(InputItem::ToolResult { call_id: call.call_id.clone(), output: receipt.json().to_string() });
         }
-        if let Some(ended) = broke {
-            // A call without its result in the session: the next start discards it.
-            break ended;
-        }
-        let held = Session { items: items.clone(), digest: digest.clone(), retention: bounds.retention, created_at, last_call_at: at, last_usage: last_usage.clone() };
-        if let Err(fault) = agent.session.save(&held) {
-            break Ended::Failed(ledger_failed(&fault));
-        }
+        agent.session.save(&held(&items)).map_err(|fault| ledger_failed(&fault))?;
         if over {
             break run.cap(Cap::ToolCalls, bounds.tool_calls as f64)?;
         }
@@ -415,7 +434,7 @@ pub fn step(agent: &Agent<'_>, wake: &Wake<'_>) -> Result<Turn> {
     if cold {
         run.discard("cache_miss")?;
     }
-    Ok(run.turn(ended, text))
+    Ok(ended)
 }
 
 /// The loop's running account: what the turn has earned and spent so far.
@@ -426,31 +445,36 @@ struct Run<'a> {
     usd: f64,
     model_calls: usize,
     tool_calls: usize,
+    text: String,
 }
 
 impl Run<'_> {
+    /// One row in her trace; a trace that cannot take it is the turn's failure.
+    fn record(&self, row: Value) -> std::result::Result<(), Failed> {
+        self.agent.ledger.append(row).map_err(|fault| ledger_failed(&fault))
+    }
+
     /// A receipt is a row in her trace first, and then the turn's.
-    fn receipt(&mut self, receipt: Receipt) -> Result<()> {
-        let row = json!({ "agent": "receipt", "at": (self.agent.clock)().to_rfc3339(), "wake": self.wake.id, "receipt": receipt.json() });
-        self.agent.ledger.append(row)?;
+    fn receipt(&mut self, receipt: Receipt) -> std::result::Result<(), Failed> {
+        self.record(json!({ "agent": "receipt", "at": (self.agent.clock)().to_rfc3339(), "wake": self.wake.id, "receipt": receipt.json() }))?;
         self.receipts.push(receipt);
         Ok(())
     }
 
     /// The bound that ended the loop, as a `cap` receipt of the loop's own.
-    fn cap(&mut self, cap: Cap, reached: f64) -> Result<Ended> {
+    fn cap(&mut self, cap: Cap, reached: f64) -> std::result::Result<Ended, Failed> {
         self.receipt(Receipt::new("agent", Status::Cap, json!({ "cap": cap.name(), "reached": reached })))?;
         Ok(Ended::Cap(cap))
     }
 
     /// Forget the session, and say why in her trace.
-    fn discard(&mut self, why: &str) -> Result<()> {
-        self.agent.session.discard()?;
-        self.agent.ledger.append(json!({ "agent": "session_discarded", "at": (self.agent.clock)().to_rfc3339(), "wake": self.wake.id, "why": why }))
+    fn discard(&mut self, why: &str) -> std::result::Result<(), Failed> {
+        self.agent.session.discard().map_err(|fault| ledger_failed(&fault))?;
+        self.record(json!({ "agent": "session_discarded", "at": (self.agent.clock)().to_rfc3339(), "wake": self.wake.id, "why": why }))
     }
 
-    fn turn(self, ended: Ended, text: String) -> Turn {
-        Turn { ended, text, receipts: self.receipts, model_calls: self.model_calls, tool_calls: self.tool_calls, usd: self.usd }
+    fn turn(self, ended: Ended) -> Turn {
+        Turn { ended, text: self.text, receipts: self.receipts, model_calls: self.model_calls, tool_calls: self.tool_calls, usd: self.usd }
     }
 }
 
@@ -464,20 +488,31 @@ fn prompt_tokens(usage: &Spent) -> u64 {
     usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens
 }
 
-/// What `usage` costs, USD, by the tuning's table.
+/// What `usage` costs, USD, by the tuning's table; cache writes at the rate of the retention the session asks for.
 fn price(bounds: &AgentTuning, usage: &Spent) -> f64 {
     let price = bounds.price(&usage.model);
     let million = 1_000_000.0;
-    (usage.input_tokens as f64 * price.input + usage.output_tokens as f64 * price.output + usage.cache_read_tokens as f64 * price.cache_read + usage.cache_write_tokens as f64 * price.cache_write) / million
+    (usage.input_tokens as f64 * price.input + usage.output_tokens as f64 * price.output + usage.cache_read_tokens as f64 * price.cache_read + usage.cache_write_tokens as f64 * price.cache_write(bounds.retention)) / million
 }
 
-/// The UTC day's spend so far, from the `call` rows of her trace dated `now`'s day.
+/// What a call costs that no usage is known for: the most a wake may spend, the dearest a call can be taken to cost. Every
+/// price that cannot be read from her trace is this, so a trace that fails never lowers the day's sum.
+fn unmetered_usd(bounds: &AgentTuning) -> f64 {
+    bounds.wake_usd
+}
+
+/// The UTC day's spend so far, from the `call` rows of her trace dated `now`'s day. A call row is priced by its own usage, or by
+/// the `settle` row that answers it; a call with neither, or with a usage that does not read, is `unmetered_usd`. A row whose
+/// time does not read counts as today's.
 fn day_usd(rows: &[Value], now: DateTime<Utc>, bounds: &AgentTuning) -> f64 {
+    let settled: BTreeMap<&str, &Value> = rows.iter().filter(|row| row["agent"] == "settle").filter_map(|row| Some((row["call"].as_str()?, row))).collect();
     rows.iter()
         .filter(|row| row["agent"] == "call")
-        .filter(|row| row["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).is_some_and(|at| at.with_timezone(&Utc).date_naive() == now.date_naive()))
-        .filter_map(|row| serde_json::from_value::<Spent>(row["usage"].clone()).ok())
-        .map(|usage| price(bounds, &usage))
+        .filter(|row| row["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).is_none_or(|at| at.with_timezone(&Utc).date_naive() == now.date_naive()))
+        .map(|row| {
+            let usage = if row.get("usage").is_some() { &row["usage"] } else { row["call"].as_str().and_then(|id| settled.get(id)).map_or(&Value::Null, |settle| &settle["usage"]) };
+            serde_json::from_value::<Spent>(usage.clone()).map_or_else(|_| unmetered_usd(bounds), |usage| price(bounds, &usage))
+        })
         .sum()
 }
 

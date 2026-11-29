@@ -34,11 +34,12 @@ struct Script {
     answers: RefCell<VecDeque<std::result::Result<Stepped, Failed>>>,
     seen: RefCell<Vec<Vec<InputItem>>>,
     ids: RefCell<Vec<String>>,
+    conversations: RefCell<Vec<String>>,
 }
 
 impl Script {
     fn new(answers: Vec<std::result::Result<Stepped, Failed>>) -> Self {
-        Self { answers: RefCell::new(answers.into()), seen: RefCell::default(), ids: RefCell::default() }
+        Self { answers: RefCell::new(answers.into()), seen: RefCell::default(), ids: RefCell::default(), conversations: RefCell::default() }
     }
 
     /// A model that asks `tool` on every call, whatever it is told.
@@ -51,6 +52,7 @@ impl Steps for Script {
     fn step(&self, request: StepRequest<'_>) -> std::result::Result<Stepped, Failed> {
         self.seen.borrow_mut().push(request.input.clone());
         self.ids.borrow_mut().push(request.request_id.to_owned());
+        self.conversations.borrow_mut().push(request.conversation_id.to_owned());
         assert!(!request.tools.is_empty() && request.retention.is_some(), "the loop always sends its tools and asks for the cache");
         self.answers.borrow_mut().pop_front().expect("the loop called the model past the script")
     }
@@ -59,17 +61,19 @@ impl Steps for Script {
 /// Two stub tools; each call is answered `ok` with the arguments echoed.
 struct Stub {
     ran: RefCell<Vec<String>>,
+    parameters: RefCell<String>,
+    description: RefCell<String>,
 }
 
 impl Stub {
     fn new() -> Self {
-        Self { ran: RefCell::default() }
+        Self { ran: RefCell::default(), parameters: RefCell::new("{\"type\":\"object\"}".into()), description: RefCell::new("stub".into()) }
     }
 }
 
 impl Executor for Stub {
     fn definitions(&self) -> Vec<ToolDefinition> {
-        ["alpha", "beta"].map(|name| ToolDefinition { name: name.into(), description: format!("the {name} stub"), parameters_json: "{\"type\":\"object\"}".into() }).to_vec()
+        ["alpha", "beta"].map(|name| ToolDefinition { name: name.into(), description: format!("the {name} {}", self.description.borrow()), parameters_json: self.parameters.borrow().clone() }).to_vec()
     }
 
     fn run(&self, call: &ToolCall) -> Receipt {
@@ -81,14 +85,23 @@ impl Executor for Stub {
 #[derive(Default)]
 struct Memory {
     rows: RefCell<Vec<Value>>,
+    /// The kinds of row the trace refuses to write.
+    refuses: RefCell<Vec<&'static str>>,
+    unreadable: Cell<bool>,
 }
 
 impl Ledger for Memory {
     fn rows(&self) -> Result<Vec<Value>> {
+        if self.unreadable.get() {
+            bail!("the trace cannot be read");
+        }
         Ok(self.rows.borrow().clone())
     }
 
     fn append(&self, row: Value) -> Result<()> {
+        if self.refuses.borrow().iter().any(|kind| row["agent"] == *kind) {
+            bail!("the trace cannot be written");
+        }
         self.rows.borrow_mut().push(row);
         Ok(())
     }
@@ -148,7 +161,7 @@ fn t_a1_loop_runs_tool_calls() {
     // The model's third call saw both results, in order, after its own calls.
     let third = &model.seen.borrow()[2];
     assert!(matches!(third.as_slice(), [InputItem::UserText { .. }, InputItem::ToolCall { .. }, InputItem::ToolResult { .. }, InputItem::ToolCall { .. }, InputItem::ToolResult { .. }]));
-    assert_eq!(rig.ledger.kinds("call").len(), 3);
+    assert_eq!((rig.ledger.kinds("call").len(), rig.ledger.kinds("settle").len()), (3, 3), "each call is reserved before it is made and settled after");
     assert_eq!(*model.ids.borrow(), ["w1-m1", "w1-m2", "w1-m3"]);
 }
 
@@ -245,9 +258,9 @@ fn t_a1_day_cap_survives_a_restart() {
     let turn = step(&agent, &Wake { id: "w2", instructions: "i", input: "y" }).unwrap();
     assert_eq!(turn.ended, Ended::Cap(Cap::DaySpend));
     assert!(model.seen.borrow().is_empty());
-    // Her trace holds the call and the cap as agent rows, and `is_real` reads neither as a turn.
+    // Her trace holds the call, its settlement and the cap as agent rows, and `is_real` reads neither as a turn.
     let records = trace.records().unwrap();
-    assert!(records.len() == 2 && records.iter().all(|record| record.get("agent").is_some() && !crate::projection::turn::is_real(record)), "{records:?}");
+    assert!(records.len() == 3 && records.iter().all(|record| record.get("agent").is_some() && !crate::projection::turn::is_real(record)), "{records:?}");
 }
 
 #[test]
@@ -366,8 +379,8 @@ fn t_a1_a_failed_call_keeps_its_outage_and_its_cost() {
     let turn = rig.run(&Script::new(vec![Err(cut.clone())]), "x");
     assert_eq!(turn.ended, Ended::Failed(cut));
     assert!((turn.usd - 0.002).abs() < 1e-9);
-    let calls = rig.ledger.kinds("call");
-    assert_eq!((calls.len(), calls[0]["failed"].as_str()), (1, Some("the provider failed the call: RateLimited")));
+    let (calls, settled) = (rig.ledger.kinds("call"), rig.ledger.kinds("settle"));
+    assert_eq!((calls.len(), settled.len(), settled[0]["failed"].as_str()), (1, 1, Some("the provider failed the call: RateLimited")));
     assert!(rig.session.load().unwrap().is_none(), "a call that never came back left nothing to keep");
     // A retry of the same wake sends the input once.
     let model = Script::new(vec![ends("Ok.", small())]);
@@ -412,4 +425,290 @@ fn two_executors_may_not_define_one_tool() {
 fn her_agent_is_named_and_carries_no_persona_of_its_own() {
     let text = instructions("Eureka");
     assert!(text.starts_with("You act for Eureka.") && text.contains("her own words where her prose gave them"));
+}
+
+fn near(left: f64, right: f64) -> bool {
+    (left - right).abs() < 1e-9
+}
+
+fn day_of(rig: &Rig) -> f64 {
+    day_usd(&rig.ledger.rows.borrow(), noon(), &rig.bounds)
+}
+
+// ---- The day cap fails closed.
+
+#[test]
+fn t_a1_a_trace_that_cannot_be_read_makes_no_call() {
+    let rig = Rig::new();
+    rig.ledger.unreadable.set(true);
+    let model = Script::new(vec![]);
+    let turn = rig.run(&model, "x");
+    assert!(matches!(&turn.ended, Ended::Failed(failed) if failed.outage && failed.reason.contains("the trace cannot be read")), "{:?}", turn.ended);
+    assert!(model.seen.borrow().is_empty() && turn.model_calls == 0 && rig.session.load().unwrap().is_none());
+}
+
+#[test]
+fn t_a1_a_trace_that_cannot_take_the_call_row_makes_no_call() {
+    let rig = Rig::new();
+    rig.ledger.refuses.borrow_mut().push("call");
+    let model = Script::new(vec![]);
+    let turn = rig.run(&model, "x");
+    assert!(matches!(&turn.ended, Ended::Failed(failed) if failed.outage), "{:?}", turn.ended);
+    assert!(model.seen.borrow().is_empty(), "the model was not asked");
+    assert!(near(turn.usd, 0.0) && rig.session.load().unwrap().is_none());
+}
+
+#[test]
+fn t_a1_a_trace_that_cannot_take_a_cap_receipt_or_a_discard_is_a_failed_start() {
+    let rig = Rig::new();
+    rig.ledger.append(json!({ "agent": "call", "at": noon().to_rfc3339(), "usage": usage(1_505_000, 0, 0, 0) })).unwrap();
+    rig.ledger.refuses.borrow_mut().push("receipt");
+    let turn = rig.run(&Script::new(vec![]), "x");
+    assert!(matches!(turn.ended, Ended::Failed(_)), "a cap that cannot be recorded is not a quiet cap: {:?}", turn.ended);
+
+    let rig = Rig::new();
+    std::fs::write(rig.dir.path().join("agent-session.cc"), b"not a store").unwrap();
+    rig.ledger.refuses.borrow_mut().push("session_discarded");
+    let model = Script::new(vec![]);
+    assert!(matches!(rig.run(&model, "x").ended, Ended::Failed(_)));
+    assert!(model.seen.borrow().is_empty());
+}
+
+#[test]
+fn t_a1_a_settle_row_that_cannot_be_written_ends_the_wake_and_keeps_the_worst_case() {
+    // ledger-fail-call: the call came back, its row cannot be written. No tool runs, no further call is made, and the day
+    // still holds the call at the wake cap, from the row written before it.
+    let rig = Rig::new();
+    rig.ledger.refuses.borrow_mut().push("settle");
+    let model = Script::new(vec![asks("c1", "alpha", small()), ends("Never.", small())]);
+    let turn = rig.run(&model, "x");
+    assert!(matches!(&turn.ended, Ended::Failed(failed) if failed.outage && failed.reason.contains("could not be written")), "{:?}", turn.ended);
+    assert_eq!((model.seen.borrow().len(), turn.tool_calls, rig.stub.ran.borrow().len()), (1, 0, 0));
+    assert!(near(day_of(&rig), rig.bounds.wake_usd), "{}", day_of(&rig));
+    assert!(turn.usd > 0.0, "what the wake spent is still counted");
+}
+
+#[test]
+fn t_a1_a_failed_call_whose_settle_row_cannot_be_written_says_so() {
+    // ledger-fail-failrow: the connector's failure is not what the turn reports when her own trace cannot keep it.
+    let rig = Rig::new();
+    rig.ledger.refuses.borrow_mut().push("settle");
+    let cut = Failed { reason: "the provider failed the call: RateLimited".into(), outage: true, usage: Some(usage(1000, 0, 0, 0)) };
+    let turn = rig.run(&Script::new(vec![Err(cut.clone())]), "x");
+    assert!(matches!(&turn.ended, Ended::Failed(failed) if failed.reason.contains("could not be written") && failed != &cut), "{:?}", turn.ended);
+    assert!(near(turn.usd, 0.002));
+    assert!(near(day_of(&rig), rig.bounds.wake_usd), "unsettled, so at the worst case");
+}
+
+#[test]
+fn t_a1_a_failed_call_with_no_usage_is_charged_the_worst_case() {
+    let rig = Rig::new();
+    let outage = Failed { reason: "the connector did not answer".into(), outage: true, usage: None };
+    let turn = rig.run(&Script::new(vec![Err(outage.clone())]), "x");
+    assert_eq!(turn.ended, Ended::Failed(outage), "the connector's own failure, outage flag intact");
+    assert!(near(turn.usd, rig.bounds.wake_usd), "{}", turn.usd);
+    assert!(near(day_of(&rig), rig.bounds.wake_usd), "and the day carries it: {}", day_of(&rig));
+    // A failure that did report usage is charged what it used.
+    let rig = Rig::new();
+    rig.run(&Script::new(vec![Err(Failed { reason: "cut".into(), outage: false, usage: Some(usage(1000, 0, 0, 0)) })]), "x");
+    assert!(near(day_of(&rig), 0.002), "{}", day_of(&rig));
+}
+
+#[test]
+fn t_a1_a_call_that_was_never_settled_stands_at_the_worst_case() {
+    // A start killed between the call row and its answer leaves a call row alone.
+    let rig = Rig::new();
+    for at in 0..7 {
+        rig.ledger.append(json!({ "agent": "call", "at": noon().to_rfc3339(), "call": format!("seed{at}") })).unwrap();
+    }
+    assert!(near(day_of(&rig), 7.0 * 0.40));
+    let turn = rig.run(&Script::new(vec![ends("Fine.", small())]), "x");
+    assert_eq!(turn.ended, Ended::EndTurn, "$2.80 is under the day's $3");
+    rig.ledger.append(json!({ "agent": "call", "at": noon().to_rfc3339(), "call": "seed9" })).unwrap();
+    let model = Script::new(vec![]);
+    assert_eq!(rig.wake(&model, "w10", "You act for her.", "y").ended, Ended::Cap(Cap::DaySpend));
+    assert!(model.seen.borrow().is_empty());
+    // A settle row prices its call; a usage that does not read, and a time that does not read, fail high.
+    let rig = Rig::new();
+    rig.ledger.append(json!({ "agent": "call", "at": noon().to_rfc3339(), "call": "a" })).unwrap();
+    rig.ledger.append(json!({ "agent": "settle", "at": noon().to_rfc3339(), "call": "a", "usage": usage(1000, 0, 0, 0) })).unwrap();
+    assert!(near(day_of(&rig), 0.002));
+    rig.ledger.append(json!({ "agent": "call", "at": noon().to_rfc3339(), "usage": "garbage" })).unwrap();
+    assert!(near(day_of(&rig), 0.002 + 0.40));
+    rig.ledger.append(json!({ "agent": "call", "at": "not a time", "usage": usage(1000, 0, 0, 0) })).unwrap();
+    assert!(near(day_of(&rig), 0.002 + 0.40 + 0.002), "a row dated by nothing is today's");
+    rig.ledger.append(json!({ "agent": "call", "at": (noon() - Duration::days(1)).to_rfc3339(), "call": "old" })).unwrap();
+    assert!(near(day_of(&rig), 0.404), "yesterday's reservation is not today's");
+}
+
+// ---- The caps hold at equality, and nowhere short of it.
+
+#[test]
+fn t_a1_the_day_cap_stops_at_exactly_the_cap() {
+    let rig = Rig::new();
+    rig.ledger.append(json!({ "agent": "call", "at": noon().to_rfc3339(), "usage": usage(1_500_000, 0, 0, 0) })).unwrap();
+    let model = Script::new(vec![]);
+    assert_eq!(rig.run(&model, "x").ended, Ended::Cap(Cap::DaySpend), "$3.00 is the cap");
+    assert!(model.seen.borrow().is_empty());
+    let rig = Rig::new();
+    rig.ledger.append(json!({ "agent": "call", "at": noon().to_rfc3339(), "usage": usage(1_499_999, 0, 0, 0) })).unwrap();
+    assert_eq!(rig.run(&Script::new(vec![ends("Ok.", small())]), "x").ended, Ended::EndTurn);
+
+    // Inside a wake: $2.70 behind her and a $0.30 call reaches the cap on the nose.
+    let rig = Rig::new();
+    rig.ledger.append(json!({ "agent": "call", "at": noon().to_rfc3339(), "usage": usage(1_350_000, 0, 0, 0) })).unwrap();
+    let model = Script::new(vec![asks("c1", "alpha", usage(0, 30_000, 0, 0))]);
+    let turn = rig.run(&model, "x");
+    assert_eq!(turn.ended, Ended::Cap(Cap::DaySpend));
+    assert!(near(turn.receipts.last().unwrap().fields()["reached"].as_f64().unwrap(), 3.0), "the cap receipt says what the day had reached: {:?}", turn.receipts.last());
+    let rig = Rig::new();
+    rig.ledger.append(json!({ "agent": "call", "at": noon().to_rfc3339(), "usage": usage(1_350_000, 0, 0, 0) })).unwrap();
+    let model = Script::new(vec![asks("c1", "alpha", usage(0, 29_999, 0, 0)), ends("Ok.", small())]);
+    assert_eq!(rig.run(&model, "x").ended, Ended::EndTurn, "a hair under");
+}
+
+#[test]
+fn t_a1_the_wake_cap_stops_at_exactly_the_cap() {
+    let rig = Rig::new();
+    let model = Script::new(vec![asks("c1", "alpha", usage(0, 40_000, 0, 0))]);
+    let turn = rig.run(&model, "x");
+    assert_eq!((turn.ended, turn.model_calls), (Ended::Cap(Cap::WakeSpend), 1), "$0.40 is the cap");
+    let rig = Rig::new();
+    let model = Script::new(vec![asks("c1", "alpha", usage(0, 39_999, 0, 0)), ends("Ok.", small())]);
+    let turn = rig.run(&model, "x");
+    assert_eq!((turn.ended, turn.model_calls), (Ended::EndTurn, 2));
+}
+
+// ---- Prices.
+
+#[test]
+fn t_a1_every_priced_term_is_the_pages() {
+    let mut bounds = AgentTuning::default();
+    let million = 1_000_000;
+    // Claude Sonnet 5.5, platform.claude.com pricing, 2026-11-29.
+    assert!(near(price(&bounds, &usage(million, 0, 0, 0)), 2.0));
+    assert!(near(price(&bounds, &usage(0, million, 0, 0)), 10.0));
+    assert!(near(price(&bounds, &usage(0, 0, million, 0)), 0.10), "a cache hit is 0.05x input");
+    assert!(near(price(&bounds, &usage(0, 0, 0, million)), 4.0), "Long writes the one-hour cache");
+    bounds.retention = CacheRetention::Short;
+    assert!(near(price(&bounds, &usage(0, 0, 0, million)), 2.50), "Short writes the five-minute cache");
+    // A model the table does not list is priced at the dearest of each term.
+    let other = Spent { model: "claude-unlisted".into(), ..usage(0, 0, 0, million) };
+    assert!(near(price(&bounds, &other), 2.50));
+}
+
+// ---- The session's freshness, pinned at its edges.
+
+#[test]
+fn t_a1_a_changed_model_or_tool_discards() {
+    let mut rig = Rig::new();
+    rig.run(&Script::new(vec![ends("First.", small())]), "one");
+    rig.bounds.model = "claude-other".into();
+    let model = Script::new(vec![ends("Second.", small())]);
+    rig.wake(&model, "w2", "You act for her.", "two");
+    assert_eq!((model.seen.borrow()[0].len(), rig.discards()), (1, vec!["digest".to_owned()]));
+
+    for change in ["parameters", "description"] {
+        let rig = Rig::new();
+        rig.run(&Script::new(vec![ends("First.", small())]), "one");
+        if change == "parameters" {
+            rig.stub.parameters.replace("{\"type\":\"object\",\"properties\":{\"room\":{\"type\":\"string\"}}}".into());
+        } else {
+            rig.stub.description.replace("stub, changed".into());
+        }
+        let model = Script::new(vec![ends("Second.", small())]);
+        rig.wake(&model, "w2", "You act for her.", "two");
+        assert_eq!((model.seen.borrow()[0].len(), rig.discards()), (1, vec!["digest".to_owned()]), "{change}");
+    }
+    // Nothing changed: kept.
+    let rig = Rig::new();
+    rig.run(&Script::new(vec![ends("First.", small())]), "one");
+    let model = Script::new(vec![ends("Second.", small())]);
+    rig.wake(&model, "w2", "You act for her.", "two");
+    assert_eq!(model.seen.borrow()[0].len(), 3);
+}
+
+#[test]
+fn t_a1_a_miss_inside_a_wake_is_judged_on_the_prefix_the_wake_itself_sent() {
+    // A fresh session: nothing was warm at the start. The first call writes a 3,100 token prefix; the second, which
+    // should read it, reads nothing. The cold judgement needs the prefix the wake's own first call left.
+    let rig = Rig::new();
+    let model = Script::new(vec![asks("c1", "alpha", usage(100, 5, 0, 3000)), ends("Done.", usage(3200, 5, 0, 0))]);
+    let turn = rig.run(&model, "x");
+    assert_eq!(turn.ended, Ended::EndTurn);
+    assert_eq!(rig.discards(), ["cache_miss"]);
+    assert!(rig.session.load().unwrap().is_none());
+}
+
+#[test]
+fn t_a1_the_cache_minimum_is_inclusive() {
+    for (prefix, cold) in [(2048, true), (2047, false)] {
+        let rig = Rig::new();
+        rig.run(&Script::new(vec![ends("First.", usage(prefix - 1000, 5, 0, 1000))]), "one");
+        rig.wake(&Script::new(vec![ends("Second.", usage(prefix + 10, 5, 0, 0))]), "w2", "You act for her.", "two");
+        assert_eq!(rig.discards() == ["cache_miss"], cold, "a prefix of {prefix}");
+    }
+}
+
+#[test]
+fn t_a1_a_session_lives_to_its_ttl_less_the_margin_and_not_a_second_past() {
+    for (retention, life) in [(CacheRetention::Long, 3540), (CacheRetention::Short, 240)] {
+        let mut rig = Rig::new();
+        rig.bounds.retention = retention;
+        rig.run(&Script::new(vec![ends("First.", usage(100, 5, 0, 4900))]), "one");
+        rig.clock.set(noon() + Duration::seconds(life));
+        let model = Script::new(vec![ends("Second.", usage(100, 5, 4900, 0))]);
+        rig.wake(&model, "w2", "You act for her.", "two");
+        assert!(rig.discards().is_empty() && model.seen.borrow()[0].len() == 3, "{retention:?} at {life} s is kept");
+        // The wake just made renewed it: one second past that life it goes.
+        rig.clock.set(noon() + Duration::seconds(2 * life + 1));
+        let model = Script::new(vec![ends("Third.", usage(5000, 5, 0, 0))]);
+        rig.wake(&model, "w3", "You act for her.", "three");
+        assert_eq!((rig.discards(), model.seen.borrow()[0].len()), (vec!["ttl".to_owned()], 1), "{retention:?} one second past");
+    }
+}
+
+#[test]
+fn t_a1_a_prompt_is_kept_to_the_session_ceiling_and_not_a_token_past() {
+    for (written, kept) in [(100, true), (101, false)] {
+        let mut rig = Rig::new();
+        rig.bounds.max_session_tokens = 1000;
+        rig.run(&Script::new(vec![ends("First.", usage(900, 5, 0, written))]), "one");
+        rig.wake(&Script::new(vec![ends("Second.", small())]), "w2", "You act for her.", "two");
+        assert_eq!(rig.discards().is_empty(), kept, "a prompt of {}", 900 + written);
+    }
+}
+
+#[test]
+fn t_a1_a_session_keeps_its_birth_and_a_new_one_takes_the_time_of_its_first_call() {
+    let rig = Rig::new();
+    let first = Script::new(vec![ends("First.", usage(100, 5, 0, 4900))]);
+    rig.run(&first, "one");
+    let born = rig.session.load().unwrap().unwrap();
+    assert_eq!((born.created_at, born.last_call_at), (noon(), noon()));
+    rig.clock.set(noon() + Duration::minutes(10));
+    let second = Script::new(vec![ends("Second.", usage(100, 5, 4900, 0))]);
+    rig.wake(&second, "w2", "You act for her.", "two");
+    let kept = rig.session.load().unwrap().unwrap();
+    assert_eq!((kept.created_at, kept.last_call_at), (noon(), noon() + Duration::minutes(10)), "birth stays, the last call moves");
+    assert_eq!(first.conversations.borrow()[0], second.conversations.borrow()[0], "one conversation while the session lives");
+    // Discarded and begun again: it is born at the new time, and the conversation is a new one.
+    rig.clock.set(noon() + Duration::hours(3));
+    let third = Script::new(vec![ends("Third.", small())]);
+    rig.wake(&third, "w3", "You act for her.", "three");
+    let reborn = rig.session.load().unwrap().unwrap();
+    assert_eq!((reborn.created_at, reborn.last_call_at), (noon() + Duration::hours(3), noon() + Duration::hours(3)));
+    assert_ne!(first.conversations.borrow()[0], third.conversations.borrow()[0]);
+}
+
+#[test]
+fn a_session_store_that_cannot_be_forgotten_is_an_error_and_one_already_gone_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    // Nothing to forget: no store, and not even a directory to hold one.
+    assert!(FileSession::new(dir.path().join("none").join("agent-session.cc")).discard().is_ok());
+    assert!(FileSession::new(dir.path().join("agent-session.cc")).discard().is_ok());
+    // A store that cannot be opened is removed whole; one that cannot be removed is a fault, not a quiet success.
+    let blocked = dir.path().join("blocked.cc");
+    std::fs::create_dir(&blocked).unwrap();
+    assert!(FileSession::new(&blocked).discard().is_err());
 }
