@@ -264,7 +264,7 @@ impl Rig {
 
     /// The stored state, made if there is none, changed by `change`.
     fn with_state(&self, change: impl FnOnce(&mut HeartbeatState)) {
-        let mut state = self.store.state.borrow().clone().unwrap_or(HeartbeatState { last_beat_at: DateTime::<Utc>::UNIX_EPOCH, handled_mentions: vec![], last_turn_at: BTreeMap::new(), owed_starts: BTreeMap::new() });
+        let mut state = self.store.state.borrow().clone().unwrap_or(HeartbeatState { last_beat_at: DateTime::<Utc>::UNIX_EPOCH, handled_mentions: vec![], last_turn_at: BTreeMap::new() });
         change(&mut state);
         *self.store.state.borrow_mut() = Some(state);
     }
@@ -670,7 +670,7 @@ fn trace_at(seconds: i64, tempo_s: u32) -> PollTrace {
 }
 
 fn state_at(milliseconds: i64) -> HeartbeatState {
-    HeartbeatState { last_beat_at: crate::testkit::at(milliseconds), handled_mentions: vec!["ann:e1".into()], last_turn_at: BTreeMap::from([("ann".to_string(), crate::testkit::at(3))]), owed_starts: BTreeMap::new() }
+    HeartbeatState { last_beat_at: crate::testkit::at(milliseconds), handled_mentions: vec!["ann:e1".into()], last_turn_at: BTreeMap::from([("ann".to_string(), crate::testkit::at(3))]) }
 }
 
 #[test]
@@ -713,7 +713,7 @@ fn a_state_written_before_the_cut_reads_with_no_turns() {
     cache.pull_all_backing_stores().unwrap();
     cache.put(STATE_KEY, &StateBeforeTheCut { last_beat_at: crate::testkit::at(7), handled_mentions: vec!["ann:e1".into()] }).unwrap();
     let state = FileStore::new(&path).load().unwrap().expect("the old state reads");
-    assert_eq!(state, HeartbeatState { last_beat_at: crate::testkit::at(7), handled_mentions: vec!["ann:e1".into()], last_turn_at: BTreeMap::new(), owed_starts: BTreeMap::new() });
+    assert_eq!(state, HeartbeatState { last_beat_at: crate::testkit::at(7), handled_mentions: vec!["ann:e1".into()], last_turn_at: BTreeMap::new() });
 }
 
 #[test]
@@ -1178,7 +1178,7 @@ fn the_file_store_view_reads_the_lines_the_poll_recorded_for_her() {
     let dir = TempDir::new().unwrap();
     let store = FileStore::new(dir.path().join("heartbeat.cc"));
     assert!(HeartbeatView::woken_for(&store, "ann").unwrap().is_empty(), "no state yet: no claims");
-    store.save(&HeartbeatState { last_beat_at: at(0), handled_mentions: vec!["ann:$e1".into(), "bob:$e2".into(), "ann:$e3".into()], last_turn_at: BTreeMap::new(), owed_starts: BTreeMap::new() }).unwrap();
+    store.save(&HeartbeatState { last_beat_at: at(0), handled_mentions: vec!["ann:$e1".into(), "bob:$e2".into(), "ann:$e3".into()], last_turn_at: BTreeMap::new() }).unwrap();
     assert_eq!(HeartbeatView::woken_for(&store, "ann").unwrap(), ["$e1", "$e3"]);
     assert_eq!(HeartbeatView::woken_for(&store, "bob").unwrap(), ["$e2"]);
 }
@@ -1265,10 +1265,10 @@ fn a_mind_waiting_out_failures_passes_the_hello_to_the_other() {
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("bob".into())] });
 }
 
-/// Soul's p5: a hello she decided whose send is owed is decided; her claim stands when her unit ends, and no second Mind is given it:
-/// the poll starts her, for the send, and no one else.
+/// Soul's p5: a hello she decided is decided, whatever her record also holds: her claim stands when her unit ends, no second Mind is given it, and
+/// nothing starts her again for it. A record's `owed` list is read by no one.
 #[test]
-fn a_hello_she_decided_whose_send_is_owed_is_not_given_to_a_second_mind() {
+fn a_hello_she_decided_is_not_given_to_a_second_mind_and_starts_no_one() {
     let rig = quiet_rig();
     wake_rule::said_in_general(&rig, wake_rule::general(1, "@newcomer:chat", "hello everyone!"));
     rig.poll();
@@ -1276,7 +1276,7 @@ fn a_hello_she_decided_whose_send_is_owed_is_not_given_to_a_second_mind() {
     rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "#general:chat", "text": "hi" }], "at": rig.now().to_rfc3339() }));
     rig.advance(60);
     let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
-    assert_eq!(launched, vec![Slug("ann".into())], "she is started for her owed send, and no one is given the hello");
+    assert_eq!(launched, vec![], "no one is started, and no one is given the hello");
     assert_eq!(rig.store.state.borrow().clone().unwrap().handled_mentions, ["ann:$e1"], "her claim stands");
 }
 
@@ -1311,75 +1311,24 @@ fn the_beat_does_not_start_a_mind_that_is_cooling() {
     assert!(!launched.iter().any(|slug| slug.0 == "ann"), "{launched:?}");
 }
 
-/// Soul's q3 and s8 held-sibling-restart-storm: her answer was decided and its send is owed (the answer was lost), her unit ended and nothing new arrives. The
-/// next poll starts her, and only her, so the send is retried well inside the 30 minutes a homeserver remembers its id, in a quiet room, with the beat's turn
-/// on the far side of the first poll. A start that leaves it owed is waited out like a failed wake, 20 s doubling to the beat, by the poll's own count of them:
-/// over the 30 minutes a homeserver remembers an id, of one-minute polls, she is started 7 times, not 29.
+/// A record that holds a send in `owed` wakes no one: nothing settles such a list now, so a poll that started her for it would start her forever.
+/// Every poll over half an hour, with nothing new arriving, starts her never (the beat's turn for the others aside).
 #[test]
-fn t_l3_an_owed_send_with_nothing_new_starts_her_at_the_next_poll_and_no_one_else() {
+fn t_l3_an_owed_list_in_her_trace_starts_no_one() {
     let rig = quiet_rig();
     rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
     rig.poll();
     rig.end_unit(ANN);
     rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
-    let mut starts: Vec<i64> = Vec::new();
     for minute in 1..=29 {
         rig.advance(60);
         let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
-        assert!(launched.iter().all(|slug| slug.0 == "ann" || slug.0 == "bob" && minute >= 15), "minute {minute}: {launched:?}");
-        if launched.iter().any(|slug| slug.0 == "ann") {
-            starts.push(minute);
-        }
+        assert!(!launched.iter().any(|slug| slug.0 == "ann"), "minute {minute}: {launched:?}");
         rig.end_unit(ANN);
     }
-    assert_eq!(starts.first(), Some(&1), "her, at the first poll after it was owed: {starts:?}");
-    assert_eq!(starts, [1, 2, 3, 5, 8, 14, 25], "20 s doubling to the beat, and still retried inside the dedupe window at minute 25");
 }
 
-/// Soul s7 unwritable-owed-wakes-every-poll. A trace that takes no writes (her state disk full) carries no failed record, so the poll's backoff cannot
-/// read one: the poll's own count of starts it made that left the send owed backs it off instead, and a send settled ends the count.
-#[test]
-fn t_l3_a_trace_that_takes_no_writes_is_still_backed_off_by_the_polls_own_count_of_starts_that_left_a_send_owed() {
-    let rig = quiet_rig();
-    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
-    let started = |rig: &Rig| {
-        let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
-        launched.iter().any(|slug| slug.0 == "ann")
-    };
-    assert!(started(&rig), "the first start for the send");
-    rig.end_unit(ANN);
-    rig.advance(10);
-    assert!(!started(&rig), "ten seconds after a start that left it owed");
-    rig.advance(11);
-    assert!(started(&rig), "20 s later");
-    rig.end_unit(ANN);
-    rig.advance(30);
-    assert!(!started(&rig), "the second doubles it to 40 s");
-    // The send settles: her trace holds its record rewritten, posted, and the count ends.
-    rig.traces[ANN].rows.borrow_mut()[0] = serde_json::json!({ "held": ["$e1"], "posted": [{ "event": "$sent-1", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() });
-    rig.advance(1);
-    assert!(!started(&rig), "nothing is owed");
-    assert!(rig.store.state.borrow().as_ref().is_some_and(|state| state.owed_starts.is_empty()), "the count of starts for a send owed ended with it");
-    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e2"], "owed": [{ "id": "l$e2:s0", "room": "!op", "text": "Again." }], "at": rig.now().to_rfc3339() }));
-    rig.advance(1);
-    assert!(started(&rig), "a new send owed starts her at the next poll: the count began again");
-}
-
-/// The owed send's start waits out her failed wakes like any other start: an outage is not retried every poll.
-#[test]
-fn t_l3_an_owed_send_waits_out_her_failed_wakes() {
-    let rig = quiet_rig();
-    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
-    rig.fail_turn(ANN);
-    rig.advance(5);
-    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
-    assert!(launched.is_empty(), "cooling: {launched:?}");
-    rig.advance(i64::from(BEAT_S));
-    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
-    assert!(launched.iter().any(|slug| slug.0 == "ann"), "{launched:?}");
-}
-
-/// A send owed and settled starts no one.
+/// A send settled starts no one.
 #[test]
 fn t_l3_a_send_settled_starts_no_one() {
     let rig = quiet_rig();
@@ -1390,9 +1339,9 @@ fn t_l3_a_send_settled_starts_no_one() {
 }
 
 /// Soul s7 pins-on-new-lines. A line that wakes her and her trace does not hold decided starts her by the wake rule, which writes the claim for
-/// the line; the owed waker is for a poll with nothing waking her, and does not take its place.
+/// the line, whatever an older record of hers holds in `owed`.
 #[test]
-fn t_l3_a_new_waking_line_is_woken_for_by_the_wake_rule_even_while_a_send_is_owed() {
+fn t_l3_a_new_waking_line_is_woken_for_by_the_wake_rule_with_an_owed_list_in_her_trace() {
     let rig = quiet_rig();
     rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
     rig.poll();

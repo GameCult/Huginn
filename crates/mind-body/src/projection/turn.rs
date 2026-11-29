@@ -21,10 +21,9 @@ pub(crate) struct Taken {
     pub state: Value,
 }
 
-/// The events her trace shows she has decided: every line a record that did not fail held (`held`, the room's event ids the drain
-/// read for it), whether its sends went out or are still owed, and every line set aside (`set_aside`). A decision is made once, when
-/// it is written; a send owed from it is delivered as recorded and the line is never decided again. The one reader of "was this
-/// line decided", for the drain and the poll alike.
+/// The events her trace shows she has decided: every line a record that did not fail held (`held`, the event ids the wake showed her) and
+/// every line set aside (`set_aside`). A decision is made once, when it is written. An `owed` list an older record carries is read by no one.
+/// The one reader of "was this line decided", for the drain and the poll alike.
 pub(crate) fn decided(records: &[Value]) -> BTreeSet<&str> {
     let mut done = BTreeSet::new();
     for record in records.iter().filter(|record| record.get("failed").is_none()) {
@@ -51,17 +50,6 @@ pub(crate) struct Past {
     pub recent: Vec<Vec<String>>,
     pub records: Vec<Value>,
     pub last_wake: Option<DateTime<Utc>>,
-}
-
-/// Whether `record` owes a send: a record that did not fail and still holds a send in `owed`. The one place that says so, for the drain, the
-/// ack and the poll alike.
-pub(crate) fn owes_send(record: &Value) -> bool {
-    record.get("failed").is_none() && record["owed"].as_array().is_some_and(|owed| !owed.is_empty())
-}
-
-/// Whether any record of hers still owes a send.
-pub(crate) fn owes(records: &[Value]) -> bool {
-    records.iter().any(owes_send)
 }
 
 /// A real turn: a record that decided something. A failed turn decided nothing, and a record that only set lines aside is no turn. The one

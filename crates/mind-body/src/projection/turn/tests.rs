@@ -1,26 +1,9 @@
-use std::cell::RefCell;
-
-use anyhow::{Result, bail};
 use chrono::Duration;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::chat_client::{ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, ChatPending, ChatRead, ChatSendReceipt, Refusal};
-use crate::projection::commit::Applied;
-use crate::projection::harness::fixture_request;
-use crate::projection::harness::tests::{Scripted, control, harness, room};
-use crate::projection::narrate::PROJECTOR_OPENING;
 use crate::projection::outcome::outcome_of;
 use crate::projection::select::forms;
-use crate::projection::{Answer, Failed, Model, Organs, Through};
-
-struct FailingPersona;
-
-impl Model for FailingPersona {
-    fn ask(&self, _request_id: &str, _model: &str, prompt: &str, _schema: Option<&str>) -> std::result::Result<Answer, Failed> {
-        if prompt.starts_with(PROJECTOR_OPENING) { Ok(Answer { text: "The room is slow.".into(), usage: None }) } else { Err(Failed { reason: "the provider failed the call: Overloaded".into(), outage: false, usage: None }) }
-    }
-}
 
 #[test]
 fn t_l1_history_from_records() {
@@ -97,14 +80,6 @@ fn t_l3_her_last_real_turns_outcome_is_told_though_a_failed_turn_or_a_set_aside_
     assert_eq!(told(vec![]), "");
 }
 
-/// A trace that holds an owed send says so; a failed record's owed send and a settled one are not owed.
-#[test]
-fn t_l3_a_trace_owes_a_send_only_while_a_record_holds_it_owed() {
-    let owed = json!({ "held": [], "owed": [{ "id": "b1-t0:s0", "room": "#a", "text": "hi" }] });
-    assert!(owes(std::slice::from_ref(&owed)), "a beat's send holds no line and is owed all the same");
-    assert!(!owes(&[json!({ "held": ["$e1"], "owed": [{ "id": "x", "room": "#a", "text": "hi" }], "failed": "x" }), json!({ "held": ["$e2"], "posted": [] })]));
-}
-
 /// The record that settled a send as unknown holds its said line with no receipt and no refusal: the line is told by `unknown`, and is
 /// not also reported as a said line with nothing to show it went out.
 #[test]
@@ -112,18 +87,5 @@ fn t_l3_an_unknown_sends_own_record_reports_no_line_missing_its_receipt() {
     let record = json!({ "held": ["$e1"], "posted": [], "refused_sends": [], "unknown_sends": [{ "room": "#minds", "text": "welcome aboard", "at": "2026-11-28T02:00:00Z" }], "interpreter": { "said": [{ "room": "#minds", "text": "welcome aboard" }] }, "at": "2026-11-28T00:00:00Z" });
     let outcome = outcome_of(&record).expect("an outcome");
     assert!(outcome.omitted.is_empty(), "{:?}", outcome.omitted);
-}
-
-/// What a record says became of its one send: still owed (`owed`, or `owed, handed` when the mouth may have attempted it), unknown or refused.
-fn settled(record: &Value) -> String {
-    let held = |field: &str| record[field].as_array().is_some_and(|held| !held.is_empty());
-    match (held("owed"), held("unknown_sends"), held("refused_sends"), held("posted")) {
-        (true, false, false, false) if record["owed"][0]["handed"] == true => "owed, handed".into(),
-        (true, false, false, false) => "owed".into(),
-        (false, true, false, false) => "unknown".into(),
-        (false, false, true, false) => "refused".into(),
-        (false, false, false, true) => "posted".into(),
-        _ => format!("not one thing: {record}"),
-    }
 }
 

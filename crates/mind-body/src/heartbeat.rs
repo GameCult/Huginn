@@ -36,7 +36,7 @@ use crate::chat_client::{Basis, Chat, ChatDelivery, ChatPending, Form};
 use crate::control::{ControlSource, Effective, FileSource, HeldReason, SwarmEffective, read_effective, read_envelope, set_mode_world_readable};
 use crate::launch::{Clock, Launcher};
 use crate::persona::TraceView;
-use crate::projection::{decided, failed_run, owes};
+use crate::projection::{decided, failed_run};
 use crate::queue::{MindPort, headers, in_force, of_kind};
 use crate::tempo::{self, Standing};
 
@@ -145,10 +145,6 @@ pub struct HeartbeatState {
     /// When the heartbeat last started each Persona's turn, by instance slug.
     #[cultcache(key = 2, default)]
     pub last_turn_at: BTreeMap<String, DateTime<Utc>>,
-    /// How many starts in a row the poll made for a send her trace holds owed, by instance slug, since it last saw her owe none: what the owed waker backs
-    /// off by (`BACKOFF_BASE_S`, doubled by each, up to the beat). The poll's own record, so a trace that takes no writes still backs it off.
-    #[cultcache(key = 3, default)]
-    pub owed_starts: BTreeMap<String, u32>,
 }
 
 const STATE_KEY: &str = "state";
@@ -797,10 +793,6 @@ struct Row<'a> {
     done: Option<BTreeSet<String>>,
     /// How many of her last records are failures in a row, and when the last was made.
     failures: (u32, Option<DateTime<Utc>>),
-    /// Her trace holds a send still owed: the poll starts her for it, and no one else.
-    owes: bool,
-    /// How many starts in a row the poll made for a send owed, and when it last started her (`HeartbeatState::owed_starts`, `last_turn_at`).
-    owed_starts: (u32, Option<DateTime<Utc>>),
     note: String,
 }
 
@@ -816,12 +808,6 @@ impl Row<'_> {
     /// A failed wake is waited out before the next: `BACKOFF_BASE_S`, doubled by each failure in a row her trace holds, to the beat.
     fn cooling(&self, now: DateTime<Utc>, beat_s: u32) -> bool {
         let (run, at) = self.failures;
-        run > 0 && at.is_some_and(|at| (now - at).num_seconds() < backoff(run, beat_s))
-    }
-
-    /// A start for a send owed that left it owed is waited out the same way, by the poll's own count of them: the trace need not take a write for it.
-    fn owed_cooling(&self, now: DateTime<Utc>, beat_s: u32) -> bool {
-        let (run, at) = self.owed_starts;
         run > 0 && at.is_some_and(|at| (now - at).num_seconds() < backoff(run, beat_s))
     }
 
@@ -860,7 +846,7 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
     }
     let now = organs.clock.now();
     let stored = organs.store.load()?;
-    let mut state = stored.clone().unwrap_or(HeartbeatState { last_beat_at: DateTime::<Utc>::UNIX_EPOCH, handled_mentions: vec![], last_turn_at: BTreeMap::new(), owed_starts: BTreeMap::new() });
+    let mut state = stored.clone().unwrap_or(HeartbeatState { last_beat_at: DateTime::<Utc>::UNIX_EPOCH, handled_mentions: vec![], last_turn_at: BTreeMap::new() });
     let mut eventful = false;
     // The table as the last poll left it; unreadable counts as none, is noted in the trace, and is not overwritten.
     let (stored_addressing, addressing_unread) = match organs.store.load_addressing() {
@@ -875,14 +861,13 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
         // Her last-read names when the table holds her, else her roster names alone.
         let roster = Addressee::new(&seat.who.matrix_id, [seat.who.public_name.as_str(), seat.who.handle.as_str()]);
         let kept = stored_addressing.minds.iter().find(|stored| stored.matrix_id() == seat.who.matrix_id).cloned().unwrap_or_else(|| roster.clone());
-        let mut row = Row { seat, released, busy, pending: vec![], addressee: kept, own_rooms: vec![], done: None, failures: (0, None), owes: false, owed_starts: (state.owed_starts.get(&seat.who.slug.0).copied().unwrap_or(0), state.last_turn_at.get(&seat.who.slug.0).copied()), note: String::new() };
+        let mut row = Row { seat, released, busy, pending: vec![], addressee: kept, own_rooms: vec![], done: None, failures: (0, None), note: String::new() };
         // Pending chat, read-only, for a released Mind.
         if row.released {
             match seat.trace.records() {
                 Ok(records) => {
                     row.done = Some(decided(&records).into_iter().map(str::to_owned).collect());
                     row.failures = failed_run(&records);
-                    row.owes = owes(&records);
                 }
                 Err(error) => {
                     eventful = true;
@@ -914,11 +899,6 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
     // whose unit is not running and whose trace does not hold the line decided did not take it, and the open floor judges it afresh.
     state.handled_mentions.retain(|key| key.split_once(':').is_none_or(|(who, event)| claim_stands(&rows, who, event)));
 
-    // A trace read that holds no send owed ends the count of starts made for one.
-    for row in rows.iter().filter(|row| row.done.is_some() && !row.owes) {
-        state.owed_starts.remove(&row.slug().0);
-    }
-
     let beat_s = config.beat_s;
     let mut launches: Vec<String> = Vec::new();
     let mut launched: Vec<Slug> = Vec::new();
@@ -949,26 +929,6 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
                     .map(|(delivery, _)| delivery.event_id.clone())
                     .find(|event| row.done.as_ref().is_some_and(|done| !done.contains(event)))
             };
-            // A send her trace holds owed starts her, whatever the room says: it is hers alone, and waits out her failed wakes like any wake, and the
-            // starts the poll has made for it that left it owed.
-            if mentioned.is_none() && row.owes {
-                if row.owed_cooling(now, beat_s) {
-                    continue;
-                }
-                tried.push(index);
-                match wake(organs, row) {
-                    Woke::Started => {
-                        state.last_turn_at.insert(slug.0.clone(), now);
-                        *state.owed_starts.entry(slug.0.clone()).or_insert(0) += 1;
-                        row.busy = true;
-                        launches.push(slug.0.clone());
-                        launched.push(slug);
-                    }
-                    Woke::Refused(why) => row.note = why,
-                    Woke::Busy => row.busy = true,
-                }
-                continue;
-            }
             let Some(event) = mentioned else { continue };
             tried.push(index);
             // The wake's lines are recorded before her unit starts, so the start reads them. A start that does not happen leaves the

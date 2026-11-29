@@ -50,7 +50,7 @@ pub use narrate::{Answer, Failed, KitModel, Model, Spent, connector_key};
 pub use read::{LiveReads, ReadFailure, ReadFixture, ReadRequest, ReadSource};
 pub use select::TurnKind;
 pub(crate) use commit::apply as apply_commit;
-pub(crate) use turn::{Taken, decided, failed_run, history, owes};
+pub(crate) use turn::{Taken, decided, failed_run, history};
 pub(crate) use wake::wake;
 pub use tuning::{TUNING_FILE, TUNING_ROOT};
 
