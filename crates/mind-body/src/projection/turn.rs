@@ -52,10 +52,10 @@ pub(crate) struct Past {
     pub last_wake: Option<DateTime<Utc>>,
 }
 
-/// A real turn: a record that decided something. A failed turn decided nothing, and a record that only set lines aside is no turn. The one
+/// A real turn: a record that decided something. A failed turn decided nothing, a record that only set lines aside is no turn, and a row of her agent's (`agent`) is a call, a receipt or a discard, never a turn. The one
 /// definition, for what she is told of her last turn (`history`) and for what her trace holds untold (`untold`).
 pub(crate) fn is_real(record: &Value) -> bool {
-    record.get("failed").is_none() && record.get("set_aside").is_none()
+    record.get("failed").is_none() && record.get("set_aside").is_none() && record.get("agent").is_none()
 }
 
 /// What her trace holds that she has not been told, from whichever record holds it: each line set aside, each put refused and a failed

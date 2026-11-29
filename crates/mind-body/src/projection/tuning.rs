@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use model_connector::CacheRetention;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -58,6 +59,7 @@ pub struct Tuning {
     pub projector: ProjectorTuning,
     pub persona: PersonaTuning,
     pub interpreter: InterpreterTuning,
+    pub agent: AgentTuning,
     pub select: SelectTuning,
     pub lens: LensWeights,
     /// Each person's pronouns by Matrix id, for everyone the packet names: the persona schema has no pronoun field for
@@ -86,6 +88,7 @@ impl Default for Tuning {
             projector: ProjectorTuning::default(),
             persona: PersonaTuning::default(),
             interpreter: InterpreterTuning::default(),
+            agent: AgentTuning::default(),
             select: SelectTuning::default(),
             lens: LensWeights::default(),
             pronouns: PRONOUNS.iter().map(|(id, pronouns)| ((*id).to_owned(), (*pronouns).to_owned())).collect(),
@@ -113,6 +116,125 @@ pub struct PersonaTuning {
     pub guidance: String,
     pub words: usize,
 }
+
+/// Her agent's turn (map 16.38.6, 16.38.10): the model, the bounds that are enforced in code (`agent::step`), the price table
+/// they are priced by, and when her session's cache is taken to be cold. Prices are USD per million tokens.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentTuning {
+    pub model: String,
+    /// The most tool calls a wake runs, and the most model calls it makes.
+    pub tool_calls: usize,
+    pub model_calls: usize,
+    /// The most a wake may spend, and the most a Mind may spend in a UTC day, summed from her trace.
+    pub wake_usd: f64,
+    pub day_usd: f64,
+    /// The prompt size past which her session is discarded and re-seeded.
+    pub max_session_tokens: u64,
+    /// The cache the session's prefix asks for.
+    pub retention: CacheRetention,
+    /// How long each retention keeps a cache, in seconds, from the provider's table.
+    pub ttl_s: CacheTtl,
+    /// The provider's least cacheable prefix, in tokens: below it a read of 0 says nothing.
+    pub cache_min_tokens: u64,
+    pub prices: BTreeMap<String, Price>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CacheTtl {
+    pub short: u64,
+    pub long: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Price {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+}
+
+impl Default for CacheTtl {
+    fn default() -> Self {
+        Self { short: 300, long: 3600 }
+    }
+}
+
+impl Default for AgentTuning {
+    fn default() -> Self {
+        // Sonnet-class at the map's prices; a cache write is priced at the one-hour rate whatever the retention, so a cap errs high.
+        let sonnet = Price { input: 2.0, output: 10.0, cache_read: 0.2, cache_write: 4.0 };
+        Self {
+            model: "claude-sonnet-5-5".into(),
+            tool_calls: 8,
+            model_calls: 10,
+            wake_usd: 0.40,
+            day_usd: 3.00,
+            max_session_tokens: 80_000,
+            retention: CacheRetention::Long,
+            ttl_s: CacheTtl::default(),
+            cache_min_tokens: 2048,
+            prices: BTreeMap::from([("claude-sonnet-5-5".to_owned(), sonnet)]),
+        }
+    }
+}
+
+impl AgentTuning {
+    /// The price of `model`'s tokens, USD per call: the table's entry, or the dearest entry when the model is not listed.
+    pub(crate) fn price(&self, model: &str) -> Price {
+        self.prices.get(model).copied().unwrap_or_else(|| {
+            self.prices.values().copied().fold(Price { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0 }, |a, b| Price { input: a.input.max(b.input), output: a.output.max(b.output), cache_read: a.cache_read.max(b.cache_read), cache_write: a.cache_write.max(b.cache_write) })
+        })
+    }
+
+    /// How long a cache of `retention` lives, in seconds.
+    pub(crate) fn ttl(&self, retention: CacheRetention) -> u64 {
+        match retention {
+            CacheRetention::Short => self.ttl_s.short,
+            CacheRetention::Long => self.ttl_s.long,
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.model.trim().is_empty() {
+            bail!("agent.model must name a model");
+        }
+        if !self.prices.contains_key(&self.model) {
+            bail!("agent.prices has no entry for agent.model {}: a cap cannot be priced without one", self.model);
+        }
+        for (model, price) in &self.prices {
+            if ![price.input, price.output, price.cache_read, price.cache_write].iter().all(|usd| usd.is_finite() && *usd >= 0.0) {
+                bail!("agent.prices.{model} must be finite and not negative");
+            }
+        }
+        if !(1..=AGENT_CALLS_MAX).contains(&self.tool_calls) || !(1..=AGENT_CALLS_MAX).contains(&self.model_calls) {
+            bail!("agent.tool_calls and agent.model_calls must be from 1 to {AGENT_CALLS_MAX}");
+        }
+        let usd = |name: &str, value: f64, most: f64| if value.is_finite() && value > 0.0 && value <= most { Ok(()) } else { Err(anyhow::anyhow!("{name} must be above 0 and at most {most}, not {value}")) };
+        usd("agent.wake_usd", self.wake_usd, AGENT_WAKE_USD_MAX)?;
+        usd("agent.day_usd", self.day_usd, AGENT_DAY_USD_MAX)?;
+        if self.wake_usd > self.day_usd {
+            bail!("agent.wake_usd must be at most agent.day_usd");
+        }
+        if self.max_session_tokens == 0 || self.cache_min_tokens == 0 {
+            bail!("agent.max_session_tokens and agent.cache_min_tokens must be above 0");
+        }
+        if self.ttl_s.short <= CACHE_MARGIN_S || self.ttl_s.long <= CACHE_MARGIN_S {
+            bail!("agent.ttl_s must be above {CACHE_MARGIN_S} seconds: a session is discarded that long before its cache ends");
+        }
+        Ok(())
+    }
+}
+
+/// A session is discarded this long before its cache is due to end: a call that starts inside it may not finish inside the cache.
+pub(crate) const CACHE_MARGIN_S: u64 = 60;
+/// The most calls of either kind a wake may be tuned to, and the most it and a day may be tuned to spend: a mistyped bound fails
+/// the file, never the budget.
+const AGENT_CALLS_MAX: usize = 32;
+const AGENT_WAKE_USD_MAX: f64 = 5.0;
+const AGENT_DAY_USD_MAX: f64 = 50.0;
 
 /// The selection: its temperature and inclusion, its budgets, its half-life, the freshness decay and the pool caps.
 ///
@@ -290,6 +412,7 @@ impl Tuning {
         if self.persona.model.trim().is_empty() {
             bail!("persona.model must name a model");
         }
+        self.agent.validate()?;
         if !ADDRESSED_RANGE.contains(&select.addressed_bytes) {
             bail!("select.addressed_bytes must be from {} to {}, not {}", ADDRESSED_RANGE.start(), ADDRESSED_RANGE.end(), select.addressed_bytes);
         }

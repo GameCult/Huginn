@@ -254,6 +254,7 @@ mind_body::projection: impl HuginnPersonaSource
 mind_body::projection: impl HuginnPersonaSource: fn new (client : HuginnClient) -> Self
 mind_body::projection: impl PersonaSource for HuginnPersonaSource
 mind_body::projection: impl< T : Chat > MouthReader for T
+mind_body::projection: mod agent
 mind_body::projection: mod harness
 mind_body::projection: pub trait MouthReader { fn pending (& self) -> Result < ChatPending > ; }
 mind_body::projection: pub trait PersonaSource { fn persona (& self) -> Result < (Value , String) > ; }
@@ -266,6 +267,38 @@ mind_body::projection: pub use tuning :: { TUNING_FILE , TUNING_ROOT } ;
 mind_body::projection: struct HuginnPersonaSource  pub-fields[]
 mind_body::projection: struct Organs< 'a >  pub-fields[persona: Option < & 'a dyn PersonaSource >, chat: Option < & 'a dyn MouthReader >, addressing: Option < & 'a dyn HeartbeatView >, model: Option < & 'a dyn Model >, domain: Option < & 'a dyn DomainSource >, reads: Option < & 'a dyn ReadSource >]
 mind_body::projection: struct Request # [derive (Clone)] pub-fields[instance: String, kind: TurnKind, state: Option < Value >, rooms: Vec < String >, seed: u64, renders: Option < usize >, judge_against: Option < Value >, operators: Vec < String >, minds: Vec < String >, own_sender: String, tuning: PathBuf, through: Through, last_heard: Vec < (String , u64) >, recent: Vec < Vec < String > >, own_rooms: Vec < String >, woken_for: Vec < String >, last_outcome: Option < Value >, last_wake: Option < DateTime < Utc > >, records: Vec < Value >]
+mind_body::projection::agent: # [derive (Clone , Copy , Debug , PartialEq , Eq , Serialize)] # [serde (rename_all = "snake_case")] pub enum Status { Ok , Refused , Error , Unknown , NotSent , Cap , }
+mind_body::projection::agent: # [derive (Clone , Copy , Debug , PartialEq , Eq)] pub enum Cap { ToolCalls , ModelCalls , WakeSpend , DaySpend , }
+mind_body::projection::agent: # [derive (Clone , Debug , PartialEq , Eq)] pub enum Ended { EndTurn , Cap (Cap) , Failed (Failed) , }
+mind_body::projection::agent: fn instructions (name : & str) -> String
+mind_body::projection::agent: fn step (agent : & Agent < '_ > , wake : & Wake < '_ >) -> Result < Turn >
+mind_body::projection::agent: impl Cap
+mind_body::projection::agent: impl FileSession
+mind_body::projection::agent: impl FileSession: fn discard (& self) -> Result < () >
+mind_body::projection::agent: impl FileSession: fn load (& self) -> Result < Option < Session > >
+mind_body::projection::agent: impl FileSession: fn new (path : impl Into < PathBuf >) -> Self
+mind_body::projection::agent: impl FileSession: fn save (& self , session : & Session) -> Result < () >
+mind_body::projection::agent: impl Ledger for TraceLedger < '_ >
+mind_body::projection::agent: impl Receipt
+mind_body::projection::agent: impl Receipt: fn fields (& self) -> & Map < String , Value >
+mind_body::projection::agent: impl Receipt: fn json (& self) -> Value
+mind_body::projection::agent: impl Receipt: fn new (tool : impl Into < String > , status : Status , fields : Value) -> Self
+mind_body::projection::agent: impl Receipt: fn status (& self) -> Status
+mind_body::projection::agent: impl Receipt: fn tool (& self) -> & str
+mind_body::projection::agent: impl Run < '_ >
+mind_body::projection::agent: impl Steps for KitModel
+mind_body::projection::agent: impl TraceLedger < 'a >: fn new (trace : & 'a dyn Trace , stem : impl Into < String >) -> Self
+mind_body::projection::agent: impl< 'a > TraceLedger < 'a >
+mind_body::projection::agent: pub trait Executor { fn definitions (& self) -> Vec < ToolDefinition > ; fn run (& self , call : & ToolCall) -> Receipt ; }
+mind_body::projection::agent: pub trait Ledger { fn rows (& self) -> Result < Vec < Value > > ; fn append (& self , row : Value) -> Result < () > ; }
+mind_body::projection::agent: pub trait Steps { fn step (& self , request : StepRequest < '_ >) -> std :: result :: Result < Stepped , Failed > ; }
+mind_body::projection::agent: struct Agent< 'a >  pub-fields[model: & 'a dyn Steps, session: & 'a FileSession, executors: & 'a [& 'a dyn Executor], ledger: & 'a dyn Ledger, bounds: & 'a AgentTuning, clock: & 'a dyn Fn () -> DateTime < Utc >]
+mind_body::projection::agent: struct FileSession  pub-fields[]
+mind_body::projection::agent: struct Receipt # [derive (Clone , Debug , PartialEq)] pub-fields[]
+mind_body::projection::agent: struct Session # [derive (Clone , Debug , PartialEq , Serialize , Deserialize)] pub-fields[items: Vec < InputItem >, digest: String, retention: CacheRetention, created_at: DateTime < Utc >, last_call_at: DateTime < Utc >, last_usage: Option < Spent >]
+mind_body::projection::agent: struct TraceLedger< 'a >  pub-fields[]
+mind_body::projection::agent: struct Turn # [derive (Clone , Debug , PartialEq)] pub-fields[ended: Ended, text: String, receipts: Vec < Receipt >, model_calls: usize, tool_calls: usize, usd: f64]
+mind_body::projection::agent: struct Wake< 'a >  pub-fields[id: & 'a str, instructions: & 'a str, input: & 'a str]
 mind_body::projection::domain: impl DomainSource for DomainFacts
 mind_body::projection::domain: impl DomainSource for MindDomain
 mind_body::projection::domain: impl ForgeGet for HttpForge
@@ -350,6 +383,9 @@ mind_body::projection::simulate: impl ReadSource for CastReads < '_ >
 mind_body::projection::tuning: const TUNING_FILE : & str
 mind_body::projection::tuning: const TUNING_ROOT : & str
 mind_body::projection::tuning: fn load (path : & Path) -> Result < Loaded >
+mind_body::projection::tuning: impl AgentTuning
+mind_body::projection::tuning: impl Default for AgentTuning
+mind_body::projection::tuning: impl Default for CacheTtl
 mind_body::projection::tuning: impl Default for InterpreterTuning
 mind_body::projection::tuning: impl Default for LensWeights
 mind_body::projection::tuning: impl Default for PersonaTuning
@@ -358,11 +394,14 @@ mind_body::projection::tuning: impl Default for ProjectorTuning
 mind_body::projection::tuning: impl Default for SelectTuning
 mind_body::projection::tuning: impl Default for Tuning
 mind_body::projection::tuning: impl Tuning
+mind_body::projection::tuning: struct AgentTuning # [derive (Clone , Debug , PartialEq , Serialize , Deserialize)] pub-fields[model: String, tool_calls: usize, model_calls: usize, wake_usd: f64, day_usd: f64, max_session_tokens: u64, retention: CacheRetention, ttl_s: CacheTtl, cache_min_tokens: u64, prices: BTreeMap < String , Price >]
+mind_body::projection::tuning: struct CacheTtl # [derive (Clone , Copy , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[short: u64, long: u64]
 mind_body::projection::tuning: struct InterpreterTuning # [derive (Clone , Debug , PartialEq , Serialize , Deserialize)] pub-fields[model: String, guidance: String, reads_per_wake: usize, read_bytes: usize, wake_read_bytes: usize]
 mind_body::projection::tuning: struct LensWeights # [derive (Clone , Debug , PartialEq , Serialize , Deserialize)] pub-fields[body_and_hour: f64, person_present: f64, unresolved_want: f64, memory_surfacing: f64, wondering: f64]
 mind_body::projection::tuning: struct Loaded # [derive (Clone , Debug , PartialEq , Serialize)] pub-fields[tuning: Tuning, source: & 'static str, sha256: String]
 mind_body::projection::tuning: struct PersonaTuning # [derive (Clone , Debug , PartialEq , Serialize , Deserialize)] pub-fields[model: String, guidance: String, words: usize]
 mind_body::projection::tuning: struct PoolCaps # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[memories_about_present: usize, other_memories: usize, needs: usize, incubation: usize, stance: usize, value: usize]
+mind_body::projection::tuning: struct Price # [derive (Clone , Copy , Debug , PartialEq , Serialize , Deserialize)] pub-fields[input: f64, output: f64, cache_read: f64, cache_write: f64]
 mind_body::projection::tuning: struct ProjectorTuning # [derive (Clone , Debug , PartialEq , Serialize , Deserialize)] pub-fields[model: String, guidance: String, words: usize, beat_words: usize]
 mind_body::projection::tuning: struct SelectTuning # [derive (Clone , Debug , PartialEq , Serialize , Deserialize)] pub-fields[temperature: f64, inclusion_score: f64, notes_bytes: usize, here_bytes: usize, outcome_bytes: usize, domain_bytes: usize, exchange_bytes: usize, stimulus_bytes: usize, heard_bytes: usize, addressed_bytes: usize, identity_bytes: usize, bond_summary_bytes: usize, item_bytes: usize, body_bytes: usize, freshness_base: f64, freshness_window: usize, people_full: usize, beat_tail_lines: usize, group_state: bool, group_lines: usize, group_bytes: usize, caps: PoolCaps]
 mind_body::projection::tuning: struct Tuning # [derive (Clone , Debug , PartialEq , Serialize , Deserialize)] pub-fields[projector: ProjectorTuning, persona: PersonaTuning, interpreter: InterpreterTuning, select: SelectTuning, lens: LensWeights, pronouns: BTreeMap < String , String >]

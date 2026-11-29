@@ -19,6 +19,7 @@
 //! `MouthReader` reads pending chat, `DomainSource` reads her domain, `ReadSource` performs the reads she reaches for, `Model` asks. None of them can put, admit, send, ack or open a conversation, so
 //! `project` cannot write and runs under a held brake.
 
+pub mod agent;
 pub mod harness;
 mod commit;
 mod domain;

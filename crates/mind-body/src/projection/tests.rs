@@ -719,6 +719,27 @@ fn tuning_absent_is_the_defaults_and_a_file_overrides_and_an_unknown_key_refuses
 }
 
 #[test]
+fn the_agent_bounds_are_the_maps_and_a_file_prices_another_model() {
+    let defaults = Tuning::default().agent;
+    assert_eq!((defaults.tool_calls, defaults.model_calls, defaults.wake_usd, defaults.day_usd, defaults.ttl_s.short, defaults.ttl_s.long), (8, 10, 0.40, 3.00, 300, 3600));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(TUNING_FILE);
+    std::fs::write(&path, "[agent]
+model = \"claude-opus-5-5\"
+retention = \"short\"
+
+[agent.prices.claude-opus-5-5]
+input = 5.0
+output = 25.0
+cache_read = 0.5
+cache_write = 10.0
+").unwrap();
+    let agent = tuning::load(&path).unwrap().tuning.agent;
+    assert_eq!((agent.model.as_str(), agent.retention, agent.prices["claude-opus-5-5"].output), ("claude-opus-5-5", model_connector::CacheRetention::Short, 25.0));
+    assert_eq!(agent.tool_calls, 8, "an unnamed knob keeps its default");
+}
+
+#[test]
 fn the_hash_is_of_the_effective_tuning() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(TUNING_FILE);
