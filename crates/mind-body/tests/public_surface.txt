@@ -290,7 +290,7 @@ mind_body::projection::agent: impl Steps for KitModel
 mind_body::projection::agent: impl TraceLedger < 'a >: fn new (trace : & 'a dyn Trace , stem : impl Into < String >) -> Self
 mind_body::projection::agent: impl< 'a > TraceLedger < 'a >
 mind_body::projection::agent: pub trait Executor { fn definitions (& self) -> Vec < ToolDefinition > ; fn run (& self , call : & ToolCall) -> Receipt ; }
-mind_body::projection::agent: pub trait Ledger { fn rows (& self) -> Result < Vec < Value > > ; fn append (& self , row : Value) -> Result < () > ; }
+mind_body::projection::agent: pub trait Ledger { fn rows (& self) -> Result < Vec < Value > > ; fn append (& self , row : Value) -> Result < u64 > ; }
 mind_body::projection::agent: pub trait Steps { fn step (& self , request : StepRequest < '_ >) -> std :: result :: Result < Stepped , Failed > ; }
 mind_body::projection::agent: struct Agent< 'a >  pub-fields[model: & 'a dyn Steps, session: & 'a FileSession, executors: & 'a [& 'a dyn Executor], ledger: & 'a dyn Ledger, bounds: & 'a AgentTuning, clock: & 'a dyn Fn () -> DateTime < Utc >]
 mind_body::projection::agent: struct FileSession  pub-fields[]

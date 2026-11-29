@@ -98,12 +98,14 @@ impl Ledger for Memory {
         Ok(self.rows.borrow().clone())
     }
 
-    fn append(&self, row: Value) -> Result<()> {
+    fn append(&self, mut row: Value) -> Result<u64> {
         if self.refuses.borrow().iter().any(|kind| row["agent"] == *kind) {
             bail!("the trace cannot be written");
         }
+        let place = self.rows.borrow().len() as u64;
+        row["seq"] = json!(place);
         self.rows.borrow_mut().push(row);
-        Ok(())
+        Ok(place)
     }
 }
 
@@ -530,8 +532,8 @@ fn t_a1_a_call_that_was_never_settled_stands_at_the_worst_case() {
     assert!(model.seen.borrow().is_empty());
     // A settle row prices its call; a usage that does not read, and a time that does not read, fail high.
     let rig = Rig::new();
-    rig.ledger.append(json!({ "agent": "call", "at": noon().to_rfc3339(), "call": "a" })).unwrap();
-    rig.ledger.append(json!({ "agent": "settle", "at": noon().to_rfc3339(), "call": "a", "usage": usage(1000, 0, 0, 0) })).unwrap();
+    let place = rig.ledger.append(json!({ "agent": "call", "at": noon().to_rfc3339(), "call": "a" })).unwrap();
+    rig.ledger.append(json!({ "agent": "settle", "at": noon().to_rfc3339(), "call": "a", "reserved": place, "usage": usage(1000, 0, 0, 0) })).unwrap();
     assert!(near(day_of(&rig), 0.002));
     rig.ledger.append(json!({ "agent": "call", "at": noon().to_rfc3339(), "usage": "garbage" })).unwrap();
     assert!(near(day_of(&rig), 0.002 + 0.40));
@@ -711,4 +713,39 @@ fn a_session_store_that_cannot_be_forgotten_is_an_error_and_one_already_gone_is_
     let blocked = dir.path().join("blocked.cc");
     std::fs::create_dir(&blocked).unwrap();
     assert!(FileSession::new(&blocked).discard().is_err());
+}
+
+#[test]
+fn t_a1_a_retried_wake_does_not_settle_the_orphan_it_reuses_the_name_of() {
+    // A start killed after its call row left `w1-m1` with no settle row. The retry runs under the same wake id and so asks
+    // for `w1-m1` again; its settle row is the retry's, and the orphan stays at the wake cap.
+    let rig = Rig::new();
+    rig.ledger.append(json!({ "agent": "call", "at": noon().to_rfc3339(), "wake": "w1", "call": "w1-m1", "model": MODEL })).unwrap();
+    let turn = rig.run(&Script::new(vec![ends("Ok.", small())]), "x");
+    assert_eq!(turn.ended, Ended::EndTurn);
+    assert!(near(day_of(&rig), 0.40 + 0.0004), "{}", day_of(&rig));
+    // And the other way about: the retry's own call row is not priced by a settle that names an earlier place.
+    let rows = rig.ledger.rows.borrow();
+    let settle = rows.iter().find(|row| row["agent"] == "settle").unwrap();
+    assert_eq!(settle["reserved"], 1, "the retry's call row, not the orphan at place 0");
+}
+
+#[test]
+fn t_a1_a_call_that_reports_no_token_is_charged_the_worst_case() {
+    let rig = Rig::new();
+    let turn = rig.run(&Script::new(vec![ends("Ok.", usage(0, 0, 0, 0))]), "x");
+    assert_eq!(turn.ended, Ended::EndTurn);
+    assert!(near(turn.usd, rig.bounds.wake_usd) && near(day_of(&rig), rig.bounds.wake_usd), "{} {}", turn.usd, day_of(&rig));
+    // A failed call that reports a usage of nothing.
+    let rig = Rig::new();
+    let nothing = Failed { reason: "cut".into(), outage: true, usage: Some(usage(0, 0, 0, 0)) };
+    let turn = rig.run(&Script::new(vec![Err(nothing.clone())]), "x");
+    assert_eq!(turn.ended, Ended::Failed(nothing));
+    assert!(near(turn.usd, rig.bounds.wake_usd) && near(day_of(&rig), rig.bounds.wake_usd), "{} {}", turn.usd, day_of(&rig));
+    // One token of anything is a count: it is priced.
+    for one in [usage(1, 0, 0, 0), usage(0, 1, 0, 0), usage(0, 0, 1, 0), usage(0, 0, 0, 1)] {
+        let rig = Rig::new();
+        rig.run(&Script::new(vec![ends("Ok.", one)]), "x");
+        assert!(day_of(&rig) < 1e-4, "{}", day_of(&rig));
+    }
 }
