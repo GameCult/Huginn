@@ -264,7 +264,7 @@ impl Rig {
 
     /// The stored state, made if there is none, changed by `change`.
     fn with_state(&self, change: impl FnOnce(&mut HeartbeatState)) {
-        let mut state = self.store.state.borrow().clone().unwrap_or(HeartbeatState { last_beat_at: DateTime::<Utc>::UNIX_EPOCH, handled_mentions: vec![], last_turn_at: BTreeMap::new() });
+        let mut state = self.store.state.borrow().clone().unwrap_or(HeartbeatState { last_beat_at: DateTime::<Utc>::UNIX_EPOCH, handled_mentions: vec![], last_turn_at: BTreeMap::new(), retired_slot_3: BTreeMap::new() });
         change(&mut state);
         *self.store.state.borrow_mut() = Some(state);
     }
@@ -670,7 +670,7 @@ fn trace_at(seconds: i64, tempo_s: u32) -> PollTrace {
 }
 
 fn state_at(milliseconds: i64) -> HeartbeatState {
-    HeartbeatState { last_beat_at: crate::testkit::at(milliseconds), handled_mentions: vec!["ann:e1".into()], last_turn_at: BTreeMap::from([("ann".to_string(), crate::testkit::at(3))]) }
+    HeartbeatState { last_beat_at: crate::testkit::at(milliseconds), handled_mentions: vec!["ann:e1".into()], last_turn_at: BTreeMap::from([("ann".to_string(), crate::testkit::at(3))]), retired_slot_3: BTreeMap::new() }
 }
 
 #[test]
@@ -713,9 +713,42 @@ fn a_state_written_before_the_cut_reads_with_no_turns() {
     cache.pull_all_backing_stores().unwrap();
     cache.put(STATE_KEY, &StateBeforeTheCut { last_beat_at: crate::testkit::at(7), handled_mentions: vec!["ann:e1".into()] }).unwrap();
     let state = FileStore::new(&path).load().unwrap().expect("the old state reads");
-    assert_eq!(state, HeartbeatState { last_beat_at: crate::testkit::at(7), handled_mentions: vec!["ann:e1".into()], last_turn_at: BTreeMap::new() });
+    assert_eq!(state, HeartbeatState { last_beat_at: crate::testkit::at(7), handled_mentions: vec!["ann:e1".into()], last_turn_at: BTreeMap::new(), retired_slot_3: BTreeMap::new() });
 }
 
+
+/// The state as the e951555 build wrote it, and as deployed files still hold it: four slots, the last the owed waker's count.
+#[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
+#[cultcache(type = "eureka.heartbeat.state.v1", schema = "HeartbeatState")]
+struct StateWithOwedStarts {
+    #[cultcache(key = 0)]
+    last_beat_at: DateTime<Utc>,
+    #[cultcache(key = 1)]
+    handled_mentions: Vec<String>,
+    #[cultcache(key = 2, default)]
+    last_turn_at: BTreeMap<String, DateTime<Utc>>,
+    #[cultcache(key = 3, default)]
+    owed_starts: BTreeMap<String, u32>,
+}
+
+/// Soul s2 state-slot3-readonly: a deployed four-slot file loads, and the poll's save over it succeeds instead of refusing it read-only.
+#[test]
+fn a_four_slot_state_from_the_deployed_build_loads_and_saves() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("heartbeat.cc");
+    let mut cache = CultCache::new();
+    cache.register_entry_type::<StateWithOwedStarts>().unwrap();
+    cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(&path)).unwrap();
+    cache.pull_all_backing_stores().unwrap();
+    cache.put(STATE_KEY, &StateWithOwedStarts { last_beat_at: crate::testkit::at(7), handled_mentions: vec!["ann:e1".into()], last_turn_at: BTreeMap::new(), owed_starts: BTreeMap::from([("ann".to_string(), 2)]) }).unwrap();
+    drop(cache);
+    let store = FileStore::new(&path);
+    let mut state = store.load().unwrap().expect("the four-slot state reads");
+    assert_eq!(state.handled_mentions, ["ann:e1"]);
+    state.last_beat_at = crate::testkit::at(9);
+    store.save(&state).expect("the save over a four-slot file is not refused");
+    assert_eq!(store.load().unwrap().unwrap().last_beat_at, crate::testkit::at(9));
+}
 #[test]
 fn an_old_heartbeat_store_fails_closed_naming_the_file_and_is_never_migrated() {
     let dir = TempDir::new().unwrap();
@@ -1178,7 +1211,7 @@ fn the_file_store_view_reads_the_lines_the_poll_recorded_for_her() {
     let dir = TempDir::new().unwrap();
     let store = FileStore::new(dir.path().join("heartbeat.cc"));
     assert!(HeartbeatView::woken_for(&store, "ann").unwrap().is_empty(), "no state yet: no claims");
-    store.save(&HeartbeatState { last_beat_at: at(0), handled_mentions: vec!["ann:$e1".into(), "bob:$e2".into(), "ann:$e3".into()], last_turn_at: BTreeMap::new() }).unwrap();
+    store.save(&HeartbeatState { last_beat_at: at(0), handled_mentions: vec!["ann:$e1".into(), "bob:$e2".into(), "ann:$e3".into()], last_turn_at: BTreeMap::new(), retired_slot_3: BTreeMap::new() }).unwrap();
     assert_eq!(HeartbeatView::woken_for(&store, "ann").unwrap(), ["$e1", "$e3"]);
     assert_eq!(HeartbeatView::woken_for(&store, "bob").unwrap(), ["$e2"]);
 }

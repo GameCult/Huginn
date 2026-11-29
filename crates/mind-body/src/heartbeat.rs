@@ -145,6 +145,10 @@ pub struct HeartbeatState {
     /// When the heartbeat last started each Persona's turn, by instance slug.
     #[cultcache(key = 2, default)]
     pub last_turn_at: BTreeMap<String, DateTime<Utc>>,
+    /// Retired slot 3, once the owed waker's count of starts. Nothing reads or writes it beyond the default; it stays declared because deployed state
+    /// files hold four slots and the store refuses to save over a record with a slot its type does not declare (read-only), so the heartbeat could not save.
+    #[cultcache(key = 3, default)]
+    pub retired_slot_3: BTreeMap<String, u32>,
 }
 
 const STATE_KEY: &str = "state";
@@ -846,7 +850,7 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
     }
     let now = organs.clock.now();
     let stored = organs.store.load()?;
-    let mut state = stored.clone().unwrap_or(HeartbeatState { last_beat_at: DateTime::<Utc>::UNIX_EPOCH, handled_mentions: vec![], last_turn_at: BTreeMap::new() });
+    let mut state = stored.clone().unwrap_or(HeartbeatState { last_beat_at: DateTime::<Utc>::UNIX_EPOCH, handled_mentions: vec![], last_turn_at: BTreeMap::new(), retired_slot_3: BTreeMap::new() });
     let mut eventful = false;
     // The table as the last poll left it; unreadable counts as none, is noted in the trace, and is not overwritten.
     let (stored_addressing, addressing_unread) = match organs.store.load_addressing() {

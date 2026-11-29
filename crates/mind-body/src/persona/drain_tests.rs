@@ -414,3 +414,24 @@ fn t_p1_a_notice_in_another_room_does_not_hold_the_ack() {
     let rig = Rig::new(vec![line(1, &room(1), META, "hello"), line(2, &room(2), META, "and hello"), notice, line(4, &room(1), META, "once more")]);
     assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(4) });
 }
+
+/// Soul s2 turn-room-overflow-held: a turn room too long for the page tells her how many lines said to her it left out, and every line the
+/// turn holds is acked, once, in one ack that reaches the newest of them.
+#[test]
+fn t_p1_an_overflowed_turn_room_tells_her_the_count_and_acks_every_held_line_once() {
+    let lines: Vec<ChatDelivery> = (1..=200).map(|seq| line(seq, &room(1), META, &format!("line {seq} {}", "z".repeat(3990)))).collect();
+    let rig = Rig::new(lines);
+    let tally = Tally::default();
+    assert!(matches!(rig.run(tally.clone()), Outcome::Drained { wakes: 1, .. }));
+    let prompt = tally.0.borrow()[1].clone();
+    let told: usize = prompt.split("(").find_map(|part| part.split_once(" more said to ").map(|(n, _)| n.trim().parse().unwrap())).expect("she is told the count");
+    let held: Vec<u64> = rig.records()[0]["held"].as_array().unwrap().iter().map(|event| event.as_str().unwrap().trim_start_matches("$e").parse().unwrap()).collect();
+    assert!(told > 0 && told < 200, "{told}");
+    let acks = rig.acks();
+    let mut once = acks.clone();
+    once.sort_unstable();
+    once.dedup();
+    assert_eq!(once, acks, "each ack is made once, in order: {acks:?}");
+    assert_eq!(acks.last().copied(), held.iter().max().copied(), "the ack reaches the newest line the turn holds");
+    assert!(held.iter().all(|seq| acks.last().is_some_and(|last| seq <= last)), "every held line is acked: {held:?}");
+}
