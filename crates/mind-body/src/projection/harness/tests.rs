@@ -47,33 +47,6 @@ impl Model for Scripted {
     }
 }
 
-/// The connector's replay store over `inner` (ModelConnector's contract): an id binds the first prompt it carried; that
-/// prompt again is answered with the first answer, any other is refused `ReplayConflict`, as the kit refuses it. Every
-/// id asked is kept in order.
-pub(crate) struct Replaying<'a> {
-    pub inner: &'a dyn Model,
-    pub ids: RefCell<Vec<String>>,
-    bound: RefCell<std::collections::BTreeMap<String, (String, Answer)>>,
-}
-
-impl<'a> Replaying<'a> {
-    pub(crate) fn over(inner: &'a dyn Model) -> Self {
-        Self { inner, ids: RefCell::default(), bound: RefCell::default() }
-    }
-}
-
-impl Model for Replaying<'_> {
-    fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
-        self.ids.borrow_mut().push(request_id.to_owned());
-        if let Some((sent, answer)) = self.bound.borrow().get(request_id) {
-            return if sent == prompt { Ok(answer.clone()) } else { Err(Failed { reason: "the connector refused the call: ReplayConflict".into(), outage: false, usage: None }) };
-        }
-        let answer = self.inner.ask(request_id, model, prompt, schema)?;
-        self.bound.borrow_mut().insert(request_id.to_owned(), (prompt.to_owned(), answer.clone()));
-        Ok(answer)
-    }
-}
-
 /// Fails the test if her stored state is asked for.
 pub(crate) struct NeverAsked;
 
@@ -366,14 +339,5 @@ fn k23_a_room_fixtures_domain_renders_without_the_forge() {
     let organs = Organs { persona: None, chat: Some(&plain), addressing: plain.addressee(), model: None, domain: plain.domain(), reads: None };
     let report = project(&organs, &fixture_request(&harness(dir.path(), None, None), &plain, Some(control()), 1, None, Through::Projector), plain.now).unwrap();
     assert!(report["packet"]["in_view"] == "" && report["domain"]["read"] == json!(false), "{}", report["domain"]);
-}
-
-/// A room fixture with one recorded read, for the wake-loop tests.
-fn reading_room(name: &str) -> Fixture {
-    let text = format!(
-        "{}\n[[read]]\nkind = \"repo\"\ntarget = \"GameCult/Lodur#12\"\ntext = \"LOOP-READ: the knee bends first.\"\n",
-        std::fs::read_to_string(fixtures().join("rooms").join(name)).unwrap()
-    );
-    Fixture::parse(&text).unwrap()
 }
 

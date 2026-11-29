@@ -4,10 +4,6 @@
 use super::*;
 use crate::projection::select::Forms;
 
-fn her() -> Forms {
-    Forms { subj: "she", cap_subj: "She", obj: "her", poss: "her", be: "is", has: "has", s: "s" }
-}
-
 #[test]
 fn a_result_past_its_cap_is_clipped_with_a_count() {
     assert_eq!(clipped("short", 10), "short");

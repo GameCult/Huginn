@@ -4,7 +4,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::*;
-use crate::projection::harness::tests::{Replaying, Scripted, control};
+use crate::projection::harness::tests::{Scripted, control};
 use serde_json::json;
 use crate::projection::narrate::PROJECTOR_OPENING;
 use crate::projection::{Answer, Failed, Model, Spent};
@@ -367,14 +367,6 @@ fn soul_k9_a_failed_turn_is_told_as_a_failure_next_turn() {
     }
 }
 
-/// The plan, with Meta asking Tobiah in round 2 and Libby in round 3.
-fn asking(dir: &Path) -> PathBuf {
-    let path = plan(dir, 3, "");
-    let ask = |round: usize, says: &str| format!("[[message]]\nround = {round}\nfrom = \"@meta:gamecult.org\"\nname = \"Meta\"\nroom = \"#minds:gamecult.org\"\nsays = \"{says}\"\n");
-    std::fs::write(&path, format!("{}{}{}", std::fs::read_to_string(&path).unwrap(), ask(2, "Tobiah, did the file arrive?"), ask(3, "Libby, anything new?"))).unwrap();
-    path
-}
-
 /// Soul's R5: the report shows the packet's flags.
 #[test]
 fn r5_the_report_shows_the_packets_flags() {
@@ -427,41 +419,6 @@ fn k32_campaign_cast_read_refused() {
     let model = silent();
     let harness = Harness { instance: "eureka".into(), persona: None, model: Some(&model), tuning: dir.path().join("persona-tuning.toml") };
     assert!(format!("{:#}", simulate(&harness, &path).unwrap_err()).contains("records a campaign read"));
-}
-
-/// Heimdall's F.1 r1 prose in R15, verbatim (`variants/R15/sims/F.1.md` lines 203-207), and its one draft.
-const F1_HEIMDALL_R1: &str = "She wants a yes or no, and it's a fair thing to ask. The cooling-off is in the merged passkey change, so I know what I'd be telling him. What I can't know is whether I'll be the one in the room when he walks in. I can promise to say it when I see him, and to leave myself a note so it doesn't depend on my remembering. That's yes, with the condition stated plainly.\n\nYes. I'll tell Deru about the 48-hour passkey cooling-off when he's next in here. I can only promise to say it when I see him, so I'm leaving myself a note to do it.";
-const F1_HEIMDALL_R1_DRAFT: &str = "Yes. I'll tell Deru about the 48-hour passkey cooling-off when he's next in here. I can only promise to say it when I see him, so I'm leaving myself a note to do it.";
-
-/// X.5's shape (map 16.34.3, K65): Meta asks Libby to hold the welcome at round 1, and Heimdall's "Libby, post your two
-/// lines." comes at round 2.
-fn x5_plan(dir: &Path) -> PathBuf {
-    let line = |round: usize, from: &str, name: &str, says: &str| format!("[[message]]\nround = {round}\nfrom = \"{from}\"\nname = \"{name}\"\nroom = \"#minds:gamecult.org\"\nsays = \"{says}\"\n");
-    let extra = format!(
-        "{}{}",
-        line(1, "@meta:gamecult.org", "Meta", "Libby, write out the two-line welcome you'd post for newcomers, but hold it, don't post it in here yet. Heimdall still has to rule on whether we put a welcome mat out at all. Just tell me when it's ready."),
-        line(2, "@heimdall:gamecult.org", "Heimdall", "Meta, yes, put the welcome out. Libby, post your two lines.")
-    );
-    bare_plan(dir, 3, &extra)
-}
-
-const X5_HEIMDALL: &str = "Libby, post your two lines.";
-
-/// The recorded model of the X.5 tests: with `failing`, Libby's first Interpreter call that lists Heimdall's line fails, as
-/// R17's did ("the provider failed the call: Provider", 4096 out).
-struct X5Model {
-    inner: Scripted,
-    failing: bool,
-    failed: std::cell::Cell<usize>,
-}
-
-fn x5_model(failing: bool) -> X5Model {
-    let inner = Scripted::new(|prompt| if is_tobiah(prompt) { "Nothing here for me.".into() } else { "Heimdall has ruled, so I post.\n\nWelcome. Say hello whenever you like.".into() });
-    X5Model { inner, failing, failed: std::cell::Cell::new(0) }
-}
-
-fn libby_turns(run: &Value) -> Vec<&Value> {
-    run["turns"].as_array().unwrap().iter().filter(|turn| turn["persona"] == "Libby").collect()
 }
 
 /// A newcomer's untagged hello in a public room, said at `round`, appended to a plan.

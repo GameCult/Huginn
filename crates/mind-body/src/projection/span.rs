@@ -37,6 +37,3 @@ pub(crate) fn tokens(text: &str) -> impl Iterator<Item = String> {
     let folded = fold_text(text).to_lowercase();
     folded.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|word| !word.is_empty()).map(str::to_owned).collect::<Vec<_>>().into_iter()
 }
-
-#[cfg(test)]
-mod tests;

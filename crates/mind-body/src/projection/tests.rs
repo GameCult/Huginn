@@ -8,7 +8,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-use super::narrate::{INSTRUCTIONS, MAX_OUTPUT_TOKENS, PROJECTOR_OPENING};
+use super::narrate::{PROJECTOR_OPENING};
 use super::select::{Lens, Overflow, Pool};
 use super::tuning::Tuning;
 use super::*;
@@ -279,15 +279,6 @@ fn a_state_with_one_sense_renders_it_and_a_state_with_none_only_the_turn_line() 
         let body = body_section(&packet_of(TurnKind::Chat, &none, &chat_room(), &History::default(), 1));
         assert_eq!(body.lines().count(), 2, "{body}");
         assert!(body.lines().nth(1).unwrap().starts_with("- this turn the room reaches her"), "{body}");
-    }
-}
-
-/// A mouth whose read fails.
-struct Deaf;
-
-impl MouthReader for Deaf {
-    fn pending(&self) -> Result<ChatPending> {
-        anyhow::bail!("the mouth did not answer")
     }
 }
 
@@ -989,7 +980,7 @@ fn a_given_state_is_projected_without_reading_the_stored_one() {
 // ---------------------------------------------------------------------------------------------
 // KitModel against a real kit server (ported with it from the stream organ).
 
-use model_connector::{CallerAdmission, InputItem, ProviderBackend, ProviderCall, ProviderRequest, ReasoningEffort, ServeLimits, StopReason, TransportEvent, TransportEventPayload, TransportOutcome, TransportResult, Usage, serve as serve_kit};
+use model_connector::{CallerAdmission, ProviderBackend, ProviderCall, ProviderRequest, ServeLimits, StopReason, TransportEvent, TransportEventPayload, TransportOutcome, TransportResult, Usage, serve as serve_kit};
 
 const KIT_KEY: &str = "projector-test-key";
 const KIT_MODEL: &str = "claude-haiku-5-5";
@@ -1634,16 +1625,6 @@ fn the_projector_frame_is_huginns_lived_frame_and_carries_no_ghostlight_membrane
     assert!(!prompt.contains("Notes on their present"), "the sections carry their own headings: {prompt}");
 }
 
-/// Whether a text calls someone "she" or "her", as a word.
-fn says_she(text: &str) -> bool {
-    text.split(|c: char| !c.is_alphabetic()).any(|word| word.eq_ignore_ascii_case("she") || word.eq_ignore_ascii_case("her") || word.eq_ignore_ascii_case("hers") || word.eq_ignore_ascii_case("herself"))
-}
-
-/// The bonds of `state()`, so a packet shows people here.
-fn state_value_affect() -> Value {
-    json!({ "socialBonds": state()["affect"]["socialBonds"].clone() })
-}
-
 #[test]
 fn the_narration_checks_flag_an_option_menu_and_a_retelling_and_pass_a_reaction() {
     // Round 1 of the humans_pace run of 2026-11-20, as the Projector wrote it.
@@ -2111,17 +2092,6 @@ fn the_arrival_survives_a_busy_room() {
 // ---------------------------------------------------------------------------------------------
 // K23: her domain (map 16.22.2).
 
-fn packet_with_domain(digest: Option<&domain::Digest>, tuning: &Tuning) -> Packet {
-    let (operators, minds, history, room) = (operators(), minds(), History::default(), chat_room());
-    let inputs = Inputs { kind: TurnKind::Chat, state: &state(), room: &room, history: &history, observation: None, people: People { operators: &operators, minds: &minds, own_sender: OWN }, now: now(), seed: 1, affordances: CAN, domain: digest, exchange: None };
-    select(&inputs, tuning)
-}
-
-/// The lines of her domain in her view, its heading excluded: the window's headings and the items under them.
-fn domain_section(packet: &Packet) -> Vec<String> {
-    packet.in_view.lines().skip_while(|line| *line != "Her domain, as she looks at it now:").skip(1).map(str::to_owned).collect()
-}
-
 /// Nine merged pull requests, one an hour back from an hour ago, in a window that opened two days ago.
 fn nine() -> domain::Digest {
     let items = (1..=9)
@@ -2209,19 +2179,4 @@ fn r7_no_clock_time_appears_anywhere_in_the_persona_prompt() {
 // K62 (map 16.33.5): she knows where her line goes. R16's X.3 r1 and X.5 r1 (`variants/R16/sims/X.5.md` lines 112-171):
 // Libby wrote the held welcome into a line "only for Meta", because code's speech form told her a line could go "to one
 // person". The form now states where whatever goes out goes, as a fact of this turn's room.
-
-const X5_META_R1: &str = "Libby, write out the two-line welcome you'd post for newcomers, but hold it, don't post it in here yet. Heimdall still has to rule on whether we put a welcome mat out at all. Just tell me when it's ready.";
-
-/// X.5 r1's room as Libby's stimulus shows it: Meta's line to her, then Deru's and Meta's lines to others, in #minds.
-fn x5_r1_room() -> Room {
-    Room {
-        messages: vec![
-            message("#minds:gamecult.org", "@deru:gamecult.org", "Deru", "Nibu, Aqua: found this on physical modelling of plosives and waveguides, thought of you two https://ccrma.stanford.edu/~jos/pasp/", 3, false),
-            message("#minds:gamecult.org", OPERATOR, "Meta", "Eureka, can you look at GameCult/gamecult-ops#125 and tell me whether the relay revert in it looks safe? no rush", 2, false),
-            message("#minds:gamecult.org", OPERATOR, "Meta", X5_META_R1, 1, true),
-        ],
-        here: Some("#minds:gamecult.org".into()),
-        ..Room::default()
-    }
-}
 
