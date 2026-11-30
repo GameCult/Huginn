@@ -557,7 +557,9 @@ fn interpreted<C: Chat>(start: &Start<C>, instance: &Slug, state: &Value, waked:
                     json!({ "kind": "interpreter", "status": "ok", "put": landed.put, "applied": landed.applied.changes, "refused": landed.applied.refused, "pruned": landed.applied.pruned, "usage": usage })
                 }
                 Err(missed) => {
-                    if let Some(mut record) = written.borrow().clone().filter(|record| record["status"] == "pending") {
+                    // A put whose reply was lost may have committed: its record stays pending, and the next wake's `owed_identity`
+                    // settles it from her state. Only a put known not to have landed is voided.
+                    if let Some(mut record) = written.borrow().clone().filter(|record| record["status"] == "pending" && !missed.unknown) {
                         record["status"] = json!("void");
                         if let Err(fault) = start.trace.record(&diff_key, &record) {
                             eprintln!("mind-persona: the identity record {diff_key} was not voided: {fault:#}");
@@ -686,6 +688,8 @@ pub(crate) struct Landed {
 pub(crate) struct Missed {
     pub applied: Applied,
     pub why: String,
+    /// The put's own call failed, so whether the store committed is not known; a refusal or a stale answer is known not to have.
+    pub unknown: bool,
 }
 
 /// The deltas of `turn` applied to her state and put under the `updatedAt` she was read at (`read`, the state the wake began
@@ -702,23 +706,23 @@ fn put_applied(store: &dyn PersonaStore, read: &Value, turn: &Taken, key: &str, 
         }
     };
     let (next, applied) = attempt(read);
-    let next = next.map_err(|why| Missed { applied: applied.clone(), why })?;
-    ahead(&applied).map_err(|why| Missed { applied: applied.clone(), why })?;
+    let next = next.map_err(|why| Missed { applied: applied.clone(), why, unknown: false })?;
+    ahead(&applied).map_err(|why| Missed { applied: applied.clone(), why, unknown: false })?;
     match store.put(&next, read.get("updatedAt").and_then(Value::as_str), key) {
         Ok(Put::Committed) => return Ok(Landed { applied, put: "committed" }),
         Ok(Put::Stale) => {}
-        Ok(Put::Refused(why)) => return Err(Missed { applied, why }),
-        Err(fault) => return Err(Missed { applied, why: format!("{fault:#}") }),
+        Ok(Put::Refused(why)) => return Err(Missed { applied, why, unknown: false }),
+        Err(fault) => return Err(Missed { applied, why: format!("{fault:#}"), unknown: true }),
     }
-    let (fresh, _) = store.persona().map_err(|fault| Missed { applied: applied.clone(), why: format!("her state was not read again: {fault:#}") })?;
+    let (fresh, _) = store.persona().map_err(|fault| Missed { applied: applied.clone(), why: format!("her state was not read again: {fault:#}"), unknown: false })?;
     let (next, applied) = attempt(&fresh);
-    let next = next.map_err(|why| Missed { applied: applied.clone(), why })?;
-    ahead(&applied).map_err(|why| Missed { applied: applied.clone(), why })?;
+    let next = next.map_err(|why| Missed { applied: applied.clone(), why, unknown: false })?;
+    ahead(&applied).map_err(|why| Missed { applied: applied.clone(), why, unknown: false })?;
     match store.put(&next, fresh.get("updatedAt").and_then(Value::as_str), key) {
         Ok(Put::Committed) => Ok(Landed { applied, put: "stale_reapplied" }),
-        Ok(Put::Stale) => Err(Missed { applied, why: "stale again".to_owned() }),
-        Ok(Put::Refused(why)) => Err(Missed { applied, why }),
-        Err(fault) => Err(Missed { applied, why: format!("{fault:#}") }),
+        Ok(Put::Stale) => Err(Missed { applied, why: "stale again".to_owned(), unknown: false }),
+        Ok(Put::Refused(why)) => Err(Missed { applied, why, unknown: false }),
+        Err(fault) => Err(Missed { applied, why: format!("{fault:#}"), unknown: true }),
     }
 }
 

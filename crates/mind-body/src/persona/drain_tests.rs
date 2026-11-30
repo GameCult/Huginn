@@ -97,11 +97,13 @@ struct FakeStore {
     state: RefCell<Value>,
     puts: RefCell<Vec<Value>>,
     outside: RefCell<Option<Value>>,
+    /// The store commits a put, and its reply is lost: the caller sees an error.
+    lose_reply: Cell<bool>,
 }
 
 impl FakeStore {
     fn new(state: Value) -> Self {
-        Self { state: RefCell::new(state), puts: RefCell::default(), outside: RefCell::default() }
+        Self { state: RefCell::new(state), puts: RefCell::default(), outside: RefCell::default(), lose_reply: Cell::default() }
     }
 }
 
@@ -121,6 +123,9 @@ impl PersonaStore for Rc<FakeStore> {
         }
         self.puts.borrow_mut().push(state.clone());
         *self.state.borrow_mut() = state.clone();
+        if self.lose_reply.get() {
+            bail!("the reply was lost");
+        }
         Ok(Put::Committed)
     }
 }
@@ -597,6 +602,24 @@ fn t_p2_identity_post_is_retried_next_wake() {
     drop(sent);
     rig.run(Interprets(RENAME));
     assert_eq!(rig.mouth.sent.borrow().len(), 1, "a posted record is never posted again");
+}
+
+/// A put the store committed but whose reply was lost leaves its identity record pending, and the next wake posts it from her state (finding put-error-voids-diff).
+#[test]
+fn t_s1_a_lost_put_reply_leaves_the_identity_record_pending() {
+    const RENAME: &str = r#"{"self":{"identity":{"publicName":"Tobiah of the River"}}}"#;
+    let rig = three_rooms();
+    *rig.review.borrow_mut() = Some("#review:gamecult.org".into());
+    rig.store.lose_reply.set(true);
+    rig.run(Interprets(RENAME));
+    assert_eq!(rig.store.puts.borrow()[0]["publicName"], "Tobiah of the River", "the store committed");
+    let records = rig.all_records();
+    assert_eq!((rows(&records, "interpreter")[0]["status"].clone(), rows(&records, "identity_diff")[0]["status"].clone()), (json!("error"), json!("pending")), "the record is not voided");
+    assert!(rig.mouth.sent.borrow().is_empty());
+    rig.store.lose_reply.set(false);
+    rig.run(Tally::default());
+    assert_eq!(rig.mouth.sent.borrow().len(), 1, "the next wake posts it, her state holding the change");
+    assert_eq!(rows(&rig.all_records(), "identity_diff")[0]["status"], "posted");
 }
 
 /// A crash between the write-ahead and the put's outcome: the next wake posts what her state holds and voids what it does not.
