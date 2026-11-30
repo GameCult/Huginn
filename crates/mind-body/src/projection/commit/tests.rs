@@ -291,3 +291,61 @@ fn t_p2_resolved_notes_are_pruned() {
     let (after, applied) = run(&state, json!({}));
     assert_eq!((after["thoughtMemory"]["shortTerm"].as_array().unwrap().len(), applied.pruned, after["thoughtMemory"]["shortTerm"][0]["updatedAt"].clone()), (1, 1, json!(now().to_rfc3339())));
 }
+
+/// Soul s1: the bounds are per wake per target, never per entry. Three entries for one person move trust once, two for one need
+/// move it once, and a feeling named three times rises once.
+#[test]
+fn t_p2_duplicate_entries_move_a_target_once() {
+    let state = state();
+    let start = bond(&state, "kiko")["trust"].as_f64().unwrap();
+    let (after, _) = run(&state, json!({ "people": { "bonds": [{ "person": "kiko", "trust": "up" }, { "person": "kiko", "trust": "up" }, { "person": "kiko", "trust": "up" }] } }));
+    assert!((bond(&after, "kiko")["trust"].as_f64().unwrap() - (start + BOND_STEP).min(1.0)).abs() < 1e-9, "three ups are one step");
+    let (cancelled, _) = run(&state, json!({ "people": { "bonds": [{ "person": "kiko", "trust": "up" }, { "person": "kiko", "trust": "down" }] } }));
+    assert!((bond(&cancelled, "kiko")["trust"].as_f64().unwrap() - start).abs() < 1e-9, "up and down cancel");
+    let before = state["affect"]["needs"][0]["intensity"].as_f64().unwrap();
+    let (after, _) = run(&state, json!({ "drives": { "needs": [{ "id": "need-an-audience", "toward": "up" }, { "id": "need-an-audience", "toward": "up" }] } }));
+    assert!((after["affect"]["needs"][0]["intensity"].as_f64().unwrap() - (before + DRIVE_STEP)).abs() < 1e-9, "two ups are one step");
+    let (after, _) = run(&state, json!({ "feeling": { "feelings": [{ "name": "anger", "strength": 0.9 }, { "name": "Anger", "strength": 0.9 }, { "name": "anger", "strength": 0.8 }] } }));
+    assert_eq!((after["affect"]["moodDimensions"].as_array().unwrap().len(), after["affect"]["moodDimensions"][0]["value"].as_f64()), (1, Some(0.35)));
+    valid(&after);
+}
+
+/// A bond made this wake is not moved this wake, whatever else the entries say.
+#[test]
+fn t_p2_a_bond_made_is_not_moved() {
+    let mut named = heard();
+    named.people.push("@ann:gamecult.org".into());
+    let made = json!({ "person": "@ann:gamecult.org", "summary": "Ann asks careful questions.", "why": "Ann asked three." });
+    let (after, applied) = apply(&state(), &deltas(json!({ "people": { "bonds": [made, { "person": "@ann:gamecult.org", "trust": "up", "tension": "up", "closeness": "up" }] } })), &named, "w1", now());
+    let ann = bond(&after, "@ann:gamecult.org");
+    assert_eq!((ann["trust"].as_f64(), ann["tension"].as_f64(), ann["intensity"].as_f64()), (Some(0.5), Some(0.1), Some(0.2)));
+    assert_eq!(applied.changes.iter().filter(|change| change["family"] == "people").count(), 1);
+}
+
+/// I16.7 on every kept label: an intention's target, a feeling's name, a note's about and its tag carry no run of heard words, and a
+/// feeling's name is short.
+#[test]
+fn t_p2_labels_refuse_what_was_heard() {
+    let line = "tell Deru about the forty eight hour passkey cooling off period before friday";
+    let said = "tell Deru about the forty eight hour passkey cooling off";
+    let heard = Heard { lines: vec![line.into()], ..heard() };
+    let go = |value: Value| apply(&state(), &deltas(value), &heard, "w1", now());
+    let (after, applied) = go(json!({ "intend": { "add": [{ "summary": "Tobiah means to ask Deru something.", "target": said, "expires_in_hours": 5 }] } }));
+    assert_eq!((reasons(&applied), after["candidateActions"]["actions"].clone()), (vec!["echo".to_owned()], state()["candidateActions"]["actions"].clone()));
+    let (_, applied) = go(json!({ "feeling": { "feelings": [{ "name": said, "strength": 0.5 }] } }));
+    assert_eq!(reasons(&applied), ["long"], "a name is a short label");
+    let (_, applied) = go(json!({ "feeling": { "feelings": [{ "name": "a b c d e f g h", "strength": 0.5 }] } }));
+    assert_eq!(reasons(&applied), Vec::<String>::new(), "short labels pass");
+    let (after, applied) = go(json!({ "notes": { "remember": [{ "text": "Deru owes Tobiah an answer.", "about": [said] }], "wonder": [{ "text": "Will Deru answer soon?", "about": [said] }] } }));
+    assert_eq!((reasons(&applied), after["thoughtMemory"]["shortTerm"].clone()), (vec!["echo".to_owned(), "echo".to_owned()], state()["thoughtMemory"]["shortTerm"].clone()));
+}
+
+/// One stance or value change a wake: a second stance is over the bound, and the first stands.
+#[test]
+fn t_p2_two_stances_are_one_change() {
+    let stances = json!([{ "id": "stance-slow-is-kind", "principle": "Slow is kind.", "summary": "Tobiah answers slowly." }, { "principle": "Plain words.", "summary": "Tobiah keeps his words plain." }]);
+    let (after, applied) = run(&state(), json!({ "self": { "stances": stances } }));
+    assert_eq!(reasons(&applied), ["over_bound"]);
+    assert_eq!(after["affect"]["doctrineStances"].as_array().unwrap().len(), state()["affect"]["doctrineStances"].as_array().unwrap().len());
+    assert_eq!(after["affect"]["doctrineStances"][0]["summary"], "Tobiah answers slowly.");
+}

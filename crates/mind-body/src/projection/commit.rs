@@ -56,6 +56,8 @@ const MOOD_DRIFT: f64 = 0.1;
 const FEELING_HALF_LIFE_HOURS: f64 = 8.0;
 const FEELING_RISE: f64 = 0.35;
 const FEELING_FLOOR: f64 = 0.05;
+/// A feeling's name is a short label: longer is refused.
+const FEELING_NAME_BYTES: usize = 24;
 /// A status read cools after this many days without renewal, and retires after the second.
 const READ_COOLS_DAYS: i64 = 3;
 const READ_RETIRES_DAYS: i64 = 10;
@@ -360,6 +362,17 @@ const BOND_KINDS: [&str; 9] = ["ally", "friend", "collaborator", "mentor", "ward
 const READ_KINDS: [&str; 9] = ["attention", "authority", "risk", "trust", "need", "conflict", "mood", "opportunity", "uncertainty"];
 const PAD: [&str; 3] = ["valence", "arousal", "dominance"];
 
+/// One person's bond entries of a wake, merged. The merge rule of every family: the bounds are per wake per target, never per
+/// entry. The directions on one target are summed, `up` +1 and `down` -1, and the sum is clamped to one step, so two `up`
+/// move it once and an `up` with a `down` cancel; a feeling named twice takes its largest strength and rises once; a stance or
+/// value changes once a wake (`self_changes`). The last valid kind and summary win.
+struct Wake {
+    person: String,
+    signs: [Option<f64>; 3],
+    kind: Option<String>,
+    summary: Option<(String, String)>,
+}
+
 /// A state under change: the one working copy, and what is said of it.
 struct Commit<'a> {
     state: Value,
@@ -431,6 +444,18 @@ impl Commit<'_> {
             Err(Why::Echo)
         } else {
             Ok(text.to_owned())
+        }
+    }
+
+    /// A label or id she keeps that is not a sentence (a note's `about`, an intention's target): refused when over `MEMORY_BYTES`
+    /// or carrying someone's words, like every kept text (I16.7).
+    fn clean(&self, text: &str) -> Result<(), Why> {
+        if text.len() > MEMORY_BYTES {
+            Err(Why::Long)
+        } else if quotes(text, &self.heard.lines) {
+            Err(Why::Echo)
+        } else {
+            Ok(())
         }
     }
 
@@ -509,7 +534,7 @@ impl Commit<'_> {
         let heard = self.heard;
         let mut kept = 0;
         for note in &notes.remember {
-            let text = if kept >= NOTES_MAX { Err(Why::OverBound) } else { self.kept(&note.text) };
+            let text = if kept >= NOTES_MAX { Err(Why::OverBound) } else { self.kept(&note.text).and_then(|text| note.about.iter().try_for_each(|id| self.clean(id)).map(|()| text)) };
             let text = match text {
                 Ok(text) => text,
                 Err(why) => {
@@ -531,7 +556,7 @@ impl Commit<'_> {
             self.change("notes", "remembered", &id);
         }
         for wonder in &notes.wonder {
-            let text = if kept >= NOTES_MAX { Err(Why::OverBound) } else { self.kept(&wonder.text) };
+            let text = if kept >= NOTES_MAX { Err(Why::OverBound) } else { self.kept(&wonder.text).and_then(|text| wonder.about.iter().try_for_each(|id| self.clean(id)).map(|()| text)) };
             let text = match text {
                 Ok(text) => text,
                 Err(why) => {
@@ -594,11 +619,13 @@ impl Commit<'_> {
 
     fn people(&mut self, people: &Personal) {
         let heard = self.heard;
+        // Each person's entries are merged first: the bounds are per wake per person, never per entry (`Wake`).
+        let mut wakes: Vec<Wake> = Vec::new();
         for delta in &people.bonds {
             let person = heard.key_of(&delta.person);
             let item = json!({ "person": person });
-            let at = self.list(&["affect", "socialBonds"]).iter().position(|bond| bond["object"]["kind"] == "person" && bond["object"]["id"].as_str().is_some_and(|id| heard.key_of(id) == person));
-            if at.is_none() && !heard.people.contains(&person) {
+            let known = self.list(&["affect", "socialBonds"]).iter().any(|bond| bond["object"]["kind"] == "person" && bond["object"]["id"].as_str().is_some_and(|id| heard.key_of(id) == person));
+            if !known && !heard.people.contains(&person) {
                 self.refuse("people", item, Why::UnknownPerson);
                 continue;
             }
@@ -610,11 +637,17 @@ impl Commit<'_> {
                 }
                 None => None,
             };
-            let mut headings = [None; 3];
-            for (slot, word) in headings.iter_mut().zip([&delta.trust, &delta.tension, &delta.closeness]) {
+            let at = match wakes.iter().position(|wake| wake.person == person) {
+                Some(at) => at,
+                None => {
+                    wakes.push(Wake { person: person.clone(), signs: [None; 3], kind: None, summary: None });
+                    wakes.len() - 1
+                }
+            };
+            for (slot, word) in [&delta.trust, &delta.tension, &delta.closeness].into_iter().enumerate() {
                 if let Some(word) = word {
                     match heading(word) {
-                        Some(sign) => *slot = Some(sign),
+                        Some(sign) => wakes[at].signs[slot] = Some(wakes[at].signs[slot].unwrap_or(0.0) + sign),
                         None => self.refuse("people", json!({ "person": person, "direction": word }), Why::NotNamed),
                     }
                 }
@@ -625,13 +658,18 @@ impl Commit<'_> {
                 (Some(_), None) => Err(Why::Unexplained),
                 (Some(summary), Some(why)) => self.kept(&summary).and_then(|summary| self.kept(&why).map(|why| Some((summary, why)))),
             };
-            let summary = match summary {
-                Ok(summary) => summary,
-                Err(why) => {
-                    self.refuse("people", json!({ "person": person, "summary": delta.summary }), why);
-                    None
-                }
-            };
+            match summary {
+                Ok(Some(summary)) => wakes[at].summary = Some(summary),
+                Ok(None) => {}
+                Err(why) => self.refuse("people", json!({ "person": person, "summary": delta.summary }), why),
+            }
+            if kind.is_some() {
+                wakes[at].kind = kind;
+            }
+        }
+        for Wake { person, signs, kind, summary } in wakes {
+            let item = json!({ "person": person });
+            let at = self.list(&["affect", "socialBonds"]).iter().position(|bond| bond["object"]["kind"] == "person" && bond["object"]["id"].as_str().is_some_and(|id| heard.key_of(id) == person));
             let id = self.next_id('b');
             let stamp = self.stamp.clone();
             let Some(at) = at else {
@@ -648,8 +686,8 @@ impl Commit<'_> {
             };
             let bond = &mut self.list(&["affect", "socialBonds"])[at];
             let mut moved = false;
-            for (field, sign) in [("trust", headings[0]), ("tension", headings[1]), ("intensity", headings[2])] {
-                if let Some(sign) = sign {
+            for (field, sign) in [("trust", signs[0]), ("tension", signs[1]), ("intensity", signs[2])] {
+                if let Some(sign) = sign.map(|sum| sum.clamp(-1.0, 1.0)).filter(|sign| *sign != 0.0) {
                     let before = bond[field].as_f64().unwrap_or(if field == "intensity" { NEW_BOND.2 } else { 0.5 });
                     bond[field] = json!(step(before, sign, BOND_STEP));
                     moved = true;
@@ -699,25 +737,32 @@ impl Commit<'_> {
     }
 
     fn feelings(&mut self, feeling: &Feeling, moved: &mut BTreeSet<&'static str>) {
+        // A feeling named twice is one feeling: it takes the largest strength and the last source, and rises once.
+        let mut felt: Vec<(String, f64, String)> = Vec::new();
         for delta in &feeling.feelings {
             let name = delta.name.trim().to_lowercase();
             let about = delta.about.as_deref().map(str::trim).unwrap_or_default();
-            let refusal = if name.is_empty() || name.len() > 40 || !delta.strength.is_finite() {
-                Some(Why::Empty)
-            } else if about.is_empty() {
-                None
+            let refusal = if name.is_empty() || name.len() > FEELING_NAME_BYTES || !delta.strength.is_finite() {
+                Some(if name.len() > FEELING_NAME_BYTES { Why::Long } else { Why::Empty })
             } else {
-                self.kept(about).err()
+                self.kept(&name).err().or_else(|| if about.is_empty() { None } else { self.kept(about).err() })
             };
             if let Some(why) = refusal {
                 self.refuse("feeling", &delta.name, why);
                 continue;
             }
+            let strength = delta.strength.clamp(0.0, 1.0);
+            match felt.iter_mut().find(|(held, ..)| *held == name) {
+                Some(held) => *held = (name, held.1.max(strength), about.to_owned()),
+                None => felt.push((name, strength, about.to_owned())),
+            }
+        }
+        for (name, strength, about) in felt {
             let stamp = self.stamp.clone();
             let feelings = self.list(&["affect", "moodDimensions"]);
             let at = feelings.iter().position(|held| held["name"] == name.as_str());
             let held = at.and_then(|at| feelings[at]["value"].as_f64()).unwrap_or(0.0);
-            let entry = json!({ "name": name, "value": delta.strength.clamp(0.0, 1.0).min(held + FEELING_RISE), "source": about, "updatedAt": stamp });
+            let entry = json!({ "name": name, "value": strength.min(held + FEELING_RISE), "source": about, "updatedAt": stamp });
             match at {
                 Some(at) => feelings[at] = entry,
                 None => feelings.push(entry),
@@ -754,29 +799,42 @@ impl Commit<'_> {
 
     fn drives(&mut self, drives: &Drives) {
         for (family, path, ease, deltas) in [("needs", ["affect", "needs"], "met", &drives.needs), ("pressures", ["agencyPressure", "pressures"], "eased", &drives.pressures)] {
+            // The entries naming one id are merged: their directions sum and clamp to one step, and any ease cools it.
+            let mut merged: Vec<(&str, f64, bool)> = Vec::new();
             for delta in deltas {
-                let stamp = self.stamp.clone();
                 let toward = delta.toward.trim();
                 let sign = heading(toward);
                 if sign.is_none() && toward != ease {
                     self.refuse(family, json!({ "id": delta.id, "toward": delta.toward }), Why::NotNamed);
                     continue;
                 }
-                let Some(item) = self.list(&path).iter_mut().find(|item| item["id"] == delta.id.as_str()) else {
-                    self.refuse(family, json!({ "id": delta.id }), Why::UnknownId);
+                let at = merged.iter().position(|(id, ..)| *id == delta.id).unwrap_or_else(|| {
+                    merged.push((&delta.id, 0.0, false));
+                    merged.len() - 1
+                });
+                merged[at].1 += sign.unwrap_or(0.0);
+                merged[at].2 |= sign.is_none();
+            }
+            for (id, sum, eased) in merged {
+                let stamp = self.stamp.clone();
+                let Some(item) = self.list(&path).iter_mut().find(|item| item["id"] == id) else {
+                    self.refuse(family, json!({ "id": id }), Why::UnknownId);
                     continue;
                 };
-                match sign {
-                    Some(sign) => {
-                        item["intensity"] = json!(step(item["intensity"].as_f64().unwrap_or(0.5), sign, DRIVE_STEP));
-                        if sign > 0.0 {
-                            item["status"] = json!("active");
-                        }
+                let sign = sum.clamp(-1.0, 1.0);
+                if sign != 0.0 {
+                    item["intensity"] = json!(step(item["intensity"].as_f64().unwrap_or(0.5), sign, DRIVE_STEP));
+                    if sign > 0.0 {
+                        item["status"] = json!("active");
                     }
-                    None => item["status"] = json!("cooling"),
                 }
-                item["updatedAt"] = stamp;
-                self.change(family, toward, &delta.id);
+                if eased {
+                    item["status"] = json!("cooling");
+                }
+                if sign != 0.0 || eased {
+                    item["updatedAt"] = stamp;
+                    self.change(family, if eased { ease } else if sign > 0.0 { "up" } else { "down" }, id);
+                }
             }
         }
     }
@@ -890,7 +948,7 @@ impl Commit<'_> {
             } else if !(1..=INTENTION_HOURS_MAX).contains(&intention.expires_in_hours) {
                 Err(Why::BadExpiry)
             } else {
-                self.kept(&intention.summary)
+                self.kept(&intention.summary).and_then(|summary| intention.target.as_deref().map_or(Ok(()), |label| self.clean(label)).map(|()| summary))
             };
             let readiness = match intention.readiness.as_deref() {
                 Some("later") | None => "waiting",
