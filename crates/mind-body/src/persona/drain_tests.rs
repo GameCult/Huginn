@@ -57,6 +57,8 @@ struct FakeMouth {
     sent: RefCell<Vec<ChatSendRequest>>,
     acks: RefCell<Vec<u64>>,
     ack_fails: Cell<bool>,
+    /// The mouth cannot take a send.
+    send_fails: Cell<bool>,
 }
 
 impl Chat for Rc<FakeMouth> {
@@ -64,6 +66,9 @@ impl Chat for Rc<FakeMouth> {
         Ok(ChatPending { persona: "eureka".into(), deliveries: self.held.borrow().iter().filter(|delivery| delivery.seq > after).cloned().collect(), tail: Some(vec![]), tail_gaps: vec![] })
     }
     fn send(&self, request: &ChatSendRequest) -> Result<ChatSendReceipt> {
+        if self.send_fails.get() {
+            bail!("the mouth is unreachable");
+        }
         self.sent.borrow_mut().push(request.clone());
         Ok(ChatSendReceipt { request_id: request.request_id.clone(), event_id: Some("$sent".into()), refusal: None, newer: vec![] })
     }
@@ -127,11 +132,13 @@ struct MemTrace {
     rows: RefCell<Vec<(String, Value)>>,
     /// The trace cannot be written (the state directory is full).
     fail: Cell<bool>,
+    /// A record whose key ends so cannot be written.
+    fail_suffix: RefCell<String>,
 }
 
 impl Trace for Rc<MemTrace> {
     fn record(&self, key: &str, record: &Value) -> Result<()> {
-        if self.fail.get() {
+        if self.fail.get() || (!self.fail_suffix.borrow().is_empty() && key.ends_with(self.fail_suffix.borrow().as_str())) {
             bail!("no space left on device");
         }
         let mut rows = self.rows.borrow_mut();
@@ -214,8 +221,8 @@ impl Rig {
         let dir = TempDir::new().unwrap();
         ControlWriter::open(dir.path().join("control.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
         SwarmWriter::open(dir.path().join("swarm.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
-        let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), sent: RefCell::default(), acks: RefCell::default(), ack_fails: Cell::new(false) });
-        let trace = Rc::new(MemTrace { rows: RefCell::default(), fail: Cell::new(false) });
+        let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), sent: RefCell::default(), acks: RefCell::default(), ack_fails: Cell::new(false), send_fails: Cell::new(false) });
+        let trace = Rc::new(MemTrace { rows: RefCell::default(), fail: Cell::new(false), fail_suffix: RefCell::default() });
         Self { mouth, trace, store: Rc::new(FakeStore::new(control())), dir, ticks: Rc::default(), review: RefCell::default() }
     }
 
@@ -248,7 +255,7 @@ impl Rig {
 
     /// Her wake records alone.
     fn records(&self) -> Vec<Value> {
-        self.all_records().into_iter().filter(|record| !matches!(record["kind"].as_str(), Some("interpreter" | "say"))).collect()
+        self.all_records().into_iter().filter(|record| !matches!(record["kind"].as_str(), Some("interpreter" | "say" | "identity_diff"))).collect()
     }
 
     fn acks(&self) -> Vec<u64> {
@@ -533,7 +540,7 @@ fn t_p2_a_failed_call_puts_nothing_and_the_wake_still_decides_its_lines() {
     assert_eq!(history(&records).last_outcome.unwrap()["untold"], json!([{ "kind": "not_kept" }]), "her next wake is told her state was not kept");
 }
 
-/// T-P2: a publicName change is put, and the drain posts the diff to the review room with its own say row; with no review room none is made.
+/// T-P2: a publicName change is put, and the drain posts the diff to the review room, recorded first as an identity_diff row; with no review room none is made.
 #[test]
 fn t_p2_identity_diff_is_posted_to_the_review_room() {
     const RENAME: &str = r#"{"self":{"identity":{"publicName":"Tobiah of the River"}}}"#;
@@ -546,14 +553,66 @@ fn t_p2_identity_diff_is_posted_to_the_review_room() {
     assert_eq!(sent[0].room_alias, "#review:gamecult.org");
     assert!(sent[0].text.contains("publicName") && sent[0].text.contains("Tobiah Fenn") && sent[0].text.contains("Tobiah of the River"), "{}", sent[0].text);
     let records = rig.all_records();
-    let say = rows(&records, "say");
-    assert_eq!((say.len(), say[0]["say"]["event"].as_str()), (1, Some("$sent")));
+    let diff = rows(&records, "identity_diff");
+    assert_eq!((diff.len(), diff[0]["status"].as_str(), diff[0]["event"].as_str(), diff[0]["request_id"].as_str()), (1, Some("posted"), Some("$sent"), Some(sent[0].request_id.as_str())));
     // No room named: the change is refused, nothing is put for it and nothing is posted.
     let rig = three_rooms();
     rig.run(Interprets(RENAME));
     assert!(rig.mouth.sent.borrow().is_empty());
     assert_eq!(rig.store.puts.borrow()[0]["publicName"], "Tobiah Fenn");
     assert_eq!(rows(&rig.all_records(), "interpreter")[0]["refused"][0]["reason"], "no_review_room");
+    assert!(rows(&rig.all_records(), "identity_diff").is_empty());
+}
+
+/// An identity change whose record cannot be written first is never put.
+#[test]
+fn t_p2_identity_is_never_put_unrecorded() {
+    const RENAME: &str = r#"{"self":{"identity":{"publicName":"Tobiah of the River"}}}"#;
+    let rig = three_rooms();
+    *rig.review.borrow_mut() = Some("#review:gamecult.org".into());
+    *rig.trace.fail_suffix.borrow_mut() = "-d".into();
+    rig.run(Interprets(RENAME));
+    assert!(rig.store.puts.borrow().is_empty(), "no diff on record, no put");
+    assert!(rig.mouth.sent.borrow().is_empty());
+}
+
+/// A put that landed whose post failed is posted by the next wake under the same request id, and once.
+#[test]
+fn t_p2_identity_post_is_retried_next_wake() {
+    const RENAME: &str = r#"{"self":{"identity":{"publicName":"Tobiah of the River"}}}"#;
+    let rig = three_rooms();
+    *rig.review.borrow_mut() = Some("#review:gamecult.org".into());
+    rig.mouth.send_fails.set(true);
+    rig.run(Interprets(RENAME));
+    assert_eq!(rig.store.puts.borrow()[0]["publicName"], "Tobiah of the River", "the put landed");
+    assert!(rig.mouth.sent.borrow().is_empty());
+    let records = rig.all_records();
+    let (status, id) = (rows(&records, "identity_diff")[0]["status"].clone(), rows(&records, "identity_diff")[0]["request_id"].clone());
+    assert_eq!(status, "landed");
+    rig.mouth.send_fails.set(false);
+    rig.run(Interprets(RENAME));
+    let sent = rig.mouth.sent.borrow();
+    assert_eq!((sent.len(), json!(sent[0].request_id)), (1, id), "posted by the next wake under the stable id");
+    assert_eq!(rows(&rig.all_records(), "identity_diff")[0]["status"], "posted");
+    drop(sent);
+    rig.run(Interprets(RENAME));
+    assert_eq!(rig.mouth.sent.borrow().len(), 1, "a posted record is never posted again");
+}
+
+/// A crash between the write-ahead and the put's outcome: the next wake posts what her state holds and voids what it does not.
+#[test]
+fn t_p2_a_pending_identity_record_is_settled_by_her_state() {
+    let diff = |after: &str| json!({ "kind": "identity_diff", "key": format!("n0-d-{after}"), "seq": 9, "status": "pending", "request_id": format!("identity-{}", after.len()), "room": "#review:gamecult.org", "text": "changed", "diffs": [{ "field": "publicName", "before": "Tobiah Fenn", "after": after }], "event": null });
+    let rig = three_rooms();
+    *rig.review.borrow_mut() = Some("#review:gamecult.org".into());
+    rig.trace.record("n0-d-a", &diff("Tobiah Fenn")).unwrap();
+    rig.trace.record("n0-d-b", &diff("Never Put")).unwrap();
+    rig.run(Tally::default());
+    let records = rig.all_records();
+    let status = |key: &str| rig.trace.rows.borrow().iter().find(|(held, _)| held == key).unwrap().1["status"].clone();
+    assert_eq!((status("n0-d-a"), status("n0-d-b")), (json!("posted"), json!("void")));
+    assert_eq!(rig.mouth.sent.borrow().len(), 1);
+    assert!(rows(&records, "identity_diff").len() == 2);
 }
 
 /// T-P2: Self's put between her read and her put survives, and her deltas are applied on top of it.
@@ -582,7 +641,7 @@ fn t_p2_schema_refusal_no_put() {
     let deltas = Default::default();
     let slug = Slug("eureka".into());
     let taken = Taken { deltas: &deltas, heard: &heard, instance: &slug };
-    let missed = put_applied(&store, &read, &taken, "w1", at(0), &|| at(1)).err().expect("the schema refuses it");
+    let missed = put_applied(&store, &read, &taken, "w1", at(0), &|| at(1), &|_| Ok(())).err().expect("the schema refuses it");
     assert!(missed.why.contains("schema"), "{}", missed.why);
     assert!(store.puts.borrow().is_empty());
 }

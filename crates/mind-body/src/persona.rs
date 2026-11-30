@@ -26,6 +26,7 @@
 //! her rooms (`render_tail`) and the turn records' store (`FileTrace`). Items no start calls yet carry an
 //! `allow(dead_code)` that the first caller removes.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
@@ -323,6 +324,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         Ok(records) => records,
         Err(fault) => return failed("her trace was not read", fault),
     };
+    owed_identity(start, instance, &state, &trace);
     let mut deliveries: Vec<&ChatDelivery> = pending.deliveries.iter().collect();
     deliveries.sort_by_key(|delivery| delivery.seq);
     // Her rooms and her addressee, as the heartbeat reads them: the rooms named for the repos she stewards, and the heartbeat's table
@@ -528,16 +530,43 @@ fn interpreted<C: Chat>(start: &Start<C>, instance: &Slug, state: &Value, waked:
     let request = format!("{stem}-i{began_ms}");
     let receipt = match interpret(start.model.as_ref(), &model, &request, state, &heard, narration, prose) {
         Err(failed) => json!({ "kind": "interpreter", "status": "error", "put": "none", "error": failed.reason, "usage": failed.usage, "put_refused": true }),
-        Ok((deltas, usage)) => match put_applied(&*start.persona, state, &Taken { deltas: &deltas, heard: &heard, instance }, stem, now, &*start.clock) {
-            Ok(landed) => {
-                if let Some(say) = identity_post(start, instance, &landed.applied, stem)
-                    && let Err(fault) = start.trace.record(&format!("{stem}-s"), &row(2, say))
-                {
-                    eprintln!("mind-persona: the record of the identity post was not appended: {fault:#}");
+        Ok((deltas, usage)) => {
+            // The diff is written to her trace before each put, so a change is never put that nothing recorded to show: the record
+            // the last attempt wrote, or void when a later attempt had no identity change.
+            let diff_key = format!("{stem}-d");
+            let written: RefCell<Option<Value>> = RefCell::new(None);
+            let ahead = |applied: &Applied| -> std::result::Result<(), String> {
+                let record = identity_record(config, instance, applied, &diff_key).map(|record| row(2, record));
+                let record = match (record, written.borrow().clone()) {
+                    (Some(record), _) => record,
+                    (None, Some(mut earlier)) => {
+                        earlier["status"] = json!("void");
+                        earlier
+                    }
+                    (None, None) => return Ok(()),
+                };
+                start.trace.record(&diff_key, &record).map_err(|fault| format!("the identity change was not recorded first, so nothing was put: {fault:#}"))?;
+                *written.borrow_mut() = Some(record);
+                Ok(())
+            };
+            match put_applied(&*start.persona, state, &Taken { deltas: &deltas, heard: &heard, instance }, stem, now, &*start.clock, &ahead) {
+                Ok(landed) => {
+                    if let Some(record) = written.borrow().clone().filter(|record| record["status"] == "pending") {
+                        post_identity(start, instance, record);
+                    }
+                    json!({ "kind": "interpreter", "status": "ok", "put": landed.put, "applied": landed.applied.changes, "refused": landed.applied.refused, "pruned": landed.applied.pruned, "usage": usage })
                 }
-                json!({ "kind": "interpreter", "status": "ok", "put": landed.put, "applied": landed.applied.changes, "refused": landed.applied.refused, "pruned": landed.applied.pruned, "usage": usage })
+                Err(missed) => {
+                    if let Some(mut record) = written.borrow().clone().filter(|record| record["status"] == "pending") {
+                        record["status"] = json!("void");
+                        if let Err(fault) = start.trace.record(&diff_key, &record) {
+                            eprintln!("mind-persona: the identity record {diff_key} was not voided: {fault:#}");
+                        }
+                    }
+                    json!({ "kind": "interpreter", "status": "error", "put": "refused", "error": missed.why, "applied": missed.applied.changes, "refused": missed.applied.refused, "usage": usage, "put_refused": true })
+                }
             }
-            Err(missed) => json!({ "kind": "interpreter", "status": "error", "put": "refused", "error": missed.why, "applied": missed.applied.changes, "refused": missed.applied.refused, "usage": usage, "put_refused": true }),
+        }
         },
     };
     if let Err(fault) = start.trace.record(&format!("{stem}-i"), &row(1, receipt)) {
@@ -545,16 +574,70 @@ fn interpreted<C: Chat>(start: &Start<C>, instance: &Slug, state: &Value, waked:
     }
 }
 
-/// The identity changes a landed put made, posted to the review room as one code-written line with each field's value before and
-/// after (`identity-write-all-visible`), and the `say` row that records the post. None when nothing changed or no room is named.
-fn identity_post<C: Chat>(start: &Start<C>, instance: &Slug, applied: &Applied, stem: &str) -> Option<Value> {
-    let room = start.config.review_room.as_deref().filter(|_| !applied.identity.is_empty())?;
+/// The identity changes a put is about to make, written to her trace before the put (`identity-write-all-visible`): the code-written
+/// line for the review room with each field's value before and after, and a request id derived from the diff, so the same change posts
+/// under the same id wherever it is retried and a repeat inside the mouth's dedupe window is deduped. None when nothing changes or no
+/// room is named. The record's `status` is `pending` until the put's outcome is known: `landed` once it landed and the post is owed,
+/// `posted` once the mouth took it, `void` when the put did not land.
+fn identity_record(config: &Config, instance: &Slug, applied: &Applied, key: &str) -> Option<Value> {
+    let room = config.review_room.as_deref().filter(|_| !applied.identity.is_empty())?;
     let text = format!("{}'s identity changed.\n{}", instance.0, applied.identity.iter().map(|diff| format!("{}: {} -> {}", diff.field, diff.before, diff.after)).collect::<Vec<_>>().join("\n"));
-    let request = ChatSendRequest { request_id: format!("{stem}-id"), persona: instance.0.clone(), room_alias: room.to_owned(), text: text.clone(), basis: None, resend: false };
-    Some(match start.chat.send(&request) {
-        Ok(receipt) => json!({ "kind": "say", "say": { "room": room, "text": text, "event": receipt.event_id, "refusal": receipt.refusal.map(|refusal| format!("{refusal:?}")) } }),
-        Err(fault) => json!({ "kind": "say", "say": { "room": room, "text": text, "event": null, "refusal": format!("{fault:#}") } }),
-    })
+    let mut digest = sha2::Sha256::new();
+    sha2::Digest::update(&mut digest, instance.0.as_bytes());
+    for diff in &applied.identity {
+        sha2::Digest::update(&mut digest, format!("\0{}\0{}", diff.field, diff.after).as_bytes());
+    }
+    let id: String = sha2::Digest::finalize(digest).iter().take(8).map(|byte| format!("{byte:02x}")).collect();
+    Some(json!({ "kind": "identity_diff", "key": key, "status": "pending", "request_id": format!("identity-{id}"), "room": room, "text": text, "diffs": applied.identity, "event": null }))
+}
+
+/// Whether her state holds the change a diff made.
+fn holds(state: &Value, diff: &Value) -> bool {
+    let (field, after) = (diff["field"].as_str().unwrap_or_default(), &diff["after"]);
+    match field {
+        "presentation" => after.as_object().is_some_and(|parts| parts.iter().all(|(part, value)| state["presentation"][part] == *value)),
+        "values" => state["values"].as_array().is_some_and(|values| values.contains(after)),
+        _ => state[field] == *after,
+    }
+}
+
+/// An identity record whose put landed, posted through the mouth under its own request id and marked `posted`. A post the mouth
+/// refuses or cannot take leaves it `landed`, and the next wake posts it again under the same id (`owed_identity`).
+fn post_identity<C: Chat>(start: &Start<C>, instance: &Slug, mut record: Value) {
+    let key = record["key"].as_str().unwrap_or_default().to_owned();
+    let mut mark = |record: &mut Value, status: &str| {
+        record["status"] = json!(status);
+        if let Err(fault) = start.trace.record(&key, &*record) {
+            eprintln!("mind-persona: the identity record {key} was not updated to {status}: {fault:#}");
+        }
+    };
+    mark(&mut record, "landed");
+    let request = ChatSendRequest { request_id: record["request_id"].as_str().unwrap_or_default().to_owned(), persona: instance.0.clone(), room_alias: record["room"].as_str().unwrap_or_default().to_owned(), text: record["text"].as_str().unwrap_or_default().to_owned(), basis: None, resend: false };
+    match start.chat.send(&request) {
+        Ok(receipt) if receipt.refusal.is_none() => {
+            record["event"] = json!(receipt.event_id);
+            mark(&mut record, "posted");
+        }
+        Ok(receipt) => eprintln!("mind-persona: the identity post {} was refused: {:?}", request.request_id, receipt.refusal),
+        Err(fault) => eprintln!("mind-persona: the identity post {} was not sent: {fault:#}", request.request_id),
+    }
+}
+
+/// What an earlier wake left owed: an identity record that landed and was never posted is posted now; one still `pending` is
+/// `landed` when her state holds its change, and `void` when it does not.
+fn owed_identity<C: Chat>(start: &Start<C>, instance: &Slug, state: &Value, records: &[Value]) {
+    for record in records.iter().filter(|record| record["kind"] == "identity_diff" && matches!(record["status"].as_str(), Some("pending" | "landed"))) {
+        let landed = record["status"] == "landed" || record["diffs"].as_array().is_some_and(|diffs| !diffs.is_empty() && diffs.iter().all(|diff| holds(state, diff)));
+        if landed {
+            post_identity(start, instance, record.clone());
+        } else {
+            let mut void = record.clone();
+            void["status"] = json!("void");
+            if let Err(fault) = start.trace.record(record["key"].as_str().unwrap_or_default(), &void) {
+                eprintln!("mind-persona: an identity record was not voided: {fault:#}");
+            }
+        }
+    }
 }
 
 /// Her put through the persona door, the one writer of her state a start has.
@@ -609,7 +692,7 @@ pub(crate) struct Missed {
 /// from). Each attempt applies, stamps (P5), validates the whole document against the schema and only then puts: a state the
 /// schema refuses is never put. A stale put reads her again and applies the same deltas to the state as it stands, so what Self
 /// or Life put in between survives, and puts once more.
-fn put_applied(store: &dyn PersonaStore, read: &Value, turn: &Taken, key: &str, now: DateTime<Utc>, clock: &dyn Fn() -> DateTime<Utc>) -> std::result::Result<Landed, Missed> {
+fn put_applied(store: &dyn PersonaStore, read: &Value, turn: &Taken, key: &str, now: DateTime<Utc>, clock: &dyn Fn() -> DateTime<Utc>, ahead: &dyn Fn(&Applied) -> std::result::Result<(), String>) -> std::result::Result<Landed, Missed> {
     let attempt = |from: &Value| -> (std::result::Result<Value, String>, Applied) {
         let (mut next, applied) = apply_commit(from, turn.deltas, turn.heard, key, now);
         next["updatedAt"] = json!(stamp_after(clock(), from.get("updatedAt").and_then(Value::as_str)));
@@ -620,6 +703,7 @@ fn put_applied(store: &dyn PersonaStore, read: &Value, turn: &Taken, key: &str, 
     };
     let (next, applied) = attempt(read);
     let next = next.map_err(|why| Missed { applied: applied.clone(), why })?;
+    ahead(&applied).map_err(|why| Missed { applied: applied.clone(), why })?;
     match store.put(&next, read.get("updatedAt").and_then(Value::as_str), key) {
         Ok(Put::Committed) => return Ok(Landed { applied, put: "committed" }),
         Ok(Put::Stale) => {}
@@ -629,6 +713,7 @@ fn put_applied(store: &dyn PersonaStore, read: &Value, turn: &Taken, key: &str, 
     let (fresh, _) = store.persona().map_err(|fault| Missed { applied: applied.clone(), why: format!("her state was not read again: {fault:#}") })?;
     let (next, applied) = attempt(&fresh);
     let next = next.map_err(|why| Missed { applied: applied.clone(), why })?;
+    ahead(&applied).map_err(|why| Missed { applied: applied.clone(), why })?;
     match store.put(&next, fresh.get("updatedAt").and_then(Value::as_str), key) {
         Ok(Put::Committed) => Ok(Landed { applied, put: "stale_reapplied" }),
         Ok(Put::Stale) => Err(Missed { applied, why: "stale again".to_owned() }),
