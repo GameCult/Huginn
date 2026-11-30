@@ -581,12 +581,13 @@ fn interpreted<C: Chat>(start: &Start<C>, instance: &Slug, state: &Value, waked:
 fn identity_record(config: &Config, instance: &Slug, applied: &Applied, key: &str) -> Option<Value> {
     let room = config.review_room.as_deref().filter(|_| !applied.identity.is_empty())?;
     let text = format!("{}'s identity changed.\n{}", instance.0, applied.identity.iter().map(|diff| format!("{}: {} -> {}", diff.field, diff.before, diff.after)).collect::<Vec<_>>().join("\n"));
-    let mut digest = sha2::Sha256::new();
-    sha2::Digest::update(&mut digest, instance.0.as_bytes());
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(instance.0.as_bytes());
     for diff in &applied.identity {
-        sha2::Digest::update(&mut digest, format!("\0{}\0{}", diff.field, diff.after).as_bytes());
+        digest.update(format!("\0{}\0{}", diff.field, diff.after).as_bytes());
     }
-    let id: String = sha2::Digest::finalize(digest).iter().take(8).map(|byte| format!("{byte:02x}")).collect();
+    let id: String = digest.finalize().iter().take(8).map(|byte| format!("{byte:02x}")).collect();
     Some(json!({ "kind": "identity_diff", "key": key, "status": "pending", "request_id": format!("identity-{id}"), "room": room, "text": text, "diffs": applied.identity, "event": null }))
 }
 
