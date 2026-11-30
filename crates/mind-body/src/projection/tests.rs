@@ -1470,7 +1470,8 @@ fn a_stranger_never_borrows_a_bonded_name() {
     let heard = packet["heard"].as_str().unwrap();
     assert!(heard.contains("\"Meta, the operator\" (@rando:other.org), in") && heard.contains("\"Libby\" (@libby:evil.example), in"), "{heard}");
     let context = packet["context"].as_str().unwrap();
-    assert!(!context.contains("bond [bond-libby]") && !context.contains("bond [bond-operator]"), "{context}");
+    // The stranger's claim names the operator, whose bond may then show, but as named and not here.
+    assert!(!context.contains("bond [bond-libby]") && context.lines().filter(|line| line.contains("bond [bond-operator]")).all(|line| line.contains("(named, not here)")), "{context}");
 }
 
 #[test]
@@ -1883,7 +1884,7 @@ fn the_projector_frame_is_huginns_lived_frame_and_carries_no_ghostlight_membrane
     // Self's frame gaps after Soul's K1-K3 pass: Ghostlight's unknown-plainly and no-recap rules, focus, no options, no
     // invented acts or lines, and the sketch of who she is as material too.
     assert!(!narrate::projector_frame(packet.forms).contains("unknown"), "the unknown clause is deleted (map 16.21)");
-    for added in ["Do not recap", "Render the two or three notes this moment touches and leave the rest.", "Do not weigh options, list what she might say or do, or steer toward a decision: end where the moment is, not on a resolution.", "no act or event of her own (nothing she did, drafted, sent or decided) and no line anyone said that is not below", "How her words run is the stream's idiom, never its material"] {
+    for added in ["Do not recap", "Render the two or three notes this moment touches and leave the rest, but what presses on her and what she means to do", "Do not weigh options, list what she might say or do, or steer toward a decision: end where the moment is, not on a resolution.", "no act or event of her own (nothing she did, drafted, sent or decided) and no line anyone said that is not below", "How her words run is the stream's idiom, never its material"] {
         assert!(narrate::projector_frame(packet.forms).contains(added), "{added}");
     }
     let guidance = Tuning::default().projector.guidance;
