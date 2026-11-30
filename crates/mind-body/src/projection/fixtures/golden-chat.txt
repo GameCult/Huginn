@@ -1,5 +1,5 @@
 lens: MemorySurfacing
-selected: t1-m0, libby-sounds, dm-secret, curse, need-relatedness
+selected: t1-m0, ambition-0, libby-sounds, dm-secret, curse, need-relatedness
 present: Kiko, Libby
 --- identity
 Eureka (she/her). Dry, direct, almost feral; zeal aimed at revealing.
