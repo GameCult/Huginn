@@ -567,7 +567,6 @@ fn interpreted<C: Chat>(start: &Start<C>, instance: &Slug, state: &Value, waked:
                 }
             }
         }
-        },
     };
     if let Err(fault) = start.trace.record(&format!("{stem}-i"), &row(1, receipt)) {
         eprintln!("mind-persona: the Interpreter's receipt was not appended: {fault:#}");
