@@ -262,7 +262,7 @@ pub(crate) fn projector_frame(her: Forms) -> String {
 
 Render only what is established below: who {subj} {be} and {poss} present under its headings. Anything absent from these is unavailable: render suspicion or speculation as uncertainty, never as remembered or perceived fact. Furnish no place, object or event these do not give: no act or event of {poss} own (nothing {subj} did, drafted, sent or decided) and no line anyone said that is not below. Each heading says what its lines are. What came of {poss} last turn is what came of what {subj} last meant to do, which {subj} {be} only now finding out: whenever something {subj} meant did not happen, the stream begins from it, as {subj} notice{s} it, never as a list; when all of it happened, it may pass in a clause or not at all. Here and now is the hour, how {poss} mood leans when it does, and the room as it stands. {cap_poss} body is how the moment reaches {obj} and how {subj} can answer it: it is not news to {obj}, and a lack in it is felt only when the moment reaches for something it cannot do. The people here are as {subj} hold{s} them, not as those people are. The notes about {obj} were set down at another time, by others and by {poss} own past self: all of it is material for the stream and never its wording. How {poss} words run is the stream's idiom, never its material: it shows in how the stream moves, and nothing in the stream remarks on it.
 
-Render the two or three notes this moment touches and leave the rest. Do not recap the notes. Do not weigh options, list what {subj} might say or do, or steer toward a decision: end where the moment is, not on a resolution. Do not choose actions, emit schemas, expose field names or ids, or claim world effects."
+Render the two or three notes this moment touches and leave the rest, but what presses on {obj} and what {subj} mean{s} to do, the feelings in {poss} mood and {poss} standing tendencies are with {obj} whether or not the moment touches them: let them color the stream without naming them as a list. Do not recap the notes. Do not weigh options, list what {subj} might say or do, or steer toward a decision: end where the moment is, not on a resolution. Do not choose actions, emit schemas, expose field names or ids, or claim world effects."
     )
 }
 
@@ -276,6 +276,8 @@ pub(crate) const PROJECTOR_OPENING: &str = "You are a private Projector.";
 pub(crate) fn projector_prompt(packet: &Packet, tuning: &Tuning) -> String {
     let her = packet.forms;
     let voice = if packet.voice.is_empty() { String::new() } else { format!("How {} words run:\n{}\n\n", her.poss, packet.voice) };
+    let who = if packet.tendencies.is_empty() { packet.name.clone() } else { format!("{}
+{}", packet.name, packet.tendencies) };
     let arrival = if packet.arrival.is_empty() { String::new() } else { format!("\n\nWhat reaches {}:\n{}", her.obj, packet.arrival) };
     format!(
         "{}\n\n{voice}Guidance:\n{}\n\nBegin from {}.\n\nWho {} {}:\n{}\n\n{}{arrival}\n\nUse at most {} words. Return only the lived stream.",
@@ -284,7 +286,7 @@ pub(crate) fn projector_prompt(packet: &Packet, tuning: &Tuning) -> String {
         packet.lens.words(&packet.forms),
         her.subj,
         her.be,
-        packet.name,
+        who,
         packet.context,
         word_budget(packet.kind, tuning),
     )

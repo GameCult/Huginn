@@ -312,16 +312,163 @@ fn the_body_guard_clips_an_entry_reports_it_and_keeps_the_turn_line() {
 }
 
 #[test]
-fn mission_pressure_private_notes_and_candidate_actions_never_reach_a_packet() {
+fn private_notes_and_candidate_actions_not_ready_never_reach_a_packet() {
     let room = chat_room();
     for kind in [TurnKind::Chat, TurnKind::Beat, TurnKind::Reflection, TurnKind::FollowUp] {
         for seed in 1..=20 {
             let text = whole(&packet_of(kind, &state(), &room, &History::default(), seed));
-            for never in ["MISSION-PRESSURE", "ambition-0", "PRIVATE-NOTE", "CANDIDATE-ACTION", "act-0"] {
+            for never in ["PRIVATE-NOTE", "CANDIDATE-ACTION", "act-0"] {
                 assert!(!text.contains(never), "{kind:?} seed {seed} carried {never}");
             }
         }
     }
+}
+
+/// A line of the packet's context, by its start.
+fn line_of(packet: &Packet, start: &str) -> Option<String> {
+    packet.context.lines().find(|line| line.starts_with(start)).map(str::to_owned)
+}
+
+/// No number reaches a line: no digit, a point and a digit (the packet speaks in words).
+fn no_numbers(line: &str) {
+    let bytes = line.as_bytes();
+    assert!(!bytes.windows(3).any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit()), "a number in {line}");
+}
+
+fn chat_with(state: &Value) -> Packet {
+    packet_of(TurnKind::Chat, state, &chat_room(), &History::default(), 1)
+}
+
+#[test]
+fn t_s1_pressure_slot() {
+    let mut drives = state();
+    drives["agencyPressure"]["pressures"] = json!([
+        { "id": "p-weak", "summary": "She wants a quiet week.", "intensity": 0.2, "status": "active" },
+        { "id": "p-strong", "summary": "She wants to be someone the others talk to.", "intensity": 0.9, "status": "active" },
+        { "id": "p-mid", "summary": "She wants the pipeline to stop moving under her.", "intensity": 0.6, "status": "active" },
+        { "id": "p-eased", "summary": "She wanted the door fixed.", "intensity": 0.9, "status": "resolved" },
+    ]);
+    for seed in 1..=10 {
+        let packet = packet_of(TurnKind::Chat, &drives, &chat_room(), &History::default(), seed);
+        let pressing: Vec<&str> = packet.context.lines().filter(|line| line.starts_with("- pressing")).collect();
+        assert_eq!(pressing, ["- pressing [p-strong]: She wants to be someone the others talk to.", "- pressing [p-mid], strong: She wants the pipeline to stop moving under her."], "seed {seed}: the two strongest, no weaker, no resolved one:\n{}", packet.context);
+        pressing.iter().for_each(|line| no_numbers(line));
+    }
+}
+
+#[test]
+fn t_s1_feeling_in_mood() {
+    let feeling = |name: &str, value: f64, hours: i64| {
+        let mut felt = state();
+        felt["affect"]["moodDimensions"] = json!([{ "name": name, "value": value, "source": "kiko", "updatedAt": hours_ago(hours) }]);
+        felt
+    };
+    let mood = line_of(&chat_with(&feeling("anger", 0.6, 0)), "- mood").unwrap();
+    assert!(mood.contains("; carrying strong anger about Kiko"), "{mood}");
+    no_numbers(&mood);
+    assert!(line_of(&chat_with(&feeling("anger", 0.2, 0)), "- mood").is_none_or(|mood| !mood.contains("anger")), "0.2 is no feeling");
+    // Read after decay, never as stored: 0.6 after one half-life is 0.3, after two 0.15.
+    assert!(line_of(&chat_with(&feeling("anger", 0.6, 8)), "- mood").unwrap().contains("present anger about Kiko"));
+    assert!(!line_of(&chat_with(&feeling("anger", 0.6, 16)), "- mood").unwrap().contains("anger"));
+    // Two at most, the strongest; a source that names no one she is bound to is words.
+    let mut many = feeling("anger", 0.6, 0);
+    many["affect"]["moodDimensions"] = json!([
+        { "name": "unease", "value": 0.4, "source": "the review", "updatedAt": hours_ago(0) },
+        { "name": "pride", "value": 0.3, "source": "", "updatedAt": hours_ago(0) },
+        { "name": "anger", "value": 0.6, "source": "kiko", "updatedAt": hours_ago(0) },
+    ]);
+    assert!(line_of(&chat_with(&many), "- mood").unwrap().ends_with("carrying strong anger about Kiko and present unease about the review"));
+    // A feeling alone makes the mood line when her tone does not lean.
+    let mut calm = feeling("anger", 0.6, 0);
+    calm["activationProfile"] = json!({});
+    assert_eq!(line_of(&chat_with(&calm), "- mood").as_deref(), Some("- mood: carrying strong anger about Kiko"));
+}
+
+#[test]
+fn t_s1_named_absent_bond() {
+    let room = |text: &str| Room { messages: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", text, 2, true)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
+    let packet = packet_of(TurnKind::Chat, &state(), &room("Eureka, did Kiko ever answer you about the review?"), &History::default(), 1);
+    let (libby, kiko) = (packet.context.find("- bond [bond-libby]").unwrap(), packet.context.find("- bond [bond-kiko] Kiko (named, not here) \u{2014} sparring partner: fair trust, heavy friction.").unwrap_or_else(|| panic!("{}", packet.context)));
+    assert!(libby < kiko, "after the people present");
+    assert!(!packet.context.contains("ever answer"), "the words that named her are never the Projector's");
+    assert!(!packet.context.contains("bond-operator"));
+    let quiet = packet_of(TurnKind::Chat, &state(), &room("Eureka, did you see the door fix?"), &History::default(), 1);
+    assert!(!quiet.context.contains("bond-kiko"), "{}", quiet.context);
+    // A name inside another word is not the name.
+    assert!(!packet_of(TurnKind::Chat, &state(), &room("Eureka, the kikonet is down."), &History::default(), 1).context.contains("bond-kiko"));
+    // The bonds shown, present or named, stay under people_full.
+    let mut busy = chat_room();
+    busy.messages.push(message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", "Meta asked about it, and Kiko too.", 0, false));
+    let packet = packet_of(TurnKind::Chat, &state(), &busy, &History::default(), 1);
+    assert_eq!(packet.context.matches("- bond [").count(), Tuning::default().select.people_full, "{}", packet.context);
+}
+
+#[test]
+fn t_s1_read_clause_private() {
+    let mut reads = state();
+    reads["affect"]["statusReads"] = json!([
+        { "id": "read-kiko-attention", "status": "active", "target": { "kind": "person", "id": "kiko" }, "statusKind": "attention", "summary": "Kiko seems stretched thin.", "confidence": 0.9, "tags": ["private"], "updatedAt": hours_ago(1) },
+        { "id": "read-libby-mood", "status": "active", "target": { "kind": "person", "id": "libby" }, "statusKind": "mood", "summary": "Libby seems rested.", "confidence": 0.3, "updatedAt": hours_ago(1) },
+        { "id": "read-libby-old", "status": "retired", "target": { "kind": "person", "id": "libby" }, "statusKind": "mood", "summary": "Libby seemed furious.", "confidence": 0.9, "updatedAt": hours_ago(900) },
+    ]);
+    let packet = chat_with(&reads);
+    assert!(packet.context.contains("- bond [bond-libby] Libby \u{2014} collaborator: fair trust, a little friction. Libby holds the sounds and teases her about the pipeline. She reads mood, though she is not sure: Libby seems rested."), "{}", packet.context);
+    assert!(!packet.context.contains("stretched thin"), "a private read is left out in a room its person is in: {}", packet.context);
+    assert!(!packet.context.contains("furious"), "a retired read is not shown");
+    // Kiko named but not here: the private read is shown as known privately, and listed as what may not be said.
+    let room = Room { messages: vec![message("#swarm:gamecult.org", "@libby:gamecult.org", "Libby", "Eureka, how is Kiko?", 2, true)], here: Some("#swarm:gamecult.org".into()), ..Room::default() };
+    let packet = packet_of(TurnKind::Chat, &reads, &room, &History::default(), 1);
+    assert!(packet.context.contains("She knows privately, reading attention: Kiko seems stretched thin."), "{}", packet.context);
+    assert!(packet.private.iter().any(|words| words.contains("stretched thin")));
+}
+
+#[test]
+fn t_s1_the_bonds_last_evidence_is_felt() {
+    let mut moved = state();
+    moved["affect"]["socialBonds"][1]["lastEvidence"] = json!({ "id": "bond-kiko-e", "status": "retired", "summary": "Kiko was cold.", "claim": "Kiko apologised for the review", "updatedAt": hours_ago(3) });
+    assert!(chat_with(&moved).context.contains("Kiko pokes her to stop massaging the pipeline. What last moved it: Kiko apologised for the review."));
+}
+
+#[test]
+fn t_s1_ready_intention_shown() {
+    let mut meant = state();
+    let action = |id: &str, readiness: &str, status: &str, urgency: f64, expires: Option<String>| {
+        let mut action = json!({ "id": id, "status": status, "actionType": "custom", "customActionType": "intention", "readiness": readiness, "riskLevel": "low", "target": { "kind": "self", "id": "eureka" }, "summary": format!("She means to {id}."), "urgency": urgency, "updatedAt": hours_ago(2) });
+        if let Some(expires) = expires {
+            action["expiresAt"] = json!(expires);
+        }
+        action
+    };
+    let later = (now() + chrono::Duration::hours(3)).to_rfc3339();
+    meant["candidateActions"]["actions"] = json!([
+        action("ask-deru", "ready", "active", 0.8, Some(later.clone())),
+        action("wait-a-day", "waiting", "active", 0.9, Some(later.clone())),
+        action("dropped", "expired", "retired", 0.9, None),
+        action("lapsed", "ready", "active", 0.9, Some(hours_ago(1))),
+        action("tidy-trace", "ready", "active", 0.4, None),
+        action("also-ready", "ready", "active", 0.1, None),
+    ]);
+    let packet = chat_with(&meant);
+    let means: Vec<&str> = packet.context.lines().filter(|line| line.starts_with("- means to do")).collect();
+    assert_eq!(means, ["- means to do [ask-deru]: She means to ask-deru.", "- means to do [tidy-trace]: She means to tidy-trace."], "{}", packet.context);
+}
+
+#[test]
+fn t_s1_bias_in_identity() {
+    let mut tended = state();
+    tended["affect"]["socialBiases"] = json!([
+        { "id": "b-weak", "name": "distrusts newcomers", "value": 0.2, "summary": "She keeps strangers at arm's length.", "behavioralPull": "waits", "status": "active" },
+        { "id": "b-defer", "name": "defers to the operator", "value": 0.6, "summary": "She yields when the operator rules.", "behavioralPull": "yields", "status": "active" },
+    ]);
+    let packet = chat_with(&tended);
+    assert_eq!(packet.tendencies, "Her standing tendencies:\n- defers to the operator, strong: She yields when the operator rules. Yields.");
+    let prompt = narrate::projector_prompt(&packet, &Tuning::default());
+    assert!(prompt.contains("Eureka (she/her)\nHer standing tendencies:\n- defers to the operator, strong:"), "{prompt}");
+    assert!(!prompt.contains("arm's length") && !prompt.contains("0.6"));
+    assert!(chat_with(&state()).tendencies.is_empty());
+    // Private to a person in the room: left out there.
+    tended["affect"]["socialBiases"][1]["tags"] = json!(["private", "about:kiko"]);
+    assert!(chat_with(&tended).tendencies.is_empty());
 }
 
 const DERU: &str = "@deru:gamecult.org";
@@ -993,7 +1140,7 @@ fn renders_are_successive_turns_under_freshness_and_carry_the_guard() {
     assert!(calls.iter().map(|(id, ..)| id).collect::<BTreeSet<_>>().len() == 4, "each call is its own request");
     assert!(calls[0].2.contains("Begin from ") && calls[0].2.contains("Use at most 90 words"), "a beat's budget and its lens reach the prompt");
     for (_, _, prompt) in calls.iter() {
-        assert!(!prompt.contains("MISSION-PRESSURE") && !prompt.contains("PRIVATE-NOTE"));
+        assert!(!prompt.contains("PRIVATE-NOTE"));
     }
 }
 

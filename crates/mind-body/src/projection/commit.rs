@@ -324,7 +324,7 @@ fn quotes(note: &str, bodies: &[String]) -> bool {
 }
 
 /// A named feeling's value after `hours` since it was set: it halves every `FEELING_HALF_LIFE_HOURS`. The one decay.
-fn decayed(value: f64, hours: f64) -> f64 {
+pub(super) fn decayed(value: f64, hours: f64) -> f64 {
     value * 0.5_f64.powf(hours.max(0.0) / FEELING_HALF_LIFE_HOURS)
 }
 
