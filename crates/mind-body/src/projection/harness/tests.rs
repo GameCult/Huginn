@@ -40,6 +40,8 @@ impl Model for Scripted {
         self.calls.borrow_mut().push((model.to_owned(), prompt.to_owned()));
         let text = if prompt.starts_with(PROJECTOR_OPENING) {
             "The room is slow and so is he.".to_owned()
+        } else if prompt.starts_with("You are a private Interpreter.") {
+            "{}".to_owned()
         } else {
             (self.persona)(prompt)
         };

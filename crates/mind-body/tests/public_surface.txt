@@ -222,6 +222,7 @@ mind_body::persona: const AGENT : & str
 mind_body::persona: const ENV_MINDS : & str
 mind_body::persona: const ENV_MODEL : & str
 mind_body::persona: const ENV_OPERATOR : & str
+mind_body::persona: const ENV_REVIEW_ROOM : & str
 mind_body::persona: const ENV_ROOMS : & str
 mind_body::persona: const ENV_SELF_SENDER : & str
 mind_body::persona: fn carry < C : Chat > (control : & impl ControlSource , swarm : & impl ControlSource , instance : & Slug , build : impl FnOnce () -> Result < Start < C > >) -> Outcome
@@ -242,7 +243,7 @@ mind_body::persona: impl TraceView for TraceSnapshot
 mind_body::persona: impl fmt :: Display for Outcome
 mind_body::persona: pub trait Trace : TraceView { fn record (& self , key : & str , record : & Value) -> Result < () > ; }
 mind_body::persona: pub trait TraceView { fn records (& self) -> Result < Vec < Value > > ; }
-mind_body::persona: struct Config # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[rooms: Vec < String >, operators: Vec < String >, minds: Vec < String >, own_sender: String, model: String]
+mind_body::persona: struct Config # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[rooms: Vec < String >, operators: Vec < String >, minds: Vec < String >, own_sender: String, model: String, review_room: Option < String >]
 mind_body::persona: struct FileTrace  pub-fields[]
 mind_body::persona: struct Start< C : Chat >  pub-fields[config: Config, persona: Box < dyn PersonaStore >, chat: C, trace: Box < dyn Trace >, addressing: Option < Box < dyn HeartbeatView > >, model: Box < dyn Model >, domain: Option < Box < dyn DomainSource > >, reads: Option < Box < dyn ReadSource > >, tuning: PathBuf, clock: Box < dyn Fn () -> DateTime < Utc > >]
 mind_body::persona: struct TraceSnapshot  pub-fields[]
@@ -299,6 +300,8 @@ mind_body::projection::agent: struct Session # [derive (Clone , Debug , PartialE
 mind_body::projection::agent: struct TraceLedger< 'a >  pub-fields[]
 mind_body::projection::agent: struct Turn # [derive (Clone , Debug , PartialEq)] pub-fields[ended: Ended, text: String, receipts: Vec < Receipt >, model_calls: usize, tool_calls: usize, usd: f64]
 mind_body::projection::agent: struct Wake< 'a >  pub-fields[id: & 'a str, instructions: & 'a str, input: & 'a str]
+mind_body::projection::commit: impl Commit < '_ >
+mind_body::projection::commit: impl Heard
 mind_body::projection::domain: impl DomainSource for DomainFacts
 mind_body::projection::domain: impl DomainSource for MindDomain
 mind_body::projection::domain: impl ForgeGet for HttpForge
@@ -397,7 +400,7 @@ mind_body::projection::tuning: impl Price
 mind_body::projection::tuning: impl Tuning
 mind_body::projection::tuning: struct AgentTuning # [derive (Clone , Debug , PartialEq , Serialize , Deserialize)] pub-fields[model: String, tool_calls: usize, model_calls: usize, wake_usd: f64, day_usd: f64, max_session_tokens: u64, retention: CacheRetention, ttl_s: CacheTtl, cache_min_tokens: u64, prices: BTreeMap < String , Price >]
 mind_body::projection::tuning: struct CacheTtl # [derive (Clone , Copy , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[short: u64, long: u64]
-mind_body::projection::tuning: struct InterpreterTuning # [derive (Clone , Debug , PartialEq , Serialize , Deserialize)] pub-fields[model: String, guidance: String, reads_per_wake: usize, read_bytes: usize, wake_read_bytes: usize]
+mind_body::projection::tuning: struct InterpreterTuning # [derive (Clone , Debug , PartialEq , Serialize , Deserialize)] pub-fields[model: String]
 mind_body::projection::tuning: struct LensWeights # [derive (Clone , Debug , PartialEq , Serialize , Deserialize)] pub-fields[body_and_hour: f64, person_present: f64, unresolved_want: f64, memory_surfacing: f64, wondering: f64]
 mind_body::projection::tuning: struct Loaded # [derive (Clone , Debug , PartialEq , Serialize)] pub-fields[tuning: Tuning, source: & 'static str, sha256: String]
 mind_body::projection::tuning: struct PersonaTuning # [derive (Clone , Debug , PartialEq , Serialize , Deserialize)] pub-fields[model: String, guidance: String, words: usize]

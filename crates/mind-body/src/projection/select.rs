@@ -442,7 +442,7 @@ struct Candidate {
 // ---------------------------------------------------------------------------------------------
 // Reading her state.
 
-fn text<'a>(value: &'a Value, path: &[&str]) -> &'a str {
+pub(crate) fn text<'a>(value: &'a Value, path: &[&str]) -> &'a str {
     path.iter().try_fold(value, |at, key| at.get(*key)).and_then(Value::as_str).unwrap_or_default().trim()
 }
 

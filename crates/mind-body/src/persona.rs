@@ -18,7 +18,8 @@
 //! aside: one `set_aside` record, the line acked past, and her next wake is told so (`outcome`). A wake over several rooms strikes nothing.
 //! The heartbeat never acks.
 //!
-//! The put (`put_applied`) is the Interpreter's, when it attaches: under the `updatedAt` she was read at, stamped at the put and later than the stored one (P5).
+//! After a completed wake's record is durable the Interpreter reads her monologue and its deltas are put once (`put_applied`) under the `updatedAt` she was read
+//! at, stamped at the put and later than the stored one (P5); its receipt, and the post of any identity change to the review room, are rows in her trace.
 //!
 //! What the module holds besides the drain is what a chat line is made of: her `Config`, who a sender is to her
 //! (`sender_role`), whom a message addresses (`addressees`, `addressing_of`), the framed `message` line, the tail of
@@ -33,14 +34,15 @@ use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use cultcache_rs::{CultCache, DatabaseEntry, SingleFileMessagePackBackingStore, decode_payload};
 use eureka_pipeline::{MemoryOrigin, Slug};
+use huginn_mind::persona::validate_document;
 use huginn_mind::{Faculty, HuginnMindResponse, MindRefusal, PersonaPutOutcome, PipelineProvenance};
 use serde_json::{Value, json};
 
 use crate::address::{Addressee, addresses, is_for, localpart};
-use crate::chat_client::{Basis, Chat, ChatDelivery, Form, TailLine};
+use crate::chat_client::{Basis, Chat, ChatDelivery, ChatSendRequest, Form, TailLine};
 use crate::control::{ControlSource, Effective, HeldReason, derive};
 use crate::heartbeat::{HeartbeatView, Speaker, own_rooms, pending_facts, read_pending, wakes};
-use crate::projection::{DomainSource, HuginnPersonaSource, Model, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, apply_commit, decided, history, wake, own_addressee as heard_as};
+use crate::projection::{Applied, DomainSource, Heard, HuginnPersonaSource, Model, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, Waked, apply_commit, decided, history, interpret, load_tuning, people_named, wake, own_addressee as heard_as};
 
 /// The admitting agent's name on what her Persona admitted; `self_run::inbox` still reads her briefs by it.
 pub const AGENT: &str = "mind-persona";
@@ -52,6 +54,8 @@ pub const ENV_MINDS: &str = "MIND_PERSONA_MINDS";
 pub const ENV_SELF_SENDER: &str = "MIND_PERSONA_SELF_SENDER";
 /// The model her turn runs.
 pub const ENV_MODEL: &str = "MIND_PERSONA_MODEL";
+/// The room alias an identity change is posted to; optional.
+pub const ENV_REVIEW_ROOM: &str = "MIND_PERSONA_REVIEW_ROOM";
 
 /// What a start needs to know that is not in the mind: which rooms she may
 /// speak in, and who the operator is.
@@ -67,6 +71,9 @@ pub struct Config {
     pub own_sender: String,
     /// The model her turn runs. Set from `MIND_PERSONA_MODEL` by `from_args_and_env`; empty from `from_args`.
     pub model: String,
+    /// The room an identity change is posted to with its diff (`MIND_PERSONA_REVIEW_ROOM`, an alias). None, and a wake makes no identity change
+    /// (`identity-write-all-visible`).
+    pub review_room: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,7 +126,7 @@ impl Config {
             if items.iter().any(String::is_empty) { Err(anyhow!("{usage}")) } else { Ok(items) }
         };
         let rooms = list(rooms)?;
-        let config = Self { rooms, operators: list(operators)?, minds: list(minds)?, own_sender: own.ok_or_else(|| anyhow!("{usage}"))?, model: String::new() };
+        let config = Self { rooms, operators: list(operators)?, minds: list(minds)?, own_sender: own.ok_or_else(|| anyhow!("{usage}"))?, model: String::new(), review_room: None };
         Ok((config, rest))
     }
 
@@ -138,6 +145,7 @@ impl Config {
             }
         }
         let (mut config, rest) = Self::from_args(&args, usage)?;
+        config.review_room = lookup(ENV_REVIEW_ROOM).filter(|value| !value.is_empty());
         config.model = lookup(ENV_MODEL).filter(|value| !value.is_empty()).ok_or_else(|| anyhow!("{ENV_MODEL} is not set"))?;
         Ok((config, rest))
     }
@@ -474,16 +482,79 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
             record["strike"] = json!(line.event);
         }
     }
-    // The Interpreter reads (narration, prose, the lines held) here and its deltas are put through `put_applied`; the agent's turn follows it
-    // (map 16.38.2, items 5): neither is built yet, so a wake changes no state and posts nothing.
-    // The record is durable before anything is acked, and a record that cannot be written acks nothing: the lines are woken for again.
-    // A failed wake acks nothing: the lines it was over are woken for again, in one room if it was a blend.
+    // The record is durable before the Interpreter reads and before anything is acked, and a record that cannot be written acks nothing:
+    // the lines are woken for again. A failed wake acks nothing, and the Interpreter reads none: the lines it was over are woken for again,
+    // in one room if it was a blend. The agent's turn follows the Interpreter's put (map 16.38.2, item 5); it is not built yet.
     match start.trace.record(&record_key, &record) {
-        Ok(()) if waked.failed.is_none() => settle(&mut acked),
+        Ok(()) if waked.failed.is_none() => {
+            interpreted(start, instance, &state, &waked, &deliveries, &held, rooms[0], &stem, records.len(), began_ms);
+            settle(&mut acked);
+        }
         Ok(()) => {}
         Err(fault) => eprintln!("mind-persona: the record of wake {key} was not appended, so nothing is acked: {fault:#}"),
     }
     Outcome::Drained { wakes: 1, acked_through: acked }
+}
+
+/// What the Interpreter does after a completed wake (map 16.38.7): one schema call over her narration and prose, its deltas applied
+/// by the commit and put once (`put_applied`), and one receipt row in her trace. When the put landed with an identity change, the
+/// change is posted with its diff to the review room through the mouth, as a code-written line with its own `say` row. Nothing here
+/// fails the wake: the lines are decided and acked whatever the Interpreter did, and her next wake hears when her state was not kept.
+#[allow(clippy::too_many_arguments)]
+fn interpreted<C: Chat>(start: &Start<C>, instance: &Slug, state: &Value, waked: &Waked, deliveries: &[&ChatDelivery], held: &[&str], room: &str, stem: &str, place: usize, began_ms: u64) {
+    let config = &start.config;
+    let (Some(narration), Some(prose)) = (waked.narration.as_deref(), waked.prose.as_deref()) else { return };
+    let now = (start.clock)();
+    let packet = &waked.report["packet"];
+    let mut heard = Heard {
+        room: packet["room"].as_str().or(Some(room)).map(str::to_owned),
+        lines: packet["bodies"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).chain(deliveries.iter().filter(|delivery| held.contains(&delivery.event_id.as_str()) && delivery.sender != config.own_sender).map(|delivery| delivery.text.clone())).collect(),
+        people: vec![],
+        operators: config.operators.clone(),
+        minds: config.minds.clone(),
+        identity_visible: config.review_room.is_some(),
+    };
+    heard.people = packet["people"].as_array().into_iter().flatten().filter_map(|pair| pair[1].as_str()).map(|sender| heard.key_of(sender)).collect();
+    heard.people = people_named(state, &heard, narration, prose);
+    let row = |at: usize, body: Value| {
+        let mut row = json!({ "seq": place + at, "at": now.to_rfc3339(), "wake": stem });
+        row.as_object_mut().expect("a row is an object").extend(body.as_object().cloned().unwrap_or_default());
+        row
+    };
+    let model = match load_tuning(&start.tuning) {
+        Ok(loaded) => loaded.tuning.interpreter.model,
+        Err(fault) => return eprintln!("mind-persona: the Interpreter's model was not read: {fault:#}"),
+    };
+    let request = format!("{stem}-i{began_ms}");
+    let receipt = match interpret(start.model.as_ref(), &model, &request, state, &heard, narration, prose) {
+        Err(failed) => json!({ "kind": "interpreter", "status": "error", "put": "none", "error": failed.reason, "usage": failed.usage, "put_refused": true }),
+        Ok((deltas, usage)) => match put_applied(&*start.persona, state, &Taken { deltas: &deltas, heard: &heard, instance }, stem, now, &*start.clock) {
+            Ok(landed) => {
+                if let Some(say) = identity_post(start, instance, &landed.applied, stem)
+                    && let Err(fault) = start.trace.record(&format!("{stem}-s"), &row(2, say))
+                {
+                    eprintln!("mind-persona: the record of the identity post was not appended: {fault:#}");
+                }
+                json!({ "kind": "interpreter", "status": "ok", "put": landed.put, "applied": landed.applied.changes, "refused": landed.applied.refused, "pruned": landed.applied.pruned, "usage": usage })
+            }
+            Err(missed) => json!({ "kind": "interpreter", "status": "error", "put": "refused", "error": missed.why, "applied": missed.applied.changes, "refused": missed.applied.refused, "usage": usage, "put_refused": true }),
+        },
+    };
+    if let Err(fault) = start.trace.record(&format!("{stem}-i"), &row(1, receipt)) {
+        eprintln!("mind-persona: the Interpreter's receipt was not appended: {fault:#}");
+    }
+}
+
+/// The identity changes a landed put made, posted to the review room as one code-written line with each field's value before and
+/// after (`identity-write-all-visible`), and the `say` row that records the post. None when nothing changed or no room is named.
+fn identity_post<C: Chat>(start: &Start<C>, instance: &Slug, applied: &Applied, stem: &str) -> Option<Value> {
+    let room = start.config.review_room.as_deref().filter(|_| !applied.identity.is_empty())?;
+    let text = format!("{}'s identity changed.\n{}", instance.0, applied.identity.iter().map(|diff| format!("{}: {} -> {}", diff.field, diff.before, diff.after)).collect::<Vec<_>>().join("\n"));
+    let request = ChatSendRequest { request_id: format!("{stem}-id"), persona: instance.0.clone(), room_alias: room.to_owned(), text: text.clone(), basis: None, resend: false };
+    Some(match start.chat.send(&request) {
+        Ok(receipt) => json!({ "kind": "say", "say": { "room": room, "text": text, "event": receipt.event_id, "refusal": receipt.refusal.map(|refusal| format!("{refusal:?}")) } }),
+        Err(fault) => json!({ "kind": "say", "say": { "room": room, "text": text, "event": null, "refusal": format!("{fault:#}") } }),
+    })
 }
 
 /// Her put through the persona door, the one writer of her state a start has.
@@ -521,30 +592,48 @@ fn stamp_after(now: DateTime<Utc>, stored: Option<&str>) -> String {
     floor.map_or(now, |floor| now.max(floor)).to_rfc3339()
 }
 
-/// `turn`'s state put under the `updatedAt` she was read at (`read`, the state the turn began from). A stale put reads
-/// her again, applies the same record to the state as it stands and puts once more. The state as stored is the answer;
-/// when the second put is refused too, the state as it then stands, and why.
-#[allow(dead_code, reason = "the Interpreter's deltas attach here (P2): its first caller removes this allow")]
-fn put_applied(store: &dyn PersonaStore, read: &Value, turn: &Taken, key: &str, now: DateTime<Utc>, clock: &dyn Fn() -> DateTime<Utc>) -> std::result::Result<Value, (Value, String)> {
-    let stamped = |mut state: Value, stored: &Value| {
-        state["updatedAt"] = json!(stamp_after(clock(), stored.get("updatedAt").and_then(Value::as_str)));
-        state
+/// A put that landed: what was applied, and how the put went (`committed`, or `stale_reapplied` when
+/// her state moved under it and the same deltas were applied to the state as it then stood).
+pub(crate) struct Landed {
+    pub applied: Applied,
+    pub put: &'static str,
+}
+
+/// A put that did not land: what the last attempt would have applied, and why nothing was put.
+pub(crate) struct Missed {
+    pub applied: Applied,
+    pub why: String,
+}
+
+/// The deltas of `turn` applied to her state and put under the `updatedAt` she was read at (`read`, the state the wake began
+/// from). Each attempt applies, stamps (P5), validates the whole document against the schema and only then puts: a state the
+/// schema refuses is never put. A stale put reads her again and applies the same deltas to the state as it stands, so what Self
+/// or Life put in between survives, and puts once more.
+fn put_applied(store: &dyn PersonaStore, read: &Value, turn: &Taken, key: &str, now: DateTime<Utc>, clock: &dyn Fn() -> DateTime<Utc>) -> std::result::Result<Landed, Missed> {
+    let attempt = |from: &Value| -> (std::result::Result<Value, String>, Applied) {
+        let (mut next, applied) = apply_commit(from, turn.deltas, turn.heard, key, now);
+        next["updatedAt"] = json!(stamp_after(clock(), from.get("updatedAt").and_then(Value::as_str)));
+        match validate_document(turn.instance, &next) {
+            Ok(_) => (Ok(next), applied),
+            Err(refusal) => (Err(format!("the schema refuses the state: {refusal}")), applied),
+        }
     };
-    let next = stamped(turn.state.clone(), read);
+    let (next, applied) = attempt(read);
+    let next = next.map_err(|why| Missed { applied: applied.clone(), why })?;
     match store.put(&next, read.get("updatedAt").and_then(Value::as_str), key) {
-        Ok(Put::Committed) => return Ok(next),
+        Ok(Put::Committed) => return Ok(Landed { applied, put: "committed" }),
         Ok(Put::Stale) => {}
-        Ok(Put::Refused(why)) => return Err((read.clone(), why)),
-        Err(fault) => return Err((read.clone(), format!("{fault:#}"))),
+        Ok(Put::Refused(why)) => return Err(Missed { applied, why }),
+        Err(fault) => return Err(Missed { applied, why: format!("{fault:#}") }),
     }
-    let (fresh, _) = store.persona().map_err(|fault| (read.clone(), format!("her state was not read again: {fault:#}")))?;
-    let (applied, _) = apply_commit(&fresh, &turn.record, key, now);
-    let next = stamped(applied, &fresh);
+    let (fresh, _) = store.persona().map_err(|fault| Missed { applied: applied.clone(), why: format!("her state was not read again: {fault:#}") })?;
+    let (next, applied) = attempt(&fresh);
+    let next = next.map_err(|why| Missed { applied: applied.clone(), why })?;
     match store.put(&next, fresh.get("updatedAt").and_then(Value::as_str), key) {
-        Ok(Put::Committed) => Ok(next),
-        Ok(Put::Stale) => Err((fresh, "stale again".to_owned())),
-        Ok(Put::Refused(why)) => Err((fresh, why)),
-        Err(fault) => Err((fresh, format!("{fault:#}"))),
+        Ok(Put::Committed) => Ok(Landed { applied, put: "stale_reapplied" }),
+        Ok(Put::Stale) => Err(Missed { applied, why: "stale again".to_owned() }),
+        Ok(Put::Refused(why)) => Err(Missed { applied, why }),
+        Err(fault) => Err(Missed { applied, why: format!("{fault:#}") }),
     }
 }
 

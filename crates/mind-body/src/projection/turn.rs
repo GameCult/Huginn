@@ -7,18 +7,21 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
+use eureka_pipeline::Slug;
 use serde_json::{Value, json};
+
+use super::commit::{Deltas, Heard};
 
 /// How many of her earlier projections freshness remembers, and how many of her records a packet reads.
 const RECENT: usize = 5;
 const RECORDS: usize = 50;
 
-/// One wake taken as the Interpreter will put it: her record of it and her state after it. The seam `persona::put_applied` puts through;
-/// nothing fills it until the Interpreter's deltas attach (P2).
-#[allow(dead_code, reason = "the Interpreter's deltas attach here (P2): its first caller removes this allow")]
-pub(crate) struct Taken {
-    pub record: Value,
-    pub state: Value,
+/// One wake taken as the Interpreter's deltas will put it: the deltas, what the wake heard and whose state it is. The seam
+/// `persona::put_applied` puts through: on a stale put it applies the same deltas to her state as it then stands.
+pub(crate) struct Taken<'a> {
+    pub deltas: &'a Deltas,
+    pub heard: &'a Heard,
+    pub instance: &'a Slug,
 }
 
 /// The events her trace shows she has decided: every line a record that did not fail held (`held`, the event ids the wake showed her) and
@@ -52,10 +55,10 @@ pub(crate) struct Past {
     pub last_wake: Option<DateTime<Utc>>,
 }
 
-/// A real turn: a record that decided something. A failed turn decided nothing, a record that only set lines aside is no turn, and a row of her agent's (`agent`) is a call, a receipt or a discard, never a turn. The one
+/// A real turn: a record that decided something. A failed turn decided nothing, a record that only set lines aside is no turn, and a row of her agent's (`agent`) is a call, a receipt or a discard, never a turn.  The Interpreter's receipt and a code-written post (`kind` `interpreter`, `say`) are rows beside a turn, never one. The one
 /// definition, for what she is told of her last turn (`history`) and for what her trace holds untold (`untold`).
 pub(crate) fn is_real(record: &Value) -> bool {
-    record.get("failed").is_none() && record.get("set_aside").is_none() && record.get("agent").is_none()
+    record.get("failed").is_none() && record.get("set_aside").is_none() && record.get("agent").is_none() && !matches!(record["kind"].as_str(), Some("interpreter" | "say"))
 }
 
 /// What her trace holds that she has not been told, from whichever record holds it: each line set aside, each put refused and a failed

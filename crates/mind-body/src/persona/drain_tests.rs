@@ -86,20 +86,42 @@ impl Chat for Rc<FakeMouth> {
     }
 }
 
-/// Her persona document as the mind holds it. A wake puts nothing yet.
-struct FakeStore(Value);
+/// Her persona document as the mind holds it: a put under the stored `updatedAt` commits, any other is stale. `outside` is a put by
+/// Self or Life that lands between her read and her put.
+struct FakeStore {
+    state: RefCell<Value>,
+    puts: RefCell<Vec<Value>>,
+    outside: RefCell<Option<Value>>,
+}
+
+impl FakeStore {
+    fn new(state: Value) -> Self {
+        Self { state: RefCell::new(state), puts: RefCell::default(), outside: RefCell::default() }
+    }
+}
 
 impl PersonaSource for Rc<FakeStore> {
     fn persona(&self) -> Result<(Value, String)> {
-        Ok((self.0.clone(), "receipt".into()))
+        Ok((self.state.borrow().clone(), "receipt".into()))
     }
 }
 
 impl PersonaStore for Rc<FakeStore> {
-    fn put(&self, _: &Value, _: Option<&str>, _: &str) -> Result<Put> {
-        bail!("a wake puts nothing yet")
+    fn put(&self, state: &Value, expected: Option<&str>, _: &str) -> Result<Put> {
+        if let Some(outside) = self.outside.borrow_mut().take() {
+            *self.state.borrow_mut() = outside;
+        }
+        if expected != self.state.borrow()["updatedAt"].as_str() {
+            return Ok(Put::Stale);
+        }
+        self.puts.borrow_mut().push(state.clone());
+        *self.state.borrow_mut() = state.clone();
+        Ok(Put::Committed)
     }
 }
+
+/// The Interpreter's opening: what a call of the Interpreter starts with.
+const INTERPRETER: &str = "You are a private Interpreter.";
 
 struct MemTrace {
     rows: RefCell<Vec<(String, Value)>>,
@@ -165,7 +187,13 @@ struct Tally(Rc<RefCell<Vec<String>>>);
 impl Model for Tally {
     fn ask(&self, _request_id: &str, _model: &str, prompt: &str, _schema: Option<&str>) -> std::result::Result<Answer, Failed> {
         self.0.borrow_mut().push(prompt.to_owned());
-        let text = if prompt.starts_with("You are a private Projector.") { "The room is slow and so is he." } else { "He thinks of them and is glad." };
+        let text = if prompt.starts_with("You are a private Projector.") {
+            "The room is slow and so is he."
+        } else if prompt.starts_with(INTERPRETER) {
+            "{}"
+        } else {
+            "He thinks of them and is glad."
+        };
         Ok(Answer { text: text.into(), usage: None })
     }
 }
@@ -177,6 +205,8 @@ struct Rig {
     dir: TempDir,
     /// The clock's ticks, kept across starts as a real clock is.
     ticks: Rc<Cell<i64>>,
+    /// The room an identity change is posted to, when one is named.
+    review: RefCell<Option<String>>,
 }
 
 impl Rig {
@@ -186,14 +216,14 @@ impl Rig {
         SwarmWriter::open(dir.path().join("swarm.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
         let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), sent: RefCell::default(), acks: RefCell::default(), ack_fails: Cell::new(false) });
         let trace = Rc::new(MemTrace { rows: RefCell::default(), fail: Cell::new(false) });
-        Self { mouth, trace, store: Rc::new(FakeStore(control())), dir, ticks: Rc::default() }
+        Self { mouth, trace, store: Rc::new(FakeStore::new(control())), dir, ticks: Rc::default(), review: RefCell::default() }
     }
 
     fn run(&self, model: impl Model + 'static) -> Outcome {
         let ticks = self.ticks.clone();
         let start = || {
             Ok(Start {
-                config: Config { rooms: vec!["#minds:gamecult.org".into()], operators: vec![META.into()], minds: vec!["@eureka:gamecult.org".into(), LIBBY.into()], own_sender: "@eureka:gamecult.org".into(), model: "test-model".into() },
+                config: Config { rooms: vec!["#minds:gamecult.org".into()], operators: vec![META.into()], minds: vec!["@eureka:gamecult.org".into(), LIBBY.into()], own_sender: "@eureka:gamecult.org".into(), model: "test-model".into(), review_room: self.review.borrow().clone() },
                 persona: Box::new(self.store.clone()),
                 chat: self.mouth.clone(),
                 trace: Box::new(self.trace.clone()),
@@ -211,8 +241,14 @@ impl Rig {
         carry(&FileSource::new(self.dir.path().join("control.cc")), &FileSource::new(self.dir.path().join("swarm.cc")), &Slug("eureka".into()), start)
     }
 
-    fn records(&self) -> Vec<Value> {
+    /// Every row of her trace: the wakes, and the Interpreter's receipts and posts beside them.
+    fn all_records(&self) -> Vec<Value> {
         self.trace.rows.borrow().iter().map(|(_, record)| record.clone()).collect()
+    }
+
+    /// Her wake records alone.
+    fn records(&self) -> Vec<Value> {
+        self.all_records().into_iter().filter(|record| !matches!(record["kind"].as_str(), Some("interpreter" | "say"))).collect()
     }
 
     fn acks(&self) -> Vec<u64> {
@@ -231,7 +267,8 @@ fn t_p1_one_projector_one_persona() {
     let tally = Tally::default();
     assert_eq!(rig.run(tally.clone()), Outcome::Drained { wakes: 1, acked_through: Some(3) });
     let prompts = tally.0.borrow();
-    assert_eq!(prompts.len(), 2, "a wake with waking lines in three rooms makes exactly two model calls");
+    assert_eq!(prompts.len(), 3, "a wake with waking lines in three rooms makes exactly three model calls: the Projector, the Persona and the Interpreter");
+    assert!(prompts[2].starts_with(INTERPRETER));
     assert!(prompts[0].starts_with("You are a private Projector."));
     let records = rig.records();
     assert_eq!(records.len(), 1, "one wake record");
@@ -436,4 +473,116 @@ fn t_p1_an_overflowed_turn_room_tells_her_the_count_and_acks_every_held_line_onc
     assert_eq!(once, acks, "each ack is made once, in order: {acks:?}");
     assert_eq!(acks.last().copied(), held.iter().max().copied(), "the ack reaches the newest line the turn holds");
     assert!(held.iter().all(|seq| acks.last().is_some_and(|last| seq <= last)), "every held line is acked: {held:?}");
+}
+
+/// A recorded model whose Interpreter answers `deltas`.
+struct Interprets(&'static str);
+
+impl Model for Interprets {
+    fn ask(&self, _request_id: &str, _model: &str, prompt: &str, _schema: Option<&str>) -> std::result::Result<Answer, Failed> {
+        let text = if prompt.starts_with("You are a private Projector.") {
+            "The room is slow and so is he."
+        } else if prompt.starts_with(INTERPRETER) {
+            self.0
+        } else {
+            "He thinks of them and is glad."
+        };
+        Ok(Answer { text: text.into(), usage: None })
+    }
+}
+
+fn rows<'a>(records: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    records.iter().filter(|record| record["kind"] == kind).collect()
+}
+
+const MOVES: &str = r#"{"notes":{"remember":[{"text":"Tobiah thinks the room is slow today.","importance":0.4}]},"people":{"bonds":[{"person":"operator","trust":"up"}]},"feeling":{"feelings":[{"name":"calm","strength":0.5}]}}"#;
+
+/// One wake, one Interpreter call, one put, one receipt: the deltas land bounded, and the lines are acked.
+#[test]
+fn t_p2_one_call_one_put_one_receipt() {
+    let rig = three_rooms();
+    assert_eq!(rig.run(Interprets(MOVES)), Outcome::Drained { wakes: 1, acked_through: Some(3) });
+    let state = {
+        let puts = rig.store.puts.borrow();
+        assert_eq!(puts.len(), 1, "one put a wake");
+        puts[0].clone()
+    };
+    assert_eq!(state["thoughtMemory"]["shortTerm"].as_array().unwrap().len(), 1);
+    assert_eq!(state["affect"]["moodDimensions"][0]["value"].as_f64(), Some(0.35), "a feeling rises at most 0.35");
+    let operator = state["affect"]["socialBonds"].as_array().unwrap().iter().find(|bond| bond["object"]["id"] == "operator").unwrap();
+    assert!((operator["trust"].as_f64().unwrap() - (control()["affect"]["socialBonds"][1]["trust"].as_f64().unwrap() + 0.08)).abs() < 1e-9);
+    assert!(state["updatedAt"].as_str().unwrap() > control()["updatedAt"].as_str().unwrap(), "stamped later than what she was read at (P5)");
+    let records = rig.all_records();
+    let receipts = rows(&records, "interpreter");
+    assert_eq!((receipts.len(), receipts[0]["status"].as_str(), receipts[0]["put"].as_str()), (1, Some("ok"), Some("committed")));
+    assert_eq!(receipts[0]["applied"].as_array().unwrap().len(), 3);
+    assert!(rig.mouth.sent.borrow().is_empty(), "no identity changed, so nothing is posted");
+    // The receipt is a row beside the wake, never a wake of its own: her last turn is still the wake.
+    assert_eq!(history(&records).last_outcome.unwrap()["kind"], "chat");
+}
+
+/// A call that answers nothing usable moves nothing, puts nothing, is receipted as an error, and does not undo the wake.
+#[test]
+fn t_p2_a_failed_call_puts_nothing_and_the_wake_still_decides_its_lines() {
+    let rig = three_rooms();
+    assert_eq!(rig.run(Interprets("this is not the contract")), Outcome::Drained { wakes: 1, acked_through: Some(3) });
+    assert!(rig.store.puts.borrow().is_empty());
+    let records = rig.all_records();
+    let receipt = rows(&records, "interpreter")[0];
+    assert_eq!((receipt["status"].as_str(), receipt["put"].as_str(), receipt["put_refused"].clone()), (Some("error"), Some("none"), json!(true)));
+    assert_eq!(history(&records).last_outcome.unwrap()["untold"], json!([{ "kind": "not_kept" }]), "her next wake is told her state was not kept");
+}
+
+/// T-P2: a publicName change is put, and the drain posts the diff to the review room with its own say row; with no review room none is made.
+#[test]
+fn t_p2_identity_diff_is_posted_to_the_review_room() {
+    const RENAME: &str = r#"{"self":{"identity":{"publicName":"Tobiah of the River"}}}"#;
+    let rig = three_rooms();
+    *rig.review.borrow_mut() = Some("#review:gamecult.org".into());
+    rig.run(Interprets(RENAME));
+    assert_eq!(rig.store.puts.borrow()[0]["publicName"], "Tobiah of the River");
+    let sent = rig.mouth.sent.borrow();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].room_alias, "#review:gamecult.org");
+    assert!(sent[0].text.contains("publicName") && sent[0].text.contains("Tobiah Fenn") && sent[0].text.contains("Tobiah of the River"), "{}", sent[0].text);
+    let records = rig.all_records();
+    let say = rows(&records, "say");
+    assert_eq!((say.len(), say[0]["say"]["event"].as_str()), (1, Some("$sent")));
+    // No room named: the change is refused, nothing is put for it and nothing is posted.
+    let rig = three_rooms();
+    rig.run(Interprets(RENAME));
+    assert!(rig.mouth.sent.borrow().is_empty());
+    assert_eq!(rig.store.puts.borrow()[0]["publicName"], "Tobiah Fenn");
+    assert_eq!(rows(&rig.all_records(), "interpreter")[0]["refused"][0]["reason"], "no_review_room");
+}
+
+/// T-P2: Self's put between her read and her put survives, and her deltas are applied on top of it.
+#[test]
+fn t_p2_stale_reapply_keeps_outside_put() {
+    let rig = three_rooms();
+    let mut outside = control();
+    outside["publicDescription"] = json!("Described by Self while she was thinking.");
+    outside["updatedAt"] = json!("2026-11-21T09:00:00Z");
+    *rig.store.outside.borrow_mut() = Some(outside);
+    rig.run(Interprets(MOVES));
+    let puts = rig.store.puts.borrow();
+    assert_eq!(puts.len(), 1);
+    assert_eq!(puts[0]["publicDescription"], "Described by Self while she was thinking.");
+    assert_eq!(puts[0]["thoughtMemory"]["shortTerm"].as_array().unwrap().len(), 1, "her deltas were applied on the state as it stood");
+    assert_eq!(rows(&rig.all_records(), "interpreter")[0]["put"], "stale_reapplied");
+}
+
+/// T-P2: a state the schema refuses is never put, and the receipt says error.
+#[test]
+fn t_p2_schema_refusal_no_put() {
+    let store = Rc::new(FakeStore::new(control()));
+    let mut read = control();
+    read["notInTheSchema"] = json!(true);
+    let heard = Heard::default();
+    let deltas = Default::default();
+    let slug = Slug("eureka".into());
+    let taken = Taken { deltas: &deltas, heard: &heard, instance: &slug };
+    let missed = put_applied(&store, &read, &taken, "w1", at(0), &|| at(1)).err().expect("the schema refuses it");
+    assert!(missed.why.contains("schema"), "{}", missed.why);
+    assert!(store.puts.borrow().is_empty());
 }

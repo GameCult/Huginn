@@ -24,6 +24,7 @@ pub mod harness;
 mod commit;
 mod domain;
 mod exchange;
+mod interpret;
 mod narrate;
 mod outcome;
 mod read;
@@ -50,13 +51,16 @@ pub use domain::{DomainFacts, DomainSource, HttpForge, MindDomain};
 pub use narrate::{Answer, Failed, KitModel, Model, Spent, StepRequest, Stepped, ToolCall, connector_key};
 pub use read::{LiveReads, ReadFailure, ReadFixture, ReadRequest, ReadSource};
 pub use select::TurnKind;
-pub(crate) use commit::apply as apply_commit;
+pub(crate) use commit::{Applied, Heard, apply as apply_commit};
+pub(crate) use interpret::{deltas as interpret, people as people_named};
 pub(crate) use turn::{Taken, decided, failed_run, history};
-pub(crate) use wake::wake;
+pub(crate) use wake::{Waked, wake};
 pub use tuning::{TUNING_FILE, TUNING_ROOT};
+pub(crate) use tuning::load as load_tuning;
+pub(crate) use select::People;
 
 use narrate::{cap_words, distinct_2, field_names, heard_overlap, judge_prompt, judged, offers_options, persona_prompt, projector_prompt, word_budget, words};
-use select::{History, Inputs, Packet, People, Replied, Room, RoomLine, select, turn_room};
+use select::{History, Inputs, Packet, Replied, Room, RoomLine, select, turn_room};
 
 /// The agent name on the connector's request ids.
 const AGENT: &str = "mind-persona";

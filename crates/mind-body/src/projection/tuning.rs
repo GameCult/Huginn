@@ -33,8 +33,6 @@ const GUIDANCE: &str = "This person is a Mind of the GameCult swarm. {cap_subj} 
 pub(crate) const HERE_ROOM_MIN: usize = 256;
 /// The least `outcome_bytes` may be: the heading and the longest line without her words (a failed turn's) always fit.
 pub(crate) const OUTCOME_ROOM_MIN: usize = 256;
-/// The most reads a wake may perform (map 16.22.3: tuning, at most 4).
-const READS_PER_WAKE_MAX: usize = 4;
 /// The least `domain_bytes` may be: the heading and the line counting the lines of her domain not shown always fit (I16.11).
 pub(crate) const DOMAIN_ROOM_MIN: usize = 128;
 /// The least `body_bytes` may be: the body heading, the longest turn line (`select::turn_words`) and one entry at the
@@ -336,27 +334,17 @@ impl Default for ProjectorTuning {
     }
 }
 
-/// What counts as her choosing to send a draft now (map 16.7): the experiment's lever over when a draft is said.
-const INTERPRETER_GUIDANCE: &str = "A draft is speech only when {poss} prose shows {obj} choosing to send it now. Wondering whether to speak, deciding to wait or stay quiet, or saying that {subj} say{s} nothing, is not speech. An empty say list is the usual answer in a busy room.";
-
-/// The Interpreter's speech call: its model and its guidance. The speech frame is code (`interpret`): the room and private
-/// rules, attribution, choosing among her drafts and never writing her words, the contract and the gap kinds are not knobs.
+/// The Interpreter: the model of its one schema call over her monologue (map 16.38.7). Its bounds are code's (`commit`): the
+/// model gives a direction and code decides how far, so none of them is a knob here.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InterpreterTuning {
     pub model: String,
-    /// What counts as her choosing to say it now, set inside the speech frame.
-    pub guidance: String,
-    /// Reads by intent (map 16.22.3): the most a wake performs, each result's bytes, and all results' bytes in a wake.
-    /// Past any, the loop ends and the last answer is final.
-    pub reads_per_wake: usize,
-    pub read_bytes: usize,
-    pub wake_read_bytes: usize,
 }
 
 impl Default for InterpreterTuning {
     fn default() -> Self {
-        Self { model: "claude-sonnet-5-5".into(), guidance: INTERPRETER_GUIDANCE.into(), reads_per_wake: 2, read_bytes: 3000, wake_read_bytes: 6000 }
+        Self { model: "claude-haiku-5-5".into() }
     }
 }
 
@@ -468,7 +456,6 @@ impl Tuning {
             ("select.group_bytes", select.group_bytes),
             ("projector.guidance", self.projector.guidance.len()),
             ("persona.guidance", self.persona.guidance.len()),
-            ("interpreter.guidance", self.interpreter.guidance.len()),
         ] {
             if bytes > PART_BYTES_MAX {
                 bail!("{name} must be at most {PART_BYTES_MAX} bytes, not {bytes}: the prompt must fit the connector's frame");
@@ -491,13 +478,6 @@ impl Tuning {
         }
         if select.outcome_bytes < OUTCOME_ROOM_MIN {
             bail!("select.outcome_bytes must be at least {OUTCOME_ROOM_MIN}, not {}: what came of her last turn always has room", select.outcome_bytes);
-        }
-        let interpreter = &self.interpreter;
-        if interpreter.reads_per_wake > READS_PER_WAKE_MAX {
-            bail!("interpreter.reads_per_wake must be at most {READS_PER_WAKE_MAX}, not {}: each read costs a call and a continuation", interpreter.reads_per_wake);
-        }
-        if interpreter.read_bytes == 0 || interpreter.read_bytes > interpreter.wake_read_bytes || interpreter.wake_read_bytes > PART_BYTES_MAX {
-            bail!("interpreter.read_bytes must be above 0 and at most interpreter.wake_read_bytes, which is at most {PART_BYTES_MAX}");
         }
         if select.domain_bytes < DOMAIN_ROOM_MIN {
             bail!("select.domain_bytes must be at least {DOMAIN_ROOM_MIN}, not {}: the line counting what of her domain is not shown always fits", select.domain_bytes);
