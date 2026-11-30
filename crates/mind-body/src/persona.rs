@@ -605,7 +605,7 @@ fn holds(state: &Value, diff: &Value) -> bool {
 /// refuses or cannot take leaves it `landed`, and the next wake posts it again under the same id (`owed_identity`).
 fn post_identity<C: Chat>(start: &Start<C>, instance: &Slug, mut record: Value) {
     let key = record["key"].as_str().unwrap_or_default().to_owned();
-    let mut mark = |record: &mut Value, status: &str| {
+    let mark = |record: &mut Value, status: &str| {
         record["status"] = json!(status);
         if let Err(fault) = start.trace.record(&key, &*record) {
             eprintln!("mind-persona: the identity record {key} was not updated to {status}: {fault:#}");
