@@ -6,9 +6,9 @@
 //! start handed the mouth and heard nothing back of (`settle_handed`: resent under its id inside `OWED_WINDOW_S`, else unknown; no model
 //! call); and takes one wake over every room that holds a waking line (`heartbeat::wakes`, the one rule), oldest waking line first (a start
 //! the beat woke, with no waking line, wakes in the room of the newest pending line, else her first room). The wake runs in this order, and
-//! her trace holds it in this order: `projection::wake` runs the Projector once and the Persona once; the Interpreter puts her state and
-//! writes its receipt; her agent takes one turn with her tools (`say`, `read`, `shell`, `request_tool`), each call's receipt a row; then
-//! the wake record lands, and only then is anything acked.
+//! her trace holds it in this order: `projection::wake` runs the Projector once and the Persona once; her agent takes one turn with her tools
+//! (`say`, `read`, `shell`, `request_tool`), each call's receipt a row; once that turn completed, the Interpreter puts her state and writes
+//! its receipt (a failed turn runs no Interpreter, so a retry never applies a delta twice); then the wake record lands, and only then is anything acked.
 //!
 //! Her trace alone says whether a line is decided (`projection::decided`, the reader the heartbeat's poll uses too): a line is done when a
 //! completed wake held it, or it is set aside. The mouth's pending list and its ack cursor are transport and decide nothing; the ack is cleanup,
@@ -21,9 +21,9 @@
 //! aside: one `set_aside` record, the line acked past, and her next wake is told so (`outcome`). A wake over several rooms strikes nothing.
 //! The heartbeat never acks.
 //!
-//! After the Persona, the Interpreter reads her monologue and its deltas are put once (`put_applied`) under the `updatedAt` she was read
+//! After a completed agent turn, the Interpreter reads her monologue and its deltas are put once (`put_applied`) under the `updatedAt` she was read
 //! at, stamped at the put and later than the stored one (P5); its receipt, and the post of any identity change to the review room, are rows in her trace.
-//! Her agent then acts from the same stream, never from the Interpreter's output (map 16.38.12). A failure of her agent's turn fails the
+//! Her agent acts from the same stream, never from the Interpreter's output (map 16.38.12). An Interpreter that fails after the agent acted fails nothing: its receipt says error and her state does not move. A failure of her agent's turn fails the
 //! wake as any stage's does: an outage the connector typed (unavailable, timed out, rate-limited, refused for her credit) strikes nothing.
 //!
 //! What the module holds besides the drain is what a chat line is made of: her `Config`, who a sender is to her
@@ -508,12 +508,13 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         .filter(|delivery| delivery.room_alias == rooms[0] || rooms.contains(&delivery.room_alias.as_str()) && (delivery.sender == config.own_sender || delivery.form != Form::Message || waked.elsewhere_shown.contains(&delivery.event_id)))
         .map(|delivery| delivery.event_id.as_str())
         .collect();
-    // The stream, in order (map 16.38.2): the Projector and the Persona ran; then the Interpreter puts her state, then her agent
-    // acts on the world. Neither reads the other. A failed Projector or Persona runs neither.
+    // The stream, in order (map 16.38.2): the Projector and the Persona ran; then her agent acts on the world; then, only once the agent's
+    // turn completed, the Interpreter puts her state. Neither reads the other. A failed Projector, Persona or agent turn runs no
+    // Interpreter, so the retry of a failed wake never applies a delta twice; an Interpreter that fails after the agent acted fails
+    // nothing, because a retry would wake the agent again and risk saying a line twice.
     let mut fault = waked.failed.clone();
     let mut acted = Value::Null;
     if fault.is_none() {
-        interpreted(start, instance, &state, &waked, &deliveries, &held, rooms[0], &stem, began_ms, &mouth);
         let name = if public_name.is_empty() { instance.0.clone() } else { public_name.clone() };
         let input = agent_input(&waked, &deliveries, &held, &config.own_sender);
         let fresh = ready_intentions(&state, now);
@@ -528,6 +529,9 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
                 }
             }
             Err(bug) => return failed("her agent could not be set up", bug),
+        }
+        if fault.is_none() {
+            interpreted(start, instance, &state, &waked, &deliveries, &held, rooms[0], &stem, began_ms, &mouth);
         }
     }
     let record_key = format!("{stem}-w");
@@ -588,7 +592,7 @@ fn agent_input(waked: &Waked, deliveries: &[&ChatDelivery], held: &[&str], own_s
     input
 }
 
-/// What the Interpreter does after a completed wake (map 16.38.7): one schema call over her narration and prose, its deltas applied
+/// What the Interpreter does after a completed agent turn (map 16.38.7): one schema call over her narration and prose, its deltas applied
 /// by the commit and put once (`put_applied`), and one receipt row in her trace. When the put landed with an identity change, the
 /// change is posted with its diff to the review room through the mouth, as a code-written line. Nothing here fails the wake: her
 /// next wake hears when her state was not kept.

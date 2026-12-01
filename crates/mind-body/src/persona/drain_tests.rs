@@ -753,7 +753,7 @@ fn t_p2_schema_refusal_no_put() {
 // ---------------------------------------------------------------------------------------------
 // A2: the wake runs its four stages in order, and her agent's acts are told to her once.
 
-/// One wake: the Projector, the Persona, the Interpreter's put and receipt, her agent's calls and what they did, the wake record,
+/// One wake: the Projector, the Persona, her agent's calls and what they did, the Interpreter's put and receipt, the wake record,
 /// then the ack, in that order, and in that order in her trace.
 #[test]
 fn t_a2_order() {
@@ -763,7 +763,7 @@ fn t_a2_order() {
     let log = rig.log.all();
     let first = |what: &str| log.iter().position(|done| done == what).unwrap_or_else(|| panic!("{what} never happened: {log:?}"));
     let last = |what: &str| log.iter().rposition(|done| done == what).unwrap();
-    let order = [first("projector"), first("persona"), first("interpreter"), first("put"), first("row:interpreter"), first("agent"), first("row:say"), first("send"), last("row:receipt"), first("row:wake"), first("ack")];
+    let order = [first("projector"), first("persona"), first("agent"), first("row:say"), first("send"), last("row:receipt"), first("interpreter"), first("put"), first("row:interpreter"), first("row:wake"), first("ack")];
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?} in {log:?}");
     let sent = rig.mouth.sent.borrow();
     assert_eq!((sent.len(), sent[0].text.as_str(), sent[0].room_alias.as_str()), (1, "Morning. I am here.", room(1).as_str()));
@@ -771,10 +771,40 @@ fn t_a2_order() {
     let records = rig.all_records();
     let seq = |found: &dyn Fn(&Value) -> bool| records.iter().find(|record| found(record)).and_then(|record| record["seq"].as_u64()).unwrap();
     let (interpreter, say, wake) = (seq(&|record| record["kind"] == "interpreter"), seq(&|record| record["agent"] == "say"), seq(&|record| is_wake(record)));
-    assert!(interpreter < say && say < wake, "{records:?}");
+    assert!(say < interpreter && interpreter < wake, "{records:?}");
     let places: Vec<u64> = records.iter().filter_map(|record| record["seq"].as_u64()).collect();
     assert_eq!(places, (0..records.len() as u64).collect::<Vec<_>>(), "no two rows hold one place");
     assert_eq!(records.iter().find(|record| record["agent"] == "say").unwrap()["status"], "ok");
+}
+
+/// Her agent's failed turn runs no Interpreter: the retry that completes puts her state once, not once per attempt.
+#[test]
+fn t_a2_a_retried_wake_puts_her_state_once() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
+    rig.agent.answers.borrow_mut().push_back(Err(Failed { reason: "the provider failed the call: RateLimited".into(), outage: true, usage: None }));
+    assert_eq!(rig.run(Interprets(MOVES)), Outcome::Drained { wakes: 1, acked_through: None });
+    assert!(rig.store.puts.borrow().is_empty(), "no put behind a failed agent turn");
+    assert!(rows(&rig.all_records(), "interpreter").is_empty(), "and no receipt");
+    assert_eq!(rig.run(Interprets(MOVES)), Outcome::Drained { wakes: 1, acked_through: Some(1) });
+    let puts = rig.store.puts.borrow();
+    assert_eq!(puts.len(), 1, "one put across both wakes");
+    assert_eq!(puts[0]["thoughtMemory"]["shortTerm"].as_array().unwrap().len(), 1, "one note from the one line");
+    assert_eq!(rows(&rig.all_records(), "interpreter").len(), 1);
+}
+
+/// An Interpreter that fails after her agent acted fails nothing: the wake is recorded, its lines acked, her agent is not called again,
+/// and the receipt says error.
+#[test]
+fn t_a2_an_interpreter_failure_after_the_agent_acted_fails_nothing() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
+    rig.agent.answers.borrow_mut().push_back(says(&room(1), "Morning. I am here."));
+    assert_eq!(rig.run(poisoned(INTERPRETER, OUTAGE)), Outcome::Drained { wakes: 1, acked_through: Some(1) });
+    let records = rig.all_records();
+    assert_eq!(records.iter().filter(|record| is_wake(record)).map(|record| record["status"].clone()).collect::<Vec<_>>(), vec![json!("completed")]);
+    let receipt = rows(&records, "interpreter")[0];
+    assert_eq!((receipt["status"].as_str(), receipt["put"].as_str()), (Some("error"), Some("none")), "{receipt}");
+    assert!(rig.store.puts.borrow().is_empty());
+    assert_eq!((rig.agent.seen.borrow().len(), rig.mouth.sent.borrow().len(), rig.acks()), (1, 1, vec![1]), "her agent ran and spoke once");
 }
 
 /// A say the mouth refused is told at her next wake, to her and to her agent, and not at the one after.

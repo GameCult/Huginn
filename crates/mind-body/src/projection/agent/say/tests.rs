@@ -171,6 +171,20 @@ fn t_a2_room_unsettled() {
     assert!(unsettled(&rig.trace.records().unwrap(), "#minds", u64::MAX));
 }
 
+/// A handed row that settles unknown at a start frees its room for the wake that follows: that wake's packet was read after the
+/// settlement, so she has been told, and her say goes out.
+#[test]
+fn t_a2_a_settled_unknown_frees_its_room_for_the_next_wake() {
+    let rig = Rig::new(vec![posted("$after")]);
+    rig.trace.record("old", &json!({ "agent": "say", "key": "old", "id": "old:id", "room": "#minds", "text": "late", "status": "handed", "seq": 0, "at": (noon() - Duration::minutes(31)).to_rfc3339() })).unwrap();
+    settle_handed(&rig.trace, &rig.mouth(), "n9", noon());
+    assert_eq!(rig.says()[0]["status"], "unknown");
+    let began = rig.trace.records().unwrap().len() as u64;
+    let receipt = rig.say("#minds", "now", began);
+    assert_eq!(receipt.status(), Status::Ok, "the room is free: {:?}", receipt.fields());
+    assert_eq!(rig.sent().len(), 1);
+}
+
 #[test]
 fn t_a2_resend_inside_window() {
     let handed = |minutes: i64, key: &str| json!({ "agent": "say", "key": key, "id": format!("{key}:id"), "room": "#minds", "text": "late", "status": "handed", "seq": 0, "at": (noon() - Duration::minutes(minutes)).to_rfc3339() });
