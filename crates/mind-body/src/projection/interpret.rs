@@ -34,10 +34,14 @@ Write every text you give in the third person, about {name}, in words of your ow
 - self: a stance or value changes only when the thought shows {obj} changing {poss} mind about who {subj} {be}; it is rare.
 - intend: something {subj} means to do, within a week; a short third-person sentence, when it will be due in hours, and later or ready. Name an intention from the index as ready or drop it.";
 
-/// The schema of the answer: the six families. The API grammar-compiles it and refuses more than 24 optional properties, so
-/// every section and every list is required and an empty `[]` or `{}` is how the Interpreter says nothing moved there; only
-/// scalars whose absence carries meaning stay optional.
-pub(crate) fn schema() -> String {
+/// The sections each of the Interpreter's two calls answers. The API refuses a grammar that compiles too large, which all six
+/// sections in one schema are, so the answer is two strict calls whose halves together cover every `Deltas` section.
+pub(crate) const HALVES: [[&str; 3]; 2] = [["notes", "people", "feeling"], ["drives", "self", "intend"]];
+
+/// The schema of one half of the answer (`HALVES[half]`). The API also refuses more than 24 optional properties per schema, so
+/// every section and every list is required and an empty `[]` or `{}` says nothing moved there; only scalars whose absence
+/// carries meaning stay optional.
+pub(crate) fn schema(half: usize) -> String {
     let text = || json!({ "type": "string" });
     let number = || json!({ "type": "number" });
     let direction = || json!({ "type": "string", "enum": ["up", "down"] });
@@ -49,7 +53,7 @@ pub(crate) fn schema() -> String {
         let required: Vec<String> = properties.as_object().into_iter().flatten().map(|(name, _)| name.clone()).collect();
         json!({ "type": "object", "additionalProperties": false, "properties": properties, "required": required })
     };
-    whole(json!({
+    let mut sections = json!({
         "notes": whole(json!({
             "remember": list(object(json!({ "text": text(), "about": strings(), "importance": number(), "private": { "type": "boolean" } }), &["text", "about"])),
             "settle": list(object(json!({ "id": text(), "into": { "type": "string", "enum": ["resolved", "memory"] } }), &["id", "into"])),
@@ -81,8 +85,10 @@ pub(crate) fn schema() -> String {
             "ready": strings(),
             "drop": strings(),
         })),
-    }))
-    .to_string()
+    });
+    let sections = sections.as_object_mut().expect("sections are an object");
+    let mine: serde_json::Map<String, Value> = HALVES[half].iter().map(|name| ((*name).to_owned(), sections.remove(*name).expect("every half names a section"))).collect();
+    whole(Value::Object(mine)).to_string()
 }
 
 /// The keys of the people this wake can name: those present, and any she has a bond with whose name or handle her narration or
@@ -124,26 +130,41 @@ fn index(state: &Value, heard: &Heard) -> String {
     out.trim_end().to_owned()
 }
 
-/// The prompt: the frame in her pronouns, the index, then the narration and what she thought, fenced as data.
-fn prompt(state: &Value, heard: &Heard, narration: &str, prose: &str) -> String {
+/// The prompt: the frame in her pronouns, the index, then the narration and what she thought, fenced as data, and last the
+/// sections this call answers (`HALVES[half]`).
+fn prompt(state: &Value, heard: &Heard, narration: &str, prose: &str, half: usize) -> String {
     let name = match text(state, &["publicName"]).trim() {
         "" => "She",
         name => name,
     };
     let frame = voiced(&FRAME.replace("{name}", name), forms(state));
-    format!("{frame}\n\nINDEX\n{}\n\nNARRATION\n{narration}\n\nTHOUGHT\n{prose}", index(state, heard))
+    format!("{frame}\n\nINDEX\n{}\n\nNARRATION\n{narration}\n\nTHOUGHT\n{prose}\n\nThis call answers only these sections: {}.", index(state, heard), HALVES[half].join(", "))
 }
 
-/// One call of `model` over her narration and prose: the deltas it answers, and what the call cost. A failed call, or an answer
-/// that is not the contract, is a failure and moves nothing.
-pub(crate) fn deltas(model: &dyn Model, model_name: &str, request_id: &str, state: &Value, heard: &Heard, narration: &str, prose: &str) -> Result<(Deltas, Option<Spent>), Failed> {
-    let answer = model.ask(request_id, model_name, &prompt(state, heard, narration, prose), Some(&schema()))?;
-    match serde_json::from_str::<Deltas>(&answer.text) {
-        Ok(deltas) => Ok((deltas, answer.usage)),
-        Err(_) => Err(Failed { reason: "the Interpreter's answer is not the delta contract".into(), outage: false, usage: answer.usage }),
+/// Two calls' costs as one; either may have none.
+fn together(first: Option<Spent>, second: Option<Spent>) -> Option<Spent> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(Spent { model: a.model, input_tokens: a.input_tokens + b.input_tokens, output_tokens: a.output_tokens + b.output_tokens, cache_read_tokens: a.cache_read_tokens + b.cache_read_tokens, cache_write_tokens: a.cache_write_tokens + b.cache_write_tokens, reasoning_tokens: match (a.reasoning_tokens, b.reasoning_tokens) { (None, None) => None, (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)) } }),
+        (a, b) => a.or(b),
     }
 }
 
+/// Two strict calls of `model` over her narration and prose, `{request_id}-a` and `{request_id}-b`, each answering one half of the
+/// sections (`HALVES`): the deltas they answer merged, and what both cost. A failed call, or an answer that is not the contract,
+/// is a failure of the whole and moves nothing; its usage is both calls' so far.
+pub(crate) fn deltas(model: &dyn Model, model_name: &str, request_id: &str, state: &Value, heard: &Heard, narration: &str, prose: &str) -> Result<(Deltas, Option<Spent>), Failed> {
+    let call = |half: usize, suffix: &str| -> Result<(Deltas, Option<Spent>), Failed> {
+        let answer = model.ask(&format!("{request_id}-{suffix}"), model_name, &prompt(state, heard, narration, prose, half), Some(&schema(half)))?;
+        match serde_json::from_str::<Deltas>(&answer.text) {
+            Ok(deltas) => Ok((deltas, answer.usage)),
+            Err(_) => Err(Failed { reason: "the Interpreter's answer is not the delta contract".into(), outage: false, usage: answer.usage }),
+        }
+    };
+    let (first, spent_a) = call(0, "a")?;
+    let (second, spent_b) = call(1, "b").map_err(|failed| Failed { usage: together(spent_a.clone(), failed.usage), ..failed })?;
+    let merged = Deltas { notes: first.notes, people: first.people, feeling: first.feeling, drives: second.drives, identity: second.identity, intend: second.intend };
+    Ok((merged, together(spent_a, spent_b)))
+}
 
 /// The `updatedAt` a put carries: the time of the put, and strictly later than the one stored, which the daemon requires
 /// (P5). A write by Self or Life during her turn is stamped after the turn began, so the turn's own start time would be

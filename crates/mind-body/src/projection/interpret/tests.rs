@@ -26,18 +26,24 @@ fn state() -> Value {
 }
 
 #[test]
-fn the_schema_names_the_six_families_and_closes_every_object() {
-    let schema: Value = serde_json::from_str(&schema()).unwrap();
-    let families: Vec<&str> = schema["properties"].as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(families, ["drives", "feeling", "intend", "notes", "people", "self"]);
-    fn closed(value: &Value) -> bool {
-        match value {
-            Value::Object(map) => (map.get("type") != Some(&json!("object")) || map.get("additionalProperties") == Some(&json!(false))) && map.values().all(closed),
-            Value::Array(items) => items.iter().all(closed),
-            _ => true,
-        }
+fn each_half_schema_names_its_sections_and_closes_every_object() {
+    for half in 0..2 {
+        let schema: Value = serde_json::from_str(&schema(half)).unwrap();
+        let mut families: Vec<&str> = schema["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+        families.sort_unstable();
+        let mut wanted = HALVES[half].to_vec();
+        wanted.sort_unstable();
+        assert_eq!(families, wanted);
+        assert!(closed(&schema));
     }
-    assert!(closed(&schema));
+}
+
+fn closed(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => (map.get("type") != Some(&json!("object")) || map.get("additionalProperties") == Some(&json!(false))) && map.values().all(closed),
+        Value::Array(items) => items.iter().all(closed),
+        _ => true,
+    }
 }
 
 #[test]
@@ -85,10 +91,12 @@ fn optional_properties(schema: &Value) -> usize {
 }
 
 #[test]
-fn the_schema_stays_under_the_api_limit_of_optional_properties() {
-    let schema: Value = serde_json::from_str(&schema()).unwrap();
-    let optional = optional_properties(&schema);
-    assert!(optional <= 24, "the API refuses more than 24 optional properties in a schema; this one has {optional}");
+fn each_half_schema_stays_under_the_api_limit_of_optional_properties() {
+    for half in 0..2 {
+        let schema: Value = serde_json::from_str(&schema(half)).unwrap();
+        let optional = optional_properties(&schema);
+        assert!(optional <= 24, "the API refuses more than 24 optional properties in a schema; half {half} has {optional}");
+    }
 }
 
 #[test]
@@ -102,4 +110,106 @@ fn an_answer_with_every_container_empty_moves_nothing() {
     let (absent, none) = apply_commit(&state(), &serde_json::from_str::<Deltas>("{}").unwrap(), &heard(), "k", now);
     assert!(applied.changes.is_empty() && applied.refused.is_empty() && applied.identity.is_empty(), "{:?}", applied.changes);
     assert_eq!((next, applied.changes.len()), (absent, none.changes.len()), "empty containers mean what absent ones meant");
+}
+
+#[test]
+fn the_halves_are_disjoint_and_cover_every_deltas_section() {
+    // Naming every field makes a section added to `Deltas` a compile error here, so it must be placed in a half.
+    let Deltas { notes: _, people: _, feeling: _, drives: _, identity: _, intend: _ } = Deltas::default();
+    let mut every: Vec<&str> = HALVES.iter().flatten().copied().collect();
+    every.sort_unstable();
+    assert_eq!(every, ["drives", "feeling", "intend", "notes", "people", "self"], "each section is in exactly one half");
+}
+
+/// A model that answers A and B by their request ids, failing the one named in `fail`, and keeps what it was asked.
+struct Split<'a> {
+    fail: Option<&'a str>,
+    asked: RefCell<Vec<(String, String, Option<String>)>>,
+}
+
+fn spent(input: u64) -> Option<Spent> {
+    Some(Spent { model: "claude-haiku-5-5".into(), input_tokens: input, output_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: None })
+}
+
+impl Model for Split<'_> {
+    fn ask(&self, request_id: &str, _model: &str, prompt: &str, schema: Option<&str>) -> Result<Answer, Failed> {
+        self.asked.borrow_mut().push((request_id.to_owned(), prompt.to_owned(), schema.map(str::to_owned)));
+        let half = request_id.rsplit('-').next().unwrap();
+        if self.fail == Some(half) {
+            return Err(Failed { reason: format!("{half} failed"), outage: false, usage: spent(10) });
+        }
+        let text = match half {
+            "a" => r#"{"notes":{"remember":[{"text":"Tobiah heard good evening.","about":[]}],"settle":[],"wonder":[]},"people":{"bonds":[{"person":"deru","trust":"up"}],"reads":[]},"feeling":{"feelings":[],"mood":{"valence":"up"}}}"#,
+            _ => r#"{"drives":{"needs":[{"id":"need-an-audience","toward":"met"}],"pressures":[]},"self":{"stances":[],"identity":{"presentation":{},"values":[]}},"intend":{"add":[],"ready":[],"drop":["ca-1"]}}"#,
+        };
+        Ok(Answer { text: text.to_owned(), usage: spent(if half == "a" { 100 } else { 200 }) })
+    }
+}
+
+#[test]
+fn both_halves_are_asked_and_merge_into_one_deltas_with_both_costs() {
+    let model = Split { fail: None, asked: RefCell::default() };
+    let (deltas, usage) = super::deltas(&model, "claude-haiku-5-5", "r1", &state(), &heard(), "n", "p").unwrap();
+    assert_eq!(deltas.notes.remember.len(), 1);
+    assert_eq!(deltas.people.bonds[0].trust.as_deref(), Some("up"));
+    assert_eq!(deltas.feeling.mood.valence.as_deref(), Some("up"));
+    assert_eq!(deltas.drives.needs[0].toward, "met");
+    assert_eq!(deltas.intend.drop, ["ca-1"]);
+    assert_eq!(usage.unwrap().input_tokens, 300);
+    let asked = model.asked.borrow();
+    assert_eq!(asked.iter().map(|(id, ..)| id.as_str()).collect::<Vec<_>>(), ["r1-a", "r1-b"]);
+    for (half, (_, prompt, schema)) in asked.iter().enumerate() {
+        assert!(prompt.ends_with(&format!("This call answers only these sections: {}.", HALVES[half].join(", "))), "{prompt}");
+        assert_eq!(schema.as_deref(), Some(super::schema(half).as_str()));
+    }
+}
+
+#[test]
+fn a_failed_half_fails_the_whole_and_puts_nothing() {
+    for (fail, cost) in [("a", 10), ("b", 110)] {
+        let model = Split { fail: Some(fail), asked: RefCell::default() };
+        let failed = super::deltas(&model, "claude-haiku-5-5", "r1", &state(), &heard(), "n", "p").unwrap_err();
+        assert_eq!(failed.reason, format!("{fail} failed"));
+        assert_eq!(failed.usage.unwrap().input_tokens, cost, "the usage of every call made, summed");
+        let store = Puts(RefCell::default());
+        let now = "2026-12-01T19:00:00Z".parse().unwrap();
+        let run = interpret_and_put(&model, "claude-haiku-5-5", "r1", &store, &Slug("eureka".to_owned()), &state(), &heard(), "n", "p", "w1", now, &|| now, &|_| Ok(()));
+        assert!(run.put.is_none() && run.row["status"] == "error" && store.0.borrow().is_empty(), "{}", run.row);
+    }
+}
+
+/// A store that keeps every state put into it.
+struct Puts(RefCell<Vec<Value>>);
+
+impl crate::projection::PersonaSource for Puts {
+    fn persona(&self) -> anyhow::Result<(Value, String)> {
+        Ok((state(), "receipt".into()))
+    }
+}
+
+impl PersonaStore for Puts {
+    fn put(&self, state: &Value, _: Option<&str>, _: &str) -> anyhow::Result<Put> {
+        self.0.borrow_mut().push(state.clone());
+        Ok(Put::Committed)
+    }
+}
+
+#[test]
+fn both_halves_answered_make_one_put() {
+    let model = Split { fail: None, asked: RefCell::default() };
+    let store = Puts(RefCell::default());
+    let now = "2026-12-01T19:00:00Z".parse().unwrap();
+    let run = interpret_and_put(&model, "claude-haiku-5-5", "r1", &store, &Slug("eureka".to_owned()), &state(), &heard(), "n", "p", "w1", now, &|| now, &|_| Ok(()));
+    assert_eq!(store.0.borrow().len(), 1, "{}", run.row);
+    assert_eq!(model.asked.borrow().len(), 2);
+}
+
+/// Prints each half schema as JSON from the real code, for a live check against the API: `cargo test -p mind-body --lib
+/// print_half_schemas -- --ignored --nocapture`. Not a behaviour test.
+#[test]
+#[ignore = "prints the half schemas for a live API check"]
+fn print_half_schemas() {
+    for half in 0..2 {
+        println!("HALF{half} {}", schema(half));
+    }
 }
