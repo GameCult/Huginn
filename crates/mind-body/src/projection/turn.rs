@@ -55,23 +55,26 @@ pub(crate) fn decided(records: &[Value]) -> BTreeSet<&str> {
     done
 }
 
-/// How many of her last wake records failed in a row, and when the last of them was made: what the poll backs off by.
+/// How many starts of hers failed in a row, and when the last was made: what the poll backs off by. A failed wake is one; a day-cap hold
+/// row (`persona::drain`) is as many as it counts starts held, none of them a strike. A completed wake ends the run.
 pub(crate) fn failed_run(records: &[Value]) -> (u32, Option<DateTime<Utc>>) {
-    let wakes: Vec<&Value> = records.iter().filter(|record| is_wake(record)).collect();
-    let run = wakes.iter().rev().take_while(|record| failed(record)).count();
-    let at = wakes.last().filter(|_| run > 0).and_then(|record| record["at"].as_str()).and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.with_timezone(&Utc));
-    (u32::try_from(run).unwrap_or(u32::MAX), at)
+    let starts: Vec<&Value> = records.iter().filter(|record| is_wake(record) || record["held_by"] == DAY_CAP_HOLD).collect();
+    let mut run = 0u32;
+    for record in starts.iter().rev() {
+        if record["held_by"] == DAY_CAP_HOLD {
+            run = run.saturating_add(u32::try_from(record["starts"].as_u64().unwrap_or(1)).unwrap_or(u32::MAX));
+        } else if failed(record) {
+            run = run.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    let at = starts.last().filter(|_| run > 0).and_then(|record| record["at"].as_str()).and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.with_timezone(&Utc));
+    (run, at)
 }
 
 /// The `held_by` of the row a start writes when her agent has spent its day's cap and she is not woken (`persona::drain`).
 pub(crate) const DAY_CAP_HOLD: &str = "day_cap";
-
-/// When her trace says the day cap holds her until: the `until` of her newest `DAY_CAP_HOLD` row. The one reader, for the drain (one row
-/// a day) and the poll (she is not started while it lies ahead).
-pub(crate) fn day_held_until(records: &[Value]) -> Option<DateTime<Utc>> {
-    let row = records.iter().rev().find(|record| record["held_by"] == DAY_CAP_HOLD)?;
-    DateTime::parse_from_rfc3339(row["until"].as_str()?).ok().map(|until| until.with_timezone(&Utc))
-}
 
 /// What her records say of her: what she is to be told (`outcome::told`), the ids her last projections selected, her last rows
 /// and when she last woke. The one reader, over a run's list or her trace.

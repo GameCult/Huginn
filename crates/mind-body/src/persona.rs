@@ -53,7 +53,7 @@ use crate::projection::agent::request_tool::RequestTool;
 use crate::projection::agent::say::{Say, Sent};
 use crate::projection::agent::shell::Shell;
 use crate::projection::agent::{Agent, Ended, day_ends, day_usd, Executor, FileSession, Steps, TraceLedger, Wake as AgentWake, instructions as agent_instructions, ready_intentions, step};
-use crate::projection::{Applied, DAY_CAP_HOLD, DomainSource, Fault, Heard, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, Waked, apply_commit, day_held_until, decided, failed as record_failed, history, interpret, is_wake, load_tuning, people_named, settle_handed, wake, own_addressee as heard_as};
+use crate::projection::{Applied, DAY_CAP_HOLD, DomainSource, Fault, Heard, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, Waked, apply_commit, decided, failed as record_failed, history, interpret, is_wake, load_tuning, people_named, settle_handed, wake, own_addressee as heard_as};
 
 /// The admitting agent's name on what her Persona admitted; `self_run::inbox` still reads her briefs by it.
 pub const AGENT: &str = "mind-persona";
@@ -465,16 +465,19 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         Err(fault) => return failed("her tuning was not read", fault),
     };
     // Her agent has spent the day's cap: she does not wake. No organ is called, no wake is recorded and nothing is acked that this start
-    // owes a wake (the watched rooms' undecided lines stay below the ack), so the lines wake her after the UTC day rolls over. One row a
-    // UTC day says so; the poll reads it (`day_held_until`) and starts no unit for her before `until`.
+    // owes a wake (the watched rooms' undecided lines stay below the ack), so the lines wake her after the UTC day rolls over or the cap is
+    // raised. This drain alone decides she is held, on every start. Her trace gets one row a UTC day that counts the starts held
+    // (`failed_run` backs the poll off by them, as by failed wakes) and keeps spent and cap for whoever reads her trace.
     let spent = day_usd(&records, now, &bounds.agent);
     if spent >= bounds.agent.day_usd {
         let until = day_ends(now);
-        if day_held_until(&records) != Some(until) {
-            let row = json!({ "held_by": DAY_CAP_HOLD, "spent": spent, "cap": bounds.agent.day_usd, "until": until.to_rfc3339(), "at": now.to_rfc3339(), "seq": place(&*start.trace) });
-            if let Err(fault) = start.trace.record(&format!("{stem}-h"), &row) {
-                eprintln!("mind-persona: the record that the day cap holds her was not appended: {fault:#}");
-            }
+        let day = now.date_naive();
+        let prior = records.iter().rev().find(|row| row["held_by"] == DAY_CAP_HOLD && row["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).is_some_and(|at| at.with_timezone(&Utc).date_naive() == day));
+        let seq = prior.and_then(|row| row["seq"].as_u64()).unwrap_or_else(|| place(&*start.trace) as u64);
+        let starts = prior.and_then(|row| row["starts"].as_u64()).unwrap_or(0) + 1;
+        let row = json!({ "held_by": DAY_CAP_HOLD, "starts": starts, "spent": spent, "cap": bounds.agent.day_usd, "at": now.to_rfc3339(), "seq": seq });
+        if let Err(fault) = start.trace.record(&format!("held-{day}"), &row) {
+            eprintln!("mind-persona: the record that the day cap holds her was not appended: {fault:#}");
         }
         return Outcome::Held { until };
     }

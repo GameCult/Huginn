@@ -55,3 +55,14 @@ fn t_l2_a_line_is_decided_by_the_record_that_holds_it() {
     ];
     assert_eq!(decided(&records).into_iter().collect::<Vec<_>>(), ["$a", "$b", "$d"]);
 }
+
+/// A day-cap hold row counts the starts it held as failed starts in a row, none of them a strike, and a completed wake ends the run.
+#[test]
+fn t_h4_a_day_cap_hold_row_counts_its_held_starts_in_the_run() {
+    let hold = |starts: u64, at: &str| json!({ "held_by": "day_cap", "starts": starts, "at": at, "seq": 5 });
+    let failed = json!({ "held": [], "failed": "the connector did not answer: unavailable", "at": "2026-11-27T10:00:00Z", "seq": 4 });
+    let done = json!({ "held": ["$a"], "at": "2026-11-27T09:00:00Z", "seq": 3 });
+    assert_eq!(failed_run(&[done.clone(), hold(4, "2026-11-27T11:00:00Z")]), (4, Some("2026-11-27T11:00:00Z".parse().unwrap())));
+    assert_eq!(failed_run(&[done.clone(), failed.clone(), hold(2, "2026-11-27T11:00:00Z")]).0, 3, "with the failed wake before it");
+    assert_eq!(failed_run(&[hold(4, "2026-11-27T11:00:00Z"), done]), (0, None), "a completed wake after it ends the run");
+}

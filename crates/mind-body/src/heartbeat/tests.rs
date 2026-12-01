@@ -1387,24 +1387,32 @@ fn t_l3_a_new_waking_line_is_woken_for_by_the_wake_rule_with_an_owed_list_in_her
     assert!(rig.store.state.borrow().clone().unwrap().handled_mentions.contains(&"ann:$e2".to_owned()), "the new line's claim is written: the wake rule started her");
 }
 
-/// The day cap's hold is read from her trace, and it is what bounds the start storm: a held start writes no wake record and decides no
-/// line, so without it the poll would start her unit for the same undecided line every poll. Every poll before the hold's `until` starts
-/// her never; the first after it starts her for the line.
+/// A start the day cap held writes no wake record and decides no line, so the poll would start her unit for the same undecided line at
+/// every poll. The drain alone says whether she is held; the poll only backs off by her held starts as by failed wakes (20 s, doubling to
+/// the beat). A row's `until` is no authority: a far-future one, written by anyone, holds her no longer than the backoff. A start after
+/// the backoff is made, so a raised cap releases her within a beat.
 #[test]
-fn t_h3_a_day_cap_hold_in_her_trace_starts_no_one_until_it_ends() {
+fn t_h4_held_starts_back_off_like_failures_and_never_hold_her_for_a_day() {
     let rig = quiet_rig();
     rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
-    rig.poll();
-    rig.end_unit(ANN);
-    let until = rig.now() + Duration::seconds(600);
-    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held_by": "day_cap", "spent": 3.2, "cap": 3.0, "until": until.to_rfc3339(), "at": rig.now().to_rfc3339() }));
-    while rig.now() + Duration::seconds(20) < until {
-        rig.advance(20);
-        let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
-        assert!(!launched.iter().any(|slug| slug.0 == "ann"), "{launched:?}");
-        rig.end_unit(ANN);
+    let t0 = rig.now();
+    let far = (t0 + Duration::days(300)).to_rfc3339();
+    let mut starts = 0u64;
+    let mut launches: Vec<i64> = vec![];
+    for _ in 0..360 {
+        rig.advance(10);
+        let Outcome::Polled { launched } = rig.poll() else { panic!("polled") };
+        if launched.iter().any(|slug| slug.0 == "ann") {
+            launches.push((rig.now() - t0).num_seconds());
+            rig.end_unit(ANN);
+            // What the drain does at a start it holds: one row for the day, its count raised, its time now.
+            starts += 1;
+            let mut rows = rig.traces[ANN].rows.borrow_mut();
+            rows.retain(|row| row["held_by"] != "day_cap");
+            rows.push(serde_json::json!({ "held_by": "day_cap", "starts": starts, "spent": 3.2, "cap": 3.0, "until": far, "at": rig.now().to_rfc3339() }));
+        }
     }
-    rig.advance(30);
-    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
-    assert!(launched.iter().any(|slug| slug.0 == "ann"), "the line she was held from wakes her after the hold ends: {launched:?}");
+    let gaps: Vec<i64> = launches.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert_eq!(gaps, [20, 40, 80, 160, 320, 640, 900, 900].map(i64::from), "{launches:?}: each held start waits the failure backoff, to the beat");
+    assert_eq!(launches.len(), 9, "an hour of held starts costs nine unit starts, not 360: {launches:?}");
 }

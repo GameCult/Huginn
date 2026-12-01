@@ -860,7 +860,7 @@ fn organ_calls(rig: &Rig) -> Vec<String> {
 }
 
 /// Ruling persona-day-cap-behaviour (hold-agent-only): a Persona whose agent has spent its day's cap does not wake. No organ is called, no
-/// wake is recorded, the lines that would have woken her stay unacked, and one row a UTC day says she is held.
+/// wake is recorded, the lines that would have woken her stay unacked, and one row a UTC day counts the starts held.
 #[test]
 fn t_h3_cap_holds_lines() {
     let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
@@ -871,10 +871,11 @@ fn t_h3_cap_holds_lines() {
     assert!(rig.acks().is_empty(), "the line she owes a wake is not acked: {:?}", rig.acks());
     let held = |rig: &Rig| rig.all_records().into_iter().filter(|row| row["held_by"] == "day_cap").collect::<Vec<_>>();
     let rows = held(&rig);
-    assert_eq!((rows.len(), rows[0]["until"].as_str(), rows[0]["cap"].as_f64()), (1, Some(until.to_rfc3339().as_str()), Some(3.0)), "{rows:?}");
+    assert_eq!((rows.len(), rows[0]["starts"].as_u64(), rows[0]["cap"].as_f64()), (1, Some(1), Some(3.0)), "{rows:?}");
     assert!(rows[0]["spent"].as_f64().unwrap() >= 3.0);
     assert!(matches!(rig.run(Tally::default()), Outcome::Held { .. }), "a second start the same day holds as well");
-    assert_eq!(held(&rig).len(), 1, "and writes no second row");
+    let rows = held(&rig);
+    assert_eq!((rows.len(), rows[0]["starts"].as_u64()), (1, Some(2)), "and rewrites the day's one row with its count: {rows:?}");
     assert!(rig.records().is_empty(), "no wake record");
     assert!(rig.all_records().iter().all(|row| row["agent"] != "receipt" && row["kind"] != "cap"), "no cap receipt from a start that never woke: {:?}", rig.all_records());
     assert!(rig.mouth.sent.borrow().is_empty());
@@ -892,4 +893,20 @@ fn t_h3_rollover_wakes_held_lines() {
     assert_eq!(organ_calls(&rig), ["projector", "persona", "agent", "agent", "interpreter"].map(str::to_owned), "the day's spend counts from nothing");
     assert_eq!(rig.mouth.sent.borrow().len(), 1, "she answered it");
     assert_eq!(rig.records().len(), 1);
+}
+
+/// A day whose spend is exactly the cap is spent: the drain holds her, calls no organ and acks nothing. The cap is set to the price of
+/// the one call her ledger holds, so the comparison meets its boundary.
+#[test]
+fn t_h4_a_day_spent_to_exactly_the_cap_holds() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
+    spend_the_day(&rig);
+    let tuning = rig.dir.path().join("persona-tuning.toml");
+    let now = Utc.timestamp_millis_opt(i64::try_from(BASE_MS).unwrap()).unwrap();
+    let cap = day_usd(&rig.all_records(), now, &load_tuning(&tuning).unwrap().tuning.agent);
+    std::fs::write(&tuning, format!("[agent]\nday_usd = {cap:?}\n")).unwrap();
+    assert_eq!(day_usd(&rig.all_records(), now, &load_tuning(&tuning).unwrap().tuning.agent), cap);
+    assert!(matches!(rig.run(Tally::default()), Outcome::Held { .. }), "spend == day_usd holds");
+    assert_eq!(organ_calls(&rig), Vec::<String>::new());
+    assert!(rig.acks().is_empty());
 }
