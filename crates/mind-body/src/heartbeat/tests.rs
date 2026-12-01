@@ -1386,3 +1386,25 @@ fn t_l3_a_new_waking_line_is_woken_for_by_the_wake_rule_with_an_owed_list_in_her
     assert_eq!(launched, vec![Slug("ann".into())]);
     assert!(rig.store.state.borrow().clone().unwrap().handled_mentions.contains(&"ann:$e2".to_owned()), "the new line's claim is written: the wake rule started her");
 }
+
+/// The day cap's hold is read from her trace, and it is what bounds the start storm: a held start writes no wake record and decides no
+/// line, so without it the poll would start her unit for the same undecided line every poll. Every poll before the hold's `until` starts
+/// her never; the first after it starts her for the line.
+#[test]
+fn t_h3_a_day_cap_hold_in_her_trace_starts_no_one_until_it_ends() {
+    let rig = quiet_rig();
+    rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
+    rig.poll();
+    rig.end_unit(ANN);
+    let until = rig.now() + Duration::seconds(600);
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held_by": "day_cap", "spent": 3.2, "cap": 3.0, "until": until.to_rfc3339(), "at": rig.now().to_rfc3339() }));
+    while rig.now() + Duration::seconds(20) < until {
+        rig.advance(20);
+        let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+        assert!(!launched.iter().any(|slug| slug.0 == "ann"), "{launched:?}");
+        rig.end_unit(ANN);
+    }
+    rig.advance(30);
+    let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
+    assert!(launched.iter().any(|slug| slug.0 == "ann"), "the line she was held from wakes her after the hold ends: {launched:?}");
+}

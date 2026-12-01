@@ -63,6 +63,16 @@ pub(crate) fn failed_run(records: &[Value]) -> (u32, Option<DateTime<Utc>>) {
     (u32::try_from(run).unwrap_or(u32::MAX), at)
 }
 
+/// The `held_by` of the row a start writes when her agent has spent its day's cap and she is not woken (`persona::drain`).
+pub(crate) const DAY_CAP_HOLD: &str = "day_cap";
+
+/// When her trace says the day cap holds her until: the `until` of her newest `DAY_CAP_HOLD` row. The one reader, for the drain (one row
+/// a day) and the poll (she is not started while it lies ahead).
+pub(crate) fn day_held_until(records: &[Value]) -> Option<DateTime<Utc>> {
+    let row = records.iter().rev().find(|record| record["held_by"] == DAY_CAP_HOLD)?;
+    DateTime::parse_from_rfc3339(row["until"].as_str()?).ok().map(|until| until.with_timezone(&Utc))
+}
+
 /// What her records say of her: what she is to be told (`outcome::told`), the ids her last projections selected, her last rows
 /// and when she last woke. The one reader, over a run's list or her trace.
 #[derive(Debug, Default, PartialEq)]

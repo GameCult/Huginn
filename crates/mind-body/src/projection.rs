@@ -53,7 +53,7 @@ pub use read::{LiveReads, ReadFailure, ReadFixture, ReadRequest, ReadSource};
 pub use select::TurnKind;
 pub(crate) use commit::{Applied, Heard, apply as apply_commit};
 pub(crate) use interpret::{deltas as interpret, people as people_named};
-pub(crate) use turn::{Taken, decided, failed, failed_run, history, is_wake};
+pub(crate) use turn::{DAY_CAP_HOLD, Taken, day_held_until, decided, failed, failed_run, history, is_wake};
 pub(crate) use agent::say::{Mouth, settle_handed};
 pub(crate) use wake::{Fault, Waked, wake};
 pub use tuning::{TUNING_FILE, TUNING_ROOT};

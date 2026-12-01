@@ -550,7 +550,7 @@ fn charge(bounds: &AgentTuning, usage: &Spent) -> f64 {
 /// the `settle` row that names it: the settle's `reserved` is the call row's `seq`, its place in her trace, which no other row
 /// holds, where a call id repeats when a wake is retried under its id. A call with neither, or with a usage that does not
 /// read or counts no token, is `unmetered_usd`. A row whose time does not read counts as today's.
-fn day_usd(rows: &[Value], now: DateTime<Utc>, bounds: &AgentTuning) -> f64 {
+pub(crate) fn day_usd(rows: &[Value], now: DateTime<Utc>, bounds: &AgentTuning) -> f64 {
     let settled: BTreeMap<u64, &Value> = rows.iter().filter(|row| row["agent"] == "settle").filter_map(|row| Some((row["reserved"].as_u64()?, row))).collect();
     rows.iter()
         .filter(|row| row["agent"] == "call")
@@ -560,6 +560,11 @@ fn day_usd(rows: &[Value], now: DateTime<Utc>, bounds: &AgentTuning) -> f64 {
             serde_json::from_value::<Spent>(usage.clone()).map_or_else(|_| unmetered_usd(bounds), |usage| charge(bounds, &usage))
         })
         .sum()
+}
+
+/// When `now`'s UTC day ends: the next UTC midnight, the moment `day_usd` counts from nothing again.
+pub(crate) fn day_ends(now: DateTime<Utc>) -> DateTime<Utc> {
+    (now.date_naive() + chrono::Days::new(1)).and_time(chrono::NaiveTime::MIN).and_utc()
 }
 
 fn digest_of(model: &str, instructions: &str, tools: &[ToolDefinition]) -> String {

@@ -52,8 +52,8 @@ use crate::projection::agent::read::Read as ReadTool;
 use crate::projection::agent::request_tool::RequestTool;
 use crate::projection::agent::say::{Say, Sent};
 use crate::projection::agent::shell::Shell;
-use crate::projection::agent::{Agent, Ended, Executor, FileSession, Steps, TraceLedger, Wake as AgentWake, instructions as agent_instructions, ready_intentions, step};
-use crate::projection::{Applied, DomainSource, Fault, Heard, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, Waked, apply_commit, decided, failed as record_failed, history, interpret, is_wake, load_tuning, people_named, settle_handed, wake, own_addressee as heard_as};
+use crate::projection::agent::{Agent, Ended, day_ends, day_usd, Executor, FileSession, Steps, TraceLedger, Wake as AgentWake, instructions as agent_instructions, ready_intentions, step};
+use crate::projection::{Applied, DAY_CAP_HOLD, DomainSource, Fault, Heard, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, Waked, apply_commit, day_held_until, decided, failed as record_failed, history, interpret, is_wake, load_tuning, people_named, settle_handed, wake, own_addressee as heard_as};
 
 /// The admitting agent's name on what her Persona admitted; `self_run::inbox` still reads her briefs by it.
 pub const AGENT: &str = "mind-persona";
@@ -248,6 +248,9 @@ pub enum Outcome {
     Dead(HeldReason),
     /// The drain ran: the wakes taken (none, or one), and the seq the start acked through (none when it acked nothing).
     Drained { wakes: usize, acked_through: Option<u64> },
+    /// Her agent has spent its day's cap: no organ was called, no wake was recorded and the lines that would have woken her stay unacked, to
+    /// wake her once the UTC day ends at `until`. A `Drained` with no wakes says nothing was waking her; this says she was held.
+    Held { until: DateTime<Utc> },
     /// The start read nothing (the organs could not be built, the daemon or the mouth was down): nothing acked, nothing put.
     Failed(String),
 }
@@ -259,6 +262,7 @@ impl fmt::Display for Outcome {
             Self::Drained { wakes, acked_through } => {
                 write!(f, "drained: {wakes} wakes, acked through {}", acked_through.map_or_else(|| "nothing".to_owned(), |seq| seq.to_string()))
             }
+            Self::Held { until } => write!(f, "held: the agent's day cap, until {}", until.to_rfc3339()),
             Self::Failed(why) => write!(f, "failed: {why}"),
         }
     }
@@ -456,6 +460,24 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         Ok(records) => records,
         Err(fault) => return failed("her trace was not read", fault),
     };
+    let bounds = match load_tuning(&start.tuning) {
+        Ok(loaded) => loaded.tuning,
+        Err(fault) => return failed("her tuning was not read", fault),
+    };
+    // Her agent has spent the day's cap: she does not wake. No organ is called, no wake is recorded and nothing is acked that this start
+    // owes a wake (the watched rooms' undecided lines stay below the ack), so the lines wake her after the UTC day rolls over. One row a
+    // UTC day says so; the poll reads it (`day_held_until`) and starts no unit for her before `until`.
+    let spent = day_usd(&records, now, &bounds.agent);
+    if spent >= bounds.agent.day_usd {
+        let until = day_ends(now);
+        if day_held_until(&records) != Some(until) {
+            let row = json!({ "held_by": DAY_CAP_HOLD, "spent": spent, "cap": bounds.agent.day_usd, "until": until.to_rfc3339(), "at": now.to_rfc3339(), "seq": place(&*start.trace) });
+            if let Err(fault) = start.trace.record(&format!("{stem}-h"), &row) {
+                eprintln!("mind-persona: the record that the day cap holds her was not appended: {fault:#}");
+            }
+        }
+        return Outcome::Held { until };
+    }
     // Where this wake begins in her trace: what she is told at it is every row from her last completed wake's start up to here,
     // and what her next wake is told starts here.
     let began_at = records.len();
@@ -495,10 +517,6 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     let waked = match wake(&organs, &request, now) {
         Ok(waked) => waked,
         Err(fault) => return failed("the wake could not be set up", fault),
-    };
-    let bounds = match load_tuning(&start.tuning) {
-        Ok(loaded) => loaded.tuning,
-        Err(fault) => return failed("her tuning was not read", fault),
     };
     // What the wake held, for the starts after it to read: every delivery of the waking rooms, which she has lived through once the wake
     // completed, and the ids her projection selected.

@@ -846,3 +846,50 @@ fn t_a2_an_agent_outage_strikes_nothing() {
     assert_eq!(records[1]["strike"], "$e1", "{records:?}");
     assert!(rig.acks().is_empty());
 }
+
+/// A ledger row for a call that cost more than the day's cap, dated at the clock's day.
+fn spend_the_day(rig: &Rig) {
+    let usage = json!(Spent { input_tokens: 5_000_000, ..spent() });
+    let at = Utc.timestamp_millis_opt(i64::try_from(BASE_MS).unwrap()).unwrap().to_rfc3339();
+    rig.trace.rows.borrow_mut().push(("seed-g0".into(), json!({ "agent": "call", "at": at, "usage": usage, "seq": 0 })));
+}
+
+/// The organs a start called, from the log.
+fn organ_calls(rig: &Rig) -> Vec<String> {
+    rig.log.all().into_iter().filter(|what| matches!(what.as_str(), "projector" | "persona" | "agent" | "interpreter")).collect()
+}
+
+/// Ruling persona-day-cap-behaviour (hold-agent-only): a Persona whose agent has spent its day's cap does not wake. No organ is called, no
+/// wake is recorded, the lines that would have woken her stay unacked, and one row a UTC day says she is held.
+#[test]
+fn t_h3_cap_holds_lines() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
+    spend_the_day(&rig);
+    let Outcome::Held { until } = rig.run(Tally::default()) else { panic!("held") };
+    assert_eq!(until, Utc.timestamp_opt(1_795_910_400, 0).unwrap(), "the next UTC midnight");
+    assert_eq!(organ_calls(&rig), Vec::<String>::new(), "no Projector, Persona, agent or Interpreter call");
+    assert!(rig.acks().is_empty(), "the line she owes a wake is not acked: {:?}", rig.acks());
+    let held = |rig: &Rig| rig.all_records().into_iter().filter(|row| row["held_by"] == "day_cap").collect::<Vec<_>>();
+    let rows = held(&rig);
+    assert_eq!((rows.len(), rows[0]["until"].as_str(), rows[0]["cap"].as_f64()), (1, Some(until.to_rfc3339().as_str()), Some(3.0)), "{rows:?}");
+    assert!(rows[0]["spent"].as_f64().unwrap() >= 3.0);
+    assert!(matches!(rig.run(Tally::default()), Outcome::Held { .. }), "a second start the same day holds as well");
+    assert_eq!(held(&rig).len(), 1, "and writes no second row");
+    assert!(rig.records().is_empty(), "no wake record");
+    assert!(rig.all_records().iter().all(|row| row["agent"] != "receipt" && row["kind"] != "cap"), "no cap receipt from a start that never woke: {:?}", rig.all_records());
+    assert!(rig.mouth.sent.borrow().is_empty());
+}
+
+/// The same trace once the UTC day has rolled over: the held line wakes her, is answered and is acked, with no new message.
+#[test]
+fn t_h3_rollover_wakes_held_lines() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
+    spend_the_day(&rig);
+    assert!(matches!(rig.run(Tally::default()), Outcome::Held { .. }));
+    rig.ticks.set(43_200 + 60);
+    rig.agent.answers.borrow_mut().push_back(says(&room(1), "good morning"));
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(1) });
+    assert_eq!(organ_calls(&rig), ["projector", "persona", "agent", "agent", "interpreter"].map(str::to_owned), "the day's spend counts from nothing");
+    assert_eq!(rig.mouth.sent.borrow().len(), 1, "she answered it");
+    assert_eq!(rig.records().len(), 1);
+}

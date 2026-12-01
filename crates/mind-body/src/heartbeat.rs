@@ -36,7 +36,7 @@ use crate::chat_client::{Basis, Chat, ChatDelivery, ChatPending, Form};
 use crate::control::{ControlSource, Effective, FileSource, HeldReason, SwarmEffective, read_effective, read_envelope, set_mode_world_readable};
 use crate::launch::{Clock, Launcher};
 use crate::persona::TraceView;
-use crate::projection::{decided, failed_run};
+use crate::projection::{day_held_until, decided, failed_run};
 use crate::queue::{MindPort, headers, in_force, of_kind};
 use crate::tempo::{self, Standing};
 
@@ -797,6 +797,8 @@ struct Row<'a> {
     done: Option<BTreeSet<String>>,
     /// How many of her last records are failures in a row, and when the last was made.
     failures: (u32, Option<DateTime<Utc>>),
+    /// Until when her trace says her agent's day cap holds her (`projection::day_held_until`).
+    held_until: Option<DateTime<Utc>>,
     note: String,
 }
 
@@ -809,10 +811,11 @@ impl Row<'_> {
         self.released && !self.busy
     }
 
-    /// A failed wake is waited out before the next: `BACKOFF_BASE_S`, doubled by each failure in a row her trace holds, to the beat.
+    /// No start is made for her: a failed wake is waited out before the next (`BACKOFF_BASE_S`, doubled by each failure in a row her
+    /// trace holds, to the beat), and a day cap's hold lasts until the UTC midnight her trace's hold row names.
     fn cooling(&self, now: DateTime<Utc>, beat_s: u32) -> bool {
         let (run, at) = self.failures;
-        run > 0 && at.is_some_and(|at| (now - at).num_seconds() < backoff(run, beat_s))
+        self.held_until.is_some_and(|until| now < until) || run > 0 && at.is_some_and(|at| (now - at).num_seconds() < backoff(run, beat_s))
     }
 
     /// A member (not the operator) has a pending message that names or tags her.
@@ -865,13 +868,14 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
         // Her last-read names when the table holds her, else her roster names alone.
         let roster = Addressee::new(&seat.who.matrix_id, [seat.who.public_name.as_str(), seat.who.handle.as_str()]);
         let kept = stored_addressing.minds.iter().find(|stored| stored.matrix_id() == seat.who.matrix_id).cloned().unwrap_or_else(|| roster.clone());
-        let mut row = Row { seat, released, busy, pending: vec![], addressee: kept, own_rooms: vec![], done: None, failures: (0, None), note: String::new() };
+        let mut row = Row { seat, released, busy, pending: vec![], addressee: kept, own_rooms: vec![], done: None, failures: (0, None), held_until: None, note: String::new() };
         // Pending chat, read-only, for a released Mind.
         if row.released {
             match seat.trace.records() {
                 Ok(records) => {
                     row.done = Some(decided(&records).into_iter().map(str::to_owned).collect());
                     row.failures = failed_run(&records);
+                    row.held_until = day_held_until(&records);
                 }
                 Err(error) => {
                     eventful = true;
