@@ -19,7 +19,7 @@ use crate::self_run::CONFIG_DIR_NAME;
 /// The commons data dirs her box writes: shared hand-offs and the cast's art. The rest of `/opt/commons` is read-only to her.
 pub const COMMONS_RW: [&str; 2] = ["/opt/commons/handoff", "/opt/commons/cast-art"];
 /// The longest a command may run.
-pub const TIMEOUT_MAX_S: u64 = 120;
+pub(crate) const TIMEOUT_MAX_S: u64 = 120;
 /// How much of each output stream the receipt keeps: its tail.
 const TAIL_BYTES: usize = 4096;
 /// The most paths the receipt lists as written, and the most entries a walk for them visits.
@@ -86,7 +86,7 @@ pub(crate) fn box_argv(paths: &BoxPaths<'_>, command: &str) -> Vec<String> {
 /// answer is the receipt the connection gets back: `{tool: shell, status: ok|error, exit, duration_ms, stdout_tail,
 /// stderr_tail, wrote}`. `ok` is a command that ran and exited 0; anything else is `error` with why. `wrote` lists the files
 /// under the writable binds modified while it ran.
-pub fn run_box(request: &[u8], paths: &BoxPaths<'_>) -> Value {
+pub(crate) fn run_box(request: &[u8], paths: &BoxPaths<'_>) -> Value {
     let error = |why: String| json!({ "tool": "shell", "status": "error", "why": why });
     let request: BoxRequest = match serde_json::from_slice(request) {
         Ok(request) => request,

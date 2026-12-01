@@ -34,10 +34,10 @@ use super::narrate::{Failed, KitModel, Spent, StepRequest, Stepped, ToolCall};
 use super::tuning::{AgentTuning, CACHE_MARGIN_S};
 use crate::persona::Trace;
 
-pub mod read;
-pub mod request_tool;
-pub mod say;
-pub mod shell;
+pub(crate) mod read;
+pub(crate) mod request_tool;
+pub(crate) mod say;
+pub(crate) mod shell;
 
 /// The connector, as the loop calls it: `KitModel` live, a script in a test.
 pub trait Steps {
@@ -151,7 +151,7 @@ pub(crate) fn arguments<T: serde::de::DeserializeOwned>(call: &ToolCall) -> std:
 
 /// What a fresh session is seeded with beyond the wake's input (ruling `candidate-actions-lived`): her live intentions that are
 /// ready and unexpired, one line each, or nothing. A kept session already carries what she meant; nothing checks them afterwards.
-pub fn ready_intentions(state: &Value, now: DateTime<Utc>) -> String {
+pub(crate) fn ready_intentions(state: &Value, now: DateTime<Utc>) -> String {
     let lines: Vec<String> = state["candidateActions"]["actions"]
         .as_array()
         .into_iter()
