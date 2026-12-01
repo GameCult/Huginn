@@ -360,7 +360,7 @@ fn t_p1_one_projector_one_persona() {
     let tally = Tally::default();
     assert_eq!(rig.run(tally.clone()), Outcome::Drained { wakes: 1, acked_through: Some(3) });
     let prompts = tally.0.borrow();
-    assert_eq!(prompts.len(), 3, "a wake with waking lines in three rooms makes exactly three model calls: the Projector, the Persona and the Interpreter");
+    assert_eq!(prompts.len(), 4, "a wake with waking lines in three rooms makes exactly four model calls: the Projector, the Persona and the Interpreter's two halves");
     assert!(prompts[2].starts_with(INTERPRETER));
     assert!(prompts[0].starts_with("You are a private Projector."));
     let records = rig.records();
@@ -928,7 +928,7 @@ fn t_h3_rollover_wakes_held_lines() {
     rig.ticks.set(43_200 + 60);
     rig.agent.answers.borrow_mut().push_back(says(&room(1), "good morning"));
     assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(1) });
-    assert_eq!(organ_calls(&rig), ["projector", "persona", "agent", "agent", "interpreter"].map(str::to_owned), "the day's spend counts from nothing");
+    assert_eq!(organ_calls(&rig), ["projector", "persona", "agent", "agent", "interpreter", "interpreter"].map(str::to_owned), "the day's spend counts from nothing");
     assert_eq!(rig.mouth.sent.borrow().len(), 1, "she answered it");
     assert_eq!(rig.records().len(), 1);
 }
