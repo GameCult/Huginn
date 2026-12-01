@@ -1397,7 +1397,6 @@ fn t_h4_held_starts_back_off_like_failures_and_never_hold_her_for_a_day() {
     rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
     let t0 = rig.now();
     let far = (t0 + Duration::days(300)).to_rfc3339();
-    let mut starts = 0u64;
     let mut launches: Vec<i64> = vec![];
     for _ in 0..360 {
         rig.advance(10);
@@ -1405,11 +1404,10 @@ fn t_h4_held_starts_back_off_like_failures_and_never_hold_her_for_a_day() {
         if launched.iter().any(|slug| slug.0 == "ann") {
             launches.push((rig.now() - t0).num_seconds());
             rig.end_unit(ANN);
-            // What the drain does at a start it holds: one row for the day, its count raised, its time now.
-            starts += 1;
+            // What the drain does at a start it holds: appends a row of its own, at the place the trace has reached.
             let mut rows = rig.traces[ANN].rows.borrow_mut();
-            rows.retain(|row| row["held_by"] != "day_cap");
-            rows.push(serde_json::json!({ "held_by": "day_cap", "starts": starts, "spent": 3.2, "cap": 3.0, "until": far, "at": rig.now().to_rfc3339() }));
+            let seq = rows.len();
+            rows.push(serde_json::json!({ "held_by": "day_cap", "spent": 3.2, "cap": 3.0, "until": far, "at": rig.now().to_rfc3339(), "seq": seq }));
         }
     }
     let gaps: Vec<i64> = launches.windows(2).map(|pair| pair[1] - pair[0]).collect();

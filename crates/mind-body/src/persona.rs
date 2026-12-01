@@ -466,20 +466,15 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     };
     // Her agent has spent the day's cap: she does not wake. No organ is called, no wake is recorded and nothing is acked that this start
     // owes a wake (the watched rooms' undecided lines stay below the ack), so the lines wake her after the UTC day rolls over or the cap is
-    // raised. This drain alone decides she is held, on every start. Her trace gets one row a UTC day that counts the starts held
-    // (`failed_run` backs the poll off by them, as by failed wakes) and keeps spent and cap for whoever reads her trace.
+    // raised. This drain alone decides she is held, on every start. Each held start appends its own row to her trace, as a failed wake
+    // does (`failed_run` backs the poll off by them, as by failed wakes), and keeps spent and cap for whoever reads her trace.
     let spent = day_usd(&records, now, &bounds.agent);
     if spent >= bounds.agent.day_usd {
-        let until = day_ends(now);
-        let day = now.date_naive();
-        let prior = records.iter().rev().find(|row| row["held_by"] == DAY_CAP_HOLD && row["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).is_some_and(|at| at.with_timezone(&Utc).date_naive() == day));
-        let seq = prior.and_then(|row| row["seq"].as_u64()).unwrap_or_else(|| place(&*start.trace) as u64);
-        let starts = prior.and_then(|row| row["starts"].as_u64()).unwrap_or(0) + 1;
-        let row = json!({ "held_by": DAY_CAP_HOLD, "starts": starts, "spent": spent, "cap": bounds.agent.day_usd, "at": now.to_rfc3339(), "seq": seq });
-        if let Err(fault) = start.trace.record(&format!("held-{day}"), &row) {
+        let row = json!({ "held_by": DAY_CAP_HOLD, "spent": spent, "cap": bounds.agent.day_usd, "at": now.to_rfc3339(), "seq": records.len() as u64 });
+        if let Err(fault) = start.trace.record(&format!("{stem}-held"), &row) {
             eprintln!("mind-persona: the record that the day cap holds her was not appended: {fault:#}");
         }
-        return Outcome::Held { until };
+        return Outcome::Held { until: day_ends(now) };
     }
     // Where this wake begins in her trace: what she is told at it is every row from her last completed wake's start up to here,
     // and what her next wake is told starts here.
@@ -595,7 +590,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
 }
 
 /// The most bytes of held lines her agent's first user text carries: sixteen times the Persona packet's 1500-byte stimulus, since the
-/// agent reads a room's lines to answer them and has the `read` tool for the rest, and far under what a day's backlog in a busy room
+/// agent reads a room's lines to answer them, and far under what a day's backlog in a busy room
 /// would be (an 889 KB input from 3000 lines). The newest lines are kept: they are what she answers.
 const HELD_LINES_BUDGET: usize = 16 * 1024;
 
@@ -610,7 +605,7 @@ fn agent_input(waked: &Waked, deliveries: &[&ChatDelivery], held: &[&str], own_s
         .map(|delivery| (delivery, format!("room={} sender={} event={} text={}", quoted(&delivery.room_alias), quoted(if delivery.sender_display.is_empty() { &delivery.sender } else { &delivery.sender_display }), quoted(&delivery.event_id), quoted(&delivery.text))))
         .collect();
     // The newest lines up to the budget, the newest always. The lines left out are still held by this wake, so a completed wake acks them:
-    // she is told how many and where they start, and reads them back with her `read` tool.
+    // she is told how many, where the oldest was and that they will not be shown again.
     let mut kept = 0;
     let mut used = 0;
     for line in lines.iter().rev() {
@@ -623,7 +618,7 @@ fn agent_input(waked: &Waked, deliveries: &[&ChatDelivery], held: &[&str], own_s
     let dropped = lines.len() - kept;
     if dropped > 0 {
         let oldest = &lines[0].0;
-        input.push_str(&format!("\n{dropped} older line(s) are not shown, the oldest in room={} at {}; read the room back with your read tool if you need them. They are decided with this wake.\n", quoted(&oldest.room_alias), DateTime::from_timestamp_millis(i64::try_from(oldest.at_unix_ms).unwrap_or_default()).unwrap_or_default().to_rfc3339()));
+        input.push_str(&format!("\n{dropped} older line(s) were not shown, the oldest in room={} at {}. They were marked handled with this wake and will not be shown again.\n", quoted(&oldest.room_alias), DateTime::from_timestamp_millis(i64::try_from(oldest.at_unix_ms).unwrap_or_default()).unwrap_or_default().to_rfc3339()));
     }
     if kept > 0 {
         let shown: Vec<&str> = lines[dropped..].iter().map(|line| line.1.as_str()).collect();

@@ -872,7 +872,7 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
             match seat.trace.records() {
                 Ok(records) => {
                     row.done = Some(decided(&records).into_iter().map(str::to_owned).collect());
-                    row.failures = failed_run(&records);
+                    row.failures = failed_run(&records, now);
                 }
                 Err(error) => {
                     eventful = true;

@@ -55,22 +55,26 @@ pub(crate) fn decided(records: &[Value]) -> BTreeSet<&str> {
     done
 }
 
-/// How many starts of hers failed in a row, and when the last was made: what the poll backs off by. A failed wake is one; a day-cap hold
-/// row (`persona::drain`) is as many as it counts starts held, none of them a strike. A completed wake ends the run.
-pub(crate) fn failed_run(records: &[Value]) -> (u32, Option<DateTime<Utc>>) {
-    let starts: Vec<&Value> = records.iter().filter(|record| is_wake(record) || record["held_by"] == DAY_CAP_HOLD).collect();
+/// How many starts of hers failed in a row, and when the last was made: what the poll backs off by. A failed wake is one; so is
+/// each day-cap hold row (`persona::drain` appends one per held start), none of them a strike. A completed wake ends the run. The day
+/// cap resets at the UTC midnight, so a hold row dated before `now`'s day is no evidence of today and is not counted.
+pub(crate) fn failed_run(records: &[Value], now: DateTime<Utc>) -> (u32, Option<DateTime<Utc>>) {
+    let at_of = |record: &Value| record["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.with_timezone(&Utc));
+    let starts: Vec<&Value> = records.iter().filter(|record| is_wake(record) || (is_hold(record) && at_of(record).is_some_and(|at| at.date_naive() == now.date_naive()))).collect();
     let mut run = 0u32;
     for record in starts.iter().rev() {
-        if record["held_by"] == DAY_CAP_HOLD {
-            run = run.saturating_add(u32::try_from(record["starts"].as_u64().unwrap_or(1)).unwrap_or(u32::MAX));
-        } else if failed(record) {
+        if is_hold(record) || failed(record) {
             run = run.saturating_add(1);
         } else {
             break;
         }
     }
-    let at = starts.last().filter(|_| run > 0).and_then(|record| record["at"].as_str()).and_then(|at| DateTime::parse_from_rfc3339(at).ok()).map(|at| at.with_timezone(&Utc));
-    (run, at)
+    (run, starts.last().filter(|_| run > 0).and_then(|record| at_of(record)))
+}
+
+/// Whether `record` is the row a start appended because her agent had spent its day's cap (`persona::drain`).
+pub(crate) fn is_hold(record: &Value) -> bool {
+    record["held_by"] == DAY_CAP_HOLD
 }
 
 /// The `held_by` of the row a start writes when her agent has spent its day's cap and she is not woken (`persona::drain`).
@@ -91,9 +95,9 @@ pub(crate) fn history(records: &[Value]) -> Past {
     let selected = |record: &Value| record["selected"].as_array().map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>());
     let mut recent: Vec<Vec<String>> = records.iter().filter(|record| completed(record)).filter_map(selected).collect();
     recent.drain(..recent.len().saturating_sub(RECENT));
-    // A failed wake is in her trace and not in her packet's window: an outage that fails every wake for an hour must not push
+    // A failed wake or a day-cap hold row is in her trace and not in her packet's window: an outage that fails every wake for an hour must not push
     // what she did out of it.
-    let kept: Vec<&Value> = records.iter().filter(|record| !(is_wake(record) && failed(record))).collect();
+    let kept: Vec<&Value> = records.iter().filter(|record| !(is_wake(record) && failed(record)) && !is_hold(record)).collect();
     Past { told: outcome::told(records), recent, records: kept[kept.len().saturating_sub(RECORDS)..].iter().map(|record| (*record).clone()).collect(), last_wake: last_wake(records) }
 }
 

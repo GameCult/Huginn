@@ -1,4 +1,4 @@
-use chrono::Duration;
+use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 
 use super::*;
@@ -39,8 +39,8 @@ fn t_l2_failed_records_never_push_her_real_turns_out_of_the_window() {
     let past = history(&records);
     assert_eq!(past.records.len(), 4, "the window holds her wakes and her agent's row, and no failure");
     assert_eq!(past.recent.len(), 3);
-    assert_eq!(failed_run(&records).0, 200);
-    assert_eq!(failed_run(&records[..3]).0, 0);
+    assert_eq!(failed_run(&records, "2026-11-27T12:00:00Z".parse().unwrap()).0, 200);
+    assert_eq!(failed_run(&records[..3], "2026-11-27T12:00:00Z".parse().unwrap()).0, 0);
 }
 
 /// A completed wake decides the lines it held; a failed one decides nothing; a set-aside row decides its line.
@@ -56,13 +56,27 @@ fn t_l2_a_line_is_decided_by_the_record_that_holds_it() {
     assert_eq!(decided(&records).into_iter().collect::<Vec<_>>(), ["$a", "$b", "$d"]);
 }
 
-/// A day-cap hold row counts the starts it held as failed starts in a row, none of them a strike, and a completed wake ends the run.
+/// Each day-cap hold row is one failed start in a row, none of them a strike, and a completed wake after it ends the run. A hold row
+/// dated before the current UTC day is no evidence of today and is not counted (Soul s4 rollover-delayed-by-old-hold).
 #[test]
-fn t_h4_a_day_cap_hold_row_counts_its_held_starts_in_the_run() {
-    let hold = |starts: u64, at: &str| json!({ "held_by": "day_cap", "starts": starts, "at": at, "seq": 5 });
+fn t_h4_a_day_cap_hold_row_counts_as_a_failed_start_in_the_run() {
+    let hold = |at: &str, seq: u64| json!({ "held_by": "day_cap", "at": at, "seq": seq });
     let failed = json!({ "held": [], "failed": "the connector did not answer: unavailable", "at": "2026-11-27T10:00:00Z", "seq": 4 });
     let done = json!({ "held": ["$a"], "at": "2026-11-27T09:00:00Z", "seq": 3 });
-    assert_eq!(failed_run(&[done.clone(), hold(4, "2026-11-27T11:00:00Z")]), (4, Some("2026-11-27T11:00:00Z".parse().unwrap())));
-    assert_eq!(failed_run(&[done.clone(), failed.clone(), hold(2, "2026-11-27T11:00:00Z")]).0, 3, "with the failed wake before it");
-    assert_eq!(failed_run(&[hold(4, "2026-11-27T11:00:00Z"), done]), (0, None), "a completed wake after it ends the run");
+    let now: DateTime<Utc> = "2026-11-27T12:00:00Z".parse().unwrap();
+    let holds = [hold("2026-11-27T11:00:00Z", 5), hold("2026-11-27T11:00:20Z", 6), hold("2026-11-27T11:01:00Z", 7)];
+    assert_eq!(failed_run(&[vec![done.clone()], holds.to_vec()].concat(), now), (3, Some("2026-11-27T11:01:00Z".parse().unwrap())));
+    assert_eq!(failed_run(&[vec![done.clone(), failed.clone()], holds[..2].to_vec()].concat(), now).0, 3, "with the failed wake before them");
+    assert_eq!(failed_run(&[holds.to_vec(), vec![done.clone()]].concat(), now), (0, None), "a completed wake after them ends the run");
+    let yesterday = [hold("2026-11-26T23:58:00Z", 5), hold("2026-11-26T23:59:00Z", 6)];
+    assert_eq!(failed_run(&[vec![done.clone()], yesterday.to_vec()].concat(), now), (0, None), "yesterday's holds are no evidence today");
+    assert_eq!(failed_run(&[vec![done, failed], yesterday.to_vec(), holds[..1].to_vec()].concat(), now).0, 2, "today's hold and the failed wake count; yesterday's do not");
+}
+
+/// Her packet's window holds her turns: a day's hold rows are in her trace and not in it, as failed wakes are not.
+#[test]
+fn t_h5_hold_rows_never_enter_her_packets_window() {
+    let mut records: Vec<Value> = (0..3).map(|n| wake(n, &[&format!("m{n}")])).collect();
+    records.extend((0..150).map(|n| json!({ "held_by": "day_cap", "at": "2026-11-27T11:00:00Z", "seq": n + 3 })));
+    assert_eq!(history(&records).records.len(), 3);
 }

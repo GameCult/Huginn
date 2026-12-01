@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use anyhow::{Result, bail};
-use chrono::{Duration, TimeZone, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -17,7 +17,7 @@ use model_connector::{InputItem, StopReason};
 use crate::chat_client::{ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, ChatPending, ChatRead, ChatSendReceipt, ChatSendRequest, Form, Refusal};
 use crate::control::{ControlWriter, FileSource, SwarmWriter};
 use crate::projection::harness::tests::{Scripted, control};
-use crate::projection::{Answer, Failed, PersonaSource, Spent, StepRequest, Stepped, ToolCall, is_wake};
+use crate::projection::{Answer, Failed, PersonaSource, Spent, StepRequest, Stepped, ToolCall, failed_run, is_wake};
 use crate::testkit::at;
 
 const META: &str = "@meta:gamecult.org";
@@ -174,7 +174,8 @@ impl Trace for Rc<MemTrace> {
 
 impl TraceView for Rc<MemTrace> {
     fn records(&self) -> Result<Vec<Value>> {
-        Ok(self.rows.borrow().iter().map(|(_, record)| record.clone()).collect())
+        // The order the live trace gives (`ordered`): by the place each row carries, then its time, never by when it was appended.
+        Ok(ordered(self.rows.borrow().iter().cloned()))
     }
 }
 
@@ -860,7 +861,7 @@ fn organ_calls(rig: &Rig) -> Vec<String> {
 }
 
 /// Ruling persona-day-cap-behaviour (hold-agent-only): a Persona whose agent has spent its day's cap does not wake. No organ is called, no
-/// wake is recorded, the lines that would have woken her stay unacked, and one row a UTC day counts the starts held.
+/// wake is recorded, the lines that would have woken her stay unacked, and each held start appends its own row.
 #[test]
 fn t_h3_cap_holds_lines() {
     let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
@@ -871,14 +872,51 @@ fn t_h3_cap_holds_lines() {
     assert!(rig.acks().is_empty(), "the line she owes a wake is not acked: {:?}", rig.acks());
     let held = |rig: &Rig| rig.all_records().into_iter().filter(|row| row["held_by"] == "day_cap").collect::<Vec<_>>();
     let rows = held(&rig);
-    assert_eq!((rows.len(), rows[0]["starts"].as_u64(), rows[0]["cap"].as_f64()), (1, Some(1), Some(3.0)), "{rows:?}");
+    assert_eq!((rows.len(), rows[0]["cap"].as_f64()), (1, Some(3.0)), "{rows:?}");
     assert!(rows[0]["spent"].as_f64().unwrap() >= 3.0);
     assert!(matches!(rig.run(Tally::default()), Outcome::Held { .. }), "a second start the same day holds as well");
     let rows = held(&rig);
-    assert_eq!((rows.len(), rows[0]["starts"].as_u64()), (1, Some(2)), "and rewrites the day's one row with its count: {rows:?}");
+    assert_eq!(rows.len(), 2, "and appends its own row, rewriting none: {rows:?}");
+    assert_ne!(rows[0]["seq"], rows[1]["seq"], "each at its own place");
     assert!(rig.records().is_empty(), "no wake record");
     assert!(rig.all_records().iter().all(|row| row["agent"] != "receipt" && row["kind"] != "cap"), "no cap receipt from a start that never woke: {:?}", rig.all_records());
     assert!(rig.mouth.sent.borrow().is_empty());
+}
+
+/// Soul s4 second-hold-keeps-stale-seq: the trace is read in the order the live one gives (by place, then time), and a start held after a
+/// completed wake sorts after it. Hold, completed wake, hold, hold on one day is a run of two held starts, and the poll backs off by them;
+/// a hold row kept at its first place would sort before the wake and make the run none.
+#[test]
+fn t_h5_a_start_held_after_a_completed_wake_counts_in_the_run() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
+    spend_the_day(&rig);
+    let cap = |usd: f64| std::fs::write(rig.dir.path().join("persona-tuning.toml"), format!("[agent]\nday_usd = {usd:?}\n")).unwrap();
+    assert!(matches!(rig.run(Tally::default()), Outcome::Held { .. }));
+    cap(1000.0);
+    rig.agent.answers.borrow_mut().push_back(says(&room(1), "I am here."));
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(1) }, "the raised cap wakes her");
+    cap(3.0);
+    rig.mouth.held.borrow_mut().push(line(2, &room(1), META, "and again"));
+    assert!(matches!(rig.run(Tally::default()), Outcome::Held { .. }));
+    assert!(matches!(rig.run(Tally::default()), Outcome::Held { .. }));
+    let trace = rig.trace.records().unwrap();
+    let last_hold = trace.iter().rev().find(|row| row["held_by"] == "day_cap").unwrap();
+    let now: DateTime<Utc> = last_hold["at"].as_str().unwrap().parse().unwrap();
+    assert_eq!(failed_run(&trace, now), (2, Some(now)), "the two holds after the wake: {trace:?}");
+    assert_eq!(trace.iter().filter(|row| row["held_by"] == "day_cap").count(), 3, "every held start has its own row");
+}
+
+/// Soul s4 rollover-delayed-by-old-hold: the cap resets at the UTC midnight, so the holds of yesterday are no evidence today.
+#[test]
+fn t_h5_yesterdays_holds_do_not_cool_today() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
+    spend_the_day(&rig);
+    assert!(matches!(rig.run(Tally::default()), Outcome::Held { .. }));
+    assert!(matches!(rig.run(Tally::default()), Outcome::Held { .. }));
+    let trace = rig.trace.records().unwrap();
+    let today: DateTime<Utc> = trace.last().unwrap()["at"].as_str().unwrap().parse().unwrap();
+    assert_eq!(failed_run(&trace, today).0, 2);
+    assert_eq!(failed_run(&trace, today + Duration::days(1)), (0, None), "the next day starts clean");
 }
 
 /// The same trace once the UTC day has rolled over: the held line wakes her, is answered and is acked, with no new message.
@@ -911,20 +949,55 @@ fn t_h4_a_day_spent_to_exactly_the_cap_holds() {
     assert!(rig.acks().is_empty());
 }
 
-/// A day's backlog wakes her with the newest lines up to the byte budget and the count of the older ones she is not shown, with where
-/// they start; the wake holds all of them, so its completion acks them all.
+/// Her agent's first user text of the one wake a test ran.
+fn agent_first_input(rig: &Rig) -> String {
+    match rig.agent.seen.borrow().first().and_then(|input| input.first()) {
+        Some(InputItem::UserText { text }) => text.clone(),
+        other => panic!("the agent's first item is her input: {other:?}"),
+    }
+}
+
+/// `line` as the first user text renders it: the room, sender, event and quoted text, one line.
+fn rendered_len(seq: u64, text_len: usize) -> usize {
+    format!(r#"room="{}" sender="{META}" event="$e{seq}" text=""#, room(1)).len() + text_len + 1
+}
+
+/// A day's backlog wakes her with the newest lines up to the byte budget. Lines of different lengths, so a budget counted from the oldest
+/// line, or a count read off what is shown, comes out otherwise: the lines shown are exactly the newest ones the budget holds, the count
+/// of the others and where the oldest of them was are said, and what the note says is true, the others are acked with the wake.
 #[test]
 fn t_h4_a_backlog_over_the_budget_shows_the_newest_lines_and_says_how_many_it_left_out() {
-    let lines: Vec<ChatDelivery> = (1..=300).map(|n| line(n, &room(1), META, &format!("{n:04} {}", "x".repeat(180)))).collect();
+    let text_len = |n: u64| 100 + usize::try_from(n % 7).unwrap() * 45;
+    let lines: Vec<ChatDelivery> = (1..=300).map(|n| line(n, &room(1), META, &format!("{n:04} {}", "x".repeat(text_len(n) - 5)))).collect();
     let rig = Rig::new(lines);
     rig.agent.answers.borrow_mut().push_back(says(&room(1), "I am here."));
     assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(300) }, "every line is acked, shown or not");
-    let input = format!("{:?}", rig.agent.seen.borrow().last().unwrap());
-    let shown = input.matches("event=").count();
-    assert!(shown > 20 && shown < 300, "the budget cut the lines: {shown}");
-    assert!(input.contains("0300 xxx") && !input.contains("0001 xxx"), "the newest are kept");
-    let left = 300 - shown;
-    assert!(input.contains(&format!("{left} older line(s) are not shown")), "the count is said ({left}): {}", &input[..600.min(input.len())]);
-    assert!(input.contains("2026-"), "and where the left-out lines start");
+    let input = agent_first_input(&rig);
+    // The count by hand: newest first, each line and its newline, until the next would pass the budget.
+    let (mut used, mut kept) = (0, 0_u64);
+    while kept < 300 && used + rendered_len(300 - kept, text_len(300 - kept)) + 1 <= HELD_LINES_BUDGET {
+        used += rendered_len(300 - kept, text_len(300 - kept)) + 1;
+        kept += 1;
+    }
+    let dropped = 300 - kept;
+    assert!(dropped > 20 && kept > 20, "the budget cut the lines: {kept} kept");
+    assert_eq!(input.matches("event=").count() as u64, kept);
+    for n in 1..=300_u64 {
+        assert_eq!(input.contains(&format!("event=\"$e{n}\"")), n > dropped, "line {n}: the newest {kept} are shown and no other");
+    }
+    assert!(input.contains(&format!("\n{dropped} older line(s) were not shown, the oldest in room=\"{}\" at {}.", room(1), DateTime::from_timestamp_millis(i64::try_from(BASE_MS - 120_000 + 1000).unwrap()).unwrap().to_rfc3339())), "the count, and the room and time of the oldest of those left out (line 1): {}", &input[..700.min(input.len())]);
+    assert!(input.contains("marked handled") && input.contains("will not be shown again") && !input.contains("read tool"), "the note says what became of them, and points at no tool");
     assert!(input.len() < HELD_LINES_BUDGET + 8 * 1024, "the input is bounded: {}", input.len());
+}
+
+/// A single newest line over the whole budget is kept, with the older line left out: the wake is never given nothing to answer.
+#[test]
+fn t_h5_a_newest_line_over_the_budget_is_kept_and_the_older_one_is_left_out() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "older and small"), line(2, &room(1), META, &format!("big {}", "y".repeat(HELD_LINES_BUDGET + 100)))]);
+    rig.agent.answers.borrow_mut().push_back(says(&room(1), "I am here."));
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(2) });
+    let input = agent_first_input(&rig);
+    assert!(input.contains("big yyy") && !input.contains("older and small"), "the newest is kept alone");
+    assert!(input.contains("\n1 older line(s) were not shown, the oldest in room=\"!dm-1:gamecult.org\" at "), "{}", &input[..400.min(input.len())]);
+    assert_eq!(input.matches("event=").count(), 1);
 }
