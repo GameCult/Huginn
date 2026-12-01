@@ -119,6 +119,7 @@ fn within_guards(packet: &Packet, tuning: &Tuning) {
     let select = &tuning.select;
     let sections = &packet.sections;
     assert!(packet.identity().len() <= select.identity_bytes, "identity {}", packet.identity().len());
+    assert!(packet.tendencies.len() <= select::TENDENCIES_BYTES, "tendencies {}", packet.tendencies.len());
     for (name, bytes, guard) in [("outcome", sections.outcome, select.outcome_bytes), ("here", sections.here, select.here_bytes), ("body", sections.body, select.body_bytes), ("people", sections.people, select::people_guard(tuning, packet.forms)), ("domain", sections.domain, select.domain_bytes), ("notes", sections.notes, select.notes_bytes)] {
         assert!(bytes <= guard, "{name}: {bytes} bytes over its guard of {guard}:\n{}", packet.context);
     }
@@ -469,6 +470,22 @@ fn t_s1_bias_in_identity() {
     // Private to a person in the room: left out there.
     tended["affect"]["socialBiases"][1]["tags"] = json!(["private", "about:kiko"]);
     assert!(chat_with(&tended).tendencies.is_empty());
+}
+
+#[test]
+fn a_long_tendency_is_clipped_not_the_section_emptied() {
+    let mut tended = state();
+    let long = "She holds the line when anyone pushes on the trace, and keeps holding it. ".repeat(8);
+    tended["affect"]["socialBiases"] = json!([
+        { "id": "b-long", "name": "holds the line", "value": 0.9, "summary": long, "behavioralPull": "holds", "status": "active" },
+        { "id": "b-defer", "name": "defers to the operator", "value": 0.6, "summary": "She yields when the operator rules.", "behavioralPull": "yields", "status": "active" },
+    ]);
+    let packet = chat_with(&tended);
+    assert!(packet.tendencies.starts_with("Her standing tendencies:\n- holds the line, "), "{}", packet.tendencies);
+    assert!(packet.tendencies.contains('…'), "{}", packet.tendencies);
+    assert!(packet.tendencies.len() <= select::TENDENCIES_BYTES, "{}", packet.tendencies.len());
+    assert!(packet.clipped.contains(&"b-long".to_owned()), "{:?}", packet.clipped);
+    within_guards(&packet, &Tuning::default());
 }
 
 const DERU: &str = "@deru:gamecult.org";
