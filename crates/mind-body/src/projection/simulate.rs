@@ -866,8 +866,7 @@ fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: O
                 let _ = writeln!(out, "Stimulus:\n\n````text\n{}\n````\n", report["packet"]["stimulus"].as_str().unwrap_or_default());
                 turn_markdown(&mut out, &report["renders"][0]);
                 if turn["interpreter"].is_object() {
-                    let _ = writeln!(out, "Interpreter ({}): {}
-", turn["interpreter"]["status"].as_str().unwrap_or_default(), interpreter_words(&turn["did"]).join("; "));
+                    let _ = writeln!(out, "Interpreter ({}): {}\n", turn["interpreter"]["status"].as_str().unwrap_or_default(), interpreter_words(&turn["did"]).join("; "));
                 }
                 flags_markdown(&mut out, turn);
             }
