@@ -1392,7 +1392,7 @@ fn turned_to_her(inputs: &Inputs) -> Vec<(String, String)> {
             out.push((person, if Some(line.room.as_str()) == here { "here".to_owned() } else { format!("in {}", line.room) }));
         }
     }
-    for line in inputs.room.elsewhere.iter().filter(|line| line.sender != inputs.people.own_sender).rev() {
+    for line in inputs.room.elsewhere.iter().filter(|line| line.to_her && line.sender != inputs.people.own_sender).rev() {
         let person = inputs.people.person_of(&line.sender);
         if !out.iter().any(|(id, _)| *id == person) {
             out.push((person, format!("in {}, {}", line.room, coarse_ms(inputs.now, line.at_ms))));
