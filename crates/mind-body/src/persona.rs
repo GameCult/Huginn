@@ -21,7 +21,7 @@
 //! aside: one `set_aside` record, the line acked past, and her next wake is told so (`outcome`). A wake over several rooms strikes nothing.
 //! The heartbeat never acks.
 //!
-//! After a completed agent turn, the Interpreter reads her monologue and its deltas are put once (`interpret::put_applied`) under the `updatedAt` she was read
+//! After a completed agent turn, the Interpreter reads her monologue in two strict calls, one per half of the sections, and the merged deltas are put once (`interpret::put_applied`) under the `updatedAt` she was read
 //! at, stamped at the put and later than the stored one (P5); its receipt, and the post of any identity change to the review room, are rows in her trace.
 //! Her agent acts from the same stream, never from the Interpreter's output (map 16.38.12). An Interpreter that fails after the agent acted fails nothing: its receipt says error and her state does not move. A failure of her agent's turn fails the
 //! wake as any stage's does: an outage the connector typed (unavailable, timed out, rate-limited, refused for her credit) strikes nothing.

@@ -140,7 +140,7 @@ impl Model for Split<'_> {
         }
         let text = match half {
             "a" => r#"{"notes":{"remember":[{"text":"Tobiah heard good evening.","about":[]}],"settle":[],"wonder":[]},"people":{"bonds":[{"person":"deru","trust":"up"}],"reads":[]},"feeling":{"feelings":[],"mood":{"valence":"up"}}}"#,
-            _ => r#"{"drives":{"needs":[{"id":"need-an-audience","toward":"met"}],"pressures":[]},"self":{"stances":[],"identity":{"presentation":{},"values":[]}},"intend":{"add":[],"ready":[],"drop":["ca-1"]}}"#,
+            _ => r#"{"drives":{"needs":[{"id":"need-an-audience","toward":"met"}],"pressures":[]},"self":{"stances":[{"principle":"candour","summary":"Say what she does not know."}],"identity":{"publicName":"Eureka","presentation":{},"values":[]}},"intend":{"add":[],"ready":[],"drop":["ca-1"]}}"#,
         };
         Ok(Answer { text: text.to_owned(), usage: spent(if half == "a" { 100 } else { 200 }) })
     }
@@ -155,6 +155,8 @@ fn both_halves_are_asked_and_merge_into_one_deltas_with_both_costs() {
     assert_eq!(deltas.feeling.mood.valence.as_deref(), Some("up"));
     assert_eq!(deltas.drives.needs[0].toward, "met");
     assert_eq!(deltas.intend.drop, ["ca-1"]);
+    assert_eq!(deltas.identity.stances[0].principle, "candour", "the second half's self section survives the merge");
+    assert_eq!(deltas.identity.identity.public_name.as_deref(), Some("Eureka"));
     assert_eq!(usage.unwrap().input_tokens, 300);
     let asked = model.asked.borrow();
     assert_eq!(asked.iter().map(|(id, ..)| id.as_str()).collect::<Vec<_>>(), ["r1-a", "r1-b"]);

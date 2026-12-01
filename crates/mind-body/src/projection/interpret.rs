@@ -23,7 +23,7 @@ const NAME_MIN: usize = 3;
 /// The frame of the call. `{name}` and her pronouns are filled by code, so one text serves every Mind.
 const FRAME: &str = "You are a private Interpreter. {name} has just lived a moment. Below is what the moment was like for {obj} (the narration), what {subj} thought about it (the thought), and an index of what in {poss} state can change.
 
-Say which way {poss} state moved, as one JSON object of the schema. Give every section and every list: an empty list [] or empty object {} says nothing moved there, and all of them empty is the usual answer. Change only what the thought shows moved. You give directions, never numbers: say up or down, and the commit decides how far. Use only the ids in the index; you make no need and no pressure.
+Say which way {poss} state moved, as one JSON object of the schema. Give every section and every list the schema asks for: an empty list [] or empty object {} says nothing moved there, and all of them empty is the usual answer. Change only what the thought shows moved. You give directions, never numbers: say up or down, and the commit decides how far. Use only the ids in the index; you make no need and no pressure.
 
 Write every text you give in the third person, about {name}, in words of your own. Never carry another person's words from the room into a text: say what happened, not what they said.
 

@@ -1,6 +1,6 @@
 //! The swarm in one simulated room (`mind-persona project --simulate <plan>`): up to eight personas take turns, each turn one
 //! wake (`wake`: the Projector and the Persona) and then the Interpreter step the drain takes after a completed wake
-//! (`interpret_and_put`: one call over her narration and prose, its deltas applied and put once), against that Mind's in-run
+//! (`interpret_and_put`: two strict calls over her narration and prose, one per half of the sections, its deltas applied and put once), against that Mind's in-run
 //! copy of her state. Nothing speaks in a wake (her agent does, and none runs here), so the room holds only the script's lines;
 //! the report counts what the Interpreter changed instead.
 //!
