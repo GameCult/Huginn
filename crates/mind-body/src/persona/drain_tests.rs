@@ -910,3 +910,21 @@ fn t_h4_a_day_spent_to_exactly_the_cap_holds() {
     assert_eq!(organ_calls(&rig), Vec::<String>::new());
     assert!(rig.acks().is_empty());
 }
+
+/// A day's backlog wakes her with the newest lines up to the byte budget and the count of the older ones she is not shown, with where
+/// they start; the wake holds all of them, so its completion acks them all.
+#[test]
+fn t_h4_a_backlog_over_the_budget_shows_the_newest_lines_and_says_how_many_it_left_out() {
+    let lines: Vec<ChatDelivery> = (1..=300).map(|n| line(n, &room(1), META, &format!("{n:04} {}", "x".repeat(180)))).collect();
+    let rig = Rig::new(lines);
+    rig.agent.answers.borrow_mut().push_back(says(&room(1), "I am here."));
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(300) }, "every line is acked, shown or not");
+    let input = format!("{:?}", rig.agent.seen.borrow().last().unwrap());
+    let shown = input.matches("event=").count();
+    assert!(shown > 20 && shown < 300, "the budget cut the lines: {shown}");
+    assert!(input.contains("0300 xxx") && !input.contains("0001 xxx"), "the newest are kept");
+    let left = 300 - shown;
+    assert!(input.contains(&format!("{left} older line(s) are not shown")), "the count is said ({left}): {}", &input[..600.min(input.len())]);
+    assert!(input.contains("2026-"), "and where the left-out lines start");
+    assert!(input.len() < HELD_LINES_BUDGET + 8 * 1024, "the input is bounded: {}", input.len());
+}
