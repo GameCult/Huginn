@@ -10,10 +10,14 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::*;
-use crate::chat_client::{ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, ChatPending, ChatRead, ChatSendReceipt, ChatSendRequest, Form};
+use std::collections::VecDeque;
+
+use model_connector::{InputItem, StopReason};
+
+use crate::chat_client::{ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, ChatPending, ChatRead, ChatSendReceipt, ChatSendRequest, Form, Refusal};
 use crate::control::{ControlWriter, FileSource, SwarmWriter};
 use crate::projection::harness::tests::{Scripted, control};
-use crate::projection::{Answer, Failed, PersonaSource};
+use crate::projection::{Answer, Failed, PersonaSource, Spent, StepRequest, Stepped, ToolCall, is_wake};
 use crate::testkit::at;
 
 const META: &str = "@meta:gamecult.org";
@@ -59,6 +63,9 @@ struct FakeMouth {
     ack_fails: Cell<bool>,
     /// The mouth cannot take a send.
     send_fails: Cell<bool>,
+    /// The mouth refuses every send so.
+    refuses: Cell<Option<Refusal>>,
+    log: Log,
 }
 
 impl Chat for Rc<FakeMouth> {
@@ -70,6 +77,10 @@ impl Chat for Rc<FakeMouth> {
             bail!("the mouth is unreachable");
         }
         self.sent.borrow_mut().push(request.clone());
+        self.log.push("send");
+        if let Some(refusal) = self.refuses.get() {
+            return Ok(ChatSendReceipt { request_id: request.request_id.clone(), event_id: None, refusal: Some(refusal), newer: vec![] });
+        }
         Ok(ChatSendReceipt { request_id: request.request_id.clone(), event_id: Some("$sent".into()), refusal: None, newer: vec![] })
     }
     fn open_direct(&self, _: &ChatOpenDirectRequest) -> Result<ChatOpenDirectReceipt> {
@@ -83,6 +94,7 @@ impl Chat for Rc<FakeMouth> {
             bail!("the mouth is unreachable");
         }
         self.acks.borrow_mut().push(through_seq);
+        self.log.push("ack");
         self.held.borrow_mut().retain(|delivery| delivery.seq > through_seq);
         Ok(())
     }
@@ -99,11 +111,12 @@ struct FakeStore {
     outside: RefCell<Option<Value>>,
     /// The store commits a put, and its reply is lost: the caller sees an error.
     lose_reply: Cell<bool>,
+    log: Log,
 }
 
 impl FakeStore {
     fn new(state: Value) -> Self {
-        Self { state: RefCell::new(state), puts: RefCell::default(), outside: RefCell::default(), lose_reply: Cell::default() }
+        Self { state: RefCell::new(state), puts: RefCell::default(), outside: RefCell::default(), lose_reply: Cell::default(), log: Log::default() }
     }
 }
 
@@ -122,6 +135,7 @@ impl PersonaStore for Rc<FakeStore> {
             return Ok(Put::Stale);
         }
         self.puts.borrow_mut().push(state.clone());
+        self.log.push("put");
         *self.state.borrow_mut() = state.clone();
         if self.lose_reply.get() {
             bail!("the reply was lost");
@@ -139,6 +153,7 @@ struct MemTrace {
     fail: Cell<bool>,
     /// A record whose key ends so cannot be written.
     fail_suffix: RefCell<String>,
+    log: Log,
 }
 
 impl Trace for Rc<MemTrace> {
@@ -147,6 +162,8 @@ impl Trace for Rc<MemTrace> {
             bail!("no space left on device");
         }
         let mut rows = self.rows.borrow_mut();
+        let kind = if is_wake(record) { "row:wake".to_owned() } else { format!("row:{}", record["agent"].as_str().or(record["kind"].as_str()).unwrap_or("other")) };
+        self.log.push(&kind);
         match rows.iter_mut().find(|(held, _)| held == key) {
             Some(row) => row.1 = record.clone(),
             None => rows.push((key.to_owned(), record.clone())),
@@ -210,6 +227,59 @@ impl Model for Tally {
     }
 }
 
+/// What the organs did, in order: one shared list.
+#[derive(Clone, Default)]
+struct Log(Rc<RefCell<Vec<String>>>);
+
+impl Log {
+    fn push(&self, what: &str) {
+        self.0.borrow_mut().push(what.to_owned());
+    }
+
+    fn all(&self) -> Vec<String> {
+        self.0.borrow().clone()
+    }
+}
+
+/// A model whose calls are logged by stage.
+struct Logged<M> {
+    inner: M,
+    log: Log,
+}
+
+impl<M: Model> Model for Logged<M> {
+    fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
+        let stage = if prompt.starts_with("You are a private Projector.") { "projector" } else if prompt.starts_with(INTERPRETER) { "interpreter" } else { "persona" };
+        self.log.push(stage);
+        self.inner.ask(request_id, model, prompt, schema)
+    }
+}
+
+/// Her agent as a script: each call answers the next entry and keeps what it was sent; past the script it ends its turn.
+struct Script {
+    answers: RefCell<VecDeque<std::result::Result<Stepped, Failed>>>,
+    seen: RefCell<Vec<Vec<InputItem>>>,
+    log: Log,
+}
+
+fn spent() -> Spent {
+    Spent { model: "claude-sonnet-5-5".into(), input_tokens: 100, output_tokens: 10, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: None }
+}
+
+/// The agent says `text` in `room`.
+fn says(room: &str, text: &str) -> std::result::Result<Stepped, Failed> {
+    let call = ToolCall { call_id: format!("say-{text}"), name: "say".into(), arguments: json!({ "room": room, "text": text }).to_string() };
+    Ok(Stepped { items: vec![InputItem::ToolCall { call_id: call.call_id.clone(), name: call.name.clone(), arguments: call.arguments.clone() }], text: String::new(), calls: vec![call], stop: StopReason::ToolUse, usage: spent() })
+}
+
+impl crate::projection::agent::Steps for Rc<Script> {
+    fn step(&self, request: StepRequest<'_>) -> std::result::Result<Stepped, Failed> {
+        self.log.push("agent");
+        self.seen.borrow_mut().push(request.input.clone());
+        self.answers.borrow_mut().pop_front().unwrap_or_else(|| Ok(Stepped { items: vec![InputItem::AssistantText { text: "Done.".into() }], text: "Done.".into(), calls: vec![], stop: StopReason::EndTurn, usage: spent() }))
+    }
+}
+
 struct Rig {
     mouth: Rc<FakeMouth>,
     trace: Rc<MemTrace>,
@@ -219,6 +289,10 @@ struct Rig {
     ticks: Rc<Cell<i64>>,
     /// The room an identity change is posted to, when one is named.
     review: RefCell<Option<String>>,
+    /// Her agent's script: each call answers the next; past it, the agent ends its turn.
+    agent: Rc<Script>,
+    /// What every organ did, in order.
+    log: Log,
 }
 
 impl Rig {
@@ -226,9 +300,12 @@ impl Rig {
         let dir = TempDir::new().unwrap();
         ControlWriter::open(dir.path().join("control.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
         SwarmWriter::open(dir.path().join("swarm.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
-        let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), sent: RefCell::default(), acks: RefCell::default(), ack_fails: Cell::new(false), send_fails: Cell::new(false) });
-        let trace = Rc::new(MemTrace { rows: RefCell::default(), fail: Cell::new(false), fail_suffix: RefCell::default() });
-        Self { mouth, trace, store: Rc::new(FakeStore::new(control())), dir, ticks: Rc::default(), review: RefCell::default() }
+        let log = Log::default();
+        let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), sent: RefCell::default(), acks: RefCell::default(), ack_fails: Cell::new(false), send_fails: Cell::new(false), refuses: Cell::new(None), log: log.clone() });
+        let trace = Rc::new(MemTrace { rows: RefCell::default(), fail: Cell::new(false), fail_suffix: RefCell::default(), log: log.clone() });
+        let store = FakeStore { log: log.clone(), ..FakeStore::new(control()) };
+        let agent = Rc::new(Script { answers: RefCell::default(), seen: RefCell::default(), log: log.clone() });
+        Self { mouth, trace, store: Rc::new(store), dir, ticks: Rc::default(), review: RefCell::default(), agent, log }
     }
 
     fn run(&self, model: impl Model + 'static) -> Outcome {
@@ -240,10 +317,13 @@ impl Rig {
                 chat: self.mouth.clone(),
                 trace: Box::new(self.trace.clone()),
                 addressing: None,
-                model: Box::new(model),
+                model: Box::new(Logged { inner: model, log: self.log.clone() }),
+                agent: Box::new(self.agent.clone()),
                 domain: None,
                 reads: None,
                 tuning: self.dir.path().join("persona-tuning.toml"),
+                session: self.dir.path().join("agent-session.cc"),
+                box_socket: self.dir.path().join("box.sock"),
                 clock: Box::new(move || {
                     ticks.set(ticks.get() + 1);
                     Utc.timestamp_millis_opt(i64::try_from(BASE_MS).unwrap()).unwrap() + Duration::seconds(ticks.get())
@@ -258,9 +338,9 @@ impl Rig {
         self.trace.rows.borrow().iter().map(|(_, record)| record.clone()).collect()
     }
 
-    /// Her wake records alone.
+    /// Her wake records and the rows that set lines aside.
     fn records(&self) -> Vec<Value> {
-        self.all_records().into_iter().filter(|record| !matches!(record["kind"].as_str(), Some("interpreter" | "say" | "identity_diff"))).collect()
+        self.all_records().into_iter().filter(|record| is_wake(record) || record.get("set_aside").is_some()).collect()
     }
 
     fn acks(&self) -> Vec<u64> {
@@ -285,7 +365,7 @@ fn t_p1_one_projector_one_persona() {
     let records = rig.records();
     assert_eq!(records.len(), 1, "one wake record");
     assert_eq!((records[0]["status"].as_str(), records[0]["kind"].as_str(), records[0]["held"].clone()), (Some("completed"), Some("chat"), json!(["$e1", "$e2", "$e3"])));
-    assert!(rig.mouth.sent.borrow().is_empty(), "nothing is posted until the agent is wired");
+    assert!(rig.mouth.sent.borrow().is_empty(), "her agent said nothing, so nothing is posted");
 }
 
 #[test]
@@ -529,8 +609,8 @@ fn t_p2_one_call_one_put_one_receipt() {
     assert_eq!((receipts.len(), receipts[0]["status"].as_str(), receipts[0]["put"].as_str()), (1, Some("ok"), Some("committed")));
     assert_eq!(receipts[0]["applied"].as_array().unwrap().len(), 3);
     assert!(rig.mouth.sent.borrow().is_empty(), "no identity changed, so nothing is posted");
-    // The receipt is a row beside the wake, never a wake of its own: her last turn is still the wake.
-    assert_eq!(history(&records).last_outcome.unwrap()["kind"], "chat");
+    // The receipt is a row beside the wake, never a wake of its own.
+    assert_eq!(records.iter().filter(|record| is_wake(record)).count(), 1);
 }
 
 /// A call that answers nothing usable moves nothing, puts nothing, is receipted as an error, and does not undo the wake.
@@ -542,7 +622,8 @@ fn t_p2_a_failed_call_puts_nothing_and_the_wake_still_decides_its_lines() {
     let records = rig.all_records();
     let receipt = rows(&records, "interpreter")[0];
     assert_eq!((receipt["status"].as_str(), receipt["put"].as_str(), receipt["put_refused"].clone()), (Some("error"), Some("none"), json!(true)));
-    assert_eq!(history(&records).last_outcome.unwrap()["untold"], json!([{ "kind": "not_kept" }]), "her next wake is told her state was not kept");
+    let told = history(&records).told;
+    assert!(told.len() == 1 && told[0]["kind"] == "interpreter" && told[0]["status"] == "error", "her next wake is told her state was not kept: {told:?}");
 }
 
 /// T-P2: a publicName change is put, and the drain posts the diff to the review room, recorded first as an identity_diff row; with no review room none is made.
@@ -667,4 +748,68 @@ fn t_p2_schema_refusal_no_put() {
     let missed = put_applied(&store, &read, &taken, "w1", at(0), &|| at(1), &|_| Ok(())).err().expect("the schema refuses it");
     assert!(missed.why.contains("schema"), "{}", missed.why);
     assert!(store.puts.borrow().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// A2: the wake runs its four stages in order, and her agent's acts are told to her once.
+
+/// One wake: the Projector, the Persona, the Interpreter's put and receipt, her agent's calls and what they did, the wake record,
+/// then the ack, in that order, and in that order in her trace.
+#[test]
+fn t_a2_order() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
+    rig.agent.answers.borrow_mut().push_back(says(&room(1), "Morning. I am here."));
+    assert_eq!(rig.run(Interprets(MOVES)), Outcome::Drained { wakes: 1, acked_through: Some(1) });
+    let log = rig.log.all();
+    let first = |what: &str| log.iter().position(|done| done == what).unwrap_or_else(|| panic!("{what} never happened: {log:?}"));
+    let last = |what: &str| log.iter().rposition(|done| done == what).unwrap();
+    let order = [first("projector"), first("persona"), first("interpreter"), first("put"), first("row:interpreter"), first("agent"), first("row:say"), first("send"), last("row:receipt"), first("row:wake"), first("ack")];
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?} in {log:?}");
+    let sent = rig.mouth.sent.borrow();
+    assert_eq!((sent.len(), sent[0].text.as_str(), sent[0].room_alias.as_str()), (1, "Morning. I am here.", room(1).as_str()));
+    // Her trace holds them in the same order, each at its own place.
+    let records = rig.all_records();
+    let seq = |found: &dyn Fn(&Value) -> bool| records.iter().find(|record| found(record)).and_then(|record| record["seq"].as_u64()).unwrap();
+    let (interpreter, say, wake) = (seq(&|record| record["kind"] == "interpreter"), seq(&|record| record["agent"] == "say"), seq(&|record| is_wake(record)));
+    assert!(interpreter < say && say < wake, "{records:?}");
+    let places: Vec<u64> = records.iter().filter_map(|record| record["seq"].as_u64()).collect();
+    assert_eq!(places, (0..records.len() as u64).collect::<Vec<_>>(), "no two rows hold one place");
+    assert_eq!(records.iter().find(|record| record["agent"] == "say").unwrap()["status"], "ok");
+}
+
+/// A say the mouth refused is told at her next wake, to her and to her agent, and not at the one after.
+#[test]
+fn t_a2_told_once() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
+    rig.mouth.refuses.set(Some(Refusal::RoomMoved));
+    rig.agent.answers.borrow_mut().push_back(says(&room(1), "QUIETLINE"));
+    rig.run(Tally::default());
+    rig.mouth.refuses.set(None);
+    let persona = |tally: &Tally| tally.0.borrow().iter().find(|prompt| !prompt.starts_with("You are a private Projector.") && !prompt.starts_with(INTERPRETER)).cloned().unwrap();
+    rig.mouth.held.borrow_mut().push(line(2, &room(1), META, "still there?"));
+    let second = Tally::default();
+    rig.run(second.clone());
+    let told = persona(&second);
+    assert!(told.contains("QUIETLINE") && told.contains("did not go out"), "her next wake is told: {told}");
+    let agent_input = format!("{:?}", rig.agent.seen.borrow().last().unwrap());
+    assert!(agent_input.contains("QUIETLINE") && agent_input.contains("did not go out"), "and so is her agent: {agent_input}");
+    rig.mouth.held.borrow_mut().push(line(3, &room(1), META, "hello again"));
+    let third = Tally::default();
+    rig.run(third.clone());
+    assert!(!persona(&third).contains("QUIETLINE"), "and not the wake after: {}", persona(&third));
+}
+
+/// Her agent's outage is no strike and acks nothing; her agent's own failure in a wake over one room strikes its line.
+#[test]
+fn t_a2_an_agent_outage_strikes_nothing() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
+    rig.agent.answers.borrow_mut().push_back(Err(Failed { reason: "the provider failed the call: Authentication".into(), outage: true, usage: None }));
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: None });
+    let records = rig.records();
+    assert_eq!((records[0]["status"].as_str(), records[0]["outage"].clone(), records[0].get("strike")), (Some("failed"), json!(true), None), "{records:?}");
+    rig.agent.answers.borrow_mut().push_back(Err(Failed { reason: "the agent's turn ended early: Refusal".into(), outage: false, usage: None }));
+    rig.run(Tally::default());
+    let records = rig.records();
+    assert_eq!(records[1]["strike"], "$e1", "{records:?}");
+    assert!(rig.acks().is_empty());
 }

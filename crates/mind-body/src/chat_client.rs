@@ -542,6 +542,35 @@ impl Refusal {
     }
 }
 
+impl Refusal {
+    /// What the mouth's refusal says of a send, by whether the send repeats one already handed to the mouth (`resend`): the homeserver was
+    /// not heard, so the event may exist and the send stays handed (`NoAnswer`); the mouth attempted no PUT (`NotSent`); an earlier try's
+    /// outcome cannot be told, so the send is never repeated (`Unknown`); or the mouth declined before it put anything (`Declined`), which
+    /// for a repeat says nothing of the earlier try, whose outcome stays unknown. The match names every kind, so a new one has to be placed.
+    pub(crate) fn reading(self, resend: bool) -> Reading {
+        match self {
+            // The mouth's PUT timed out or the homeserver answered 5xx or 429: the event may have been persisted, and the same id is safe to repeat.
+            Self::SendFailed => Reading::NoAnswer,
+            // The mouth made no PUT this time.
+            Self::NotSent => Reading::NotSent,
+            // A resend the mouth does not remember attempting: the first try may have posted, and the id can no longer be told from a new line.
+            Self::ResendUnknown => Reading::Unknown,
+            // The mouth's checks that come before its vouch for a resend, and `RoomMoved`, which a resend skips.
+            Self::Brake | Self::PersonaMismatch | Self::UnknownRoom | Self::EmptyText | Self::UnknownPersona | Self::RoomMoved | Self::UnknownKind if resend => Reading::Unknown,
+            Self::Brake | Self::PersonaMismatch | Self::UnknownRoom | Self::EmptyText | Self::UnknownPersona | Self::RoomMoved | Self::UnknownKind => Reading::Declined,
+        }
+    }
+}
+
+/// How a send's settlement reads a refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reading {
+    Declined,
+    NoAnswer,
+    NotSent,
+    Unknown,
+}
+
 impl Serialize for Refusal {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.name())

@@ -226,6 +226,13 @@ impl KitModel {
     }
 }
 
+/// One model shared by several holders: the drain's stages and her agent call the same connection.
+impl<T: Model + ?Sized> Model for std::rc::Rc<T> {
+    fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
+        (**self).ask(request_id, model, prompt, schema)
+    }
+}
+
 impl Model for KitModel {
     fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
         self.run(request_id, model, vec![InputItem::UserText { text: prompt.to_owned() }], schema)

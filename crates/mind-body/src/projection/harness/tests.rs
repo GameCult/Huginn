@@ -301,12 +301,12 @@ fn soul_k9_each_outcome_fixture_opens_the_packet_with_his_words_verbatim() {
     let fixture = room("operator-warm.toml");
     for (file, told) in [
         ("posted.json", "- !dm-meta:gamecult.org has, from him: \"Missed you too. I'll send the render tonight.\"."),
-        ("refused.json", "- Nothing reached !dm-meta:gamecult.org. What he wrote was mostly the words he had just been sent, so none of it was sent."),
-        ("missing-affordance.json", "it will not happen by itself. In his thought: \"I want to show her the render, not describe it.\"."),
+        ("refused.json", "- He said \"I know where you live too.\" in !dm-meta:gamecult.org, and it did not go out: the room had moved on past what was seen."),
+        ("read-failed.json", "- He reached for GameCult/Huginn/render.md on the forge and could not read it: it is not there."),
     ] {
-        let record: Value = serde_json::from_str(&std::fs::read_to_string(fixtures().join("outcomes").join(file)).unwrap()).unwrap();
+        let rows: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(fixtures().join("outcomes").join(file)).unwrap()).unwrap();
         let organs = Organs { persona: None, chat: Some(&fixture), addressing: fixture.addressee(), model: None, domain: None, reads: None };
-        let request = Request { last_outcome: Some(record), ..fixture_request(&harness(dir.path(), None, None), &fixture, Some(control()), 1, None, Through::Projector) };
+        let request = Request { told: rows, ..fixture_request(&harness(dir.path(), None, None), &fixture, Some(control()), 1, None, Through::Projector) };
         let report = project(&organs, &request, fixture.now).unwrap();
         // His view opens with what came of it, his words verbatim (map 16.29.10); the Projector's packet, with the events.
         let view = report["packet"]["in_view"].as_str().unwrap();

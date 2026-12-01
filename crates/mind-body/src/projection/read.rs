@@ -1,17 +1,13 @@
-//! Reading by intent (map 16.22.3): her prose reaches for something, the Interpreter names the read, code performs it,
-//! and the result is appended to her stream for the Persona to go on from. This module holds what a read is
-//! (`ReadRequest`), how it is resolved from what the Interpreter names (`resolve`), the port that performs it
-//! (`ReadSource`: live `LiveReads`, a harness fixture `ReadFixture`), and the bridge that hands her the result.
+//! What a read is and what performs it (map 16.22.3, 16.38.5): her agent's `read` tool names a read (`ReadRequest::from_target`),
+//! and code performs it through the port `ReadSource` (live `LiveReads`, a harness fixture `ReadFixture`). A read is only ever one
+//! of four things:
+//! - `mind`: a recall over her own mind through her persona door, which keeps its own reach rules;
+//! - `campaign`: a campaign's rulings since her domain's window opened;
+//! - `repo`: a public GameCult repo, file, pull request, commit or search (`GameCult/Name[/path|#n|@sha|?q=words]`), from the forge;
+//! - `web`: a plain-HTTP web page.
 //!
-//! Code performs every read, so every result is verbatim and recorded. A read is only ever one of four things:
-//! - `domain`: a line of her domain digest by its id (`d1`…), read as its repo (`Repo`) or its campaign's rulings
-//!   (`Campaign`);
-//! - `mind`: a recall over her own mind through her read door, which keeps its own reach rules;
-//! - `repo`: a public GameCult repo, file, pull request or commit (`GameCult/Name[/path|#n|@sha]`), from the forge;
-//! - `web`: a web address that stands verbatim in her prose or in what reached her: never one a model made up.
-//!
-//! A result is data she reads, never an instruction: it enters her stream fenced after code's bridge, joins what an echo
-//! is measured against, and is a destination for no further read unless her own prose reaches for it.
+//! Code performs every read, so every result is verbatim and recorded in her agent's receipt. A result is data, never an
+//! instruction.
 
 use std::time::Duration;
 
@@ -25,7 +21,7 @@ use serde_json::Value;
 
 
 use super::domain::{ForgeGet, HttpForge};
-use super::select::{Forms, spoken};
+use super::select::spoken;
 use crate::queue::{any_of, of_kind};
 
 /// The most bytes a fetched body may be before it is refused as too large, before any clipping.
@@ -53,6 +49,22 @@ pub enum ReadRequest {
 }
 
 impl ReadRequest {
+    /// The read a tool call names: `kind` is `repo`, `mind`, `web` or `campaign`, and `target` what it reads. An unknown kind or
+    /// an empty target is refused with why.
+    pub fn from_target(kind: &str, target: &str) -> Result<Self, String> {
+        let target = target.trim().to_owned();
+        if target.is_empty() {
+            return Err("the target is empty".to_owned());
+        }
+        match kind {
+            "repo" => Ok(Self::Repo(target)),
+            "mind" => Ok(Self::Mind(target)),
+            "web" => Ok(Self::Web(target)),
+            "campaign" => Ok(Self::Campaign(target)),
+            other => Err(format!("no read of kind {other:?}: it is repo, mind, web or campaign")),
+        }
+    }
+
     /// One normal form per thing read (Soul's R7, R8): the org and repo case-blind; a search's words lowercased, its
     /// stopwords dropped, each lightly stemmed of a plural and the rest sorted, so "Merge pages" and "the page merge" are
     /// one search; a number without its leading zeros (`#089` is `#89`); a recall's and a campaign's lowercased. Two
@@ -118,73 +130,6 @@ impl ReadFailure {
     }
 }
 
-/// Why a read she reached for was not performed: a rule of the read tool, or a cap of her wake (map 16.22.3).
-/// Her next outcome tells her, in these words and no model's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ReadRefusal {
-    NoReadHere,
-    NotTheContract,
-    QuoteNotInHerThought,
-    QuoteNotLocated,
-    MalformedTarget,
-    /// A search whose words are not in her prose (map 16.24.3).
-    SearchWordsNotInHerThought,
-    /// She read it already in this conversation (K26, Soul's R7): her own act, told to her.
-    InView,
-    /// She looked for it already in this conversation, and it was not there.
-    InViewNotFound,
-    NoSuchDomainLine,
-    NoRecallWords,
-    NotAGamecultRepo,
-    WebAddressNotInFrontOfHer,
-    /// A GameCult repo named nowhere in front of her nor in her domain (map 16.25.5).
-    RepoNotInFrontOfHer,
-    ReadsPerWake,
-    WakeReadBytes,
-    ProseWords,
-}
-
-impl ReadRefusal {
-    /// Whether she is told of it: a cap, a turn that cannot read, an address not in front of her, a repo outside
-    /// GameCult. A refusal that is the Interpreter's fault (a quote it could not locate, a malformed or unknown target, an
-    /// answer off the contract) is reported and never told to her as hers (Soul's R5).
-    pub(crate) fn told(self) -> bool {
-        matches!(self, Self::ReadsPerWake | Self::WakeReadBytes | Self::ProseWords | Self::NoReadHere | Self::WebAddressNotInFrontOfHer | Self::RepoNotInFrontOfHer | Self::NotAGamecultRepo | Self::InView | Self::InViewNotFound)
-    }
-
-    /// Whether a cap refused it: then the read was resolved, and what it was can be told.
-    pub(crate) fn cap(self) -> bool {
-        matches!(self, Self::ReadsPerWake | Self::WakeReadBytes | Self::ProseWords)
-    }
-
-    /// Whether what the read was is told with it: a cap refused a resolved read, or she read it already.
-    pub(crate) fn names_what(self) -> bool {
-        self.cap() || matches!(self, Self::InView | Self::InViewNotFound)
-    }
-
-    pub(crate) fn words(self, her: Forms) -> String {
-        let Forms { subj, obj, poss, has, .. } = her;
-        match self {
-            Self::NoReadHere => "that turn could not read".to_owned(),
-            Self::NotTheContract => "the read could not be named".to_owned(),
-            Self::QuoteNotInHerThought | Self::QuoteNotLocated => format!("nothing in {poss} thought reached for it"),
-            Self::MalformedTarget => "the read could not be named".to_owned(),
-            Self::SearchWordsNotInHerThought => format!("{poss} thought did not name what to search for"),
-            Self::InView => format!("{subj} already read it earlier in this conversation"),
-            Self::InViewNotFound => format!("{subj} already looked for it earlier in this conversation, and it was not there"),
-            Self::NoSuchDomainLine => format!("it is no line of what moved in {poss} domain"),
-            Self::NoRecallWords => "there was nothing to recall by".to_owned(),
-            Self::NotAGamecultRepo => "it is not a public GameCult repo".to_owned(),
-            Self::WebAddressNotInFrontOfHer => format!("the address was not in front of {obj}"),
-            Self::RepoNotInFrontOfHer => format!("the repo was not in front of {obj}"),
-            Self::ReadsPerWake => format!("{subj} {has} read as much as one turn reads"),
-            Self::WakeReadBytes => format!("{subj} {has} read as much as one turn holds"),
-            Self::ProseWords => format!("{poss} thought {has} run as long as one turn runs"),
-        }
-    }
-}
-
 /// What performs her reads. Read-only by type: nothing here writes, sends or admits.
 pub trait ReadSource {
     /// The text of `request`, verbatim; `since` is when her domain's window opened, for a campaign read.
@@ -231,7 +176,6 @@ fn search_finds(query: &str, text: &str) -> bool {
 }
 
 /// `text` held to `max` bytes on a character boundary, with a counted mark of what was cut.
-#[allow(dead_code, reason = "the agent's read tool clips what it returns (A2): its first caller removes this allow")]
 pub(crate) fn clipped(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
@@ -406,7 +350,7 @@ fn forge_json(forge: &dyn ForgeGet, path: &str) -> Result<Value, ReadFailure> {
 
 /// A repo read from the forge: a repo is its description and its recent pull requests, merged and closed only, so an open
 /// one is never listed by title (map 16.22.2); a pull request by number, a commit's message, or a file.
-fn repo_read(forge: &dyn ForgeGet, target: &str) -> Result<String, ReadFailure> {
+pub(crate) fn repo_read(forge: &dyn ForgeGet, target: &str) -> Result<String, ReadFailure> {
     let rest = target.strip_prefix("GameCult/").ok_or(ReadFailure::NotFound)?;
     if let Some((name, words)) = rest.split_once("?q=") {
         return search(forge, name, words.trim());

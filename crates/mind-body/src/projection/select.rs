@@ -360,8 +360,6 @@ pub(crate) struct Packet {
     /// What a byte guard cut (map 16.8): the ids of the bonds and items whose words it clipped, and `(identity)` when it
     /// clipped her name or voice. Empty for a seed written to the standard's targets.
     pub clipped: Vec<String>,
-    /// The lines of hers she may add to this turn, for the Interpreter alone (map 16.17).
-    pub amendable: Vec<Amendable>,
     /// The lines of others she may reply to this turn, for the Interpreter alone (map 16.20.8 (D), K20).
     pub quotable: Vec<Quotable>,
     /// The lines of her domain the packet shows her, for the Interpreter's view by id (map 16.22.2).
@@ -376,11 +374,6 @@ pub(crate) struct Packet {
     pub now_ms: u64,
     /// Her own Matrix id: her pronouns are not listed among the people named (`named_pronouns`).
     pub own_sender: String,
-    /// Every read she made in this conversation, shown or not, found or not (K26, Soul's R7): never made again, and
-    /// marked for the Interpreter.
-    pub already_read: Vec<exchange::Tried>,
-    /// The reads refused in this conversation, as `kind target (why)` (Soul's R8): for the Interpreter, never named again.
-    pub refused_reads: Vec<String>,
     /// What came of her last turn that the outcome's guard left out of her view, whole: counted in its last line and
     /// reported here (map 16.20.5, I16.11, 16.29.10), never shown to a model.
     pub unshown: Vec<String>,
@@ -397,15 +390,6 @@ pub(crate) struct Remembered {
     pub id: String,
     pub entry: String,
     pub words: String,
-}
-
-/// A line of hers she may add to (map 16.17): one her last turn posted, in the turn's room only. The Interpreter cites it by `id` (`a1`, `a2`); `event` is the actuator's handle on it, never shown to a model.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct Amendable {
-    pub id: String,
-    pub event: String,
-    pub room: String,
-    pub text: String,
 }
 
 /// A line of someone else's she may reply to (K20): one this packet shows her, in the turn's room. The Interpreter cites it
@@ -1919,7 +1903,22 @@ pub(crate) fn capitalized(word: &str) -> String {
 /// What this turn can do, in words, from the affordances alone (map 16.6, 16.18): the body section's turn line. A derived sentence, never a constant.
 pub(crate) fn turn_words(can: &[Affordance], her: Forms) -> String {
     let has = |affordance: Affordance| can.contains(&affordance);
-    if has(Affordance::Perceive) { format!("this turn the room reaches {} as typed lines", her.obj) } else { format!("this turn no room reaches {}", her.obj) }
+    let room = if has(Affordance::Perceive) { format!("this turn the room reaches {} as typed lines", her.obj) } else { format!("this turn no room reaches {}", her.obj) };
+    let acts: Vec<String> = [
+        (Affordance::Say, "say a line aloud in a room".to_owned()),
+        (Affordance::Read, format!("read the forge, the web or {} own mind", her.poss)),
+        (Affordance::Shell, format!("run a command in {} own box, which can write to the commons", her.poss)),
+        (Affordance::RequestTool, "ask Self for a tool".to_owned()),
+    ]
+    .into_iter()
+    .filter(|(affordance, _)| has(*affordance))
+    .map(|(_, act)| act)
+    .collect();
+    match acts.split_last() {
+        None => room,
+        Some((last, [])) => format!("{room}; {} can {last}", her.subj),
+        Some((last, rest)) => format!("{room}; {} can {}, and {last}", her.subj, rest.join(", ")),
+    }
 }
 
 /// The body section's lines, the ids they name, and the ids of the entries the guard cut.
@@ -2496,14 +2495,7 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     ids.extend(taken.iter().map(|candidate| candidate.id.clone()));
     private.extend(taken.iter().filter_map(|candidate| candidate.private.clone()));
     clipped.extend(taken.iter().filter(|candidate| candidate.clipped).map(|candidate| candidate.id.clone()));
-    // What she may add to: her last turn's lines, in the turn's room only.
     let here = turn_room(inputs);
-    let amendable = inputs.history.last.iter()
-        .flat_map(|last| &last.posted)
-        .filter(|posted| Some(posted.room.as_str()) == here)
-        .enumerate()
-        .map(|(at, posted)| Amendable { id: format!("a{}", at + 1), event: posted.event.clone(), room: posted.room.clone(), text: posted.text.clone() })
-        .collect();
     // Her short-term notes shown, by id, for the Interpreter (map 16.35.4): the only memories a turn can settle, so a
     // crystallized memory is never offered as one (T6).
     let memories = taken.iter().filter(|candidate| candidate.pool == Pool::ShortTerm).enumerate().map(|(at, candidate)| Remembered { id: format!("m{}", at + 1), entry: candidate.id.clone(), words: candidate.words.clone() }).collect();
@@ -2511,8 +2503,6 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     // Her view (map 16.23.1, 16.29.10): what came of her last turn, then her side of the conversation (map 16.24.1), then
     // her domain; the room follows them in what she reads (`narrate::read_after`).
     let exchange_view = inputs.exchange.map(|exchange| exchange::render(exchange, her, tuning.select.exchange_bytes, inputs.now)).unwrap_or_default();
-    let already_read = inputs.exchange.map(|exchange| exchange.tried.clone()).unwrap_or_default();
-    let refused_reads = inputs.exchange.map(|exchange| exchange.refused.clone()).unwrap_or_default();
     let in_view = [outcome_view.as_str(), exchange_view.as_str(), domain_view.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
     let mut sections = context.sizes();
     sections.domain = domain_view.len();
@@ -2521,5 +2511,5 @@ pub(crate) fn select(inputs: &Inputs, tuning: &Tuning) -> Packet {
     let (tendencies, tendencies_private, tendencies_clipped) = tendencies(inputs, &present_ids);
     private.extend(tendencies_private);
     clipped.extend(tendencies_clipped);
-    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, tendencies, context: context.render(), sections, stimulus, heard, bridged, elsewhere, elsewhere_shown, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning).iter().map(|line| (name_of(line, inputs), line.sender.clone())).collect(), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), readers, bodies, private, clipped, amendable, quotable, domain, domain_shown, in_view, now_ms, own_sender: inputs.people.own_sender.to_owned(), already_read, refused_reads, arrival, speaking: conversation.speaking.unwrap_or_default(), unshown, memories }
+    Packet { kind: inputs.kind, seed: inputs.seed, lens, name, voice, tendencies, context: context.render(), sections, stimulus, heard, bridged, elsewhere, elsewhere_shown, overflow, present: present_names, ids, selected, forms: her, people: people_in_view(inputs, tuning).iter().map(|line| (name_of(line, inputs), line.sender.clone())).collect(), affordances: inputs.affordances.to_vec(), room: turn_room(inputs).map(str::to_owned), room_kind: turn_room(inputs).map_or(RoomKind::Public, |room| room_kind(inputs, room)), readers, bodies, private, clipped, quotable, domain, domain_shown, in_view, now_ms, own_sender: inputs.people.own_sender.to_owned(), arrival, speaking: conversation.speaking.unwrap_or_default(), unshown, memories }
 }

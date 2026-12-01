@@ -307,7 +307,7 @@ impl Rig {
     /// Her turn failed: her unit ends, her trace holds a failed record, and her chat still holds the lines.
     fn fail_turn(&self, who: usize) {
         self.end_unit(who);
-        self.traces[who].rows.borrow_mut().push(serde_json::json!({ "failed": "the connector did not answer: unavailable", "outage": true, "at": self.now().to_rfc3339() }));
+        self.traces[who].rows.borrow_mut().push(serde_json::json!({ "held": [], "failed": "the connector did not answer: unavailable", "outage": true, "at": self.now().to_rfc3339() }));
     }
 
     /// Her unit is active.

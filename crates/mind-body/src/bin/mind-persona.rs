@@ -17,14 +17,20 @@
 //! and `MIND_HEARTBEAT_STATE` as `project` does. Without the connector or the mouth it ends `failed`, touching nothing.
 //!
 //! `mind-persona trace --instance <slug> [--last N]` prints the newest N (default 20) records of her trace as JSON lines,
-//! oldest first. It is read-only.
+//! oldest first. It is read-only. Her agent's `request_tool` receipts are rows there, which is how Self reads them.
+//!
+//! `mind-persona box-exec --instance <slug>` is her box's side of one shell command (`mind_body::sandbox::serve_box`): run by
+//! `mind-box-<m>@.service` as `mind-<m>-box`, it reads one request from the connection on stdin, runs it under the one
+//! bubblewrap profile with `STATE_DIRECTORY` as her box's home and `RUNTIME_DIRECTORY` as its scratch, and writes one receipt to
+//! stdout. A released start reads `MIND_PERSONA_BOX_SOCKET`, where her agent's shell connects, and keeps her agent's session
+//! in `agent-session.cc` beside her trace.
 //!
 //! `mind-persona project --instance <slug> [--endpoint rudp://<ip>:<port>] [--kind chat|beat|reflection] [--in <room>]
-//! [--room <fixture.toml>] [--seed N] [--state <file>] [--last-outcome <record.json>] [--select-only | --renders K
+//! [--room <fixture.toml>] [--seed N] [--state <file>] [--told <rows.json>] [--select-only | --renders K
 //! [--through projector|persona] [--judge <state-file>]]` is the experiment tool over the Projector and the
 //! Persona stage (`mind_body::projection::project`): it prints, as JSON, the packet the Select stage builds from her stored
 //! state (or `--state`, checked as a put checks its content, rules P1 to P3; P4 and P5 compare it with the stored document
-//! and are not checked), opened by what came of the turn `--last-outcome` records, and with `--renders` the Projector's
+//! and are not checked), opened by what the trace rows of `--told` tell her, and with `--renders` the Projector's
 //! narrations of K successive turns;
 //! `--through persona` adds her prose; `--judge` renders a second state too and asks
 //! the model which narration came from which. It writes nothing and reads no brake.
@@ -53,6 +59,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -64,12 +71,14 @@ use mind_body::control::{CONTROL_ROOT, FileSource, control_path, swarm_path};
 use mind_body::persona::{Config, FileTrace, Outcome, Start, carry, trace_lines};
 use mind_body::heartbeat::{FileStore, HeartbeatView, Store, own_rooms_among, woken_for};
 use mind_body::queue::HuginnMind;
+use mind_body::sandbox::{BoxPaths, COMMONS_RW, serve_box};
 use mind_body::projection::harness::{Fixture, Harness, batch, fixture_request, simulate, state_file};
 use mind_body::projection::{DomainSource, HttpForge, HuginnPersonaSource, KitModel, LiveReads, MindDomain, Model, MouthReader, ReadSource, Organs as ProjectOrgans, PersonaSource, Request as ProjectRequest, TUNING_FILE, TUNING_ROOT, Through, TurnKind, connector_key, project};
 
 const USAGE: &str = "usage: mind-persona --instance <slug> [--endpoint rudp://<ip>:<port>] [--rooms a,b] [--operator id[,id]] [--minds id[,id]] [--self-sender id]";
 const TRACE_USAGE: &str = "usage: mind-persona trace --instance <slug> [--last N]";
-const PROJECT_USAGE: &str = "usage: mind-persona project --instance <slug> [--endpoint rudp://<ip>:<port>] [--kind chat|beat|reflection] [--in <room>] [--room <fixture.toml>] [--seed N] [--state <file>] [--last-outcome <record.json>] [--select-only | --renders K [--through projector|persona] [--judge <state-file>]] | (--batch <plan> | --simulate <plan>) --out <report.md>";
+const BOX_USAGE: &str = "usage: mind-persona box-exec --instance <slug>";
+const PROJECT_USAGE: &str = "usage: mind-persona project --instance <slug> [--endpoint rudp://<ip>:<port>] [--kind chat|beat|reflection] [--in <room>] [--room <fixture.toml>] [--seed N] [--state <file>] [--told <rows.json>] [--select-only | --renders K [--through projector|persona] [--judge <state-file>]] | (--batch <plan> | --simulate <plan>) --out <report.md>";
 /// How long one call to the mind may take.
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// How long the mouth may take to answer one read.
@@ -98,28 +107,49 @@ fn run() -> Result<Outcome> {
 fn start(config: Config, instance: &Slug, endpoint: SocketAddr) -> Result<Start<RudpChat>> {
     let chat = chat(instance)?.ok_or_else(|| anyhow!("BIFROST_CHAT_ENDPOINT and BIFROST_CHAT_KEY_FILE are not set"))?;
     let connector: SocketAddr = required("MIND_PERSONA_CONNECTOR_ENDPOINT")?.parse().map_err(|_| anyhow!("MIND_PERSONA_CONNECTOR_ENDPOINT is not <ip>:<port>"))?;
-    let model = KitModel::open(connector, connector_key(&credentials_directory()?)?, &instance.0, MODEL_TIMEOUT)?;
+    let model = Rc::new(KitModel::open(connector, connector_key(&credentials_directory()?)?, &instance.0, MODEL_TIMEOUT)?);
     let client = || HuginnClient::new(endpoint, instance.clone(), TIMEOUT);
     let forge = setting("MIND_PERSONA_FORGE_URL");
     Ok(Start {
         config,
         persona: Box::new(HuginnPersonaSource::new(client())),
         chat,
-        trace: Box::new(trace_of()?),
+        trace: Box::new(FileTrace::new(state_directory()?.join("persona-trace.cc"))),
         addressing: setting("MIND_HEARTBEAT_STATE").map(|path| Box::new(FileStore::new(path)) as Box<dyn HeartbeatView>),
-        model: Box::new(model),
+        model: Box::new(model.clone()),
+        agent: Box::new(model),
         domain: forge.as_deref().map(|forge| Box::new(MindDomain::new(client(), HttpForge::new(forge))) as Box<dyn DomainSource>),
         reads: Some(Box::new(LiveReads::new(client(), forge.as_deref().map(HttpForge::new)))),
         tuning: tuning_of(instance),
+        session: state_directory()?.join("agent-session.cc"),
+        box_socket: PathBuf::from(required("MIND_PERSONA_BOX_SOCKET")?),
         clock: Box::new(chrono::Utc::now),
     })
 }
 
-/// Her trace: the unit's state directory, `persona-trace.cc`.
-#[allow(clippy::disallowed_methods, reason = "the binary reads its own environment, and hands it to the library")]
-fn trace_of() -> Result<FileTrace> {
+/// The unit's state directory: the first of `STATE_DIRECTORY`'s entries.
+fn state_directory() -> Result<PathBuf> {
     let directory = required("STATE_DIRECTORY")?;
-    Ok(FileTrace::new(Path::new(directory.split(':').next().unwrap_or_default()).join("persona-trace.cc")))
+    Ok(PathBuf::from(directory.split(':').next().unwrap_or_default()))
+}
+
+/// Her trace: the unit's state directory, `persona-trace.cc`.
+fn trace_of() -> Result<FileTrace> {
+    Ok(FileTrace::new(state_directory()?.join("persona-trace.cc")))
+}
+
+/// `box-exec --instance <slug>`: one command in her box, run by `mind-box-<m>@.service` as `mind-<m>-box` with the connection
+/// as stdin and stdout. Her box's home is the unit's `STATE_DIRECTORY`, its scratch the unit's `RUNTIME_DIRECTORY`, and the
+/// commons data dirs are bound writable (`sandbox::COMMONS_RW`).
+fn run_box_exec(args: &[String]) -> Result<()> {
+    match args {
+        [flag, _instance] if flag == "--instance" => {}
+        _ => bail!("{BOX_USAGE}"),
+    }
+    let (home, scratch) = (state_directory()?, PathBuf::from(required("RUNTIME_DIRECTORY")?.split(':').next().unwrap_or_default()));
+    let commons: Vec<&Path> = COMMONS_RW.iter().map(Path::new).collect();
+    serve_box(std::io::stdin().lock(), std::io::stdout().lock(), &BoxPaths { home: &home, scratch: &scratch, extra_rw: &commons })?;
+    Ok(())
 }
 
 /// The tuning file: `MIND_PERSONA_TUNING`, else the installed one.
@@ -163,10 +193,10 @@ fn credential(name: &str) -> Result<String> {
     std::fs::read_to_string(required(name)?).with_context(|| format!("the file named by {name} could not be read"))
 }
 
-/// A turn record from a file (`--last-outcome`): JSON, the shape `project` reads what came of her last turn from.
-fn record_file(path: &Path) -> Result<serde_json::Value> {
+/// The rows she is told, from a file (`--told`): a JSON array of trace rows, as `mind-persona trace` prints them.
+fn rows_file(path: &Path) -> Result<Vec<serde_json::Value>> {
     let text = std::fs::read_to_string(path).with_context(|| format!("{} could not be read", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("{} is not JSON", path.display()))
+    serde_json::from_str(&text).with_context(|| format!("{} is not a JSON array of trace rows", path.display()))
 }
 
 /// The credentials directory systemd hands the unit; its absence names the variable.
@@ -177,7 +207,7 @@ fn credentials_directory() -> Result<PathBuf> {
 
 fn run_project(args: &[String]) -> Result<String> {
     let (mut kind, mut here, mut fixture, mut seed, mut state, mut renders, mut select_only, mut judge, mut through) = (None, None, None, None, None, None, false, None, Through::Projector);
-    let (mut batch_plan, mut simulate_plan, mut out, mut last_outcome, mut rest) = (None, None, None, None, Vec::new());
+    let (mut batch_plan, mut simulate_plan, mut out, mut told, mut rest) = (None, None, None, None, Vec::new());
     let mut given = args.iter();
     while let Some(flag) = given.next() {
         let mut value = || given.next().cloned().ok_or_else(|| anyhow!("{PROJECT_USAGE}"));
@@ -194,7 +224,7 @@ fn run_project(args: &[String]) -> Result<String> {
             "--room" => fixture = Some(Fixture::load(Path::new(&value()?))?),
             "--seed" => seed = Some(value()?.parse::<u64>().map_err(|_| anyhow!("{PROJECT_USAGE}"))?),
             "--state" => state = Some(value()?),
-            "--last-outcome" => last_outcome = Some(value()?),
+            "--told" => told = Some(value()?),
             "--renders" => renders = Some(value()?.parse::<usize>().ok().filter(|k| *k > 0).ok_or_else(|| anyhow!("{PROJECT_USAGE}"))?),
             "--judge" => judge = Some(value()?),
             "--through" => {
@@ -216,7 +246,7 @@ fn run_project(args: &[String]) -> Result<String> {
     // A plan carries its own states, rooms, seeds and stage; a fixture carries its own kind and room.
     if (select_only && (renders.is_some() || judge.is_some() || through != Through::Projector))
         || (batch_plan.is_some() && simulate_plan.is_some())
-        || (planned && (out.is_none() || fixture.is_some() || state.is_some() || last_outcome.is_some() || kind.is_some() || here.is_some() || seed.is_some() || renders.is_some() || judge.is_some() || select_only || through != Through::Projector))
+        || (planned && (out.is_none() || fixture.is_some() || state.is_some() || told.is_some() || kind.is_some() || here.is_some() || seed.is_some() || renders.is_some() || judge.is_some() || select_only || through != Through::Projector))
         || (!planned && out.is_some())
         || (fixture.is_some() && (kind.is_some() || here.is_some()))
     {
@@ -245,12 +275,12 @@ fn run_project(args: &[String]) -> Result<String> {
     }
     let state = state.map(|path| state_file(Path::new(&path), &instance.0)).transpose()?;
     let judge = judge.map(|path| state_file(Path::new(&path), &instance.0)).transpose()?;
-    let last_outcome = last_outcome.map(|path| record_file(Path::new(&path))).transpose()?;
+    let told: Vec<serde_json::Value> = told.map(|path| rows_file(Path::new(&path))).transpose()?.unwrap_or_default();
     let seed_now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
     if let Some(fixture) = &fixture {
         // The fixture is the room, the clock and who is who: no mouth, no heartbeat table, no persona.env.
         let organs = ProjectOrgans { persona: harness.persona, chat: Some(fixture), addressing: fixture.addressee(), model: harness.model, domain: fixture.domain(), reads: fixture.reads() };
-        let request = ProjectRequest { judge_against: judge, last_outcome, ..fixture_request(&harness, fixture, state, seed.unwrap_or(seed_now), renders, through) };
+        let request = ProjectRequest { judge_against: judge, told: told.clone(), ..fixture_request(&harness, fixture, state, seed.unwrap_or(seed_now), renders, through) };
         return Ok(serde_json::to_string_pretty(&project(&organs, &request, fixture.now)?)?);
     }
     let chat = chat(&instance)?;
@@ -305,7 +335,8 @@ fn run_project(args: &[String]) -> Result<String> {
         recent: vec![],
         own_rooms: own,
         woken_for: woken,
-        last_outcome,
+        told,
+        tools: vec![],
         last_wake: None,
         records: vec![],
     };
@@ -337,6 +368,13 @@ fn main() {
                 eprintln!("mind-persona project: {error:#}");
                 std::process::exit(2);
             }
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("box-exec") {
+        if let Err(error) = run_box_exec(&args[1..]) {
+            eprintln!("mind-persona box-exec: {error:#}");
+            std::process::exit(2);
         }
         return;
     }

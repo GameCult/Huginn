@@ -135,7 +135,7 @@ impl Rig {
         let clock = || self.clock.get();
         let executors: [&dyn Executor; 1] = [&self.stub];
         let agent = Agent { model, session: &self.session, executors: &executors, ledger: &self.ledger, bounds: &self.bounds, clock: &clock };
-        step(&agent, &Wake { id, instructions, input }).unwrap()
+        step(&agent, &Wake { id, instructions, input, fresh: "" }).unwrap()
     }
 
     fn run(&self, model: &Script, input: &str) -> Turn {
@@ -250,19 +250,19 @@ fn t_a1_day_cap_survives_a_restart() {
     {
         let ledger = TraceLedger::new(&trace, "w1");
         let agent = Agent { model: &Script::new(vec![ends("Long.", usage(10, 400_000, 0, 0))]), session: &session, executors: &executors, ledger: &ledger, bounds: &bounds, clock: &clock };
-        assert_eq!(step(&agent, &Wake { id: "w1", instructions: "i", input: "x" }).unwrap().ended, Ended::EndTurn);
+        assert_eq!(step(&agent, &Wake { id: "w1", instructions: "i", input: "x", fresh: "" }).unwrap().ended, Ended::EndTurn);
     }
     // A restart: nothing of the first run is held but her trace and the session file.
     let trace = FileTrace::new(dir.path().join("trace.cc"));
     let ledger = TraceLedger::new(&trace, "w2");
     let model = Script::new(vec![]);
     let agent = Agent { model: &model, session: &session, executors: &executors, ledger: &ledger, bounds: &bounds, clock: &clock };
-    let turn = step(&agent, &Wake { id: "w2", instructions: "i", input: "y" }).unwrap();
+    let turn = step(&agent, &Wake { id: "w2", instructions: "i", input: "y", fresh: "" }).unwrap();
     assert_eq!(turn.ended, Ended::Cap(Cap::DaySpend));
     assert!(model.seen.borrow().is_empty());
-    // Her trace holds the call, its settlement and the cap as agent rows, and `is_real` reads neither as a turn.
+    // Her trace holds the call, its settlement and the cap as agent rows, and none of them is a wake record.
     let records = trace.records().unwrap();
-    assert!(records.len() == 3 && records.iter().all(|record| record.get("agent").is_some() && !crate::projection::turn::is_real(record)), "{records:?}");
+    assert!(records.len() == 3 && records.iter().all(|record| record.get("agent").is_some() && !crate::projection::turn::is_wake(record)), "{records:?}");
 }
 
 #[test]
@@ -419,8 +419,8 @@ fn two_executors_may_not_define_one_tool() {
     let clock = || noon();
     let model = Script::new(vec![]);
     let agent = Agent { model: &model, session: &rig.session, executors: &executors, ledger: &rig.ledger, bounds: &rig.bounds, clock: &clock };
-    assert!(step(&agent, &Wake { id: "w", instructions: "i", input: "x" }).is_err());
-    assert!(step(&Agent { executors: &[&first], ..agent }, &Wake { id: "w", instructions: "i", input: " " }).is_err());
+    assert!(step(&agent, &Wake { id: "w", instructions: "i", input: "x", fresh: "" }).is_err());
+    assert!(step(&Agent { executors: &[&first], ..agent }, &Wake { id: "w", instructions: "i", input: " ", fresh: "" }).is_err());
 }
 
 #[test]
@@ -748,4 +748,109 @@ fn t_a1_a_call_that_reports_no_token_is_charged_the_worst_case() {
         rig.run(&Script::new(vec![ends("Ok.", one)]), "x");
         assert!(day_of(&rig) < 1e-4, "{}", day_of(&rig));
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A2: the tools and the fresh seed.
+
+/// A fresh session's first user text holds her ready intentions; one that is not ready, or has expired, is not listed. A kept
+/// session's next text is the wake's input alone.
+#[test]
+fn t_a2_fresh_seed_ready_intentions() {
+    let intention = |summary: &str, readiness: &str, expires: DateTime<Utc>| json!({ "customActionType": "intention", "status": "active", "readiness": readiness, "summary": summary, "expiresAt": expires.to_rfc3339() });
+    let state = json!({ "candidateActions": { "actions": [
+        intention("finish the map of the commons", "ready", noon() + Duration::days(2)),
+        intention("ask Kiko about the release", "ready", noon() - Duration::hours(1)),
+        intention("write to the operator", "later", noon() + Duration::days(2)),
+    ] } });
+    let fresh = ready_intentions(&state, noon());
+    let rig = Rig::new();
+    let model = Script::new(vec![ends("Ok.", small()), ends("Ok.", small())]);
+    let clock = || rig.clock.get();
+    let executors: [&dyn Executor; 1] = [&rig.stub];
+    let agent = Agent { model: &model, session: &rig.session, executors: &executors, ledger: &rig.ledger, bounds: &rig.bounds, clock: &clock };
+    step(&agent, &Wake { id: "w1", instructions: "i", input: "She wakes.", fresh: &fresh }).unwrap();
+    let first = match &model.seen.borrow()[0][0] {
+        InputItem::UserText { text } => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(first.contains("finish the map of the commons") && first.ends_with("She wakes."), "{first}");
+    assert!(!first.contains("ask Kiko") && !first.contains("write to the operator"), "an expired or unready intention is not listed: {first}");
+    step(&agent, &Wake { id: "w2", instructions: "i", input: "Again.", fresh: &fresh }).unwrap();
+    let kept = model.seen.borrow()[1].clone();
+    assert!(matches!(kept.last(), Some(InputItem::UserText { text }) if text == "Again."), "a kept session is not seeded again: {kept:?}");
+    assert_eq!(ready_intentions(&json!({}), noon()), "");
+}
+
+/// A forge that answers 404 is a read with status `error` and the failure's words, never `ok` with nothing in it.
+#[test]
+fn t_a2_read_error_status() {
+    struct Forge404;
+    impl crate::projection::domain::ForgeGet for Forge404 {
+        fn get(&self, _: &str) -> Result<(u16, String)> {
+            Ok((404, String::new()))
+        }
+    }
+    struct OnTheForge;
+    impl crate::projection::read::ReadSource for OnTheForge {
+        fn read(&self, request: &crate::projection::read::ReadRequest, _: DateTime<Utc>) -> std::result::Result<String, crate::projection::read::ReadFailure> {
+            match request {
+                crate::projection::read::ReadRequest::Repo(target) => crate::projection::read::repo_read(&Forge404, target),
+                _ => Err(crate::projection::read::ReadFailure::Failed),
+            }
+        }
+    }
+    let tool = read::Read { source: Some(&OnTheForge), since: noon() };
+    let call = |arguments: Value| ToolCall { call_id: "c".into(), name: "read".into(), arguments: arguments.to_string() };
+    let receipt = tool.run(&call(json!({ "kind": "repo", "target": "GameCult/Huginn/missing.md" })));
+    assert_eq!(receipt.status(), Status::Error);
+    assert_eq!((&receipt.fields()["failure"], &receipt.fields()["why"]), (&json!("not_found"), &json!("it is not there")));
+    assert!(receipt.fields().get("text").is_none());
+    let refused = tool.run(&call(json!({ "kind": "ftp", "target": "x" })));
+    assert_eq!(refused.status(), Status::Refused);
+    assert_eq!(tool.run(&call(json!({ "target": "x" }))).status(), Status::Refused, "arguments that do not fit are refused, never guessed at");
+}
+
+#[test]
+fn request_tool_is_a_receipt_and_nothing_else() {
+    let call = ToolCall { call_id: "c".into(), name: "request_tool".into(), arguments: json!({ "what": "a calendar", "why": "to keep the date" }).to_string() };
+    let receipt = request_tool::RequestTool.run(&call);
+    assert_eq!((receipt.status(), &receipt.fields()["what"]), (Status::Ok, &json!("a calendar")));
+}
+
+/// The shell writes one request to her box's socket and returns the box's receipt; a socket that closes without an answer, or
+/// none at all, is status `error`.
+#[cfg(unix)]
+#[test]
+fn t_a2_shell_via_box_socket() {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixListener;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("box.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let door = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for answer in [Some(json!({ "tool": "shell", "status": "ok", "exit": 0, "duration_ms": 4, "stdout_tail": "hi
+", "stderr_tail": "", "wrote": [] })), None] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            stream.read_to_string(&mut request).unwrap();
+            requests.push(serde_json::from_str::<Value>(&request).unwrap());
+            if let Some(answer) = answer {
+                stream.write_all(answer.to_string().as_bytes()).unwrap();
+            }
+        }
+        requests
+    });
+    let shell = shell::Shell { socket: socket.clone() };
+    let call = ToolCall { call_id: "c".into(), name: "shell".into(), arguments: json!({ "command": "echo hi", "timeout_s": 500 }).to_string() };
+    let receipt = shell.run(&call);
+    assert_eq!((receipt.status(), &receipt.fields()["stdout_tail"], &receipt.fields()["exit"]), (Status::Ok, &json!("hi
+"), &json!(0)), "the box's receipt, passed through");
+    let closed = shell.run(&call);
+    assert_eq!(closed.status(), Status::Error, "{closed:?}");
+    let requests = door.join().unwrap();
+    assert_eq!(requests[0], json!({ "command": "echo hi", "timeout_s": 120 }), "one request, its timeout held to the most a command may run");
+    let gone = shell::Shell { socket: dir.path().join("nobody.sock") }.run(&call);
+    assert_eq!((gone.status(), &gone.fields()["why"]), (Status::Error, &json!("the box could not be reached")));
 }

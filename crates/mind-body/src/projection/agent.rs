@@ -5,7 +5,8 @@
 //! Persona's monologue, the waking lines, the receipts since her last wake) and the executors; each executor owns its tool's
 //! effect and the receipt it returns. The model never writes a receipt: code does, one per tool call, and the receipt's JSON
 //! is the `ToolResult` the model reads. Every call, receipt and discard is a row in her trace (`Ledger`), and the trace is
-//! the record; the session (`FileSession`) is a cache of her agent's turns and is discarded the moment the provider's cache
+//! the record. Her tools are `say`, `read`, `shell` and `request_tool` (`say`, `read`, `shell`, `request_tool` below), and what
+//! her agent's receipts say is what she is told at her next wake (`outcome::told`); the session (`FileSession`) is a cache of her agent's turns and is discarded the moment the provider's cache
 //! behind it is gone or cannot be trusted.
 //!
 //! The bounds are enforced here, before each call: tool calls, model calls and spend per wake, and spend per Mind per UTC
@@ -33,9 +34,20 @@ use super::narrate::{Failed, KitModel, Spent, StepRequest, Stepped, ToolCall};
 use super::tuning::{AgentTuning, CACHE_MARGIN_S};
 use crate::persona::Trace;
 
+pub mod read;
+pub mod request_tool;
+pub mod say;
+pub mod shell;
+
 /// The connector, as the loop calls it: `KitModel` live, a script in a test.
 pub trait Steps {
     fn step(&self, request: StepRequest<'_>) -> std::result::Result<Stepped, Failed>;
+}
+
+impl<T: Steps + ?Sized> Steps for std::rc::Rc<T> {
+    fn step(&self, request: StepRequest<'_>) -> std::result::Result<Stepped, Failed> {
+        (**self).step(request)
+    }
 }
 
 impl Steps for KitModel {
@@ -132,6 +144,29 @@ pub trait Executor {
     fn run(&self, call: &ToolCall) -> Receipt;
 }
 
+/// A call's arguments as its tool takes them, or the receipt that refuses them: arguments the model wrote are never guessed at.
+pub(crate) fn arguments<T: serde::de::DeserializeOwned>(call: &ToolCall) -> std::result::Result<T, Receipt> {
+    serde_json::from_str(&call.arguments).map_err(|fault| Receipt::new(&call.name, Status::Refused, json!({ "why": format!("the arguments do not fit the tool: {fault}") })))
+}
+
+/// What a fresh session is seeded with beyond the wake's input (ruling `candidate-actions-lived`): her live intentions that are
+/// ready and unexpired, one line each, or nothing. A kept session already carries what she meant; nothing checks them afterwards.
+pub fn ready_intentions(state: &Value, now: DateTime<Utc>) -> String {
+    let lines: Vec<String> = state["candidateActions"]["actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|action| action["customActionType"] == "intention" && action["status"] == "active" && action["readiness"] == "ready")
+        .filter(|action| action["expiresAt"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).is_none_or(|at| at.with_timezone(&Utc) > now))
+        .filter_map(|action| action["summary"].as_str().map(str::trim).filter(|summary| !summary.is_empty()).map(|summary| format!("- {summary}")))
+        .collect();
+    if lines.is_empty() { String::new() } else { format!("What she means to do, and is ready to:
+{}
+
+", lines.join("
+")) }
+}
+
 /// Her trace as the loop sees it: her agent's rows, read back and appended. The drain's `TraceLedger` is the live one.
 pub trait Ledger {
     /// Every agent row, oldest first.
@@ -141,7 +176,7 @@ pub trait Ledger {
 }
 
 /// The agent's rows in her trace: each is a record with an `agent` field naming its kind (`call`, `receipt`,
-/// `session_discarded`), a `seq` (the place it holds in her trace) and the time it was made. `turn::is_real` knows them as no turn.
+/// `session_discarded`), a `seq` (the place it holds in her trace) and the time it was made. None of them is a wake record (`turn::is_wake`).
 pub struct TraceLedger<'a> {
     trace: &'a dyn Trace,
     stem: String,
@@ -285,11 +320,12 @@ pub struct Agent<'a> {
 }
 
 /// One wake's offering: its identity (request ids and trace keys derive from it, so it is unique per wake), the fixed
-/// instructions and the input.
+/// instructions and the input, and `fresh`, what opens the input when the session starts fresh (`ready_intentions`).
 pub struct Wake<'a> {
     pub id: &'a str,
     pub instructions: &'a str,
     pub input: &'a str,
+    pub fresh: &'a str,
 }
 
 /// Her agent's instructions: fixed, naming her. Her prose is hers, and what is said aloud is hers to say, in her words
@@ -357,8 +393,9 @@ fn drive(run: &mut Run<'_>, tools: &[ToolDefinition], owners: &[(String, usize)]
     let mut last_usage = kept.as_ref().and_then(|held| held.last_usage.clone());
     // The prefix the provider is expected to hold for the next call: what the last call sent, when the session is kept.
     let mut warm_prefix = last_usage.as_ref().map_or(0, prompt_tokens);
+    let text = if kept.is_some() { wake.input.to_owned() } else { format!("{}{}", wake.fresh, wake.input) };
     let mut items = kept.map_or_else(Vec::new, |held| held.items);
-    items.push(InputItem::UserText { text: wake.input.to_owned() });
+    items.push(InputItem::UserText { text });
 
     let conversation = format!("agent-{}", created_at.timestamp());
     let mut cold = false;

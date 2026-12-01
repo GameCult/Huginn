@@ -1,15 +1,7 @@
+use serde_json::json;
+
 use super::*;
-
-// ---------------------------------------------------------------------------------------------
-// K49 (map 16.30.6): "reached" is derived once, by `settle`, for every row kind with words.
-
-/// K49: no outcome loop decides "reached" on its own; `settle` holds the one receipt check.
-#[test]
-fn k49_reached_is_decided_once() {
-    let own = include_str!("../outcome.rs");
-    assert_eq!(own.matches("reached(room, text)").count(), 1, "settle is the only place a row is checked against the receipts");
-    assert!(!own.contains("let reached = |text: &str|"), "no loop-local reached check");
-}
+use crate::projection::select::forms;
 
 // ---------------------------------------------------------------------------------------------
 // K46 (map 16.30.3): the Projector's outcome line has no text slot.
@@ -42,8 +34,48 @@ fn k46_words_cannot_be_formatted_or_borrowed_as_text() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// K63 (map 16.33.5): one draft, one row; a draft that did not go out is one she had drafted.
+// A2 (map 16.38.2, item 7): what she is told is read from the rows since her last wake began.
 
-// ---------------------------------------------------------------------------------------------
-// T5 (map 16.35.6, 16.35.12): a draft that did not go out is said plainly, derived by code from the drafts, with no label.
+fn receipt(seq: u64, tool: &str, status: &str, fields: serde_json::Value) -> Value {
+    json!({ "agent": "receipt", "seq": seq, "receipt": { "tool": tool, "status": status, "fields": fields } })
+}
 
+/// Every row from the start of her last completed wake on is told; a failed wake is told once however many failed; a row
+/// that tells nothing (a call, a send's own row) is not; and a wake that began after a row moves the window past it.
+#[test]
+fn told_is_every_row_since_her_last_wake_began() {
+    let mut records = vec![
+        receipt(0, "say", "ok", json!({ "room": "#a", "text": "OLDLINE" })),
+        json!({ "held": [], "seq": 1, "began": 0, "status": "completed" }),
+        receipt(2, "say", "refused", json!({ "room": "#a", "text": "REFUSEDLINE", "refusal": "RoomMoved" })),
+        json!({ "agent": "say", "seq": 3, "room": "#a", "text": "REFUSEDLINE", "status": "refused" }),
+        json!({ "agent": "call", "seq": 4 }),
+        json!({ "kind": "interpreter", "status": "error", "seq": 5 }),
+        json!({ "held": [], "seq": 6, "began": 2, "status": "completed" }),
+        json!({ "held": [], "seq": 7, "failed": "x" }),
+        json!({ "held": [], "seq": 8, "failed": "y" }),
+    ];
+    let told = told(&records);
+    assert_eq!(told.iter().map(|row| row["seq"].as_u64().unwrap()).collect::<Vec<_>>(), [2, 5, 7, 8], "{told:?}");
+    let lines = outcome_of(&told).unwrap().lines(forms(&json!({})));
+    assert_eq!(lines.iter().filter(|line| line.contains("broke off")).count(), 1, "{lines:?}");
+    assert!(lines.iter().any(|line| line.contains("REFUSEDLINE") && line.contains("did not go out")) && !lines.iter().any(|line| line.contains("OLDLINE")), "{lines:?}");
+    assert!(lines.iter().any(|line| line.contains("was not kept")), "{lines:?}");
+    records.push(json!({ "held": [], "seq": 9, "began": 9, "status": "completed" }));
+    assert!(super::told(&records).is_empty(), "the next completed wake moves the window past them");
+    // A wake recorded before wakes said where they began opens the window one past its own place.
+    let old = vec![json!({ "set_aside": [], "seq": 0 }), json!({ "held": [], "seq": 1 }), json!({ "set_aside": [{ "room": "#a" }], "seq": 2 })];
+    assert_eq!(super::told(&old), [old[2].clone()]);
+}
+
+/// A receipt no row names is omitted and reported, never guessed at; the event form carries none of her words.
+#[test]
+fn an_unnamed_receipt_is_reported_and_the_event_form_has_no_words() {
+    let rows = [receipt(0, "say", "ok", json!({ "room": "#a", "text": "SAIDLINE" })), receipt(1, "dance", "ok", json!({})), receipt(2, "shell", "ok", json!({ "wrote": ["/opt/commons/handoff/x"] })), receipt(3, "read", "ok", json!({ "kind": "repo", "target": "GameCult/Huginn#12" }))];
+    let outcome = outcome_of(&rows).unwrap();
+    assert_eq!(outcome.omitted.len(), 1, "{:?}", outcome.omitted);
+    let her = forms(&json!({}));
+    let events: Vec<String> = (0..outcome.len()).map(|at| outcome.event(at, her, &[])).collect();
+    assert!(events.iter().all(|line| !line.contains("SAIDLINE") && !line.contains("/opt/commons") && !line.contains('"')), "{events:?}");
+    assert!(outcome.lines(her).iter().any(|line| line.contains("/opt/commons/handoff/x")), "she is told what she wrote");
+}

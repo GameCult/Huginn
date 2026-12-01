@@ -14,7 +14,7 @@
 //!
 //! What came of each of her turns opens her next packet (map 16.16): the run keeps each turn's record, as her trace live
 //! (`turn::take`: the Interpreter's decision and the lines the room appended for her), and her next turn reads her
-//! `last_outcome` from them (`turn::history`); a failed turn's record is a failure. When she adds to a line of hers (map 16.17), the room is the
+//! what she is told from them (`turn::history`); a failed turn's record is a failure. When she adds to a line of hers (map 16.17), the room is the
 //! actuator, as the mouth will be live (B1): it appends `EDIT_MARK` and her draft to that line itself, wakes no one, and
 //! records a receipt in her turn's record. When a line of hers replies to another (map 16.20.8 (D), K20), the room records
 //! the relation by the replied line's event, as the mouth will live (Bifrost B3), and refuses one not in the line's room;
@@ -450,7 +450,8 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
                 recent: past.recent,
                 own_rooms: member.entry.own_rooms.clone(),
                 woken_for: claimed(why.as_ref().map(|why| lines[why.line].delivery(why.line, &id, &lines).event_id).as_deref(), &won[at].iter().map(|line| lines[*line].delivery(*line, &id, &lines).event_id).collect::<Vec<_>>()),
-                last_outcome: past.last_outcome,
+                told: past.told,
+                tools: vec![],
                 last_wake: past.last_wake,
                 records: past.records,
             };

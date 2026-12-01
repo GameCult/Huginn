@@ -363,7 +363,7 @@ fn soul_k9_a_failed_turn_is_told_as_a_failure_next_turn() {
     let later: Vec<&Value> = run["turns"].as_array().unwrap().iter().filter(|turn| turn["round"].as_u64() > Some(1)).collect();
     assert!(!later.is_empty(), "{}", run["turns"]);
     for turn in later {
-        assert_eq!(turn["report"]["last_outcome"]["told"], json!(["- Nothing reached the room, and nothing he meant last time happened: the turn broke off, not by his choice."]), "{turn}");
+        assert_eq!(turn["report"]["last_outcome"]["told"], json!(["- Nothing he meant last time happened: the wake broke off, not by his choice."]), "{turn}");
     }
 }
 

@@ -8,8 +8,8 @@
 //!
 //! The Projector shows her self and her room: her persona state and what the mouth showed. It reads her Mind for one thing
 //! only, what moved in her domain lately (`domain`, map 16.22.2): her stewardships and campaigns through her read door, her
-//! repos' pull requests on the forge, rendered by code as news, never as a task. Anything else she reads is the
-//! Interpreter's read tools' (C3b), when wondering leads to reading.
+//! repos' pull requests on the forge, rendered by code as news, never as a task. Anything else she reads is her agent's `read`
+//! tool's (`agent::read`).
 //!
 //! `project` is the experiment tool over both (`mind-persona project`): what Select would build from her real or a
 //! hypothetical state, what the Projector would narrate, and with `Through::Persona` what she would answer in her own
@@ -53,8 +53,9 @@ pub use read::{LiveReads, ReadFailure, ReadFixture, ReadRequest, ReadSource};
 pub use select::TurnKind;
 pub(crate) use commit::{Applied, Heard, apply as apply_commit};
 pub(crate) use interpret::{deltas as interpret, people as people_named};
-pub(crate) use turn::{Taken, decided, failed_run, history};
-pub(crate) use wake::{Waked, wake};
+pub(crate) use turn::{Taken, decided, failed, failed_run, history, is_wake};
+pub(crate) use agent::say::{Mouth, settle_handed};
+pub(crate) use wake::{Fault, Waked, wake};
 pub use tuning::{TUNING_FILE, TUNING_ROOT};
 pub(crate) use tuning::load as load_tuning;
 pub(crate) use select::People;
@@ -159,19 +160,32 @@ pub struct Organs<'a> {
 }
 
 /// One thing she can do this turn, typed by what it does (map 16.6, 16.18). Derived by `affordances` from what the turn
-/// actually holds, never written in state or in guidance, so she is never told she can do what this turn cannot. What she
-/// does in the world is the agent's (map 16.38), and the Projector is told none of it.
+/// actually holds, never written in state or in guidance, so she is never told she can do what this turn cannot: the room
+/// that was read, and the tools her agent holds this wake (map 16.38.4), named by their definitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Affordance {
     /// The room reaches her as typed lines: the mouth's `RoomLine` carries text only, and Select renders no images.
     Perceive,
+    Say,
+    Read,
+    Shell,
+    RequestTool,
 }
 
 /// What this turn can do, from what it holds: `Perceive` when the room was read (a harness fixture's and the simulated
-/// room's always are). A failed read, or no mouth, and no room reaches her.
-pub(crate) fn affordances(read: bool) -> Vec<Affordance> {
-    if read { vec![Affordance::Perceive] } else { Vec::new() }
+/// room's always are), and one affordance for each tool her agent holds, by the tool's name. A failed read, or no mouth, and no
+/// room reaches her; a name no affordance knows is not one.
+pub(crate) fn affordances(read: bool, tools: &[String]) -> Vec<Affordance> {
+    let mut can = if read { vec![Affordance::Perceive] } else { Vec::new() };
+    can.extend(tools.iter().filter_map(|tool| match tool.as_str() {
+        "say" => Some(Affordance::Say),
+        "read" => Some(Affordance::Read),
+        "shell" => Some(Affordance::Shell),
+        "request_tool" => Some(Affordance::RequestTool),
+        _ => None,
+    }));
+    can
 }
 
 /// How far a render runs: the Projector's narration, or on through the Persona stage to her prose. A wake runs both,
@@ -215,10 +229,11 @@ pub struct Request {
     /// The events the heartbeat woke her for (`heartbeat::woken_for`; a simulation's, the lines its floor gave her): said to her,
     /// as the wake that named her decided, whoever they were and in whatever room.
     pub woken_for: Vec<String>,
-    /// The record of her last turn, which her packet opens with what came of (`outcome::outcome_of`): the Interpreter's
-    /// decision under `interpreter` and the receipts of the lines that went out under `posted`, or `failed`. Read from her
-    /// records (`turn::history`); a harness run takes a fixture's (`--last-outcome`).
-    pub last_outcome: Option<Value>,
+    /// The rows of her trace she is told at this wake, which her packet opens with (`outcome::told`, rendered by
+    /// `outcome::outcome_of`): read from her records (`turn::history`); a harness run takes a fixture's (`--told`).
+    pub told: Vec<Value>,
+    /// The names of the tools her agent holds this wake: what she can do, in her body section (`affordances`).
+    pub tools: Vec<String>,
     /// When she last woke: her domain's window opens there, held to at least a day and at most a week (map 16.22.2). Read
     /// from her records (`turn::history`); none is a week.
     pub last_wake: Option<DateTime<Utc>>,
@@ -343,7 +358,6 @@ fn packet_json(packet: &Packet) -> Value {
         "name": packet.name,
         "voice": packet.voice,
         "affordances": packet.affordances,
-        "amendable": packet.amendable,
         "quotable": packet.quotable,
         "memories": packet.memories,
         "domain": packet.domain,
@@ -452,14 +466,14 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
     let people = People { operators: &request.operators, minds: &request.minds, own_sender: &request.own_sender };
     // Freshness, her own recent words and what came of her last turn come from trace v2, which the commit writes (C3c);
     // until then only what the caller carried from earlier turns of its own.
-    let history = History { recent: request.recent.clone(), last: request.last_outcome.as_ref().and_then(outcome::outcome_of), ..History::default() };
+    let history = History { recent: request.recent.clone(), last: outcome::outcome_of(&request.told), ..History::default() };
     let names = domain::Names::of(&state, &people, &request.instance);
     let (digest, domain_report) = read_domain(organs.domain, request.last_wake, now, &names);
     let inputs = Inputs { kind: request.kind, state: &state, room: &room, history: &history, observation: None, people, now, seed: request.seed, affordances: &[], domain: digest.as_ref(), exchange: None };
     // Her side of this conversation, from her turn records (K26).
     let exchange = turn_room(&inputs).map(|here| exchange::exchange_of(&request.records, here, now, select::forms(&state)));
     let inputs = Inputs { exchange: exchange.as_ref(), ..inputs };
-    let can = affordances(room_report["read"] == true);
+    let can = affordances(room_report["read"] == true, &request.tools);
     let inputs = Inputs { affordances: &can, ..inputs };
 
     let mut report = json!({
