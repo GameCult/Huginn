@@ -1,6 +1,8 @@
-//! The swarm in one simulated room (`mind-persona project --simulate <plan>`): up to eight personas take turns, each turn
-//! one `project` through the Persona stage, and each one's drafts the Interpreter sends join the room as from her Matrix id, so the
-//! next one hears them.
+//! The swarm in one simulated room (`mind-persona project --simulate <plan>`): up to eight personas take turns, each turn one
+//! wake (`wake`: the Projector and the Persona) and then the Interpreter step the drain takes after a completed wake
+//! (`interpret_and_put`: one call over her narration and prose, its deltas applied and put once), against that Mind's in-run
+//! copy of her state. Nothing speaks in a wake (her agent does, and none runs here), so the room holds only the script's lines;
+//! the report counts what the Interpreter changed instead.
 //!
 //! Who wakes is the heartbeat's: `heartbeat::wakes` over each persona's addressee as the
 //! heartbeat's addressing table holds it (her stewarded projects' names included) when the plan names the table. The
@@ -12,17 +14,14 @@
 //! her again next round: no line is seen without a turn that read it. The turns of a round go in an order drawn from
 //! the seed, each against the room as it stands at that turn.
 //!
-//! What came of each of her turns opens her next packet (map 16.16): the run keeps each turn's record, as her trace live
-//! (`turn::take`: the Interpreter's decision and the lines the room appended for her), and her next turn reads her
-//! what she is told from them (`turn::history`); a failed turn's record is a failure. When she adds to a line of hers (map 16.17), the room is the
-//! actuator, as the mouth will be live (B1): it appends `EDIT_MARK` and her draft to that line itself, wakes no one, and
-//! records a receipt in her turn's record. When a line of hers replies to another (map 16.20.8 (D), K20), the room records
-//! the relation by the replied line's event, as the mouth will live (Bifrost B3), and refuses one not in the line's room;
-//! every view after it shows the replied line, with who said it, above hers.
+//! What came of each of her turns opens her next packet (map 16.16): the run keeps each turn's record and the Interpreter's
+//! receipt row, as her trace live, and her next turn reads what she is told from them (`turn::history`); a failed turn's
+//! record is a failure, and an Interpreter that kept nothing is told as not kept.
 //!
-//! Her state moves during a run only by the commit's applier (`commit::apply`, map 16.35.3), on each Mind's in-run copy,
-//! from her turn's record and its receipts, as live C3c's commit will apply them: the memories she writes and settles
-//! (map 16.35.4). The report lists them per turn, and counts them per Mind with her short-term size at the run's end.
+//! Her state moves during a run only by the Interpreter's deltas, applied by the commit's applier (`commit::apply`) and put to
+//! her in-run copy (`InRun`, which refuses a stale put as the daemon does), as the drain puts them live. The review room
+//! is taken as named, so identity changes are made as they would be where people see them; nothing is posted. The report
+//! lists per wake the deltas by family, the intentions added or readied, the identity changes and what the guards refused.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -31,6 +30,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
+use eureka_pipeline::Slug;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -41,7 +41,7 @@ use super::select::Draw;
 use super::tuning;
 use super::turn::{history, last_wake};
 use super::wake;
-use super::{DomainFacts, DomainSource, MouthReader, Organs, ReadFixture, ReadSource, Request, Through, TurnKind};
+use super::{DomainFacts, DomainSource, MouthReader, Organs, PersonaSource, PersonaStore, Put, ReadFixture, ReadSource, Request, Through, TurnKind, heard_of, interpret_and_put};
 use crate::address::{Addressee, is_for, localpart};
 use crate::chat_client::ChatPending;
 use crate::heartbeat::{Addressing, DEFAULT_BEAT_S, EXCHANGE_MINUTES, FactLine, FileStore, Hearer, HeartbeatView, LineFacts, Speaker, WakeCause, addressed_by_member, claimed, floor_to, line_facts, wakes};
@@ -170,12 +170,49 @@ impl MouthReader for View<'_> {
     }
 }
 
-struct Names<'a>(&'a Addressee);
+struct Names<'a>(&'a [Addressee]);
 
 impl HeartbeatView for Names<'_> {
     fn addressing(&self) -> Result<Option<Addressing>> {
-        Ok(Some(Addressing { minds: vec![self.0.clone()] }))
+        Ok(Some(Addressing { minds: self.0.to_vec() }))
     }
+}
+
+/// One Mind's state in one run: the copy the Interpreter's put changes, refusing a put under a stale `updatedAt` as the daemon does.
+struct InRun(RefCell<Value>);
+
+impl PersonaSource for InRun {
+    fn persona(&self) -> Result<(Value, String)> {
+        let state = self.0.borrow().clone();
+        let receipt = state["updatedAt"].as_str().unwrap_or_default().to_owned();
+        Ok((state, receipt))
+    }
+}
+
+impl PersonaStore for InRun {
+    fn put(&self, state: &Value, expected_updated_at: Option<&str>, _session: &str) -> Result<Put> {
+        let mut held = self.0.borrow_mut();
+        if expected_updated_at != held["updatedAt"].as_str() {
+            return Ok(Put::Stale);
+        }
+        *held = state.clone();
+        Ok(Put::Committed)
+    }
+}
+
+/// What one Interpreter row did, as the report names it: the deltas by `family change`, her intentions it added, readied or
+/// dropped with their words from her state after it, the identity fields it changed, and what the guards refused with why.
+fn done(row: &Value, after: &Value) -> Value {
+    let changes = || row["applied"].as_array().into_iter().flatten();
+    let mut deltas: BTreeMap<String, usize> = BTreeMap::new();
+    for change in changes() {
+        *deltas.entry(format!("{} {}", change["family"].as_str().unwrap_or_default(), change["change"].as_str().unwrap_or_default())).or_insert(0) += 1;
+    }
+    let words = |id: &str| after["candidateActions"]["actions"].as_array().into_iter().flatten().find(|action| action["id"] == id).and_then(|action| action["summary"].as_str()).unwrap_or_default().to_owned();
+    let intentions: Vec<Value> = changes().filter(|change| change["family"] == "intend").map(|change| json!({ "change": change["change"], "id": change["id"], "words": words(change["id"].as_str().unwrap_or_default()) })).collect();
+    let identity: Vec<&Value> = changes().filter(|change| change["family"] == "self" && change["change"] == "identity").map(|change| &change["id"]).collect();
+    let refused: Vec<String> = row["refused"].as_array().into_iter().flatten().map(|refusal| format!("{}: {}", refusal["family"].as_str().unwrap_or_default(), refusal["reason"].as_str().map_or_else(|| refusal["reason"].to_string(), str::to_owned))).collect();
+    json!({ "status": row["status"], "deltas": deltas, "intentions": intentions, "identity": identity, "refused": refused })
 }
 
 fn speaker(line: &Line, member: &Member, operators: &[String], cast: &[String]) -> Speaker {
@@ -279,9 +316,9 @@ pub fn simulate(harness: &Harness, plan_path: &Path) -> Result<String> {
         bail!("a simulation needs rounds, repeats, a room and a positive round_minutes");
     }
     let base = plan_path.parent().unwrap_or(Path::new("."));
-    let mut members = cast_of(&plan, base)?;
+    let members = cast_of(&plan, base)?;
     let group_state = tuning::load(&harness.tuning).map(|loaded| loaded.tuning.select.group_state).ok();
-    let runs: Vec<Value> = (0..plan.repeats).map(|repeat| run(harness, &plan, &mut members, repeat)).collect::<Result<_>>()?;
+    let runs: Vec<Value> = (0..plan.repeats).map(|repeat| run(harness, &plan, &members, repeat)).collect::<Result<_>>()?;
     Ok(markdown(plan_path, &plan, &members, group_state, &runs))
 }
 
@@ -327,9 +364,16 @@ fn cast_of(plan: &SimFile, base: &Path) -> Result<Vec<Member>> {
     Ok(members)
 }
 
-fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize) -> Result<Value> {
+fn run(harness: &Harness, plan: &SimFile, members: &[Member], repeat: usize) -> Result<Value> {
     let seed = plan.seed.wrapping_add(repeat as u64);
     let cast: Vec<String> = members.iter().map(|member| member.entry.id.clone()).collect();
+    let addressees: Vec<Addressee> = members.iter().map(|member| member.addressee.clone()).collect();
+    // Each Mind's state as this run moves it: the one the wake reads and the Interpreter's put changes.
+    let held: Vec<InRun> = members.iter().map(|member| InRun(RefCell::new(member.state.clone()))).collect();
+    let interpreter = match harness.model {
+        Some(model) => Some((model, tuning::load(&harness.tuning)?.tuning.interpreter.model)),
+        None => None,
+    };
     let at_round = |round: usize| plan.start + Duration::minutes(plan.round_minutes * round as i64);
     let mut lines: Vec<Line> = Vec::new();
     // Per line: the round, and the cause of the turn that spoke it (none for a script line).
@@ -436,7 +480,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
             let request = Request {
                 instance: localpart(&id).to_owned(),
                 kind,
-                state: Some(member.state.clone()),
+                state: Some(held[at].0.borrow().clone()),
                 rooms: vec![here.clone()],
                 seed: seed.wrapping_mul(1_000_003).wrapping_add(counter),
                 renders: Some(1),
@@ -461,7 +505,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
             let room = RefCell::new(std::mem::take(&mut lines));
             let waked = {
                 let view = View { lines: &room, viewer: &id, rooms: &member.rooms, seen: &seen[at] };
-                let names = Names(&member.addressee);
+                let names = Names(&addressees);
                 let reads = member.entry.reads.as_ref().map(|recorded| CastReads { recorded, domain: member.entry.domain.as_ref() });
                 let organs = Organs { persona: None, chat: Some(&view), addressing: Some(&names), model: harness.model, domain: member.entry.domain.as_ref().map(|facts| facts as &dyn DomainSource), reads: reads.as_ref().map(|reads| reads as &dyn ReadSource) };
                 wake(&organs, &request, now)?
@@ -481,13 +525,30 @@ fn run(harness: &Harness, plan: &SimFile, members: &mut [Member], repeat: usize)
             let line: Option<String> = None;
             let outcome = if failed.is_some() { "failed" } else { "silent" };
             let (how, by) = why.map_or((None, vec![]), |why| (why.how, why.by));
-            let turn = json!({ "round": round, "persona": member.entry.name, "id": id, "woke": cause, "how": how, "addressed_by": by, "kind": kind, "room": here, "outcome": outcome, "failed": failed, "said": line, "report": waked.report });
+            let mut turn = json!({ "round": round, "persona": member.entry.name, "id": id, "woke": cause, "how": how, "addressed_by": by, "kind": kind, "room": here, "outcome": outcome, "failed": failed, "said": line, "report": waked.report });
             let seq = records[at].len();
             records[at].push(json!({ "key": key, "seq": seq, "room": here, "held": [], "narration": waked.narration, "prose": waked.prose, "usage": waked.usage, "selected": waked.report["renders"][0]["selected"], "status": if failed.is_none() { "completed" } else { "failed" }, "failed": failed, "at": now.to_rfc3339() }));
+            // The Interpreter, as the drain takes it after a completed wake: the same call and put (`interpret_and_put`) against her
+            // in-run copy, its receipt a row of her trace that her next wake is told from (`outcome::told`).
+            if failed.is_none()
+                && let (Some((model, model_name)), Some(narration), Some(prose)) = (interpreter.as_ref(), waked.narration.as_deref(), waked.prose.as_deref())
+            {
+                let before = held[at].0.borrow().clone();
+                let heard = heard_of(&before, &waked.report["packet"], &here, [], &plan.operators, &cast, true, narration, prose);
+                let made = interpret_and_put(*model, model_name, &format!("{key}-i"), &held[at], &Slug(localpart(&id).to_owned()), &before, &heard, narration, prose, &key, now, &|| now, &|_| Ok(()));
+                let mut row = made.row;
+                row["seq"] = json!(records[at].len());
+                row["at"] = json!(now.to_rfc3339());
+                row["wake"] = json!(key);
+                turn["did"] = done(&row, &held[at].0.borrow());
+                turn["interpreter"] = row.clone();
+                records[at].push(row);
+            }
             turns.push(turn);
         }
     }
-    let metrics = metrics(members, &lines, &rounds_of, &causes, opening, &turns, plan.rounds);
+    let states: Vec<Value> = held.iter().map(|held| held.0.borrow().clone()).collect();
+    let metrics = metrics(members, &states, &lines, &rounds_of, &causes, opening, &turns, plan.rounds);
     let transcript: Vec<Value> = lines.iter().zip(&rounds_of).zip(&causes).map(|((line, round), cause)| json!({ "round": round, "room": line.room, "from": line.from, "name": line.name, "says": line.says, "mind": cast.contains(&line.from), "woke": cause })).collect();
     Ok(json!({ "repeat": repeat + 1, "seed": seed, "transcript": transcript, "turns": turns, "metrics": metrics }))
 }
@@ -545,11 +606,11 @@ fn reply_chains(lines: &[Line], causes: &[Option<&str>], opening: usize, cast: &
     json!(out)
 }
 
-fn metrics(members: &[Member], lines: &[Line], rounds_of: &[usize], causes: &[Option<&str>], opening: usize, turns: &[Value], rounds: usize) -> Value {
+fn metrics(members: &[Member], states: &[Value], lines: &[Line], rounds_of: &[usize], causes: &[Option<&str>], opening: usize, turns: &[Value], rounds: usize) -> Value {
     let cast: Vec<&str> = members.iter().map(|member| member.entry.id.as_str()).collect();
     let outcome = |turn: &&Value, what: &str| turn["outcome"] == what;
     let mut per = BTreeMap::new();
-    for member in members {
+    for (index, member) in members.iter().enumerate() {
         let mine: Vec<&Value> = turns.iter().filter(|turn| turn["id"] == member.entry.id.as_str()).collect();
         let (spoke, silent, failed) = (mine.iter().filter(|turn| outcome(turn, "spoke")).count(), mine.iter().filter(|turn| outcome(turn, "silent")).count(), mine.iter().filter(|turn| outcome(turn, "failed")).count());
         let mut addressed = BTreeMap::new();
@@ -561,16 +622,27 @@ fn metrics(members: &[Member], lines: &[Line], rounds_of: &[usize], causes: &[Op
             }
         }
         let answered = spoke + silent;
-        // Her memories (map 16.35.13): written and resolved by the commit, refused by code or by the commit, and her
-        // short-term size when the run ended.
-        let count = |turn: &&Value, key: &str| turn["committed"][key].as_array().map_or(0, Vec::len);
-        let memories = json!({
-            "written": mine.iter().map(|turn| count(turn, "remembered")).sum::<usize>(),
-            "resolved": mine.iter().map(|turn| count(turn, "resolved")).sum::<usize>(),
-            "refused": mine.iter().map(|turn| count(turn, "refused") + turn["report"]["renders"][0]["interpreter"]["memory_refused"].as_array().map_or(0, Vec::len)).sum::<usize>(),
-            "short_term_at_end": member.state["thoughtMemory"]["shortTerm"].as_array().map_or(0, Vec::len),
+        // What the Interpreter did to her over the run: its calls and the ones that kept nothing, the deltas by `family change`,
+        // her intentions added and readied, her identity changes, the items the guards refused, and her short-term size at the end.
+        let interpreted: Vec<&Value> = mine.iter().map(|turn| &turn["did"]).filter(|did| did.is_object()).collect();
+        let mut deltas: BTreeMap<&str, u64> = BTreeMap::new();
+        for did in &interpreted {
+            for (what, count) in did["deltas"].as_object().into_iter().flatten() {
+                *deltas.entry(what.as_str()).or_insert(0) += count.as_u64().unwrap_or(0);
+            }
+        }
+        let intentions = |change: &str| interpreted.iter().flat_map(|did| did["intentions"].as_array().into_iter().flatten()).filter(|intention| intention["change"] == change).count();
+        let interpreter = json!({
+            "calls": mine.iter().filter(|turn| turn["interpreter"].is_object()).count(),
+            "kept_nothing": interpreted.iter().filter(|did| did["status"] != "ok").count(),
+            "deltas": deltas,
+            "intentions_added": intentions("added"),
+            "intentions_ready": intentions("ready"),
+            "identity_changes": interpreted.iter().map(|did| did["identity"].as_array().map_or(0, Vec::len)).sum::<usize>(),
+            "refused": interpreted.iter().map(|did| did["refused"].as_array().map_or(0, Vec::len)).sum::<usize>(),
+            "short_term_at_end": states[index]["thoughtMemory"]["shortTerm"].as_array().map_or(0, Vec::len),
         });
-        per.insert(member.entry.name.clone(), json!({ "turns": mine.len(), "messages": spoke, "failed": failed, "silence_rate": if answered == 0 { Value::Null } else { json!(silent as f64 / answered as f64) }, "addressed": addressed, "memories": memories }));
+        per.insert(member.entry.name.clone(), json!({ "turns": mine.len(), "messages": spoke, "failed": failed, "silence_rate": if answered == 0 { Value::Null } else { json!(silent as f64 / answered as f64) }, "addressed": addressed, "interpreter": interpreter }));
     }
     let half = rounds.div_ceil(2);
     let spoken_by = |keep: Keep| -> BTreeMap<String, String> {
@@ -616,13 +688,7 @@ fn metrics(members: &[Member], lines: &[Line], rounds_of: &[usize], causes: &[Op
         "narrations": overlaps.len(),
     });
     // Every Interpreter call of every wake, by its output (K66, map 16.34.4): how many came within a quarter of the cap.
-    let interpreter_calls: Vec<u64> = turns
-        .iter()
-        .flat_map(|turn| {
-            let decision = &turn["report"]["renders"][0]["interpreter"];
-            decision["calls"].as_array().into_iter().flatten().chain(decision["later_failed"]["calls"].as_array().into_iter().flatten()).map(|call| call["usage"]["output_tokens"].as_u64().unwrap_or(0)).collect::<Vec<_>>()
-        })
-        .collect();
+    let interpreter_calls: Vec<u64> = turns.iter().filter(|turn| turn["interpreter"].is_object()).map(|turn| turn["interpreter"]["usage"]["output_tokens"].as_u64().unwrap_or(0)).collect();
     let near_cap = interpreter_calls.iter().filter(|out| **out * 4 > u64::from(MAX_OUTPUT_TOKENS) * 3).count();
     json!({
         "interpreter_calls": { "calls": interpreter_calls.len(), "over_three_quarters_of_cap": near_cap, "cap": MAX_OUTPUT_TOKENS },
@@ -667,30 +733,22 @@ fn transcript_line(line: &Value) -> String {
     format!("- r{} {} **{who}**{woke}: {}", line["round"], line["room"].as_str().unwrap_or_default(), one_line(line["says"].as_str().unwrap_or_default()))
 }
 
-/// Her memories of a turn, as the report shows them (map 16.35.8): the memories the Interpreter was listed, by id; what
-/// the commit wrote and settled; and what code or the commit refused, with why. Nothing when the turn touched none.
-fn memory_markdown(out: &mut String, decision: &Value, committed: &Value) {
-    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
-    let (listed, written, settled) = (list(&decision["memories"]), list(&committed["remembered"]), list(&committed["resolved"]));
-    let refused: Vec<Value> = list(&decision["memory_refused"]).into_iter().chain(list(&committed["refused"])).collect();
-    if listed.is_empty() && written.is_empty() && settled.is_empty() && refused.is_empty() {
-        return;
+/// What the Interpreter did after one wake, in words: the deltas by family, the intentions added or readied with their words,
+/// the identity fields changed and what the guards refused with why. Nothing when no Interpreter ran.
+fn interpreter_words(did: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let deltas: Vec<String> = did["deltas"].as_object().into_iter().flatten().map(|(what, count)| format!("{what} x{count}")).collect();
+    out.push(format!("deltas: {}", if deltas.is_empty() { "none".to_owned() } else { deltas.join(", ") }));
+    for intention in did["intentions"].as_array().into_iter().flatten() {
+        out.push(format!("intention {} (`{}`): {}", intention["change"].as_str().unwrap_or_default(), intention["id"].as_str().unwrap_or_default(), one_line(intention["words"].as_str().unwrap_or_default())));
     }
-    let _ = writeln!(out, "Memories:\n");
-    for memory in &listed {
-        let _ = writeln!(out, "- listed {} (`{}`): {}", memory["id"].as_str().unwrap_or_default(), memory["entry"].as_str().unwrap_or_default(), one_line(memory["words"].as_str().unwrap_or_default()));
+    for field in did["identity"].as_array().into_iter().flatten() {
+        out.push(format!("identity changed: {}", field.as_str().unwrap_or_default()));
     }
-    for entry in &written {
-        let _ = writeln!(out, "- remembered `{}` ({}): {}", entry["id"].as_str().unwrap_or_default(), entry["tags"].as_array().map(|tags| tags.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default(), one_line(entry["summary"].as_str().unwrap_or_default()));
+    for refusal in did["refused"].as_array().into_iter().flatten() {
+        out.push(format!("guard refused {}", refusal.as_str().unwrap_or_default()));
     }
-    for entry in &settled {
-        let _ = writeln!(out, "- resolved `{}`: {}", entry["id"].as_str().unwrap_or_default(), one_line(entry["summary"].as_str().unwrap_or_default()));
-    }
-    for refusal in &refused {
-        let what = refusal["text"].as_str().or_else(|| refusal["memory"].as_str()).map_or_else(|| refusal["proposal"].to_string(), one_line);
-        let _ = writeln!(out, "- refused ({}): {what}", refusal["reason"].as_str().unwrap_or_default());
-    }
-    out.push('\n');
+    out
 }
 
 /// The packet's flags, as the report shows them (Soul's R5): the window her domain view shows and what it left out, the
@@ -715,7 +773,8 @@ fn flags_markdown(out: &mut String, turn: &Value) {
 fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: Option<bool>, runs: &[Value]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# Swarm simulation\n");
-    let _ = writeln!(out, "> **What came of her last turn opens her next packet.** Each persona's turn record (the Interpreter's decision and the lines the room appended for her) is carried to her next turn, as the commit's trace will carry it live; a turn's details show what she was told of it.\n");
+    let _ = writeln!(out, "> **What came of her last turn opens her next packet.** Each persona's turn record and the Interpreter's receipt row are carried to her next turn, as her trace carries them live; a turn's details show what she was told of it.
+");
     let _ = writeln!(out, "- plan: `{}`", plan_path.display());
     let _ = writeln!(out, "- cast: {}", members.iter().map(|member| format!("{} (`{}`, `{}`, names from {})", member.entry.name, member.entry.id, member.entry.state.display(), member.names_from)).collect::<Vec<_>>().join(", "));
     let _ = writeln!(out, "- rooms: {}; rounds: {}; repeats: {}; seed: {}; minutes a round: {}; she is in a room's exchange when she spoke there within {} min", plan.rooms.join(", "), plan.rounds, plan.repeats, plan.seed, plan.round_minutes, plan.exchange_minutes);
@@ -723,7 +782,7 @@ fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: O
     let _ = writeln!(out, "- own rooms (from the plan: neither the heartbeat's table nor `persona.env` records room ownership): {}", if owners.is_empty() { "none".to_owned() } else { owners.join("; ") });
     let _ = writeln!(out, "- wake: humans pace (`heartbeat::wakes`); beat: {}", if plan.beat_s == 0 { "off".to_owned() } else { format!("every {} s of simulated time, one Persona by `tempo::pick`", plan.beat_s) });
     let _ = writeln!(out, "- group state in the Projector's packet: {}", match group_state { Some(true) => "on", Some(false) => "off", None => "unknown (the tuning did not load)" });
-    let _ = writeln!(out, "- speech: the Interpreter's lines, each posted to its room; none is silence");
+    let _ = writeln!(out, "- the Interpreter runs after each wake that did not fail, the drain's call and put (`interpret_and_put`) against each Mind's in-run copy of her state, with the review room taken as named: its deltas move her state for the run's later wakes; nothing speaks in a wake, so the room holds the script's lines only");
     let _ = writeln!(out, "- wakes are counted per wake, by its strongest cause: addressed by a human, a human line, addressed by a Mind, a Mind's line (control only), the beat. A Mind-addressed wake's evidence is its strongest: a Matrix mention or reply, her id written as text, a name in the text");
     let _ = writeln!(out, "- silence rate is per woken turn that did not fail; a failed call is counted apart. Reply chains are per room: Mind lines spoken in turns another Mind's line woke, in a row");
     let _ = writeln!(out, "- convergence is the mean pairwise cosine of speakers' word counts (lexical, cheap); work-talk share is a lexical heuristic over a fixed word list, not a classifier");
@@ -753,13 +812,17 @@ fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: O
         let _ = writeln!(out, "- work-talk share of Mind lines (heuristic): {}", number(&metrics["work_talk_share"]));
         let narration = &metrics["narration"];
         let _ = writeln!(out, "- narrations: {}; mean lexical overlap with what she heard {}; over {OVERLAP_FLAG}: {}; offering her options {}\n", narration["narrations"], number(&narration["mean_heard_overlap"]), narration["high_overlap"], narration["offers_options"]);
-        let _ = writeln!(out, "| persona | wakes | messages | failed | silence rate | addressed | memories written | resolved | refused | short-term at end |\n|---|---|---|---|---|---|---|---|---|---|");
+        let _ = writeln!(out, "| persona | wakes | messages | failed | silence rate | addressed | Interpreter calls | kept nothing | intentions added | intentions ready | identity changes | guard refusals | short-term at end |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|");
         if let Some(personas) = metrics["personas"].as_object() {
             for (name, row) in personas {
                 let named = row["addressed"].as_object().map(|map| map.iter().map(|(who, count)| format!("{who} {count}")).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-                let memories = &row["memories"];
-                let _ = writeln!(out, "| {name} | {} | {} | {} | {} | {named} | {} | {} | {} | {} |", row["turns"], row["messages"], row["failed"], number(&row["silence_rate"]), memories["written"], memories["resolved"], memories["refused"], memories["short_term_at_end"]);
+                let i = &row["interpreter"];
+                let _ = writeln!(out, "| {name} | {} | {} | {} | {} | {named} | {} | {} | {} | {} | {} | {} | {} |", row["turns"], row["messages"], row["failed"], number(&row["silence_rate"]), i["calls"], i["kept_nothing"], i["intentions_added"], i["intentions_ready"], i["identity_changes"], i["refused"], i["short_term_at_end"]);
             }
+        }
+        let _ = writeln!(out, "\n### Interpreter by wake\n\n| round | persona | woke | status | what it did |\n|---|---|---|---|---|");
+        for turn in run["turns"].as_array().into_iter().flatten().filter(|turn| turn["interpreter"].is_object()) {
+            let _ = writeln!(out, "| {} | {} | {} | {} | {} |", turn["round"], turn["persona"].as_str().unwrap_or_default(), turn["woke"].as_str().unwrap_or_default(), turn["interpreter"]["status"].as_str().unwrap_or_default(), interpreter_words(&turn["did"]).join("; ").replace('|', "/"));
         }
         let _ = writeln!(out, "\n### Wakes by round\n\n| round | addressed by a human | a human line | addressed by a Mind | a Mind's line | beat |\n|---|---|---|---|---|---|");
         for row in metrics["wakes_by_round"].as_array().into_iter().flatten() {
@@ -795,7 +858,10 @@ fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: O
                 }
                 let _ = writeln!(out, "Stimulus:\n\n````text\n{}\n````\n", report["packet"]["stimulus"].as_str().unwrap_or_default());
                 turn_markdown(&mut out, &report["renders"][0]);
-                memory_markdown(&mut out, &report["renders"][0]["interpreter"], &turn["committed"]);
+                if turn["interpreter"].is_object() {
+                    let _ = writeln!(out, "Interpreter ({}): {}
+", turn["interpreter"]["status"].as_str().unwrap_or_default(), interpreter_words(&turn["did"]).join("; "));
+                }
                 flags_markdown(&mut out, turn);
             }
             let _ = writeln!(out, "</details>\n");

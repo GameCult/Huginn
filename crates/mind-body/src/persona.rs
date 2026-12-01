@@ -21,7 +21,7 @@
 //! aside: one `set_aside` record, the line acked past, and her next wake is told so (`outcome`). A wake over several rooms strikes nothing.
 //! The heartbeat never acks.
 //!
-//! After a completed agent turn, the Interpreter reads her monologue and its deltas are put once (`put_applied`) under the `updatedAt` she was read
+//! After a completed agent turn, the Interpreter reads her monologue and its deltas are put once (`interpret::put_applied`) under the `updatedAt` she was read
 //! at, stamped at the put and later than the stored one (P5); its receipt, and the post of any identity change to the review room, are rows in her trace.
 //! Her agent acts from the same stream, never from the Interpreter's output (map 16.38.12). An Interpreter that fails after the agent acted fails nothing: its receipt says error and her state does not move. A failure of her agent's turn fails the
 //! wake as any stage's does: an outage the connector typed (unavailable, timed out, rate-limited, refused for her credit) strikes nothing.
@@ -40,11 +40,10 @@ use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use cultcache_rs::{CultCache, DatabaseEntry, SingleFileMessagePackBackingStore, decode_payload};
 use eureka_pipeline::{MemoryOrigin, Slug};
-use huginn_mind::persona::validate_document;
 use huginn_mind::{Faculty, HuginnMindResponse, MindRefusal, PersonaPutOutcome, PipelineProvenance};
 use serde_json::{Value, json};
 
-use crate::address::{Addressee, addresses, is_for, localpart};
+use crate::address::{Addressee, is_for, localpart, others_addressed};
 use crate::chat_client::{Basis, Chat, ChatDelivery, Form, TailLine};
 use crate::control::{ControlSource, Effective, HeldReason, derive};
 use crate::heartbeat::{HeartbeatView, Speaker, own_rooms, pending_facts, read_pending, wakes};
@@ -53,7 +52,7 @@ use crate::projection::agent::request_tool::RequestTool;
 use crate::projection::agent::say::{Say, Sent};
 use crate::projection::agent::shell::Shell;
 use crate::projection::agent::{Agent, Ended, day_ends, day_usd, Executor, FileSession, Steps, TraceLedger, Wake as AgentWake, instructions as agent_instructions, ready_intentions, step};
-use crate::projection::{Applied, DAY_CAP_HOLD, DomainSource, Fault, Heard, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Taken, Through, TurnKind, Waked, apply_commit, decided, failed as record_failed, history, interpret, is_wake, load_tuning, people_named, settle_handed, wake, own_addressee as heard_as};
+use crate::projection::{Applied, DAY_CAP_HOLD, DomainSource, Fault, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Through, TurnKind, Waked, decided, failed as record_failed, heard_of, history, interpret_and_put, is_wake, load_tuning, settle_handed, wake, own_addressee as heard_as};
 
 /// The admitting agent's name on what her Persona admitted; `self_run::inbox` still reads her briefs by it.
 pub const AGENT: &str = "mind-persona";
@@ -640,17 +639,8 @@ fn interpreted<C: Chat>(start: &Start<C>, instance: &Slug, state: &Value, waked:
     let config = &start.config;
     let (Some(narration), Some(prose)) = (waked.narration.as_deref(), waked.prose.as_deref()) else { return };
     let now = (start.clock)();
-    let packet = &waked.report["packet"];
-    let mut heard = Heard {
-        room: packet["room"].as_str().or(Some(room)).map(str::to_owned),
-        lines: packet["bodies"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).chain(deliveries.iter().filter(|delivery| held.contains(&delivery.event_id.as_str()) && delivery.sender != config.own_sender).map(|delivery| delivery.text.clone())).collect(),
-        people: vec![],
-        operators: config.operators.clone(),
-        minds: config.minds.clone(),
-        identity_visible: config.review_room.is_some(),
-    };
-    heard.people = packet["people"].as_array().into_iter().flatten().filter_map(|pair| pair[1].as_str()).map(|sender| heard.key_of(sender)).collect();
-    heard.people = people_named(state, &heard, narration, prose);
+    let held_lines = deliveries.iter().filter(|delivery| held.contains(&delivery.event_id.as_str()) && delivery.sender != config.own_sender).map(|delivery| delivery.text.clone());
+    let heard = heard_of(state, &waked.report["packet"], room, held_lines, &config.operators, &config.minds, config.review_room.is_some(), narration, prose);
     // A row takes its place in her trace when it is first written, and keeps it when it is rewritten.
     let row = |body: Value| {
         let mut row = json!({ "seq": place(&*start.trace), "at": now.to_rfc3339(), "wake": stem });
@@ -662,55 +652,50 @@ fn interpreted<C: Chat>(start: &Start<C>, instance: &Slug, state: &Value, waked:
         Err(fault) => return eprintln!("mind-persona: the Interpreter's model was not read: {fault:#}"),
     };
     let request = format!("{stem}-i{began_ms}");
-    let receipt = match interpret(start.model.as_ref(), &model, &request, state, &heard, narration, prose) {
-        Err(failed) => json!({ "kind": "interpreter", "status": "error", "put": "none", "error": failed.reason, "usage": failed.usage, "put_refused": true }),
-        Ok((deltas, usage)) => {
-            // The diff is written to her trace before each put, so a change is never put that nothing recorded to show: the record
-            // the last attempt wrote, or void when a later attempt had no identity change.
-            let diff_key = format!("{stem}-d");
-            let written: RefCell<Option<Value>> = RefCell::new(None);
-            let ahead = |applied: &Applied| -> std::result::Result<(), String> {
-                let earlier = written.borrow().clone();
-                let record = match (identity_record(config, instance, applied, &diff_key), earlier) {
-                    (Some(mut record), Some(earlier)) => {
-                        record["seq"] = earlier["seq"].clone();
-                        record["at"] = earlier["at"].clone();
-                        record["wake"] = json!(stem);
-                        record
-                    }
-                    (Some(record), None) => row(record),
-                    (None, Some(mut earlier)) => {
-                        earlier["status"] = json!("void");
-                        earlier
-                    }
-                    (None, None) => return Ok(()),
-                };
-                start.trace.record(&diff_key, &record).map_err(|fault| format!("the identity change was not recorded first, so nothing was put: {fault:#}"))?;
-                *written.borrow_mut() = Some(record);
-                Ok(())
-            };
-            match put_applied(&*start.persona, state, &Taken { deltas: &deltas, heard: &heard, instance }, stem, now, &*start.clock, &ahead) {
-                Ok(landed) => {
-                    if let Some(record) = written.borrow().clone().filter(|record| record["status"] == "pending") {
-                        post_identity(start, mouth, record);
-                    }
-                    json!({ "kind": "interpreter", "status": "ok", "put": landed.put, "applied": landed.applied.changes, "refused": landed.applied.refused, "pruned": landed.applied.pruned, "usage": usage })
-                }
-                Err(missed) => {
-                    // A put whose reply was lost may have committed: its record stays pending, and the next wake's `owed_identity`
-                    // settles it from her state. Only a put known not to have landed is voided.
-                    if let Some(mut record) = written.borrow().clone().filter(|record| record["status"] == "pending" && !missed.unknown) {
-                        record["status"] = json!("void");
-                        if let Err(fault) = start.trace.record(&diff_key, &record) {
-                            eprintln!("mind-persona: the identity record {diff_key} was not voided: {fault:#}");
-                        }
-                    }
-                    json!({ "kind": "interpreter", "status": "error", "put": "refused", "error": missed.why, "applied": missed.applied.changes, "refused": missed.applied.refused, "usage": usage, "put_refused": true })
+    // The diff is written to her trace before each put, so a change is never put that nothing recorded to show: the record
+    // the last attempt wrote, or void when a later attempt had no identity change.
+    let diff_key = format!("{stem}-d");
+    let written: RefCell<Option<Value>> = RefCell::new(None);
+    let ahead = |applied: &Applied| -> std::result::Result<(), String> {
+        let earlier = written.borrow().clone();
+        let record = match (identity_record(config, instance, applied, &diff_key), earlier) {
+            (Some(mut record), Some(earlier)) => {
+                record["seq"] = earlier["seq"].clone();
+                record["at"] = earlier["at"].clone();
+                record["wake"] = json!(stem);
+                record
+            }
+            (Some(record), None) => row(record),
+            (None, Some(mut earlier)) => {
+                earlier["status"] = json!("void");
+                earlier
+            }
+            (None, None) => return Ok(()),
+        };
+        start.trace.record(&diff_key, &record).map_err(|fault| format!("the identity change was not recorded first, so nothing was put: {fault:#}"))?;
+        *written.borrow_mut() = Some(record);
+        Ok(())
+    };
+    let made = interpret_and_put(start.model.as_ref(), &model, &request, &*start.persona, instance, state, &heard, narration, prose, stem, now, &*start.clock, &ahead);
+    match &made.put {
+        Some(Ok(_)) => {
+            if let Some(record) = written.borrow().clone().filter(|record| record["status"] == "pending") {
+                post_identity(start, mouth, record);
+            }
+        }
+        // A put whose reply was lost may have committed: its record stays pending, and the next wake's `owed_identity`
+        // settles it from her state. Only a put known not to have landed is voided.
+        Some(Err(missed)) => {
+            if let Some(mut record) = written.borrow().clone().filter(|record| record["status"] == "pending" && !missed.unknown) {
+                record["status"] = json!("void");
+                if let Err(fault) = start.trace.record(&diff_key, &record) {
+                    eprintln!("mind-persona: the identity record {diff_key} was not voided: {fault:#}");
                 }
             }
         }
-    };
-    if let Err(fault) = start.trace.record(&format!("{stem}-i"), &row(receipt)) {
+        None => {}
+    }
+    if let Err(fault) = start.trace.record(&format!("{stem}-i"), &row(made.row)) {
         eprintln!("mind-persona: the Interpreter's receipt was not appended: {fault:#}");
     }
 }
@@ -809,63 +794,6 @@ fn speaker(config: &Config, delivery: &ChatDelivery) -> Speaker {
     }
 }
 
-/// The `updatedAt` a put carries: the time of the put, and strictly later than the one stored, which the daemon requires
-/// (P5). A write by Self or Life during her turn is stamped after the turn began, so the turn's own start time would be
-/// refused.
-fn stamp_after(now: DateTime<Utc>, stored: Option<&str>) -> String {
-    let floor = stored.and_then(|text| DateTime::parse_from_rfc3339(text).ok()).map(|at| at.with_timezone(&Utc) + chrono::Duration::milliseconds(1));
-    floor.map_or(now, |floor| now.max(floor)).to_rfc3339()
-}
-
-/// A put that landed: what was applied, and how the put went (`committed`, or `stale_reapplied` when
-/// her state moved under it and the same deltas were applied to the state as it then stood).
-pub(crate) struct Landed {
-    pub applied: Applied,
-    pub put: &'static str,
-}
-
-/// A put that did not land: what the last attempt would have applied, and why nothing was put.
-pub(crate) struct Missed {
-    pub applied: Applied,
-    pub why: String,
-    /// The put's own call failed, so whether the store committed is not known; a refusal or a stale answer is known not to have.
-    pub unknown: bool,
-}
-
-/// The deltas of `turn` applied to her state and put under the `updatedAt` she was read at (`read`, the state the wake began
-/// from). Each attempt applies, stamps (P5), validates the whole document against the schema and only then puts: a state the
-/// schema refuses is never put. A stale put reads her again and applies the same deltas to the state as it stands, so what Self
-/// or Life put in between survives, and puts once more.
-fn put_applied(store: &dyn PersonaStore, read: &Value, turn: &Taken, key: &str, now: DateTime<Utc>, clock: &dyn Fn() -> DateTime<Utc>, ahead: &dyn Fn(&Applied) -> std::result::Result<(), String>) -> std::result::Result<Landed, Missed> {
-    let attempt = |from: &Value| -> (std::result::Result<Value, String>, Applied) {
-        let (mut next, applied) = apply_commit(from, turn.deltas, turn.heard, key, now);
-        next["updatedAt"] = json!(stamp_after(clock(), from.get("updatedAt").and_then(Value::as_str)));
-        match validate_document(turn.instance, &next) {
-            Ok(_) => (Ok(next), applied),
-            Err(refusal) => (Err(format!("the schema refuses the state: {refusal}")), applied),
-        }
-    };
-    let (next, applied) = attempt(read);
-    let next = next.map_err(|why| Missed { applied: applied.clone(), why, unknown: false })?;
-    ahead(&applied).map_err(|why| Missed { applied: applied.clone(), why, unknown: false })?;
-    match store.put(&next, read.get("updatedAt").and_then(Value::as_str), key) {
-        Ok(Put::Committed) => return Ok(Landed { applied, put: "committed" }),
-        Ok(Put::Stale) => {}
-        Ok(Put::Refused(why)) => return Err(Missed { applied, why, unknown: false }),
-        Err(fault) => return Err(Missed { applied, why: format!("{fault:#}"), unknown: true }),
-    }
-    let (fresh, _) = store.persona().map_err(|fault| Missed { applied: applied.clone(), why: format!("her state was not read again: {fault:#}"), unknown: false })?;
-    let (next, applied) = attempt(&fresh);
-    let next = next.map_err(|why| Missed { applied: applied.clone(), why, unknown: false })?;
-    ahead(&applied).map_err(|why| Missed { applied: applied.clone(), why, unknown: false })?;
-    match store.put(&next, fresh.get("updatedAt").and_then(Value::as_str), key) {
-        Ok(Put::Committed) => Ok(Landed { applied, put: "stale_reapplied" }),
-        Ok(Put::Stale) => Err(Missed { applied, why: "stale again".to_owned(), unknown: false }),
-        Ok(Put::Refused(why)) => Err(Missed { applied, why, unknown: false }),
-        Err(fault) => Err(Missed { applied, why: format!("{fault:#}"), unknown: true }),
-    }
-}
-
 /// The newest `last` records of her trace as JSON lines, oldest first. Read-only.
 pub fn trace_lines(trace: &dyn TraceView, last: usize) -> Result<Vec<String>> {
     let records = trace.records()?;
@@ -913,13 +841,7 @@ struct Addressees {
 #[allow(dead_code, reason = "kept for the three-stage turn (map C2 keep list): its first caller removes this allow")]
 fn addressees(own: &Addressee, addressing: &[Addressee], delivery: &ChatDelivery, names: &BTreeMap<&str, &str>) -> Addressees {
     let to_you = is_for(own, delivery);
-    let mut ids: Vec<&str> = delivery.mentions.iter().map(String::as_str).filter(|id| *id != own.matrix_id()).collect();
-    for row in addressing {
-        let id = row.matrix_id();
-        if id != own.matrix_id() && id != delivery.sender && !ids.contains(&id) && addresses(row, delivery) {
-            ids.push(id);
-        }
-    }
+    let ids = others_addressed(own, addressing, delivery);
     Addressees { to_you, others: ids.into_iter().map(|id| names.get(id).copied().unwrap_or(id).to_string()).collect() }
 }
 

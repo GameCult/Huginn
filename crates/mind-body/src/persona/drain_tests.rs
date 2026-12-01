@@ -17,7 +17,7 @@ use model_connector::{InputItem, StopReason};
 use crate::chat_client::{ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, ChatPending, ChatRead, ChatSendReceipt, ChatSendRequest, Form, Refusal};
 use crate::control::{ControlWriter, FileSource, SwarmWriter};
 use crate::projection::harness::tests::{Scripted, control};
-use crate::projection::{Answer, Failed, PersonaSource, Spent, StepRequest, Stepped, ToolCall, failed_run, is_wake};
+use crate::projection::{Answer, Failed, Heard, PersonaSource, Spent, StepRequest, Stepped, Taken, ToolCall, failed_run, is_wake, put_applied};
 use crate::testkit::at;
 
 const META: &str = "@meta:gamecult.org";

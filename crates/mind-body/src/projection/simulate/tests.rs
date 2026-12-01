@@ -89,9 +89,9 @@ fn silent() -> Scripted {
 fn run_plan(path: &Path, model: &dyn Model) -> (Vec<Member>, Value) {
     let plan: SimFile = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let base = path.parent().unwrap();
-    let mut members = cast_of(&plan, base).unwrap();
+    let members = cast_of(&plan, base).unwrap();
     let harness = Harness { instance: "eureka".into(), persona: None, model: Some(model), tuning: base.join("persona-tuning.toml") };
-    let run = run(&harness, &plan, &mut members, 0).unwrap();
+    let run = run(&harness, &plan, &members, 0).unwrap();
     (members, run)
 }
 
@@ -441,4 +441,40 @@ fn a_line_that_woke_her_is_said_to_her_in_the_packet_as_live_reads_it() {
     let stimulus = round_two["report"]["packet"]["stimulus"].as_str().unwrap();
     let said = stimulus.split("Said to ").nth(1).unwrap_or_default().split("Also in the room").next().unwrap_or_default();
     assert!(said.contains("hello everyone!"), "her exchange woke her; the line is said to her: {stimulus}");
+}
+
+/// A model whose Interpreter always answers with one intention.
+struct Intends;
+
+impl Model for Intends {
+    fn ask(&self, _request_id: &str, model: &str, prompt: &str, _schema: Option<&str>) -> std::result::Result<Answer, Failed> {
+        let text = if prompt.starts_with(PROJECTOR_OPENING) {
+            "The room is slow."
+        } else if prompt.starts_with("You are a private Interpreter.") {
+            r#"{"intend":{"add":[{"summary":"She means to say what the build did.","expires_in_hours":24,"readiness":"later"}]}}"#
+        } else {
+            "She watches the room."
+        };
+        Ok(Answer { text: text.into(), usage: Some(Spent { model: model.into(), input_tokens: 5, output_tokens: 3, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: None }) })
+    }
+}
+
+/// h6: the simulator takes the drain's Interpreter step after each wake that did not fail, moves her in-run state by its deltas,
+/// and the report counts and quotes what it did.
+#[test]
+fn the_interpreter_runs_after_each_wake_and_the_report_says_what_it_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = plan(dir.path(), 3, "");
+    let (members, run) = run_plan(&path, &Intends);
+    let turns = run["turns"].as_array().unwrap();
+    assert!(!turns.is_empty() && turns.iter().all(|turn| turn["interpreter"]["status"] == "ok"), "every wake was interpreted: {turns:?}");
+    assert_eq!(turns[0]["did"]["intentions"][0]["change"], "added");
+    assert!(turns[0]["did"]["intentions"][0]["words"].as_str().unwrap().contains("what the build did"), "{}", turns[0]["did"]);
+    let personas = run["metrics"]["personas"].as_object().unwrap();
+    assert!(personas.values().all(|persona| persona["interpreter"]["calls"] == persona["turns"] && persona["interpreter"]["intentions_added"] == persona["turns"]), "{personas:?}");
+    let plan_file: SimFile = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let report = markdown(&path, &plan_file, &members, None, &[run.clone()]);
+    assert!(report.contains("### Interpreter by wake") && report.contains("intention added") && report.contains("She means to say what the build did."), "{report}");
+    assert!(!report.contains("the Interpreter's lines, each posted"), "the header no longer claims a speech it does not run");
+    assert!(members.iter().all(|member| member.state["candidateActions"]["actions"].as_array().is_none_or(|actions| actions.iter().all(|action| action["customActionType"] != "intention"))), "a run moves its own copy, never the cast's");
 }

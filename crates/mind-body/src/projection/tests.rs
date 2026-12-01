@@ -2470,3 +2470,31 @@ fn the_body_lists_her_agents_tools() {
     }
     assert_eq!(select::turn_words(&affordances(true, &[]), select::forms(&state())), "this turn the room reaches her as typed lines");
 }
+
+/// h6: a line in her own room wakes her whoever it is for, and is said to her only when it is for her: one that names another
+/// Mind, or replies to one, or answers someone else, is said in her room. The one derivation is `address::others_addressed`.
+#[test]
+fn a_line_in_her_own_room_is_said_to_her_only_when_it_is_not_for_another_mind() {
+    let room = "#swarm:gamecult.org";
+    let said_to_her = |delivery: ChatDelivery| {
+        let report = project_over(vec![delivery], vec![], |request| Request { own_rooms: vec![room.into()], ..request });
+        let packet = &report["packet"];
+        (stimulus_of(&report).starts_with("Said to her:"), packet["heard"].as_str().unwrap().to_owned(), packet["arrival"].as_str().unwrap().to_owned())
+    };
+    let meta = |text: &str| delivery(1, room, OPERATOR, "Meta", text, &[]);
+    let (to_her, _, _) = said_to_her(meta("the build is green"));
+    assert!(to_her, "the control: a human's line in her own room that names no one is to her");
+    let (to_her, heard, arrival) = said_to_her(meta("Give Libby a yes or no by tonight"));
+    assert!(!to_her, "a line naming another Mind is not said to her");
+    assert!(heard.starts_with("Meta, in #swarm:gamecult.org: \"Give Libby a yes or no"), "it is heard in the room: {heard}");
+    assert!(!arrival.contains("Meta"), "and no one turned to her: {arrival}");
+    let (to_her, _, _) = said_to_her(ChatDelivery { mentions: vec!["@kiko:gamecult.org".into()], ..meta("a playable file, please") });
+    assert!(!to_her, "a tag of another Mind");
+    let quoted = crate::chat_client::ReplyLink::Quote(crate::chat_client::ReplyTo { event_id: "$kikos".into(), sender: "@kiko:gamecult.org".into(), excerpt: Some("done".into()), at_cap: false });
+    let (to_her, _, _) = said_to_her(ChatDelivery { reply_to: quoted, ..meta("thanks, ship it") });
+    assert!(!to_her, "a reply to another Mind's line");
+    let (to_her, _, _) = said_to_her(meta("Eureka and Libby, a yes or no"));
+    assert!(to_her, "a line that names her and another is still to her");
+    let (to_her, _, _) = said_to_her(ChatDelivery { mentions: vec![OWN.into(), "@kiko:gamecult.org".into()], ..meta("both of you") });
+    assert!(to_her, "a tag of her and another is still to her");
+}

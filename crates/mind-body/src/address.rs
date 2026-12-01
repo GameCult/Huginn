@@ -63,6 +63,28 @@ pub(crate) fn is_for(own: &Addressee, delivery: &ChatDelivery) -> bool {
     (delivery.form == Form::Message && (delivery.is_direct || matches!(delivery.basis, Some(Basis::Direct | Basis::Tag | Basis::Reply | Basis::FollowUp)))) || addresses(own, delivery)
 }
 
+/// The other Minds a delivery is for, by Matrix id: those its mentions hold, those of `roster` it names (`addresses`), and the
+/// sender of the line it replies to when that is neither `own` nor the sender (a reply answers someone). The one derivation of
+/// who else a line is for; a line that is for `own` too is still for her (`is_for`), and one that is for others and not her is
+/// said in her room, not to her.
+pub(crate) fn others_addressed<'a>(own: &Addressee, roster: &'a [Addressee], delivery: &'a ChatDelivery) -> Vec<&'a str> {
+    let mut ids: Vec<&str> = delivery.mentions.iter().map(String::as_str).filter(|id| *id != own.matrix_id() && *id != delivery.sender).collect();
+    for row in roster {
+        let id = row.matrix_id();
+        if id != own.matrix_id() && id != delivery.sender && !ids.contains(&id) && addresses(row, delivery) {
+            ids.push(id);
+        }
+    }
+    if let Some(quote) = delivery.reply_to.quote()
+        && quote.sender != own.matrix_id()
+        && quote.sender != delivery.sender
+        && !ids.contains(&quote.sender.as_str())
+    {
+        ids.push(quote.sender.as_str());
+    }
+    ids
+}
+
 /// The chat names of one stewarded repo. Listed names are exactly those, each matched exactly as the steward wrote it (capitalization
 /// tells a project from a common word). With none listed: the repo's name after the org, matched exactly as the repo spells it
 /// (`Thing`, not `thing`), and that name split at `-`, `_`, `.` and where a lower-case letter or digit meets a capital, when the split

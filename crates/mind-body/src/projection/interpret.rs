@@ -4,11 +4,16 @@
 //! needs, pressures, stances, values, intentions and the bonds of the people present or named this wake; it is shown no number,
 //! only words, so a direction is all it can give.
 
+use chrono::{DateTime, Utc};
+use eureka_pipeline::Slug;
+use huginn_mind::persona::validate_document;
 use serde_json::{Value, json};
 
-use super::commit::{Deltas, Heard};
+use super::commit::{Applied, Deltas, Heard, apply as apply_commit};
 use super::narrate::{Failed, Model, Spent};
 use super::select::{clip, forms, text, voiced};
+use super::turn::Taken;
+use super::{PersonaStore, Put};
 
 /// What the index shows of one item's words.
 const ITEM_BYTES: usize = 240;
@@ -135,6 +140,106 @@ pub(crate) fn deltas(model: &dyn Model, model_name: &str, request_id: &str, stat
         Ok(deltas) => Ok((deltas, answer.usage)),
         Err(_) => Err(Failed { reason: "the Interpreter's answer is not the delta contract".into(), outage: false, usage: answer.usage }),
     }
+}
+
+
+/// The `updatedAt` a put carries: the time of the put, and strictly later than the one stored, which the daemon requires
+/// (P5). A write by Self or Life during her turn is stamped after the turn began, so the turn's own start time would be
+/// refused.
+fn stamp_after(now: DateTime<Utc>, stored: Option<&str>) -> String {
+    let floor = stored.and_then(|text| DateTime::parse_from_rfc3339(text).ok()).map(|at| at.with_timezone(&Utc) + chrono::Duration::milliseconds(1));
+    floor.map_or(now, |floor| now.max(floor)).to_rfc3339()
+}
+
+/// A put that landed: what was applied, and how the put went (`committed`, or `stale_reapplied` when
+/// her state moved under it and the same deltas were applied to the state as it then stood).
+pub(crate) struct Landed {
+    pub applied: Applied,
+    pub put: &'static str,
+}
+
+/// A put that did not land: what the last attempt would have applied, and why nothing was put.
+pub(crate) struct Missed {
+    pub applied: Applied,
+    pub why: String,
+    /// The put's own call failed, so whether the store committed is not known; a refusal or a stale answer is known not to have.
+    pub unknown: bool,
+}
+
+/// The deltas of `turn` applied to her state and put under the `updatedAt` she was read at (`read`, the state the wake began
+/// from). Each attempt applies, stamps (P5), validates the whole document against the schema and only then puts: a state the
+/// schema refuses is never put. A stale put reads her again and applies the same deltas to the state as it stands, so what Self
+/// or Life put in between survives, and puts once more.
+pub(crate) fn put_applied(store: &dyn PersonaStore, read: &Value, turn: &Taken, key: &str, now: DateTime<Utc>, clock: &dyn Fn() -> DateTime<Utc>, ahead: &dyn Fn(&Applied) -> std::result::Result<(), String>) -> std::result::Result<Landed, Missed> {
+    let attempt = |from: &Value| -> (std::result::Result<Value, String>, Applied) {
+        let (mut next, applied) = apply_commit(from, turn.deltas, turn.heard, key, now);
+        next["updatedAt"] = json!(stamp_after(clock(), from.get("updatedAt").and_then(Value::as_str)));
+        match validate_document(turn.instance, &next) {
+            Ok(_) => (Ok(next), applied),
+            Err(refusal) => (Err(format!("the schema refuses the state: {refusal}")), applied),
+        }
+    };
+    let (next, applied) = attempt(read);
+    let next = next.map_err(|why| Missed { applied: applied.clone(), why, unknown: false })?;
+    ahead(&applied).map_err(|why| Missed { applied: applied.clone(), why, unknown: false })?;
+    match store.put(&next, read.get("updatedAt").and_then(Value::as_str), key) {
+        Ok(Put::Committed) => return Ok(Landed { applied, put: "committed" }),
+        Ok(Put::Stale) => {}
+        Ok(Put::Refused(why)) => return Err(Missed { applied, why, unknown: false }),
+        Err(fault) => return Err(Missed { applied, why: format!("{fault:#}"), unknown: true }),
+    }
+    let (fresh, _) = store.persona().map_err(|fault| Missed { applied: applied.clone(), why: format!("her state was not read again: {fault:#}"), unknown: false })?;
+    let (next, applied) = attempt(&fresh);
+    let next = next.map_err(|why| Missed { applied: applied.clone(), why, unknown: false })?;
+    ahead(&applied).map_err(|why| Missed { applied: applied.clone(), why, unknown: false })?;
+    match store.put(&next, fresh.get("updatedAt").and_then(Value::as_str), key) {
+        Ok(Put::Committed) => Ok(Landed { applied, put: "stale_reapplied" }),
+        Ok(Put::Stale) => Err(Missed { applied, why: "stale again".to_owned(), unknown: false }),
+        Ok(Put::Refused(why)) => Err(Missed { applied, why, unknown: false }),
+        Err(fault) => Err(Missed { applied, why: format!("{fault:#}"), unknown: true }),
+    }
+}
+
+
+/// What the Interpreter hears of a wake (`Heard`): the wake's room, the bodies of the lines her packet showed and any held lines
+/// the caller adds, and the people present or named. The one derivation, the drain's and the simulator's alike.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn heard_of(state: &Value, packet: &Value, room: &str, held: impl IntoIterator<Item = String>, operators: &[String], minds: &[String], identity_visible: bool, narration: &str, prose: &str) -> Heard {
+    let mut heard = Heard {
+        room: packet["room"].as_str().or(Some(room)).map(str::to_owned),
+        lines: packet["bodies"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).chain(held).collect(),
+        people: vec![],
+        operators: operators.to_vec(),
+        minds: minds.to_vec(),
+        identity_visible,
+    };
+    heard.people = packet["people"].as_array().into_iter().flatten().filter_map(|pair| pair[1].as_str()).map(|sender| heard.key_of(sender)).collect();
+    heard.people = people(state, &heard, narration, prose);
+    heard
+}
+
+/// One Interpreter step: the call over her narration and prose, its deltas applied and put once through `store` (`put_applied`),
+/// and the receipt row's body. `put` is none when the call gave no deltas, so nothing was put. The drain writes the row to her
+/// trace and posts an identity change; the simulator reports it and keeps the state its store holds.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn interpret_and_put(model: &dyn Model, model_name: &str, request: &str, store: &dyn PersonaStore, instance: &Slug, state: &Value, heard: &Heard, narration: &str, prose: &str, stem: &str, now: DateTime<Utc>, clock: &dyn Fn() -> DateTime<Utc>, ahead: &dyn Fn(&Applied) -> std::result::Result<(), String>) -> Interpreted {
+    match deltas(model, model_name, request, state, heard, narration, prose) {
+        Err(failed) => Interpreted { row: json!({ "kind": "interpreter", "status": "error", "put": "none", "error": failed.reason, "usage": failed.usage, "put_refused": true }), put: None },
+        Ok((deltas, usage)) => {
+            let put = put_applied(store, state, &Taken { deltas: &deltas, heard, instance }, stem, now, clock, ahead);
+            let row = match &put {
+                Ok(landed) => json!({ "kind": "interpreter", "status": "ok", "put": landed.put, "applied": landed.applied.changes, "refused": landed.applied.refused, "pruned": landed.applied.pruned, "usage": usage }),
+                Err(missed) => json!({ "kind": "interpreter", "status": "error", "put": "refused", "error": missed.why, "applied": missed.applied.changes, "refused": missed.applied.refused, "usage": usage, "put_refused": true }),
+            };
+            Interpreted { row, put: Some(put) }
+        }
+    }
+}
+
+/// What `interpret_and_put` made.
+pub(crate) struct Interpreted {
+    pub row: Value,
+    pub put: Option<std::result::Result<Landed, Missed>>,
 }
 
 #[cfg(test)]

@@ -43,7 +43,7 @@ use eureka_state::HuginnClient;
 use huginn_mind::HuginnMindResponse;
 use serde_json::{Value, json};
 
-use crate::address::{Addressee, is_for, localpart};
+use crate::address::{Addressee, is_for, localpart, others_addressed};
 use crate::chat_client::{Chat, ChatPending, Form, ReplyLink};
 use crate::heartbeat::HeartbeatView;
 
@@ -52,7 +52,7 @@ pub use narrate::{Answer, Failed, KitModel, Model, Spent, StepRequest, Stepped, 
 pub use read::{LiveReads, ReadFailure, ReadFixture, ReadRequest, ReadSource};
 pub use select::TurnKind;
 pub(crate) use commit::{Applied, Heard, apply as apply_commit};
-pub(crate) use interpret::{deltas as interpret, people as people_named};
+pub(crate) use interpret::{heard_of, interpret_and_put, put_applied};
 pub(crate) use turn::{DAY_CAP_HOLD, Taken, decided, failed, failed_run, history, is_wake};
 pub(crate) use agent::say::{Mouth, settle_handed};
 pub(crate) use wake::{Fault, Waked, wake};
@@ -285,9 +285,21 @@ fn read_domain(source: Option<&dyn DomainSource>, last_wake: Option<DateTime<Utc
     }
 }
 
+/// The other Minds of the swarm as her room names them: the heartbeat's row for each Mind of the request when its table holds one,
+/// else the Mind by her Matrix id and localpart (`address::others_addressed` reads who a line is for from these). Not her.
+fn roster_of(addressing: Option<&dyn HeartbeatView>, request: &Request, own: &Addressee) -> Vec<Addressee> {
+    let table = addressing.and_then(|view| view.addressing().ok().flatten()).map(|table| table.minds).unwrap_or_default();
+    request
+        .minds
+        .iter()
+        .filter(|id| id.as_str() != own.matrix_id())
+        .map(|id| table.iter().find(|row| row.matrix_id() == id).cloned().unwrap_or_else(|| Addressee::new(id, [localpart(id)])))
+        .collect()
+}
+
 /// The room through the mouth's pending read, which acks nothing: new messages and the tail, own lines kept for the
 /// Select stage to drop. A refusal is reported, never hidden.
-fn read_room(chat: &dyn MouthReader, request: &Request, own: &Addressee) -> (Room, Value) {
+fn read_room(chat: &dyn MouthReader, request: &Request, own: &Addressee, roster: &[Addressee]) -> (Room, Value) {
     let pending = match chat.pending() {
         Ok(pending) => pending,
         Err(fault) => return (Room { here: request.rooms.first().cloned(), last_heard: request.last_heard.clone(), own: request.own_rooms.clone(), ..Room::default() }, json!({ "read": false, "why": format!("{fault:#}") })),
@@ -308,11 +320,15 @@ fn read_room(chat: &dyn MouthReader, request: &Request, own: &Addressee) -> (Roo
             display: delivery.sender_display.clone(),
             text: delivery.text.clone(),
             at_ms: delivery.at_unix_ms,
-            // The heartbeat's rule, the one that woke her: never a second opinion here. A human's line in
-            // her own room always wakes her, so it is to her, as a direct message is (the plan's or unit's `own_rooms`), and so
-            // is a line the heartbeat woke her for (an open hello she was picked to answer: `woken_for`).
+            // The heartbeat's rule, the one that woke her: never a second opinion here. A line that is for her (`is_for`) is to her.
+            // A human's line in her own room always wakes her (the plan's or unit's `own_rooms`), and so does a line the heartbeat
+            // woke her for (an open hello she was picked to answer: `woken_for`); it is to her unless it is for another Mind
+            // (`others_addressed`), when it is said in her room and not to her.
             to_her: is_for(own, delivery)
-                || (delivery.sender != request.own_sender && !request.minds.contains(&delivery.sender) && (request.own_rooms.contains(&delivery.room_alias) || request.woken_for.contains(&delivery.event_id))),
+                || (delivery.sender != request.own_sender
+                    && !request.minds.contains(&delivery.sender)
+                    && (request.own_rooms.contains(&delivery.room_alias) || request.woken_for.contains(&delivery.event_id))
+                    && others_addressed(own, roster, delivery).is_empty()),
             event: delivery.event_id.clone(),
             reply: replied(&delivery.reply_to),
         })
@@ -460,7 +476,7 @@ pub fn project(organs: &Organs, request: &Request, now: DateTime<Utc>) -> Result
     let public_name = state.get("publicName").and_then(Value::as_str).unwrap_or_default().to_owned();
     let (own, addressing) = own_addressee(organs.addressing, &request.own_sender, &public_name, now);
     let (room, room_report) = match organs.chat {
-        Some(chat) => read_room(chat, request, &own),
+        Some(chat) => read_room(chat, request, &own, &roster_of(organs.addressing, request, &own)),
         None => (Room { here: request.rooms.first().cloned(), last_heard: request.last_heard.clone(), own: request.own_rooms.clone(), ..Room::default() }, json!({ "read": false, "why": "no mouth is configured" })),
     };
     let people = People { operators: &request.operators, minds: &request.minds, own_sender: &request.own_sender };
