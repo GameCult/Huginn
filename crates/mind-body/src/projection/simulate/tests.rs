@@ -476,5 +476,6 @@ fn the_interpreter_runs_after_each_wake_and_the_report_says_what_it_did() {
     let report = markdown(&path, &plan_file, &members, None, std::slice::from_ref(&run));
     assert!(report.contains("### Interpreter by wake") && report.contains("intention added") && report.contains("She means to say what the build did."), "{report}");
     assert!(!report.contains("the Interpreter's lines, each posted"), "the header no longer claims a speech it does not run");
+    assert!(!report.contains("no Mind is asked"), "nor a read-only run: the Interpreter is asked");
     assert!(members.iter().all(|member| member.state["candidateActions"]["actions"].as_array().is_none_or(|actions| actions.iter().all(|action| action["customActionType"] != "intention"))), "a run moves its own copy, never the cast's");
 }

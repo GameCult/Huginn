@@ -788,7 +788,8 @@ fn markdown(plan_path: &Path, plan: &SimFile, members: &[Member], group_state: O
     let _ = writeln!(out, "- wakes are counted per wake, by its strongest cause: addressed by a human, a human line, addressed by a Mind, a Mind's line (control only), the beat. A Mind-addressed wake's evidence is its strongest: a Matrix mention or reply, her id written as text, a name in the text");
     let _ = writeln!(out, "- silence rate is per woken turn that did not fail; a failed call is counted apart. Reply chains are per room: Mind lines spoken in turns another Mind's line woke, in a row");
     let _ = writeln!(out, "- convergence is the mean pairwise cosine of speakers' word counts (lexical, cheap); work-talk share is a lexical heuristic over a fixed word list, not a classifier");
-    let _ = writeln!(out, "- read-only: nothing is posted, no state is put, no Mind is asked\n");
+    let _ = writeln!(out, "- nothing is posted and no stored state is put; the model is asked twice a wake (the Projector and the Persona) and once more for the Interpreter
+");
     for run in runs {
         let metrics = &run["metrics"];
         let wakes = &metrics["wakes"];
