@@ -1012,8 +1012,6 @@ pub struct ClaudeSpawner {
     unit_environment: Vec<(OsString, OsString)>,
     scratch: PathBuf,
     seed: Option<PathBuf>,
-    /// Her sandbox: with it the child runs under bubblewrap (`sandbox_args`), the Persona's; the Self passes none.
-    sandbox: Option<PathBuf>,
     /// Where her one kept conversation lives (the second of the unit's `STATE_DIRECTORY` entries, outside her working directory, the first); none keeps nothing, and every start is fresh.
     keep: Option<PathBuf>,
     /// The digest of the seed tree this process copies from (empty without a seed); none when the seed cannot be read, which no kept conversation matches.
@@ -1031,23 +1029,15 @@ impl ClaudeSpawner {
             .iter()
             .find(|(name, _)| name == STATE_DIRECTORY_VARIABLE)
             .and_then(|(_, value)| value.to_string_lossy().split(':').nth(1).filter(|second| !second.is_empty()).map(PathBuf::from));
-        let mut spawner = Self::in_sandbox(unit_environment, SEED_VARIABLE, None)?;
-        spawner.seed_digest = match &spawner.seed {
-            Some(seed) => seed_digest(seed).ok(),
-            None => Some(String::new()),
-        };
-        spawner.keep = keep;
-        Ok(spawner)
-    }
-
-    /// The same, with the seed named by `seed_variable` and, if `sandbox` is given, the child run under bubblewrap with that directory as its writable home.
-    pub fn in_sandbox(unit_environment: impl IntoIterator<Item = (OsString, OsString)>, seed_variable: &str, sandbox: Option<PathBuf>) -> Result<Self> {
-        let unit_environment: Vec<(OsString, OsString)> = unit_environment.into_iter().collect();
         let named = |variable: &str| unit_environment.iter().find(|(name, _)| name == variable).map(|(_, value)| PathBuf::from(value));
         // systemd lists several runtime directories colon-separated; the unit names one.
         let scratch = named(SCRATCH_VARIABLE).filter(|path| !path.as_os_str().is_empty()).ok_or_else(|| anyhow!("{SCRATCH_VARIABLE} is not set: the unit needs RuntimeDirectory="))?;
-        let seed = named(seed_variable).filter(|path| !path.as_os_str().is_empty());
-        Ok(Self { unit_environment, scratch, seed, sandbox, keep: None, seed_digest: None })
+        let seed = named(SEED_VARIABLE).filter(|path| !path.as_os_str().is_empty());
+        let seed_digest = match &seed {
+            Some(seed) => seed_digest(seed).ok(),
+            None => Some(String::new()),
+        };
+        Ok(Self { unit_environment, scratch, seed, keep, seed_digest })
     }
 }
 
@@ -1146,50 +1136,12 @@ impl Spawner for ClaudeSpawner {
 
     fn spawn(&self, args: &[String], token: &TokenFd, session: Option<&str>) -> Result<Box<dyn Child>> {
         let config = FreshConfig::create(&self.scratch, self.seed.as_deref(), self.keep.clone())?;
-        let Some(sandbox) = &self.sandbox else { return spawn_program(Path::new("claude"), args, token, (&self.unit_environment, session), config) };
-        let mut wrapped = sandbox_args(sandbox, &self.scratch);
-        wrapped.push("claude".into());
-        wrapped.extend(args.iter().cloned());
-        spawn_program(Path::new("bwrap"), &wrapped, token, (&self.unit_environment, session), config)
+        spawn_program(Path::new("claude"), args, token, (&self.unit_environment, session), config)
     }
 }
 
-/// The bubblewrap arguments up to the program: the whole filesystem read-only, a private `/tmp`
-/// and `/run`, the unit's scratch directory read-only with only its `claude-config` writable (she
-/// cannot create, replace or link a file where the organ writes, such as the instructions file),
-/// her sandbox writable, her unit's credentials (`/etc/gamecult`, the other `/var/lib`
-/// directories, the lease socket under `/run`) hidden, a private process table, and the child dead
-/// when the unit's process is. The network is shared: the web, `huginn` and the API are reachable,
-/// and what she reaches on the host is the uid fence's (gamecult-ops `mind-fence.service`), which
-/// binds the organ and this sandbox alike. The boundary is the operating system's, not a pattern
-/// list (ruling `eureka-body:ruling:persona-git-personal-sandbox`).
-pub(crate) fn sandbox_args(sandbox: &Path, scratch: &Path) -> Vec<String> {
-    let (sandbox, scratch) = (sandbox.to_string_lossy(), scratch.to_string_lossy());
-    let config = scratch.to_string() + "/" + CONFIG_DIR_NAME;
-    [
-        "--ro-bind", "/", "/",
-        "--dev", "/dev",
-        "--proc", "/proc",
-        "--tmpfs", "/tmp",
-        "--tmpfs", "/run",
-        "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve",
-        "--ro-bind", &scratch, &scratch,
-        "--bind", &config, &config,
-        "--tmpfs", "/etc/gamecult",
-        "--tmpfs", "/var/lib",
-        "--bind", &sandbox, &sandbox,
-        "--unshare-pid",
-        "--die-with-parent",
-        "--new-session",
-        "--chdir", &sandbox,
-        "--",
-    ]
-    .map(String::from)
-    .to_vec()
-}
-
 /// The directory name of a child's configuration inside the scratch directory.
-const CONFIG_DIR_NAME: &str = "claude-config";
+pub(crate) const CONFIG_DIR_NAME: &str = "claude-config";
 
 /// One child's configuration directory: made empty (or as the seed) for it,
 /// owner-only, and removed when the child's handle goes. Whatever the run writes
