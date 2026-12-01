@@ -986,7 +986,7 @@ fn t_h4_a_backlog_over_the_budget_shows_the_newest_lines_and_says_how_many_it_le
         assert_eq!(input.contains(&format!("event=\"$e{n}\"")), n > dropped, "line {n}: the newest {kept} are shown and no other");
     }
     assert!(input.contains(&format!("\n{dropped} older line(s) were not shown, the oldest in room=\"{}\" at {}.", room(1), DateTime::from_timestamp_millis(i64::try_from(BASE_MS - 120_000 + 1000).unwrap()).unwrap().to_rfc3339())), "the count, and the room and time of the oldest of those left out (line 1): {}", &input[..700.min(input.len())]);
-    assert!(input.contains("marked handled") && input.contains("will not be shown again") && !input.contains("read tool"), "the note says what became of them, and points at no tool");
+    assert!(input.contains("are not in this input") && input.contains("will be marked handled when this wake completes") && !input.contains("read tool"), "the note says what became of them, and points at no tool");
     assert!(input.len() < HELD_LINES_BUDGET + 8 * 1024, "the input is bounded: {}", input.len());
 }
 

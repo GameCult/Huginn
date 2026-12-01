@@ -605,7 +605,7 @@ fn agent_input(waked: &Waked, deliveries: &[&ChatDelivery], held: &[&str], own_s
         .map(|delivery| (delivery, format!("room={} sender={} event={} text={}", quoted(&delivery.room_alias), quoted(if delivery.sender_display.is_empty() { &delivery.sender } else { &delivery.sender_display }), quoted(&delivery.event_id), quoted(&delivery.text))))
         .collect();
     // The newest lines up to the budget, the newest always. The lines left out are still held by this wake, so a completed wake acks them:
-    // she is told how many, where the oldest was and that they will not be shown again.
+    // she is told how many, where the oldest was and that they are marked handled once this wake completes.
     let mut kept = 0;
     let mut used = 0;
     for line in lines.iter().rev() {
@@ -618,7 +618,7 @@ fn agent_input(waked: &Waked, deliveries: &[&ChatDelivery], held: &[&str], own_s
     let dropped = lines.len() - kept;
     if dropped > 0 {
         let oldest = &lines[0].0;
-        input.push_str(&format!("\n{dropped} older line(s) were not shown, the oldest in room={} at {}. They were marked handled with this wake and will not be shown again.\n", quoted(&oldest.room_alias), DateTime::from_timestamp_millis(i64::try_from(oldest.at_unix_ms).unwrap_or_default()).unwrap_or_default().to_rfc3339()));
+        input.push_str(&format!("\n{dropped} older line(s) were not shown, the oldest in room={} at {}. They are not in this input, and will be marked handled when this wake completes.\n", quoted(&oldest.room_alias), DateTime::from_timestamp_millis(i64::try_from(oldest.at_unix_ms).unwrap_or_default()).unwrap_or_default().to_rfc3339()));
     }
     if kept > 0 {
         let shown: Vec<&str> = lines[dropped..].iter().map(|line| line.1.as_str()).collect();
