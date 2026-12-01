@@ -2486,7 +2486,7 @@ fn a_line_in_her_own_room_is_said_to_her_only_when_it_is_not_for_another_mind() 
     assert!(to_her, "the control: a human's line in her own room that names no one is to her");
     let (to_her, heard, arrival) = said_to_her(meta("Give Libby a yes or no by tonight"));
     assert!(!to_her, "a line naming another Mind is not said to her");
-    assert!(heard.starts_with("Meta, in #swarm:gamecult.org: \"Give Libby a yes or no"), "it is heard in the room: {heard}");
+    assert!(heard.starts_with("Meta, the operator, in #swarm:gamecult.org: \"Give Libby a yes or no"), "it is heard in the room: {heard}");
     assert!(!arrival.contains("Meta"), "and no one turned to her: {arrival}");
     let (to_her, _, _) = said_to_her(ChatDelivery { mentions: vec!["@kiko:gamecult.org".into()], ..meta("a playable file, please") });
     assert!(!to_her, "a tag of another Mind");

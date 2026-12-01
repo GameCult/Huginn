@@ -139,6 +139,7 @@ impl ReadSource for CastReads<'_> {
     }
 }
 
+#[derive(Clone)]
 struct Member {
     entry: CastEntry,
     state: Value,
@@ -547,8 +548,9 @@ fn run(harness: &Harness, plan: &SimFile, members: &[Member], repeat: usize) -> 
             turns.push(turn);
         }
     }
-    let states: Vec<Value> = held.iter().map(|held| held.0.borrow().clone()).collect();
-    let metrics = metrics(members, &states, &lines, &rounds_of, &causes, opening, &turns, plan.rounds);
+    // The cast as the run ended: each Mind with the state its Interpreter left her.
+    let ended: Vec<Member> = members.iter().zip(&held).map(|(member, held)| Member { state: held.0.borrow().clone(), ..member.clone() }).collect();
+    let metrics = metrics(&ended, &lines, &rounds_of, &causes, opening, &turns, plan.rounds);
     let transcript: Vec<Value> = lines.iter().zip(&rounds_of).zip(&causes).map(|((line, round), cause)| json!({ "round": round, "room": line.room, "from": line.from, "name": line.name, "says": line.says, "mind": cast.contains(&line.from), "woke": cause })).collect();
     Ok(json!({ "repeat": repeat + 1, "seed": seed, "transcript": transcript, "turns": turns, "metrics": metrics }))
 }
@@ -606,11 +608,11 @@ fn reply_chains(lines: &[Line], causes: &[Option<&str>], opening: usize, cast: &
     json!(out)
 }
 
-fn metrics(members: &[Member], states: &[Value], lines: &[Line], rounds_of: &[usize], causes: &[Option<&str>], opening: usize, turns: &[Value], rounds: usize) -> Value {
+fn metrics(members: &[Member], lines: &[Line], rounds_of: &[usize], causes: &[Option<&str>], opening: usize, turns: &[Value], rounds: usize) -> Value {
     let cast: Vec<&str> = members.iter().map(|member| member.entry.id.as_str()).collect();
     let outcome = |turn: &&Value, what: &str| turn["outcome"] == what;
     let mut per = BTreeMap::new();
-    for (index, member) in members.iter().enumerate() {
+    for member in members {
         let mine: Vec<&Value> = turns.iter().filter(|turn| turn["id"] == member.entry.id.as_str()).collect();
         let (spoke, silent, failed) = (mine.iter().filter(|turn| outcome(turn, "spoke")).count(), mine.iter().filter(|turn| outcome(turn, "silent")).count(), mine.iter().filter(|turn| outcome(turn, "failed")).count());
         let mut addressed = BTreeMap::new();
@@ -640,7 +642,7 @@ fn metrics(members: &[Member], states: &[Value], lines: &[Line], rounds_of: &[us
             "intentions_ready": intentions("ready"),
             "identity_changes": interpreted.iter().map(|did| did["identity"].as_array().map_or(0, Vec::len)).sum::<usize>(),
             "refused": interpreted.iter().map(|did| did["refused"].as_array().map_or(0, Vec::len)).sum::<usize>(),
-            "short_term_at_end": states[index]["thoughtMemory"]["shortTerm"].as_array().map_or(0, Vec::len),
+            "short_term_at_end": member.state["thoughtMemory"]["shortTerm"].as_array().map_or(0, Vec::len),
         });
         per.insert(member.entry.name.clone(), json!({ "turns": mine.len(), "messages": spoke, "failed": failed, "silence_rate": if answered == 0 { Value::Null } else { json!(silent as f64 / answered as f64) }, "addressed": addressed, "interpreter": interpreter }));
     }
