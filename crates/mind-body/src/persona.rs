@@ -363,7 +363,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     let mouth = Mouth { chat: &start.chat, persona: instance.0.clone(), seen: RefCell::default(), since_unix_ms: began_ms };
     for (room, (_, event)) in newest {
         mouth.shown(room, event);
-    }|(room, (_, event))| (room.to_owned(), event.to_owned())).collect(), since_unix_ms: began_ms };
+    }
     // Step 2 (map 16.38.2): what an earlier start handed the mouth and heard nothing back of is asked again, or settled unknown. No model call.
     settle_handed(&*start.trace, &mouth, &stem, began);
     owed_identity(start, &mouth, &state, &first_read);
