@@ -885,7 +885,7 @@ fn tuning_absent_is_the_defaults_and_a_file_overrides_and_an_unknown_key_refuses
 #[test]
 fn the_agent_bounds_are_the_maps_and_a_file_prices_another_model() {
     let defaults = Tuning::default().agent;
-    assert_eq!((defaults.tool_calls, defaults.model_calls, defaults.wake_usd, defaults.day_usd, defaults.ttl_s.short, defaults.ttl_s.long), (8, 10, 0.40, 3.00, 300, 3600));
+    assert_eq!((defaults.tool_calls, defaults.model_calls, defaults.wake_usd, defaults.day_usd, defaults.idle_s, defaults.span_s, defaults.ttl_s.short, defaults.ttl_s.long), (8, 10, 1.00, 3.00, 300, 1800, 300, 3600));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(TUNING_FILE);
     std::fs::write(&path, "[agent]
@@ -965,6 +965,10 @@ fn a_value_out_of_range_refuses_the_agent_tuning() {
         ("[agent]\nwake_usd = 2.0\nday_usd = 1.0\n".to_owned(), "agent.wake_usd must be at most agent.day_usd"),
         ("[agent]\nmax_session_tokens = 0\n".to_owned(), "agent.max_session_tokens and agent.cache_min_tokens"),
         ("[agent]\ncache_min_tokens = 0\n".to_owned(), "agent.max_session_tokens and agent.cache_min_tokens"),
+        ("[agent]\nspan_s = 3400\n".to_owned(), "RuntimeMaxSec"),
+        ("[agent]\nspan_s = 3301\n".to_owned(), "agent.span_s must be at most 3300"),
+        ("[agent]\nidle_s = 1801\n".to_owned(), "agent.idle_s must be from 30 to agent.span_s"),
+        ("[agent]\nidle_s = 29\n".to_owned(), "agent.idle_s must be from 30 to agent.span_s"),
         ("[agent.ttl_s]\nshort = 60\n".to_owned(), "agent.ttl_s must be above 60"),
         ("[agent.ttl_s]\nlong = 60\n".to_owned(), "agent.ttl_s must be above 60"),
     ] {
@@ -974,6 +978,9 @@ fn a_value_out_of_range_refuses_the_agent_tuning() {
     }
     // The edges that load: a day cap that is the wake cap, the least ttl, the most calls.
     std::fs::write(&path, "[agent]\nwake_usd = 1.0\nday_usd = 1.0\ntool_calls = 32\nmodel_calls = 1\n\n[agent.ttl_s]\nshort = 61\nlong = 61\n").unwrap();
+    assert!(tuning::load(&path).is_ok());
+    // The longest span the unit leaves room to close, and an idle window as long as the span.
+    std::fs::write(&path, "[agent]\nspan_s = 3300\nidle_s = 3300\n").unwrap();
     assert!(tuning::load(&path).is_ok());
 }
 

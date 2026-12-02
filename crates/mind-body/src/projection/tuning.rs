@@ -124,9 +124,13 @@ pub struct AgentTuning {
     /// The most tool calls a wake runs, and the most model calls it makes.
     pub tool_calls: usize,
     pub model_calls: usize,
-    /// The most a wake may spend, and the most a Mind may spend in a UTC day, summed from her trace.
+    /// The most a wake may spend across all its turns, and the most a Mind may spend in a UTC day, summed from her trace.
     pub wake_usd: f64,
     pub day_usd: f64,
+    /// How long an open wake waits, in seconds, for a line that wakes her after her last turn ended, before it closes (`persona::live::wake_end`).
+    pub idle_s: u64,
+    /// The longest a wake stays open, in seconds, from its start. The unit's `RuntimeMaxSec` is the backstop, and the close needs room inside it.
+    pub span_s: u64,
     /// The prompt size past which her session is discarded and re-seeded.
     pub max_session_tokens: u64,
     /// The cache the session's prefix asks for.
@@ -180,8 +184,10 @@ impl Default for AgentTuning {
             model: "claude-sonnet-5-5".into(),
             tool_calls: 8,
             model_calls: 10,
-            wake_usd: 0.40,
+            wake_usd: 1.00,
             day_usd: 3.00,
+            idle_s: 300,
+            span_s: 1800,
             max_session_tokens: 80_000,
             retention: CacheRetention::Long,
             ttl_s: CacheTtl::default(),
@@ -228,6 +234,12 @@ impl AgentTuning {
         if self.wake_usd > self.day_usd {
             bail!("agent.wake_usd must be at most agent.day_usd");
         }
+        if self.idle_s < IDLE_MIN_S || self.idle_s > self.span_s {
+            bail!("agent.idle_s must be from {IDLE_MIN_S} to agent.span_s, not {}", self.idle_s);
+        }
+        if self.span_s.saturating_add(CLOSE_ROOM_S) > UNIT_RUNTIME_MAX_S {
+            bail!("agent.span_s must be at most {} seconds: the unit's RuntimeMaxSec is {UNIT_RUNTIME_MAX_S} and the close needs {CLOSE_ROOM_S} of them, not {}", UNIT_RUNTIME_MAX_S - CLOSE_ROOM_S, self.span_s);
+        }
         if self.max_session_tokens == 0 || self.cache_min_tokens == 0 {
             bail!("agent.max_session_tokens and agent.cache_min_tokens must be above 0");
         }
@@ -238,6 +250,12 @@ impl AgentTuning {
     }
 }
 
+/// The unit's `RuntimeMaxSec` (`mind-persona@.service`), in seconds: the longest a start lives, whatever the tuning says.
+const UNIT_RUNTIME_MAX_S: u64 = 3600;
+/// What a wake's close needs inside `RuntimeMaxSec` after the span: a last turn, the Interpreter's two calls and the records.
+const CLOSE_ROOM_S: u64 = 300;
+/// The least idle window: a line a poll away (`persona::live::POLL_S`) and a stagger behind it must still be waited for.
+const IDLE_MIN_S: u64 = 30;
 /// A session is discarded this long before its cache is due to end: a call that starts inside it may not finish inside the cache.
 pub(crate) const CACHE_MARGIN_S: u64 = 60;
 /// The most calls of either kind a wake may be tuned to, and the most it and a day may be tuned to spend: a mistyped bound fails

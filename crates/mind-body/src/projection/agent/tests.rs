@@ -128,7 +128,7 @@ impl Rig {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let session = FileSession::new(dir.path().join("agent-session.cc"));
-        Self { dir, session, ledger: Memory::default(), stub: Stub::new(), clock: Cell::new(noon()), bounds: AgentTuning::default() }
+        Self { dir, session, ledger: Memory::default(), stub: Stub::new(), clock: Cell::new(noon()), bounds: AgentTuning { wake_usd: 0.40, ..AgentTuning::default() } }
     }
 
     fn wake(&self, model: &Script, id: &str, instructions: &str, input: &str) -> Turn {
@@ -243,7 +243,7 @@ fn t_a1_day_cap_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let trace = FileTrace::new(dir.path().join("trace.cc"));
     let session = FileSession::new(dir.path().join("agent-session.cc"));
-    let (bounds, stub) = (AgentTuning::default(), Stub::new());
+    let (bounds, stub) = (AgentTuning { wake_usd: 0.40, ..AgentTuning::default() }, Stub::new());
     let clock = noon;
     let executors: [&dyn Executor; 1] = [&stub];
     // One expensive wake: 400k output tokens at $10 a million is $4.00.

@@ -64,6 +64,7 @@ pub(crate) use agent::say::{Mouth, settle_handed};
 pub(crate) use wake::{Fault, Waked, wake};
 pub use tuning::{TUNING_FILE, TUNING_ROOT};
 pub(crate) use tuning::load as load_tuning;
+pub(crate) use tuning::AgentTuning;
 pub(crate) use select::People;
 
 use narrate::{cap_words, distinct_2, field_names, heard_overlap, judge_prompt, judged, offers_options, persona_prompt, projector_prompt, word_budget, words};
