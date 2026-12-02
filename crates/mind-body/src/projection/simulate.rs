@@ -528,7 +528,7 @@ fn run(harness: &Harness, plan: &SimFile, members: &[Member], repeat: usize) -> 
             let (how, by) = why.map_or((None, vec![]), |why| (why.how, why.by));
             let mut turn = json!({ "round": round, "persona": member.entry.name, "id": id, "woke": cause, "how": how, "addressed_by": by, "kind": kind, "room": here, "outcome": outcome, "failed": failed, "said": line, "report": waked.report });
             let seq = records[at].len();
-            records[at].push(json!({ "key": key, "seq": seq, "room": here, "held": [], "narration": waked.narration, "prose": waked.prose, "usage": waked.usage, "selected": waked.report["renders"][0]["selected"], "status": if failed.is_none() { "completed" } else { "failed" }, "failed": failed, "at": now.to_rfc3339() }));
+            records[at].push(json!({ "key": key, "seq": seq, "room": here, "rooms": [here], "held": [], "narration": waked.narration, "prose": waked.prose, "usage": waked.usage, "selected": waked.report["renders"][0]["selected"], "status": if failed.is_none() { "completed" } else { "failed" }, "failed": failed, "at": now.to_rfc3339() }));
             // The Interpreter, as the drain takes it after a completed wake: the same call and put (`interpret_and_put`) against her
             // in-run copy, its receipt a row of her trace that her next wake is told from (`outcome::told`).
             if failed.is_none()
