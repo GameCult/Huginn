@@ -259,6 +259,8 @@ pub(crate) struct Heard {
     pub minds: Vec<String>,
     /// Whether an identity change would be posted where people see it (`identity-write-all-visible`): none is made when not.
     pub identity_visible: bool,
+    /// One line for each tool call her agent made this wake (`interpret::acts_of`), in order; none when no agent ran (the simulator).
+    pub acts: Option<Vec<String>>,
 }
 
 impl Heard {
@@ -292,6 +294,8 @@ pub(crate) enum Why {
     BadExpiry,
     /// No room shows an identity change, so none is made.
     NoReviewRoom,
+    /// An intention already open says the same words, up to case and spacing.
+    Duplicate,
 }
 
 /// One change of her identity, for the drain to post: the field, and its value before and after.
@@ -965,6 +969,13 @@ impl Commit<'_> {
                     continue;
                 }
             };
+            // The one duplicate the code can tell without reading meaning: the same words as an open intention. A rewording is the model's to catch.
+            let same = |text: &str| text.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
+            let wanted = same(&summary);
+            if self.list(&["candidateActions", "actions"]).iter().any(|action| is_intention(action) && action["status"] == "active" && same(action["summary"].as_str().unwrap_or_default()) == wanted) {
+                self.refuse("intend", item, Why::Duplicate);
+                continue;
+            }
             added += 1;
             let id = self.next_id('i');
             let target = match intention.target.as_deref().map(str::trim).filter(|text| !text.is_empty()) {

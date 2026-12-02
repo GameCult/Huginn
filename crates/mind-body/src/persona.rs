@@ -51,7 +51,7 @@ use crate::projection::agent::read::Read as ReadTool;
 use crate::projection::agent::request_tool::RequestTool;
 use crate::projection::agent::say::{Say, Sent};
 use crate::projection::agent::shell::Shell;
-use crate::projection::agent::{Agent, Ended, day_ends, day_usd, Executor, FileSession, Steps, TraceLedger, Wake as AgentWake, instructions as agent_instructions, ready_intentions, step};
+use crate::projection::agent::{Agent, Ended, Receipt, day_ends, day_usd, Executor, FileSession, Steps, TraceLedger, Wake as AgentWake, instructions as agent_instructions, ready_intentions, step};
 use crate::projection::{Applied, DAY_CAP_HOLD, DomainSource, Fault, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Through, TurnKind, Waked, decided, failed as record_failed, heard_of, history, interpret_and_put, is_wake, load_tuning, settle_handed, wake, own_addressee as heard_as};
 
 /// The admitting agent's name on what her Persona admitted; `self_run::inbox` still reads her briefs by it.
@@ -529,6 +529,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
     // nothing, because a retry would wake the agent again and risk saying a line twice.
     let mut fault = waked.failed.clone();
     let mut acted = Value::Null;
+    let mut receipts: Vec<Receipt> = vec![];
     if fault.is_none() {
         let name = if public_name.is_empty() { instance.0.clone() } else { public_name.clone() };
         let input = agent_input(&waked, &deliveries, &held, &config.own_sender);
@@ -539,6 +540,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
         match step(&agent, &AgentWake { id: &wake_id, instructions: &agent_instructions(&name), input: &input, fresh: &fresh }) {
             Ok(turn) => {
                 acted = json!({ "ended": format!("{:?}", turn.ended), "model_calls": turn.model_calls, "tool_calls": turn.tool_calls, "usd": turn.usd });
+                receipts = turn.receipts;
                 if let Ended::Failed(failed) = turn.ended {
                     fault = Some(Fault { reason: failed.reason, outage: failed.outage });
                 }
@@ -546,7 +548,7 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>) -> Outcome {
             Err(bug) => return failed("her agent could not be set up", bug),
         }
         if fault.is_none() {
-            interpreted(start, instance, &state, &waked, &deliveries, &held, rooms[0], &stem, began_ms, &mouth);
+            interpreted(start, instance, &state, &waked, &receipts, &deliveries, &held, rooms[0], &stem, began_ms, &mouth);
         }
     }
     let record_key = format!("{stem}-w");
@@ -635,12 +637,12 @@ fn agent_input(waked: &Waked, deliveries: &[&ChatDelivery], held: &[&str], own_s
 /// change is posted with its diff to the review room through the mouth, as a code-written line. Nothing here fails the wake: her
 /// next wake hears when her state was not kept.
 #[allow(clippy::too_many_arguments)]
-fn interpreted<C: Chat>(start: &Start<C>, instance: &Slug, state: &Value, waked: &Waked, deliveries: &[&ChatDelivery], held: &[&str], room: &str, stem: &str, began_ms: u64, mouth: &Mouth<'_>) {
+fn interpreted<C: Chat>(start: &Start<C>, instance: &Slug, state: &Value, waked: &Waked, receipts: &[Receipt], deliveries: &[&ChatDelivery], held: &[&str], room: &str, stem: &str, began_ms: u64, mouth: &Mouth<'_>) {
     let config = &start.config;
     let (Some(narration), Some(prose)) = (waked.narration.as_deref(), waked.prose.as_deref()) else { return };
     let now = (start.clock)();
     let held_lines = deliveries.iter().filter(|delivery| held.contains(&delivery.event_id.as_str()) && delivery.sender != config.own_sender).map(|delivery| delivery.text.clone());
-    let heard = heard_of(state, &waked.report["packet"], room, held_lines, &config.operators, &config.minds, config.review_room.is_some(), narration, prose);
+    let heard = heard_of(state, &waked.report["packet"], room, held_lines, &config.operators, &config.minds, config.review_room.is_some(), Some(receipts), narration, prose);
     // A row takes its place in her trace when it is first written, and keeps it when it is rewritten.
     let row = |body: Value| {
         let mut row = json!({ "seq": place(&*start.trace), "at": now.to_rfc3339(), "wake": stem });

@@ -46,10 +46,14 @@ impl Executor for Shell {
         };
         let timeout_s = args.timeout_s.unwrap_or(30).clamp(1, TIMEOUT_MAX_S);
         let request = json!({ "command": args.command, "timeout_s": timeout_s });
-        match ask(&self.socket, &request, Duration::from_secs(timeout_s + ANSWER_GRACE_S)) {
+        let receipt = match ask(&self.socket, &request, Duration::from_secs(timeout_s + ANSWER_GRACE_S)) {
             Ok(answer) => passed_through(&answer),
             Err(why) => Receipt::new("shell", Status::Error, json!({ "why": why })),
-        }
+        };
+        // The receipt names the command it answers, so what her trace holds says what was run, not only what came back.
+        let mut fields = receipt.fields().clone();
+        fields.insert("command".to_owned(), json!(args.command));
+        Receipt::new("shell", receipt.status(), Value::Object(fields))
     }
 }
 

@@ -16,7 +16,7 @@ impl Model for Answers {
 }
 
 fn heard() -> Heard {
-    Heard { room: None, lines: vec![], people: vec!["operator".into()], operators: vec!["@meta:gamecult.org".into()], minds: vec![DERU.into()], identity_visible: true }
+    Heard { room: None, lines: vec![], people: vec!["operator".into()], operators: vec!["@meta:gamecult.org".into()], minds: vec![DERU.into()], identity_visible: true, acts: None }
 }
 
 fn state() -> Value {
@@ -214,4 +214,29 @@ fn print_half_schemas() {
     for half in 0..2 {
         println!("HALF{half} {}", schema(half));
     }
+}
+
+/// Her agent's acts reach the prompt between the index and the narration, one line per tool call, beside her open intentions with
+/// their ids; a wake with no agent (the simulator) carries no acts section, and an agent that did nothing says so.
+#[test]
+fn the_prompt_carries_this_wakes_acts_and_her_open_intentions_with_their_ids() {
+    use crate::projection::agent::Status;
+    let receipts = [
+        Receipt::new("shell", Status::Ok, json!({ "command": "ls  /opt/aetheria/..", "exit": 0, "stdout_tail": "Aetheria\nCultLib\n", "stderr_tail": "" })),
+        Receipt::new("read", Status::Refused, json!({ "kind": "repo", "target": "Aetheria", "why": "nothing can be read from here" })),
+        Receipt::new("say", Status::Ok, json!({ "room": "minds", "text": "Found it.", "event": "$e1" })),
+    ];
+    let mut heard = heard();
+    heard.acts = Some(acts_of(&receipts));
+    let asked = prompt(&state(), &heard, "n", "p", 1);
+    let acts = asked.split("\nACTS\n").nth(1).unwrap().split("NARRATION").next().unwrap();
+    assert_eq!(acts.trim_end(), "- shell ok: \"ls /opt/aetheria/..\" -> exit 0, \"Aetheria CultLib\"\n- read refused: \"repo\" \"Aetheria\" -> nothing can be read from here\n- say ok: \"minds\" \"Found it.\"");
+    let index = asked.split("INDEX\n").nth(1).unwrap().split("ACTS").next().unwrap();
+    assert!(index.contains("intentions:\n- ca-1: Tobiah means to ask Deru about the crossword."), "{index}");
+    assert!(asked.contains("An act that carried out an intention, or failed at it, settles it: drop it by id."), "{asked}");
+
+    heard.acts = Some(vec![]);
+    assert!(prompt(&state(), &heard, "n", "p", 1).contains("\nACTS\nHer agent made no tool call.\n\nNARRATION"));
+    heard.acts = None;
+    assert!(!prompt(&state(), &heard, "n", "p", 1).contains("\nACTS\n"), "no agent ran, so no acts section");
 }

@@ -10,6 +10,7 @@ use huginn_mind::persona::validate_document;
 use serde_json::{Value, json};
 
 use super::commit::{Applied, Deltas, Heard, apply as apply_commit};
+use super::agent::Receipt;
 use super::narrate::{Failed, Model, Spent};
 use super::select::{clip, forms, text, voiced};
 use super::turn::Taken;
@@ -21,7 +22,7 @@ const ITEM_BYTES: usize = 240;
 const NAME_MIN: usize = 3;
 
 /// The frame of the call. `{name}` and her pronouns are filled by code, so one text serves every Mind.
-const FRAME: &str = "You are a private Interpreter. {name} has just lived a moment. Below is what the moment was like for {obj} (the narration), what {subj} thought about it (the thought), and an index of what in {poss} state can change.
+const FRAME: &str = "You are a private Interpreter. {name} has just lived a moment. Below is what the moment was like for {obj} (the narration), what {subj} thought about it (the thought), what {poss} agent did in it when it acted (the acts), and an index of what in {poss} state can change.
 
 Say which way {poss} state moved, as one JSON object of the schema. Give every section and every list the schema asks for: an empty list [] or empty object {} says nothing moved there, and all of them empty is the usual answer. Change only what the thought shows moved. You give directions, never numbers: say up or down, and the commit decides how far. Use only the ids in the index; you make no need and no pressure.
 
@@ -32,7 +33,7 @@ Write every text you give in the third person, about {name}, in words of your ow
 - feeling: feelings are named feelings with a strength from 0 to 1 and what they are about; mood moves valence, arousal or dominance up or down.
 - drives: a need or pressure goes up, down, or met (need) or eased (pressure).
 - self: a stance or value changes only when the thought shows {obj} changing {poss} mind about who {subj} {be}; it is rare.
-- intend: something {subj} means to do, within a week; a short third-person sentence, when it will be due in hours, and later or ready. Name an intention from the index as ready or drop it.";
+- intend: something {subj} means to do, within a week; a short third-person sentence, when it will be due in hours, and later or ready. Name an intention from the index as ready or drop it. An act that carried out an intention, or failed at it, settles it: drop it by id. An intention already in the index is not added again in other words.";
 
 /// The sections each of the Interpreter's two calls answers. The API refuses a grammar that compiles too large, which all six
 /// sections in one schema are, so the answer is two strict calls whose halves together cover every `Deltas` section.
@@ -130,6 +131,42 @@ fn index(state: &Value, heard: &Heard) -> String {
     out.trim_end().to_owned()
 }
 
+/// What a line of the acts shows of one target or gist.
+const ACT_BYTES: usize = 160;
+
+/// One line for each tool call her agent made this wake, in order, from its receipts: the tool, the status the executor
+/// gave, the target or words the call carried, and the gist of what came of it.
+pub(crate) fn acts_of(receipts: &[Receipt]) -> Vec<String> {
+    receipts
+        .iter()
+        .map(|receipt| {
+            let fields = receipt.fields();
+            let said = |key: &str| fields.get(key).and_then(Value::as_str).map(|words| words.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|words| !words.is_empty());
+            let quoted = |words: String| Value::String(clip(&words, ACT_BYTES)).to_string();
+            let target: Vec<String> = ["kind", "room"].iter().filter_map(|key| said(key)).chain(["command", "target", "text", "what"].iter().find_map(|key| said(key))).map(quoted).collect();
+            let gist = ["why", "failure", "refusal", "cap"].iter().find_map(|key| said(key)).or_else(|| {
+                let out = ["stdout_tail", "stderr_tail"].iter().find_map(|key| said(key));
+                match (fields.get("exit").and_then(Value::as_i64), out) {
+                    (Some(exit), Some(out)) => Some(format!("exit {exit}, {}", quoted(out))),
+                    (Some(exit), None) => Some(format!("exit {exit}")),
+                    (None, _) => fields.get("bytes").and_then(Value::as_u64).map(|bytes| format!("{bytes} bytes")),
+                }
+            });
+            let status = receipt.json()["status"].as_str().unwrap_or_default().to_owned();
+            format!("- {} {status}: {}{}", receipt.tool(), target.join(" "), gist.map_or_else(String::new, |gist| format!(" -> {}", clip(&gist, ACT_BYTES * 2))))
+        })
+        .collect()
+}
+
+/// The prompt's ACTS section, closed by its blank line: none when no agent ran this wake.
+fn acts_section(heard: &Heard) -> String {
+    match heard.acts.as_deref() {
+        None => String::new(),
+        Some([]) => "ACTS\nHer agent made no tool call.\n\n".to_owned(),
+        Some(lines) => format!("ACTS\n{}\n\n", lines.join("\n")),
+    }
+}
+
 /// The prompt: the frame in her pronouns, the index, then the narration and what she thought, fenced as data, and last the
 /// sections this call answers (`HALVES[half]`).
 fn prompt(state: &Value, heard: &Heard, narration: &str, prose: &str, half: usize) -> String {
@@ -138,7 +175,7 @@ fn prompt(state: &Value, heard: &Heard, narration: &str, prose: &str, half: usiz
         name => name,
     };
     let frame = voiced(&FRAME.replace("{name}", name), forms(state));
-    format!("{frame}\n\nINDEX\n{}\n\nNARRATION\n{narration}\n\nTHOUGHT\n{prose}\n\nThis call answers only these sections: {}.", index(state, heard), HALVES[half].join(", "))
+    format!("{frame}\n\nINDEX\n{}\n\n{}NARRATION\n{narration}\n\nTHOUGHT\n{prose}\n\nThis call answers only these sections: {}.", index(state, heard), acts_section(heard), HALVES[half].join(", "))
 }
 
 /// Two calls' costs as one; either may have none.
@@ -225,10 +262,11 @@ pub(crate) fn put_applied(store: &dyn PersonaStore, read: &Value, turn: &Taken, 
 
 
 /// What the Interpreter hears of a wake (`Heard`): the wake's room, the bodies of the lines her packet showed and any held lines
-/// the caller adds, and the people present or named. The one derivation, the drain's and the simulator's alike.
+/// the caller adds, what her agent did this wake (none when no agent ran), and the people present or named. The one derivation, the drain's and the simulator's alike.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn heard_of(state: &Value, packet: &Value, room: &str, held: impl IntoIterator<Item = String>, operators: &[String], minds: &[String], identity_visible: bool, narration: &str, prose: &str) -> Heard {
+pub(crate) fn heard_of(state: &Value, packet: &Value, room: &str, held: impl IntoIterator<Item = String>, operators: &[String], minds: &[String], identity_visible: bool, acts: Option<&[Receipt]>, narration: &str, prose: &str) -> Heard {
     let mut heard = Heard {
+        acts: acts.map(acts_of),
         room: packet["room"].as_str().or(Some(room)).map(str::to_owned),
         lines: packet["bodies"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).chain(held).collect(),
         people: vec![],

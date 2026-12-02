@@ -24,7 +24,7 @@ fn state() -> Value {
 }
 
 fn heard() -> Heard {
-    Heard { room: Some(MINDS.into()), lines: vec![], people: vec!["operator".into(), "deru".into(), "kiko".into()], operators: vec![META.into()], minds: vec![DERU.into(), KIKO.into()], identity_visible: true }
+    Heard { room: Some(MINDS.into()), lines: vec![], people: vec!["operator".into(), "deru".into(), "kiko".into()], operators: vec![META.into()], minds: vec![DERU.into(), KIKO.into()], identity_visible: true, acts: None }
 }
 
 fn deltas(value: Value) -> Deltas {
@@ -348,4 +348,25 @@ fn t_p2_two_stances_are_one_change() {
     assert_eq!(reasons(&applied), ["over_bound"]);
     assert_eq!(after["affect"]["doctrineStances"].as_array().unwrap().len(), state()["affect"]["doctrineStances"].as_array().unwrap().len());
     assert_eq!(after["affect"]["doctrineStances"][0]["summary"], "Tobiah answers slowly.");
+}
+
+/// An intention whose words equal an open one's, up to case and spacing, is not added; a rewording is the model's to catch, a
+/// dropped one may be meant again, and a drop by id retires only the intention it names.
+#[test]
+fn an_intention_open_in_the_same_words_is_not_added_again() {
+    let open = |state: &Value| state["candidateActions"]["actions"].as_array().unwrap().iter().filter(|action| action["status"] == "active").count();
+    let add = |text: &str| json!({ "intend": { "add": [{ "summary": text, "expires_in_hours": 24 }] } });
+    let (first, _) = run(&state(), add("Tobiah means to list the directory above the Aetheria path."));
+    let id = first["candidateActions"]["actions"].as_array().unwrap().last().unwrap()["id"].as_str().unwrap().to_owned();
+    let (again, applied) = run(&first, add("  tobiah means to LIST the directory\tabove the aetheria path. "));
+    assert_eq!((open(&again), reasons(&applied)), (open(&first), vec!["duplicate".to_owned()]));
+    let (twice, applied) = run(&first, json!({ "intend": { "add": [
+        { "summary": "Tobiah means to list a different directory.", "expires_in_hours": 24 },
+        { "summary": "Tobiah means to list a different DIRECTORY.", "expires_in_hours": 24 },
+    ] } }));
+    assert_eq!((open(&twice), reasons(&applied)), (open(&first) + 1, vec!["duplicate".to_owned()]), "one batch cannot hold the same words twice");
+    let (dropped, _) = run(&first, json!({ "intend": { "drop": [id.clone()] } }));
+    assert_eq!(open(&dropped), open(&first) - 1);
+    let (meant_again, applied) = run(&dropped, add("Tobiah means to list the directory above the Aetheria path."));
+    assert_eq!((open(&meant_again), reasons(&applied)), (open(&dropped) + 1, vec![]));
 }
