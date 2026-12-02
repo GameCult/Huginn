@@ -127,6 +127,8 @@ pub struct AgentTuning {
     /// The most a wake may spend across all its turns, and the most a Mind may spend in a UTC day, summed from her trace.
     pub wake_usd: f64,
     pub day_usd: f64,
+    /// What a call is charged whose usage is not known (cut off by a brake, or a failure that reported none): the worst case the day's sum stands at, never nothing.
+    pub unmetered_usd: f64,
     /// How long an open wake waits, in seconds, for a line that wakes her after her last turn ended, before it closes (`persona::live::wake_end`).
     pub idle_s: u64,
     /// The longest a wake stays open, in seconds, from its start. The unit's `RuntimeMaxSec` is the backstop, and the close needs room inside it.
@@ -186,6 +188,7 @@ impl Default for AgentTuning {
             model_calls: 10,
             wake_usd: 1.00,
             day_usd: 3.00,
+            unmetered_usd: 0.40,
             idle_s: 300,
             span_s: 1800,
             max_session_tokens: 80_000,
@@ -231,6 +234,7 @@ impl AgentTuning {
         let usd = |name: &str, value: f64, most: f64| if value.is_finite() && value > 0.0 && value <= most { Ok(()) } else { Err(anyhow::anyhow!("{name} must be above 0 and at most {most}, not {value}")) };
         usd("agent.wake_usd", self.wake_usd, AGENT_WAKE_USD_MAX)?;
         usd("agent.day_usd", self.day_usd, AGENT_DAY_USD_MAX)?;
+        usd("agent.unmetered_usd", self.unmetered_usd, AGENT_WAKE_USD_MAX)?;
         if self.wake_usd > self.day_usd {
             bail!("agent.wake_usd must be at most agent.day_usd");
         }

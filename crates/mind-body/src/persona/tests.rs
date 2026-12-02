@@ -393,3 +393,17 @@ fn a_named_gap_with_no_lines_reads_unknown_and_never_empty() {
     let none = render_tail(&config(), &[], Some(vec![]), &[], &rooms, &[], &[]);
     assert!(none.text.contains("Recent tail of your rooms: empty."), "{}", none.text);
 }
+
+/// M1: what a reseeded session is told of the wake so far is bounded, keeps the newest acts, says how many it left out, and is nothing when nothing was done.
+#[test]
+fn done_so_far_keeps_the_newest_acts_within_its_budget() {
+    use crate::projection::agent::Status;
+    assert_eq!(done_so_far(&[]), "");
+    let receipts: Vec<Receipt> = (0..300).map(|n| Receipt::new("say", Status::Ok, json!({ "room": "#minds:gamecult.org", "text": format!("act number {n:03} {}", "z".repeat(120)) }))).collect();
+    let told = done_so_far(&receipts);
+    assert!(told.len() < DONE_BYTES + 400, "{}", told.len());
+    assert!(told.contains("act number 299") && !told.contains("act number 000"), "the newest are kept");
+    assert!(told.contains("earlier act(s) are not shown"));
+    let few = done_so_far(&receipts[..2]);
+    assert!(few.contains("act number 000") && few.contains("act number 001") && !few.contains("not shown"));
+}

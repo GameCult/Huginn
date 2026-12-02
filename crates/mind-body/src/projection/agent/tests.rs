@@ -516,6 +516,17 @@ fn t_a1_a_failed_call_with_no_usage_is_charged_the_worst_case() {
     assert!(near(day_of(&rig), 0.002), "{}", day_of(&rig));
 }
 
+/// L2: a call whose usage is not known is charged `agent.unmetered_usd`, not the wake's cap: with a wake cap of $1 a cut-off call stands at $0.40 of the day.
+#[test]
+fn t_a1_an_unmetered_call_is_charged_its_own_figure_not_the_wake_cap() {
+    let mut rig = Rig::new();
+    rig.bounds.wake_usd = 1.0;
+    rig.ledger.append(json!({ "agent": "call", "at": noon().to_rfc3339(), "call": "cut" })).unwrap();
+    assert!(near(day_of(&rig), 0.40), "{}", day_of(&rig));
+    rig.bounds.unmetered_usd = 0.25;
+    assert!(near(day_of(&rig), 0.25), "the figure is tuning");
+}
+
 #[test]
 fn t_a1_a_call_that_was_never_settled_stands_at_the_worst_case() {
     // A start killed between the call row and its answer leaves a call row alone.

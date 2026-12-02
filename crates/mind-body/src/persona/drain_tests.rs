@@ -321,6 +321,14 @@ struct Rig {
     arrivals: Rc<RefCell<Vec<(i64, ChatDelivery)>>>,
     /// Every wait a start asked for, in order.
     pauses: Rc<RefCell<Vec<std::time::Duration>>>,
+    /// The day's cap is crossed by someone else's spend the moment a line arrives: a call row the day's sum reads, written by the pause that delivers it.
+    crossing: Rc<Cell<bool>>,
+}
+
+/// A call row that spends more than any day: written into her trace by whatever else spends from the same cap.
+fn crossing_row() -> (String, Value) {
+    let at = Utc.timestamp_millis_opt(i64::try_from(BASE_MS).unwrap()).unwrap().to_rfc3339();
+    ("seed-cross".into(), json!({ "agent": "call", "at": at, "usage": json!(Spent { input_tokens: 5_000_000, ..spent() }), "seq": 0 }))
 }
 
 impl Rig {
@@ -334,12 +342,13 @@ impl Rig {
         let trace = Rc::new(MemTrace { rows: RefCell::default(), fail: Cell::new(false), fail_suffix: RefCell::default(), log: log.clone() });
         let store = FakeStore { log: log.clone(), ..FakeStore::new(control()) };
         let agent = Rc::new(Script { answers: RefCell::default(), seen: RefCell::default(), log: log.clone() });
-        Self { mouth, trace, store: Rc::new(store), dir, ticks: Rc::default(), review: RefCell::default(), agent, log, arrivals: Rc::default(), pauses: Rc::default() }
+        Self { mouth, trace, store: Rc::new(store), dir, ticks: Rc::default(), review: RefCell::default(), agent, log, arrivals: Rc::default(), pauses: Rc::default(), crossing: Rc::default() }
     }
 
     fn run(&self, model: impl Model + 'static) -> Outcome {
         let ticks = self.ticks.clone();
         let (pause_ticks, arrivals, pauses, mouth) = (self.ticks.clone(), self.arrivals.clone(), self.pauses.clone(), self.mouth.clone());
+        let (crossing, trace) = (self.crossing.clone(), self.trace.clone());
         let start = || {
             Ok(Start {
                 config: Config { rooms: vec!["#minds:gamecult.org".into()], operators: vec![META.into()], minds: vec!["@eureka:gamecult.org".into(), LIBBY.into()], own_sender: "@eureka:gamecult.org".into(), model: "test-model".into(), review_room: self.review.borrow().clone() },
@@ -365,6 +374,9 @@ impl Rig {
                     let (due, later): (Vec<_>, Vec<_>) = arrivals.borrow_mut().drain(..).partition(|(at, _)| *at <= now);
                     *arrivals.borrow_mut() = later;
                     mouth.waiting.set(true);
+                    if crossing.get() && !due.is_empty() {
+                        trace.rows.borrow_mut().push(crossing_row());
+                    }
                     for (_, line) in due {
                         mouth.arrive(line);
                     }

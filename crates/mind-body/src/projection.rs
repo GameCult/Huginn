@@ -54,7 +54,7 @@ pub use select::TurnKind;
 pub(crate) use commit::Applied;
 #[cfg(test)]
 pub(crate) use commit::Heard;
-pub(crate) use interpret::{heard_of, interpret_and_put};
+pub(crate) use interpret::{acts_of, heard_of, interpret_and_put};
 #[cfg(test)]
 pub(crate) use interpret::put_applied;
 pub(crate) use turn::{DAY_CAP_HOLD, decided, failed, failed_run, history, is_wake};

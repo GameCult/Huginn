@@ -59,7 +59,7 @@ use crate::projection::agent::request_tool::RequestTool;
 use crate::projection::agent::say::{Say, Sent};
 use crate::projection::agent::shell::Shell;
 use crate::projection::agent::{Agent, Ended, Receipt, day_ends, day_usd, Executor, FileSession, Steps, TraceLedger, Wake as AgentWake, instructions as agent_instructions, ready_intentions, step, wake_usd};
-use crate::projection::{Applied, DAY_CAP_HOLD, DomainSource, Failed, Fault, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Through, TurnKind, Waked, decided, failed as record_failed, heard_of, history, interpret_and_put, is_wake, load_tuning, settle_handed, wake, own_addressee as heard_as};
+use crate::projection::{Applied, DAY_CAP_HOLD, DomainSource, Failed, Fault, HuginnPersonaSource, Model, Mouth, Organs, PersonaStore, Put, ReadSource, Request, Through, TurnKind, Waked, decided, failed as record_failed, acts_of, heard_of, history, interpret_and_put, is_wake, load_tuning, settle_handed, wake, own_addressee as heard_as};
 
 mod live;
 
@@ -621,13 +621,23 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>, staggered: bool) -> Outcome
             }
             let input = lines_input(&refs, &hold, &config.own_sender, if k == 1 { &told } else { &[] });
             let turn_id = format!("{wake_id}-t{k}");
-            let mut last = match step(&agent, &AgentWake { id: &turn_id, wake: &wake_id, instructions: &instructions, opening: &opening, input: &input, fresh: &fresh, first: k == 1 }) {
+            // A session that starts fresh at a later turn (discarded as too long, cold or orphaned) is seeded with what this wake already did, after her
+            // intentions: it is never seeded with the bare lines of a turn it does not remember the others of.
+            let seed = format!("{fresh}{}", if k > 1 { done_so_far(&receipts) } else { String::new() });
+            let mut last = match step(&agent, &AgentWake { id: &turn_id, wake: &wake_id, instructions: &instructions, opening: &opening, input: &input, fresh: &seed, first: k == 1 }) {
                 Ok(turn) => {
+                    // A turn that made no model call (the day's or the wake's cap stood before it) showed her nothing: it holds no line and decides nothing.
+                    let unspent = !matches!(turn.ended, Ended::Failed(_)) && turn.model_calls == 0;
+                    let failure = match &turn.ended {
+                        Ended::Failed(failed) => Some(Fault { reason: failed.reason.clone(), outage: failed.outage }),
+                        other if unspent && k == 1 => Some(Fault { reason: format!("her agent made no call: {other:?}"), outage: true }),
+                        _ => None,
+                    };
                     let mut row = json!({
                         "wake": wake_id,
                         "turn": k,
-                        "held": hold,
-                        "status": if matches!(turn.ended, Ended::Failed(_)) { "failed" } else { "completed" },
+                        "held": if unspent { Vec::<&str>::new() } else { hold.clone() },
+                        "status": if failure.is_some() { "failed" } else if unspent { "capped" } else { "completed" },
                         "ended": format!("{:?}", turn.ended),
                         "model_calls": turn.model_calls,
                         "tool_calls": turn.tool_calls,
@@ -635,7 +645,6 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>, staggered: bool) -> Outcome
                         "at": (start.clock)().to_rfc3339(),
                         "seq": place(&*start.trace),
                     });
-                    let failure = if let Ended::Failed(failed) = &turn.ended { Some(Fault { reason: failed.reason.clone(), outage: failed.outage }) } else { None };
                     if let Some(failure) = &failure {
                         mark(&mut row, failure, taking.strike.as_deref());
                     }
@@ -653,6 +662,11 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>, staggered: bool) -> Outcome
                     };
                     let failed_turn = failure.is_some();
                     match failure {
+                        None if unspent => {
+                            for event in &taking.hold {
+                                taken.remove(event);
+                            }
+                        }
                         None => {
                             completed += 1;
                             receipts.extend(turn.receipts);
@@ -688,7 +702,8 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>, staggered: bool) -> Outcome
                         Vec::new()
                     }
                 };
-                if let Some(over) = wake_end(&span, &last, wake_usd(&records, &wake_id, &bounds.agent), (start.clock)(), &bounds.agent) {
+                let now = (start.clock)();
+                if let Some(over) = wake_end(&span, &last, wake_usd(&records, &wake_id, &bounds.agent), day_usd(&records, now, &bounds.agent), now, &bounds.agent) {
                     end = Some(over);
                     break;
                 }
@@ -774,6 +789,35 @@ fn drain<C: Chat>(instance: &Slug, start: &Start<C>, staggered: bool) -> Outcome
         settle(start, &pool, &watched, &mut acked);
     }
     Outcome::Drained { wakes: 1, turns: turns_run, ended: Some(end), acked_through: acked }
+}
+
+/// The most bytes of what the wake already did that a reseeded session is told.
+const DONE_BYTES: usize = 4 * 1024;
+
+/// What this wake already did, for a session that starts fresh at a later turn: her own lines and her other acts of the turns before, from their
+/// receipts in the compact form the Interpreter reads them in (`acts_of`), the newest kept within `DONE_BYTES`. Empty when nothing was done.
+fn done_so_far(receipts: &[Receipt]) -> String {
+    let acts = acts_of(receipts);
+    let mut kept = 0;
+    let mut used = 0;
+    for line in acts.iter().rev() {
+        if kept > 0 && used + line.len() + 1 > DONE_BYTES {
+            break;
+        }
+        used += line.len() + 1;
+        kept += 1;
+    }
+    if acts.is_empty() {
+        return String::new();
+    }
+    let left_out = acts.len() - kept;
+    let note = if left_out > 0 { format!("({left_out} earlier act(s) are not shown.)
+") } else { String::new() };
+    format!("What your agent has already done in this wake, before the lines below (what you said is among it; do not say it again):
+{note}{}
+
+", acts[left_out..].join("
+"))
 }
 
 /// The most bytes of held lines her agent's first user text carries: sixteen times the Persona packet's 1500-byte stimulus, since the

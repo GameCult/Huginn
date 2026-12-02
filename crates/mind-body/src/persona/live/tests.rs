@@ -12,7 +12,7 @@ fn at(secs: i64) -> DateTime<Utc> {
 
 /// A wake that opened at 0 and whose last turn ended at `last`, judged at `now`.
 fn ends(last: Ended, spent: f64, ended_at: i64, now: i64) -> Option<End> {
-    wake_end(&Span { opened: at(0), last_ended: at(ended_at) }, &last, spent, at(now), &AgentTuning::default())
+    wake_end(&Span { opened: at(0), last_ended: at(ended_at) }, &last, spent, 0.0, at(now), &AgentTuning::default())
 }
 
 fn failed() -> Ended {
@@ -48,6 +48,14 @@ fn a_turn_that_hit_the_day_cap_or_failed_ends_the_wake() {
     // A turn a per-turn bound stopped is no reason to end the wake.
     assert_eq!(ends(Ended::Cap(Cap::ToolCalls), 0.1, 0, 10), None);
     assert_eq!(ends(Ended::Cap(Cap::ModelCalls), 0.1, 0, 10), None);
+}
+
+/// H1: the day's spend is read from her trace before each turn is judged, so a turn that completed and crossed the cap ends the wake.
+#[test]
+fn a_day_spent_to_its_cap_ends_the_wake_though_her_last_turn_ended_well() {
+    let end = |day: f64| wake_end(&Span { opened: at(0), last_ended: at(0) }, &Ended::EndTurn, 0.1, day, at(10), &AgentTuning::default());
+    assert_eq!(end(2.99), None);
+    assert_eq!(end(3.0), Some(End::DayCap), "day_usd is 3.00");
 }
 
 #[test]
@@ -110,17 +118,33 @@ fn the_order_changes_from_event_to_event_so_nobody_is_always_last() {
 }
 
 #[test]
-fn the_sender_is_not_counted_and_a_line_not_for_her_or_in_a_direct_message_waits_for_no_one() {
+fn the_sender_is_not_counted_and_a_direct_message_waits_for_no_one() {
     let table = table();
     // Libby tags Eureka and Kiko: two Minds, not three.
     let line = said("$x", ALL[1], "#minds:gamecult.org", false, &[ALL[0], ALL[2]], "you two");
     let mut ranks: Vec<u64> = [&table[0], &table[2]].iter().map(|own| stagger_ms(own, &table, &line)).collect();
     ranks.sort_unstable();
     assert_eq!(ranks, [0, 8000]);
-    // A line that is not for Kiko is hers to take at once, whoever else it names.
-    assert_eq!(stagger_ms(&table[1], &table, &said("$y", "@meta:gamecult.org", "#minds:gamecult.org", false, &[ALL[0]], "just you")), 0);
     // A direct message is one Mind's alone.
     assert_eq!(stagger_ms(&table[0], &table, &said("$z", "@meta:gamecult.org", "!dm:gamecult.org", true, &[], "hello")), 0);
+}
+
+/// The first experiment ranked the Minds a line did not address after the addressed ones, so a line to one Mind sends the others behind her: the
+/// addressed Mind takes it at once, and the two it did not name one and two steps after.
+#[test]
+fn the_minds_a_line_did_not_address_rank_after_the_addressed_ones() {
+    let table = table();
+    for event in ["$a", "$b", "$c", "$d", "$e", "$f"] {
+        let line = said(event, "@meta:gamecult.org", "#minds:gamecult.org", false, &[ALL[0]], "just you, Eureka");
+        let delays: Vec<u64> = table.iter().map(|own| stagger_ms(own, &table, &line)).collect();
+        assert_eq!(delays[0], 0, "{event}: the Mind it names takes it at once");
+        let mut behind = vec![delays[1], delays[2]];
+        behind.sort_unstable();
+        assert_eq!(behind, [8000, 16000], "{event}: the others follow her, one step apart");
+    }
+    // Two named: the unnamed third is one step behind them.
+    let line = said("$g", "@meta:gamecult.org", "#minds:gamecult.org", false, &[ALL[0], ALL[1]], "you two");
+    assert_eq!(stagger_ms(&table[2], &table, &line), 16000, "two addressed ahead of her");
 }
 
 #[test]

@@ -32,7 +32,7 @@ pub(crate) const STAGGER_STEP_S: u64 = 8;
 pub enum End {
     /// A turn failed, or the wake could not read the mouth or her trace.
     Failed,
-    /// A turn reached the day's cap.
+    /// The day's cap is reached: her trace holds the day's spend at it, or a turn stopped at it.
     DayCap,
     /// This wake's spend reached `agent.wake_usd`.
     Spend,
@@ -67,12 +67,14 @@ pub(crate) struct Span {
     pub last_ended: DateTime<Utc>,
 }
 
-/// Whether the wake ends now, and why. `last` is how her last turn ended, `spent_usd` this wake's spend over all its turns.
-pub(crate) fn wake_end(span: &Span, last: &Ended, spent_usd: f64, now: DateTime<Utc>, bounds: &AgentTuning) -> Option<End> {
+/// Whether the wake ends now, and why. `last` is how her last turn ended, `spent_usd` this wake's spend over all its turns and `day_spent_usd` the
+/// UTC day's, both read from her trace before the next turn is judged: a turn that completed and crossed the day's cap ends the wake before another
+/// turn is taken on lines it would never answer.
+pub(crate) fn wake_end(span: &Span, last: &Ended, spent_usd: f64, day_spent_usd: f64, now: DateTime<Utc>, bounds: &AgentTuning) -> Option<End> {
     let seconds = |secs: u64| Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX));
     if matches!(last, Ended::Failed(_)) {
         Some(End::Failed)
-    } else if matches!(last, Ended::Cap(Cap::DaySpend)) {
+    } else if day_spent_usd >= bounds.day_usd || matches!(last, Ended::Cap(Cap::DaySpend)) {
         Some(End::DayCap)
     } else if spent_usd >= bounds.wake_usd || matches!(last, Ended::Cap(Cap::WakeSpend)) {
         Some(End::Spend)
@@ -87,20 +89,25 @@ pub(crate) fn wake_end(span: &Span, last: &Ended, spent_usd: f64, now: DateTime<
 
 /// How long after a poll first sees `delivery` a Mind takes it, in milliseconds. This is the first experiment's stagger, ported from
 /// `crates/mind-body/src/persona.rs` at `0fd1232^` (`stagger_ms`, ruling `eureka-body:ruling:unaddressed-tell-stagger-ruled`): none in a direct
-/// message, otherwise her rank times `STAGGER_STEP_S`. The Minds the line is for rank by a hash of the Mind and the event, so the first Mind
-/// by that order takes it at once and the others one step apart: addressing several does not make a chorus, and the later ones read the
-/// earlier ones' answers before they give theirs. A rank is the number of Minds addressed whose hash sorts before hers, from the line and the
-/// addressing table alone (the sender is not counted), so every process computes the same order with no word between them and nobody is always
-/// last. A line that is not for her (an own-room or exchange line, an open floor) is hers alone to take: no delay.
+/// message, otherwise her rank times `STAGGER_STEP_S`. The Minds the message names (tagged, named, or named by a project, by `address::addresses`
+/// over the swarm's addressing) rank first, by a hash of the Mind and the event, and the rest follow them, ranked the same way: the first addressed Mind
+/// takes it at once, the others one step apart, so addressing several does not make a chorus, and the later ones read the earlier ones' answers before
+/// they give theirs. A rank is the number of Minds in her set whose hash sorts before hers, from the message and the addressing table alone (the
+/// sender, who will not take its own message, is not counted), so every process computes the same order with no word between them and nobody is
+/// always last. The set is the addressed Minds when she is among them, else the others, after the addressed ones. Verbatim from the first
+/// experiment, `own` standing for `config.own_sender`.
 pub(crate) fn stagger_ms(own: &Addressee, addressing: &[Addressee], delivery: &ChatDelivery) -> u64 {
-    if delivery.is_direct || !is_for(own, delivery) {
+    if delivery.is_direct {
         return 0;
     }
-    let mut minds: Vec<&Addressee> = addressing.iter().filter(|mind| mind.matrix_id() != delivery.sender && mind.matrix_id() != own.matrix_id() && addresses(mind, delivery)).collect();
+    let mut minds: Vec<&Addressee> = addressing.iter().filter(|mind| mind.matrix_id() != delivery.sender).collect();
     minds.sort_unstable_by_key(|mind| mind.matrix_id());
     minds.dedup_by_key(|mind| mind.matrix_id());
+    let (addressed, others): (Vec<&Addressee>, Vec<&Addressee>) = minds.into_iter().partition(|mind| if mind.matrix_id() == own.matrix_id() { is_for(mind, delivery) } else { addresses(mind, delivery) });
+    let own_is_addressed = addressed.iter().any(|mind| mind.matrix_id() == own.matrix_id());
+    let (set, before) = if own_is_addressed { (&addressed, 0) } else { (&others, addressed.len()) };
     let mine = (stagger_hash(own.matrix_id(), &delivery.event_id), own.matrix_id());
-    let rank = minds.iter().filter(|mind| (stagger_hash(mind.matrix_id(), &delivery.event_id), mind.matrix_id()) < mine).count();
+    let rank = before + set.iter().filter(|mind| (stagger_hash(mind.matrix_id(), &delivery.event_id), mind.matrix_id()) < mine).count();
     rank as u64 * STAGGER_STEP_S * 1000
 }
 

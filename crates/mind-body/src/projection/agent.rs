@@ -14,7 +14,7 @@
 //! and no other store holds it. Past a bound the loop ends with a `cap` receipt; a call is never made past one.
 //!
 //! The day's sum fails closed. A `call` row is written before its call is made, holding the call's place in the day at the
-//! worst case (`unmetered_usd`, the wake's cap); a `settle` row after it names the usage, and the call is priced by that
+//! worst case (`unmetered_usd`, its own tuning); a `settle` row after it names the usage, and the call is priced by that
 //! instead. So a trace that cannot be read, or cannot take the `call` row, makes no call; a `settle` row that cannot be
 //! written ends the wake with its call still at the worst case; and a call whose usage is not known, a failed one that
 //! reports none included, is charged the worst case and never nothing.
@@ -545,10 +545,11 @@ fn price(bounds: &AgentTuning, usage: &Spent) -> f64 {
     (usage.input_tokens as f64 * price.input + usage.output_tokens as f64 * price.output + usage.cache_read_tokens as f64 * price.cache_read + usage.cache_write_tokens as f64 * price.cache_write(bounds.retention)) / million
 }
 
-/// What a call costs that no usage is known for: the most a wake may spend, the dearest a call can be taken to cost. Every
-/// price that cannot be read from her trace is this, so a trace that fails never lowers the day's sum.
+/// What a call costs that no usage is known for: `agent.unmetered_usd`, the dearest a call can be taken to cost. It is not the wake's cap: a wake may
+/// spend a dollar over many calls, and one call cut off by a brake is not charged a dollar of the day for it. Every price that cannot be read from
+/// her trace is this, so a trace that fails never lowers the day's sum.
 fn unmetered_usd(bounds: &AgentTuning) -> f64 {
-    bounds.wake_usd
+    bounds.unmetered_usd
 }
 
 /// What a call that reported `usage` is charged: its price, or `unmetered_usd` when it reports no token at all. A call that

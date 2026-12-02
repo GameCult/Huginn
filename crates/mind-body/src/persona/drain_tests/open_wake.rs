@@ -307,3 +307,161 @@ fn t_w2_the_open_waits_her_rank_and_reads_the_mouth_afresh() {
     rig.run(Tally::default());
     assert_eq!(rig.pauses.borrow().first().copied(), Some(std::time::Duration::from_secs(5)), "ranked first: no wait before the wake, only the span's polls");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Soul's hold on 9187ee0.
+
+/// H1, Soul's probe: a turn that completed and crossed the day's cap ends the wake. The line that arrived after it is never taken, so it is neither shown
+/// to her agent nor decided nor acked, nor told to the Interpreter as heard, and the next start (held) leaves it for the day that follows.
+#[test]
+fn t_h1_a_day_cap_crossed_by_a_completed_turn_ends_the_wake_before_the_next_line_is_taken() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "first")]);
+    tune(&rig, "[agent]\nday_usd = 1.0\nwake_usd = 0.5\n");
+    // $0.9999 of the day is spent: turn 1's one call, $0.0003, crosses the cap, and the turn still completes.
+    let usage = json!(Spent { input_tokens: 499_950, output_tokens: 0, ..spent() });
+    let at = Utc.timestamp_millis_opt(i64::try_from(BASE_MS).unwrap()).unwrap().to_rfc3339();
+    rig.trace.rows.borrow_mut().push(("seed-g0".into(), json!({ "agent": "call", "at": at, "usage": usage, "seq": 0 })));
+    answers(&rig, [done(), done()]);
+    arrives(&rig, 60, later(2, &room(1), 60, "second, never shown"));
+    let model = Tally::default();
+    assert_eq!(rig.run(model.clone()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::DayCap), acked_through: Some(1) });
+    assert_eq!(rig.agent.seen.borrow().len(), 1, "her agent was called for turn 1 alone");
+    assert!(!rig.agent.seen.borrow().iter().any(|items| format!("{items:?}").contains("never shown")));
+    assert!(!decided(&rig.trace.records().unwrap()).contains("$e2"), "the line was shown to no one, so nothing decided it");
+    assert!(model.0.borrow().iter().filter(|prompt| prompt.starts_with(INTERPRETER)).all(|prompt| !prompt.contains("never shown")));
+    assert_eq!(rig.turns().len(), 1);
+}
+
+/// H1's second half: a turn that made no model call (the cap crossed between the wake's judgement and the turn) holds no line and decides nothing: its
+/// row holds none, its line is not acked, and the wake closes `day_cap` with the turns before it.
+#[test]
+fn t_h1_a_turn_that_made_no_model_call_holds_no_line_and_decides_nothing() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "first")]);
+    tune(&rig, "[agent]\nday_usd = 1.0\nwake_usd = 0.5\n");
+    rig.crossing.set(true);
+    answers(&rig, [done(), done()]);
+    arrives(&rig, 60, later(2, &room(1), 60, "second, never shown"));
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 2, ended: Some(End::DayCap), acked_through: Some(1) });
+    let turn = &rig.turns()[1];
+    assert_eq!((turn["model_calls"].clone(), turn["held"].clone(), turn["status"].as_str()), (json!(0), json!([]), Some("capped")), "{turn}");
+    assert!(!decided(&rig.trace.records().unwrap()).contains("$e2"));
+    assert_eq!(rig.agent.seen.borrow().len(), 1, "no call reached her agent's model for it");
+    assert_eq!(rig.records()[0]["status"], "completed", "turn 1 completed, and the Interpreter ran over it");
+    assert_eq!(calls(&rig, "interpreter"), 2);
+}
+
+/// The same race at her first turn: nothing was shown, so the wake fails as an outage, strikes nothing, and decides nothing.
+#[test]
+fn t_h1_a_first_turn_that_made_no_model_call_fails_the_wake_as_an_outage() {
+    struct Spends(Rc<MemTrace>, Tally);
+    impl Model for Spends {
+        fn ask(&self, request_id: &str, model: &str, prompt: &str, schema: Option<&str>) -> std::result::Result<Answer, Failed> {
+            if !prompt.starts_with("You are a private Projector.") && !prompt.starts_with(INTERPRETER) {
+                self.0.rows.borrow_mut().push(crossing_row());
+            }
+            self.1.ask(request_id, model, prompt, schema)
+        }
+    }
+    let rig = Rig::new(vec![line(1, &room(1), META, "first")]);
+    tune(&rig, "[agent]\nday_usd = 1.0\nwake_usd = 0.5\n");
+    assert_eq!(rig.run(Spends(rig.trace.clone(), Tally::default())), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::DayCap), acked_through: None });
+    assert_eq!(rig.turns()[0]["held"], json!([]));
+    assert!(!decided(&rig.trace.records().unwrap()).contains("$e1"));
+    assert!(rig.all_records().iter().all(|row| row.get("strike").is_none()) && rig.records()[0]["outage"] == true);
+    assert_eq!(rig.agent.seen.borrow().len(), 0);
+}
+
+/// M3, the ack's guard: a line that wakes her in a room the wake has not joined holds the ack behind it until a turn takes it, wherever the wake ended. The
+/// line is held back by its stagger and the wake is made to end at every moment around it; whenever the wake ended with the line untaken, nothing past it
+/// was acked and it is still in the mouth.
+#[test]
+fn t_m3_a_waking_line_no_turn_took_holds_the_ack_behind_it_wherever_the_wake_ends() {
+    let event = event_ranking_her(1);
+    let mut left_untaken = 0;
+    for tick in 8..90 {
+        let rig = Rig::new(vec![line(1, &room(1), META, "first")]);
+        tune(&rig, "[agent]\nidle_s = 30\nspan_s = 60\n");
+        let side = ChatDelivery { room_alias: "#side:gamecult.org".into(), room_id: "#side:gamecult.org".into(), ..to_both(2, &event, tick) };
+        let mut notice = later(3, &room(1), tick, "a notice");
+        notice.form = Form::Notice;
+        arrives(&rig, tick, side);
+        arrives(&rig, tick, notice);
+        rig.run(Tally::default());
+        let taken = decided(&rig.trace.records().unwrap()).contains(event.as_str());
+        if !taken && rig.mouth.held.borrow().iter().any(|held| held.event_id == event) {
+            left_untaken += 1;
+            assert!(rig.acks().iter().all(|seq| *seq < 2), "tick {tick}: the ack passed a waking line no turn took: {:?}", rig.acks());
+        }
+        if !rig.mouth.held.borrow().iter().any(|held| held.event_id == event) && !taken {
+            assert!(rig.arrivals.borrow().iter().any(|(_, held)| held.event_id == event) || rig.acks().iter().all(|seq| *seq < 2), "tick {tick}: the line was acked undecided");
+        }
+    }
+    assert!(left_untaken > 0, "the sweep never ended a wake with the line read and untaken: it proves nothing");
+}
+
+/// M3, the trailing list's guard: the wake record holds the quiet lines of the wake's rooms and never a line that wakes her. A line that tags two Minds
+/// and waits out its stagger is in a joined room; if the wake ends before it is taken, the record must not decide it unshown.
+#[test]
+fn t_m3_the_wake_record_never_decides_a_waking_line_it_did_not_show() {
+    let event = event_ranking_her(1);
+    let mut left_untaken = 0;
+    for tick in 8..90 {
+        let tagged_her = ChatDelivery { mentions: vec![EUREKA.into()], ..line_at(1, MINDS, META, "hello Eureka", BASE_MS - 100_000) };
+        let rig = Rig::new(vec![tagged_her]);
+        tune(&rig, "[agent]\nidle_s = 30\nspan_s = 60\n");
+        arrives(&rig, tick, to_both(2, &event, tick));
+        rig.run(Tally::default());
+        let decided_it = decided(&rig.trace.records().unwrap()).contains(event.as_str());
+        let shown = rig.agent.seen.borrow().iter().any(|items| format!("{items:?}").contains("both of you"));
+        assert!(!decided_it || shown, "tick {tick}: the line was decided and never shown to her agent");
+        left_untaken += usize::from(!decided_it && rig.mouth.held.borrow().iter().any(|held| held.event_id == event));
+    }
+    assert!(left_untaken > 0, "the sweep never ended a wake with the line read and untaken: it proves nothing");
+}
+
+/// M3, the open's guard: a quiet line the open had and no turn showed (the page had no room for it) is not the close's to decide. It stays undecided,
+/// and the ack stops below it.
+#[test]
+fn t_m3_a_quiet_line_the_open_had_and_no_turn_showed_stays_undecided_at_close() {
+    let mut lines = vec![line(1, &room(1), META, "hello")];
+    lines.extend((2..=61).map(|seq| line_at(seq, MINDS, ANN, &format!("line {seq} of a long talk in the room, said at some length so that the page fills"), BASE_MS - 110_000 + seq * 100)));
+    lines.push(ChatDelivery { mentions: vec![EUREKA.into()], ..line_at(62, MINDS, META, "Eureka, what do you make of it", BASE_MS - 40_000) });
+    let rig = Rig::new(lines);
+    assert!(matches!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 1, .. }));
+    let held: Vec<String> = rig.turns()[0]["held"].as_array().unwrap().iter().map(|event| event.as_str().unwrap().to_owned()).collect();
+    let unshown: Vec<u64> = (2..=61).filter(|seq| !held.contains(&format!("$e{seq}"))).collect();
+    assert!(!unshown.is_empty() && held.contains(&"$e62".to_owned()), "the page left some of the quiet lines out: {held:?}");
+    let done = decided(&rig.trace.records().unwrap()).into_iter().map(str::to_owned).collect::<Vec<_>>();
+    assert!(unshown.iter().all(|seq| !done.contains(&format!("$e{seq}"))), "a line no one was shown is not decided by the wake record: {done:?}");
+    assert!(rig.acks().iter().all(|seq| *seq < unshown[0]), "and the ack stops below the first of them: {:?}", rig.acks());
+    assert_eq!(rig.records()[0]["held"], json!([]));
+}
+
+/// M1: a session that starts fresh at turn 2 is told what the wake already did, her own say among it, so she does not say it again. The session is
+/// discarded as too long between the turns.
+#[test]
+fn t_m1_a_session_reseeded_at_turn_two_carries_turn_ones_say_and_acts() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "first")]);
+    tune(&rig, "[agent]\nmax_session_tokens = 50\n");
+    answers(&rig, [says(&room(1), "I will be there at noon"), shells("one", "ls /srv/one"), done(), done()]);
+    arrives(&rig, 60, later(2, &room(1), 60, "and the second line"));
+    rig.run(Tally::default());
+    let seen = rig.agent.seen.borrow();
+    let turn_two = seen.iter().find(|items| items.len() == 1 && format!("{items:?}").contains("and the second line")).expect("turn 2 began a fresh session");
+    let text = user_text(turn_two);
+    assert!(text.contains("I will be there at noon") && text.contains("ls /srv/one"), "turn 1's say and acts are in the reseed: {text}");
+    assert!(text.contains("What she lives now") && text.contains("and the second line"), "with the wake's opening, and the new line: {text}");
+    assert!(text.find("I will be there at noon").unwrap() < text.find("and the second line").unwrap(), "what was done comes before the lines");
+    assert!(rig.all_records().iter().any(|row| row["agent"] == "session_discarded" && row["why"] == "too_long"));
+}
+
+/// A kept session is not told what it already has.
+#[test]
+fn t_m1_a_kept_session_is_not_told_the_wake_again() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "first")]);
+    answers(&rig, [says(&room(1), "I will be there at noon"), done(), done()]);
+    arrives(&rig, 60, later(2, &room(1), 60, "and the second line"));
+    rig.run(Tally::default());
+    let seen = rig.agent.seen.borrow();
+    assert!(!user_text(&seen[2]).contains("I will be there at noon") && !user_text(&seen[2]).contains("already done"));
+}

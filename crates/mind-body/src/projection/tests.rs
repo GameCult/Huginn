@@ -885,7 +885,7 @@ fn tuning_absent_is_the_defaults_and_a_file_overrides_and_an_unknown_key_refuses
 #[test]
 fn the_agent_bounds_are_the_maps_and_a_file_prices_another_model() {
     let defaults = Tuning::default().agent;
-    assert_eq!((defaults.tool_calls, defaults.model_calls, defaults.wake_usd, defaults.day_usd, defaults.idle_s, defaults.span_s, defaults.ttl_s.short, defaults.ttl_s.long), (8, 10, 1.00, 3.00, 300, 1800, 300, 3600));
+    assert_eq!((defaults.tool_calls, defaults.model_calls, defaults.wake_usd, defaults.day_usd, defaults.unmetered_usd, defaults.idle_s, defaults.span_s, defaults.ttl_s.short, defaults.ttl_s.long), (8, 10, 1.00, 3.00, 0.40, 300, 1800, 300, 3600));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(TUNING_FILE);
     std::fs::write(&path, "[agent]
@@ -959,6 +959,7 @@ fn a_value_out_of_range_refuses_the_agent_tuning() {
         ("[agent]\nwake_usd = -1.0\n".to_owned(), "agent.wake_usd must be above 0"),
         ("[agent]\nwake_usd = inf\n".to_owned(), "agent.wake_usd must be above 0"),
         ("[agent]\nwake_usd = 5.5\nday_usd = 20.0\n".to_owned(), "agent.wake_usd must be above 0"),
+        ("[agent]\nunmetered_usd = 0.0\n".to_owned(), "agent.unmetered_usd must be above 0"),
         ("[agent]\nday_usd = 0.0\n".to_owned(), "agent.day_usd must be above 0"),
         ("[agent]\nday_usd = -1.0\n".to_owned(), "agent.day_usd must be above 0"),
         ("[agent]\nday_usd = 50.5\n".to_owned(), "agent.day_usd must be above 0"),
