@@ -1414,3 +1414,23 @@ fn t_h4_held_starts_back_off_like_failures_and_never_hold_her_for_a_day() {
     assert_eq!(gaps, [20, 40, 80, 160, 320, 640, 900, 900].map(i64::from), "{launches:?}: each held start waits the failure backoff, to the beat");
     assert_eq!(launches.len(), 9, "an hour of held starts costs nine unit starts, not 360: {launches:?}");
 }
+
+/// W2: lines that reach a Mind whose wake is open are the wake's, read from the mouth by the wake itself. The heartbeat starts no second unit for
+/// them, writes no claim for them, and does not wake her for them once her unit has ended with her trace holding them decided.
+#[test]
+fn lines_that_reach_a_mind_with_a_wake_open_start_no_second_unit_and_claim_nothing() {
+    let rig = quiet_rig();
+    rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
+    rig.in_a_turn(ANN);
+    for seq in 2..=4 {
+        rig.say(ANN, delivery(seq, "@op:chat", "Ann, and again", &[]));
+        rig.advance(60);
+        assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "her unit is active: line {seq} is her wake's, and starts nothing");
+    }
+    assert_eq!(rig.launched(), vec![Slug("ann".into())], "one start, one unit");
+    assert_eq!(rig.store.state.borrow().clone().unwrap().handled_mentions, ["ann:$e1"], "no claim was written for the lines her wake took");
+    rig.finish_turn(ANN);
+    rig.advance(120);
+    assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "her wake decided them all: nothing wakes her again");
+}

@@ -2,8 +2,8 @@
 //! one start of the Persona organ (`mind_body::persona::carry`) inside
 //! `mind-persona@<instance>`. This reads the process's arguments and
 //! environment, the things the library never reads, builds the organs once the brakes allow a turn, and prints the
-//! outcome: `dead` when a brake is held; else the drain (`drained: N turns, acked through S, K puts refused`), which takes
-//! a turn in each room holding a waking line and acks once (`persona-turn-drains-deliveries`); or `failed: <why>` for a
+//! outcome: `dead` when a brake is held; else the drain (`drained: 1 wake, K turns, ended idle, acked through S`), one wake that stays
+//! open after its first turn (`persona::live`: it polls the mouth and takes a turn for each line that wakes her, until it is idle or reaches its span or its caps); or `failed: <why>` for a
 //! start that read nothing, exit 1. It exits 0 for `dead` and `drained`, and 2 when the arguments or the environment
 //! are wrong.
 //!
@@ -124,6 +124,7 @@ fn start(config: Config, instance: &Slug, endpoint: SocketAddr) -> Result<Start<
         session: state_directory()?.join("agent-session.cc"),
         box_socket: PathBuf::from(required("MIND_PERSONA_BOX_SOCKET")?),
         clock: Box::new(chrono::Utc::now),
+        pause: Box::new(std::thread::sleep),
     })
 }
 

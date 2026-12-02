@@ -65,16 +65,38 @@ struct FakeMouth {
     send_fails: Cell<bool>,
     /// The mouth refuses every send so.
     refuses: Cell<Option<Refusal>>,
+    /// The mouth refuses a send whose basis is not the newest event of its room (`Refusal::RoomMoved`), as the real one does.
+    strict: Cell<bool>,
+    /// The newest event that reached each room.
+    newest: RefCell<std::collections::BTreeMap<String, String>>,
+    /// Reads of the pending list fail this many more times, once a wake has begun to wait (the first pause).
+    pending_fails: Cell<u32>,
+    waiting: Cell<bool>,
     log: Log,
+}
+
+impl FakeMouth {
+    /// A line reaches the mouth.
+    fn arrive(&self, delivery: ChatDelivery) {
+        self.newest.borrow_mut().insert(delivery.room_alias.clone(), delivery.event_id.clone());
+        self.held.borrow_mut().push(delivery);
+    }
 }
 
 impl Chat for Rc<FakeMouth> {
     fn pending(&self, after: u64) -> Result<ChatPending> {
+        if self.waiting.get() && self.pending_fails.get() > 0 {
+            self.pending_fails.set(self.pending_fails.get() - 1);
+            bail!("the mouth is unreachable");
+        }
         Ok(ChatPending { persona: "eureka".into(), deliveries: self.held.borrow().iter().filter(|delivery| delivery.seq > after).cloned().collect(), tail: Some(vec![]), tail_gaps: vec![] })
     }
     fn send(&self, request: &ChatSendRequest) -> Result<ChatSendReceipt> {
         if self.send_fails.get() {
             bail!("the mouth is unreachable");
+        }
+        if self.strict.get() && request.basis.as_ref().and_then(|basis| basis.seen_event_id.as_ref()) != self.newest.borrow().get(&request.room_alias) {
+            return Ok(ChatSendReceipt { request_id: request.request_id.clone(), event_id: None, refusal: Some(Refusal::RoomMoved), newer: vec![] });
         }
         self.sent.borrow_mut().push(request.clone());
         self.log.push("send");
@@ -294,6 +316,11 @@ struct Rig {
     agent: Rc<Script>,
     /// What every organ did, in order.
     log: Log,
+    /// Lines that reach the mouth while a wake waits, as (the tick at or after which one arrives, the line): delivered by the first pause that
+    /// finds the clock there. A tick is a second of the fake clock, which also moves one second per read of it.
+    arrivals: Rc<RefCell<Vec<(i64, ChatDelivery)>>>,
+    /// Every wait a start asked for, in order.
+    pauses: Rc<RefCell<Vec<std::time::Duration>>>,
 }
 
 impl Rig {
@@ -302,15 +329,17 @@ impl Rig {
         ControlWriter::open(dir.path().join("control.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
         SwarmWriter::open(dir.path().join("swarm.cc")).unwrap().set_brake(true, at(0), "op").unwrap();
         let log = Log::default();
-        let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), sent: RefCell::default(), acks: RefCell::default(), ack_fails: Cell::new(false), send_fails: Cell::new(false), refuses: Cell::new(None), log: log.clone() });
+        let newest = deliveries.iter().map(|delivery| (delivery.room_alias.clone(), delivery.event_id.clone())).collect();
+        let mouth = Rc::new(FakeMouth { held: RefCell::new(deliveries), sent: RefCell::default(), acks: RefCell::default(), ack_fails: Cell::new(false), send_fails: Cell::new(false), refuses: Cell::new(None), strict: Cell::new(false), newest: RefCell::new(newest), pending_fails: Cell::new(0), waiting: Cell::new(false), log: log.clone() });
         let trace = Rc::new(MemTrace { rows: RefCell::default(), fail: Cell::new(false), fail_suffix: RefCell::default(), log: log.clone() });
         let store = FakeStore { log: log.clone(), ..FakeStore::new(control()) };
         let agent = Rc::new(Script { answers: RefCell::default(), seen: RefCell::default(), log: log.clone() });
-        Self { mouth, trace, store: Rc::new(store), dir, ticks: Rc::default(), review: RefCell::default(), agent, log }
+        Self { mouth, trace, store: Rc::new(store), dir, ticks: Rc::default(), review: RefCell::default(), agent, log, arrivals: Rc::default(), pauses: Rc::default() }
     }
 
     fn run(&self, model: impl Model + 'static) -> Outcome {
         let ticks = self.ticks.clone();
+        let (pause_ticks, arrivals, pauses, mouth) = (self.ticks.clone(), self.arrivals.clone(), self.pauses.clone(), self.mouth.clone());
         let start = || {
             Ok(Start {
                 config: Config { rooms: vec!["#minds:gamecult.org".into()], operators: vec![META.into()], minds: vec!["@eureka:gamecult.org".into(), LIBBY.into()], own_sender: "@eureka:gamecult.org".into(), model: "test-model".into(), review_room: self.review.borrow().clone() },
@@ -328,6 +357,17 @@ impl Rig {
                 clock: Box::new(move || {
                     ticks.set(ticks.get() + 1);
                     Utc.timestamp_millis_opt(i64::try_from(BASE_MS).unwrap()).unwrap() + Duration::seconds(ticks.get())
+                }),
+                pause: Box::new(move |wait| {
+                    pauses.borrow_mut().push(wait);
+                    pause_ticks.set(pause_ticks.get() + i64::try_from(wait.as_secs()).unwrap());
+                    let now = pause_ticks.get();
+                    let (due, later): (Vec<_>, Vec<_>) = arrivals.borrow_mut().drain(..).partition(|(at, _)| *at <= now);
+                    *arrivals.borrow_mut() = later;
+                    mouth.waiting.set(true);
+                    for (_, line) in due {
+                        mouth.arrive(line);
+                    }
                 }),
             })
         };
@@ -363,7 +403,7 @@ fn three_rooms() -> Rig {
 fn t_p1_one_projector_one_persona() {
     let rig = three_rooms();
     let tally = Tally::default();
-    assert_eq!(rig.run(tally.clone()), Outcome::Drained { wakes: 1, acked_through: Some(3) });
+    assert_eq!(rig.run(tally.clone()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: Some(3) });
     let prompts = tally.0.borrow();
     assert_eq!(prompts.len(), 4, "a wake with waking lines in three rooms makes exactly four model calls: the Projector, the Persona and the Interpreter's two halves");
     assert!(prompts[2].starts_with(INTERPRETER));
@@ -398,37 +438,38 @@ fn t_p1_no_drafts_in_prompt() {
     assert!(tally.0.borrow().iter().all(|prompt| !prompt.contains("typed>")), "no draft markup and no speech form reaches either call");
 }
 
-/// A wake over several rooms that fails cannot say which room failed it: no strike, no ack, and the next wake takes the oldest waking room only.
+/// A wake over several rooms that fails cannot say which room failed it: no strike, no ack, and the next wake takes the oldest waking room only,
+/// and one room a turn after it, so a failure is found in one room alone.
 #[test]
 fn t_p1_a_failed_blended_wake_strikes_nothing_and_acks_nothing() {
     let rig = three_rooms();
-    assert_eq!(rig.run(failing(REFUSED)), Outcome::Drained { wakes: 1, acked_through: None }, "a failed wake acks nothing");
+    assert_eq!(rig.run(failing(REFUSED)), Outcome::Drained { wakes: 1, turns: 0, ended: Some(End::Failed), acked_through: None }, "a failed wake acks nothing");
     assert!(rig.acks().is_empty());
     let records = rig.records();
     assert_eq!(records[0]["status"], "failed");
     assert!(rig.all_records().iter().all(|record| record.get("strike").is_none()), "{:?}", rig.all_records());
     let tally = Tally::default();
-    assert_eq!(rig.run(tally.clone()), Outcome::Drained { wakes: 1, acked_through: Some(1) }, "the next wake takes room 1 alone, and acks through its lines");
+    assert_eq!(rig.run(tally.clone()), Outcome::Drained { wakes: 1, turns: 3, ended: Some(End::Idle), acked_through: Some(3) }, "the next wake takes room 1 alone, then each room after it alone");
     let prompts = tally.0.borrow();
     assert!(prompts[1].contains("morning, are you there") && !prompts[1].contains("evening, a question") && !prompts[1].contains("night, one more"), "{}", prompts[1]);
-    assert_eq!(rig.records()[1]["rooms"], json!([room(1)]));
-    assert_eq!(rig.turns()[0]["held"], json!(["$e1"]), "the rooms it did not take are not held");
-    drop(prompts);
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(3) }, "the rooms after it, when it did not fail, are blended again");
+    assert_eq!(rig.records()[1]["rooms"], json!([room(1), room(2), room(3)]));
+    assert_eq!(rig.turns().iter().map(|turn| turn["held"].clone()).collect::<Vec<_>>(), [json!(["$e1"]), json!(["$e2"]), json!(["$e3"])], "one room a turn: a failure is found in one room alone");
 }
 
 /// Self's rule: a poison line in room B with an innocent older line in room A. The blend fails and strikes nothing; then A is taken alone and
-/// completes; B alone fails twice and is set aside. A is never set aside.
+/// completes and B alone is the wake's next turn, which fails: the strike is on that turn's row, on B's line. B alone fails a second time and is
+/// set aside. A is never set aside.
 #[test]
 fn t_p1_a_poison_line_in_one_room_never_sets_an_innocent_room_aside() {
     let rig = Rig::new(vec![line(1, &room(1), META, "an ordinary hello"), line(2, &room(2), META, "POISON arrives")]);
-    let model = || poisoned("POISON", REFUSED);
-    assert_eq!(rig.run(model()), Outcome::Drained { wakes: 1, acked_through: None }, "the blend fails");
-    assert_eq!(rig.run(model()), Outcome::Drained { wakes: 1, acked_through: Some(1) }, "room A alone completes, and is acked; room B's line is not");
-    assert_eq!(rig.run(model()), Outcome::Drained { wakes: 1, acked_through: None }, "room B alone fails: the first strike");
-    assert_eq!(rig.run(model()), Outcome::Drained { wakes: 1, acked_through: None }, "the second strike");
-    assert_eq!(rig.run(model()), Outcome::Drained { wakes: 0, acked_through: Some(2) }, "the poison line is set aside and acked past");
-    let records = rig.records();
+    let refused = || Err(Failed { reason: REFUSED.into(), outage: false, usage: None });
+    assert_eq!(rig.run(poisoned("POISON", REFUSED)), Outcome::Drained { wakes: 1, turns: 0, ended: Some(End::Failed), acked_through: None }, "the blend fails");
+    rig.agent.answers.borrow_mut().extend([Ok(Stepped { items: vec![InputItem::AssistantText { text: "Done.".into() }], text: "Done.".into(), calls: vec![], stop: StopReason::EndTurn, usage: spent() }), refused()]);
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 2, ended: Some(End::Failed), acked_through: Some(1) }, "room A alone completes, and is acked; room B alone fails: the first strike");
+    rig.agent.answers.borrow_mut().push_back(refused());
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Failed), acked_through: None }, "room B alone fails: the second strike");
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 0, turns: 0, ended: None, acked_through: Some(2) }, "the poison line is set aside and acked past");
+    let records = rig.all_records();
     let strikes: Vec<&Value> = records.iter().filter_map(|record| record.get("strike")).collect();
     assert_eq!(strikes, [&json!("$e2"), &json!("$e2")], "{records:?}");
     let aside: Vec<&Value> = records.iter().flat_map(|record| record["set_aside"].as_array().into_iter().flatten()).map(|line| &line["event"]).collect();
@@ -443,7 +484,7 @@ fn t_p1_strike_then_set_aside() {
     rig.run(failing(REFUSED));
     assert!(rig.acks().is_empty(), "two failed wakes ack nothing");
     assert_eq!(rig.records().iter().map(|record| record["strike"].clone()).collect::<Vec<_>>(), [json!("$e1"), json!("$e1")], "a failure in a wake over one room strikes its oldest line");
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 0, acked_through: Some(1) }, "the third start sets the line aside and acks past it, with no wake");
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 0, turns: 0, ended: None, acked_through: Some(1) }, "the third start sets the line aside and acks past it, with no wake");
     assert!(rig.records().iter().any(|record| record["set_aside"][0]["event"] == "$e1"));
 }
 
@@ -454,7 +495,7 @@ fn t_p1_a_set_aside_line_is_acked_before_the_wake_reads_the_room() {
     rig.run(failing(REFUSED));
     rig.run(failing(REFUSED));
     let tally = Tally::default();
-    assert_eq!(rig.run(tally.clone()), Outcome::Drained { wakes: 1, acked_through: Some(2) });
+    assert_eq!(rig.run(tally.clone()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: Some(2) });
     assert_eq!(rig.acks(), [1, 2], "past the set-aside line first, then the wake's");
     assert_eq!(rig.records().last().unwrap()["status"], "completed");
     assert!(tally.0.borrow()[1].contains("a fine second line"));
@@ -467,14 +508,14 @@ fn t_p1_an_outage_charges_no_strike() {
     rig.run(failing(OUTAGE));
     let records = rig.records();
     assert!(records.iter().all(|record| record["outage"] == true && record.get("strike").is_none()), "{records:?}");
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(1) }, "the body's failures never set a line aside");
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: Some(1) }, "the body's failures never set a line aside");
 }
 
 /// A failed wake acks nothing, not even the lines of rooms nobody is waiting in that sit below the line it was waking on.
 #[test]
 fn t_p1_a_failed_wake_acks_no_line_below_the_waking_one() {
     let rig = Rig::new(vec![line(1, "#minds:gamecult.org", LIBBY, "status: green"), line(2, &room(1), META, "a line the model refuses")]);
-    assert_eq!(rig.run(failing(REFUSED)), Outcome::Drained { wakes: 1, acked_through: None });
+    assert_eq!(rig.run(failing(REFUSED)), Outcome::Drained { wakes: 1, turns: 0, ended: Some(End::Failed), acked_through: None });
     assert!(rig.acks().is_empty());
 }
 
@@ -483,9 +524,9 @@ fn t_p1_a_failed_wake_acks_no_line_below_the_waking_one() {
 fn t_p1_a_decided_line_is_not_woken_for_again() {
     let rig = Rig::new(vec![line(1, &room(1), META, "hello"), line(2, &room(2), META, "and hello")]);
     rig.mouth.ack_fails.set(true);
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: None }, "the wake completed, its ack did not");
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: None }, "the wake completed, its ack did not");
     rig.mouth.ack_fails.set(false);
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 0, acked_through: Some(2) }, "no second wake for lines held by a completed one");
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 0, turns: 0, ended: None, acked_through: Some(2) }, "no second wake for lines held by a completed one");
     assert_eq!(rig.records().len(), 1);
 }
 
@@ -501,7 +542,7 @@ fn t_p1_each_waking_room_is_named_once() {
 #[test]
 fn t_p1_a_wake_holds_only_its_own_rooms_lines() {
     let rig = Rig::new(vec![line(1, &room(1), META, "hello"), line(2, "#minds:gamecult.org", LIBBY, "status: green")]);
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(2) }, "the other room's line is cleaned up behind her");
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: Some(2) }, "the other room's line is cleaned up behind her");
     assert_eq!(rig.turns()[0]["held"], json!(["$e1"]));
 }
 
@@ -510,10 +551,10 @@ fn t_p1_a_wake_holds_only_its_own_rooms_lines() {
 fn t_p1_a_start_no_line_woke_is_a_beat() {
     let rig = Rig::new(vec![line(1, "#minds:gamecult.org", LIBBY, "status: green")]);
     rig.trace.fail.set(true);
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: None }, "the record did not land, so nothing is acked");
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Failed), acked_through: None }, "the record did not land, so nothing is acked");
     assert!(rig.acks().is_empty());
     rig.trace.fail.set(false);
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(1) });
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: Some(1) });
     assert_eq!(rig.records()[0]["kind"], "beat");
 }
 
@@ -524,11 +565,12 @@ fn t_p1_lines_the_page_had_no_room_for_are_not_held_or_acked() {
     let mut lines = vec![line(1, &room(1), META, "the turn's room")];
     lines.extend((2..=61).map(|seq| line(seq, &room(2), META, &format!("line {seq} of a long talk elsewhere, said at some length so that the page fills"))));
     let rig = Rig::new(lines);
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(1) }, "acked only below the oldest line she was not shown");
-    let held: Vec<String> = rig.turns()[0]["held"].as_array().unwrap().iter().map(|event| event.as_str().unwrap().to_owned()).collect();
-    assert!(held.contains(&"$e1".to_owned()) && held.contains(&"$e61".to_owned()), "{held:?}");
-    assert!(!held.contains(&"$e2".to_owned()) && held.len() < 61, "the oldest of the long room were not shown, so not held: {held:?}");
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(61) }, "the lines left in the mouth wake her again, now in the turn's room");
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 2, ended: Some(End::Idle), acked_through: Some(61) }, "the lines the page had no room for are the wake's second turn, and are acked behind it");
+    let held = |turn: usize| -> Vec<String> { rig.turns()[turn]["held"].as_array().unwrap().iter().map(|event| event.as_str().unwrap().to_owned()).collect() };
+    assert!(held(0).contains(&"$e1".to_owned()) && held(0).contains(&"$e61".to_owned()), "{:?}", held(0));
+    assert!(!held(0).contains(&"$e2".to_owned()) && held(0).len() < 61, "the oldest of the long room were not shown, so the first turn does not hold them: {:?}", held(0));
+    assert!(held(1).contains(&"$e2".to_owned()) && held(0).len() + held(1).len() == 61, "the second turn holds exactly what the first did not: {:?}", held(1));
+    assert_eq!(rig.acks().first().copied(), Some(1), "the first turn's ack stops below the oldest line she was not shown");
 }
 
 /// The other rooms' lines are read in the order they were said, whatever order the mouth delivered them in.
@@ -548,7 +590,7 @@ fn t_p1_a_notice_in_another_room_does_not_hold_the_ack() {
     let mut notice = line(3, &room(2), META, "a notice");
     notice.form = Form::Notice;
     let rig = Rig::new(vec![line(1, &room(1), META, "hello"), line(2, &room(2), META, "and hello"), notice, line(4, &room(1), META, "once more")]);
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(4) });
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: Some(4) });
 }
 
 /// Soul s2 turn-room-overflow-held: a turn room too long for the page tells her how many lines said to her it left out, and every line the
@@ -600,7 +642,7 @@ const MOVES: &str = r#"{"notes":{"remember":[{"text":"Tobiah thinks the room is 
 #[test]
 fn t_p2_one_call_one_put_one_receipt() {
     let rig = three_rooms();
-    assert_eq!(rig.run(Interprets(MOVES)), Outcome::Drained { wakes: 1, acked_through: Some(3) });
+    assert_eq!(rig.run(Interprets(MOVES)), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: Some(3) });
     let state = {
         let puts = rig.store.puts.borrow();
         assert_eq!(puts.len(), 1, "one put a wake");
@@ -624,7 +666,7 @@ fn t_p2_one_call_one_put_one_receipt() {
 #[test]
 fn t_p2_a_failed_call_puts_nothing_and_the_wake_still_decides_its_lines() {
     let rig = three_rooms();
-    assert_eq!(rig.run(Interprets("this is not the contract")), Outcome::Drained { wakes: 1, acked_through: Some(3) });
+    assert_eq!(rig.run(Interprets("this is not the contract")), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: Some(3) });
     assert!(rig.store.puts.borrow().is_empty());
     let records = rig.all_records();
     let receipt = rows(&records, "interpreter")[0];
@@ -766,7 +808,7 @@ fn t_p2_schema_refusal_no_put() {
 fn t_a2_order() {
     let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
     rig.agent.answers.borrow_mut().push_back(says(&room(1), "Morning. I am here."));
-    assert_eq!(rig.run(Interprets(MOVES)), Outcome::Drained { wakes: 1, acked_through: Some(1) });
+    assert_eq!(rig.run(Interprets(MOVES)), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: Some(1) });
     let log = rig.log.all();
     let first = |what: &str| log.iter().position(|done| done == what).unwrap_or_else(|| panic!("{what} never happened: {log:?}"));
     let last = |what: &str| log.iter().rposition(|done| done == what).unwrap();
@@ -789,10 +831,10 @@ fn t_a2_order() {
 fn t_a2_a_retried_wake_puts_her_state_once() {
     let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
     rig.agent.answers.borrow_mut().push_back(Err(Failed { reason: "the provider failed the call: RateLimited".into(), outage: true, usage: None }));
-    assert_eq!(rig.run(Interprets(MOVES)), Outcome::Drained { wakes: 1, acked_through: None });
+    assert_eq!(rig.run(Interprets(MOVES)), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Failed), acked_through: None });
     assert!(rig.store.puts.borrow().is_empty(), "no put behind a failed agent turn");
     assert!(rows(&rig.all_records(), "interpreter").is_empty(), "and no receipt");
-    assert_eq!(rig.run(Interprets(MOVES)), Outcome::Drained { wakes: 1, acked_through: Some(1) });
+    assert_eq!(rig.run(Interprets(MOVES)), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: Some(1) });
     let puts = rig.store.puts.borrow();
     assert_eq!(puts.len(), 1, "one put across both wakes");
     assert_eq!(puts[0]["thoughtMemory"]["shortTerm"].as_array().unwrap().len(), 1, "one note from the one line");
@@ -805,7 +847,7 @@ fn t_a2_a_retried_wake_puts_her_state_once() {
 fn t_a2_an_interpreter_failure_after_the_agent_acted_fails_nothing() {
     let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
     rig.agent.answers.borrow_mut().push_back(says(&room(1), "Morning. I am here."));
-    assert_eq!(rig.run(poisoned(INTERPRETER, OUTAGE)), Outcome::Drained { wakes: 1, acked_through: Some(1) });
+    assert_eq!(rig.run(poisoned(INTERPRETER, OUTAGE)), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: Some(1) });
     let records = rig.all_records();
     assert_eq!(records.iter().filter(|record| is_wake(record)).map(|record| record["status"].clone()).collect::<Vec<_>>(), vec![json!("completed")]);
     let receipt = rows(&records, "interpreter")[0];
@@ -844,7 +886,7 @@ fn t_a2_told_once() {
 fn t_a2_an_agent_outage_strikes_nothing() {
     let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
     rig.agent.answers.borrow_mut().push_back(Err(Failed { reason: "the provider failed the call: Authentication".into(), outage: true, usage: None }));
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: None });
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Failed), acked_through: None });
     let records = rig.records();
     assert_eq!((records[0]["status"].as_str(), records[0]["outage"].clone(), rig.turns()[0]["outage"].clone()), (Some("failed"), json!(true), json!(true)), "the wake and its turn say outage: {records:?}");
     assert!(rig.all_records().iter().all(|record| record.get("strike").is_none()), "an outage strikes nothing");
@@ -902,7 +944,7 @@ fn t_h5_a_start_held_after_a_completed_wake_counts_in_the_run() {
     assert!(matches!(rig.run(Tally::default()), Outcome::Held { .. }));
     cap(50.0);
     rig.agent.answers.borrow_mut().push_back(says(&room(1), "I am here."));
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(1) }, "the raised cap wakes her");
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: Some(1) }, "the raised cap wakes her");
     cap(3.0);
     rig.mouth.held.borrow_mut().push(line(2, &room(1), META, "and again"));
     assert!(matches!(rig.run(Tally::default()), Outcome::Held { .. }));
@@ -935,7 +977,7 @@ fn t_h3_rollover_wakes_held_lines() {
     assert!(matches!(rig.run(Tally::default()), Outcome::Held { .. }));
     rig.ticks.set(43_200 + 60);
     rig.agent.answers.borrow_mut().push_back(says(&room(1), "good morning"));
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(1) });
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: Some(1) });
     assert_eq!(organ_calls(&rig), ["projector", "persona", "agent", "agent", "interpreter", "interpreter"].map(str::to_owned), "the day's spend counts from nothing");
     assert_eq!(rig.mouth.sent.borrow().len(), 1, "she answered it");
     assert_eq!(rig.records().len(), 1);
@@ -979,7 +1021,7 @@ fn t_h4_a_backlog_over_the_budget_shows_the_newest_lines_and_says_how_many_it_le
     let lines: Vec<ChatDelivery> = (1..=300).map(|n| line(n, &room(1), META, &format!("{n:04} {}", "x".repeat(text_len(n) - 5)))).collect();
     let rig = Rig::new(lines);
     rig.agent.answers.borrow_mut().push_back(says(&room(1), "I am here."));
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(300) }, "every line is acked, shown or not");
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: Some(300) }, "every line is acked, shown or not");
     let input = agent_first_input(&rig);
     // The count by hand: newest first, each line and its newline, until the next would pass the budget.
     let (mut used, mut kept) = (0, 0_u64);
@@ -1003,7 +1045,7 @@ fn t_h4_a_backlog_over_the_budget_shows_the_newest_lines_and_says_how_many_it_le
 fn t_h5_a_newest_line_over_the_budget_is_kept_and_the_older_one_is_left_out() {
     let rig = Rig::new(vec![line(1, &room(1), META, "older and small"), line(2, &room(1), META, &format!("big {}", "y".repeat(HELD_LINES_BUDGET + 100)))]);
     rig.agent.answers.borrow_mut().push_back(says(&room(1), "I am here."));
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(2) });
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: Some(2) });
     let input = agent_first_input(&rig);
     assert!(input.contains("big yyy") && !input.contains("older and small"), "the newest is kept alone");
     assert!(input.contains("\n1 older line(s) were not shown, the oldest in room=\"!dm-1:gamecult.org\" at "), "{}", &input[..400.min(input.len())]);
@@ -1038,7 +1080,7 @@ fn t_a2_the_interpreter_reads_this_wakes_shell_command() {
 fn t_w1_a_one_turn_wake_writes_one_turn_row() {
     let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
     rig.agent.answers.borrow_mut().push_back(says(&room(1), "Morning. I am here."));
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(1) });
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: Some(1) });
     let turns = rig.turns();
     assert_eq!(turns.len(), 1);
     let turn = &turns[0];
@@ -1062,7 +1104,7 @@ fn t_w1_a_start_killed_after_its_turn_has_decided_and_acked_its_lines_and_is_tol
     rig.agent.answers.borrow_mut().push_back(says(&room(1), "QUIETLINE"));
     // The wake record is the last thing a start writes: one that cannot be written is a start that died before it.
     *rig.trace.fail_suffix.borrow_mut() = "-w".into();
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(1) }, "the turn row decided the line, and the ack followed it");
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: Some(1) }, "the turn row decided the line, and the ack followed it");
     assert!(rig.records().is_empty(), "no wake record exists");
     assert_eq!(rig.turns().len(), 1);
     *rig.trace.fail_suffix.borrow_mut() = String::new();
@@ -1084,19 +1126,24 @@ fn t_w1_the_turn_row_alone_keeps_an_answered_line_from_waking_her_again() {
     let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
     *rig.trace.fail_suffix.borrow_mut() = "-w".into();
     rig.mouth.ack_fails.set(true);
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: None }, "neither the wake record nor the ack landed");
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Idle), acked_through: None }, "neither the wake record nor the ack landed");
     *rig.trace.fail_suffix.borrow_mut() = String::new();
     rig.mouth.ack_fails.set(false);
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 0, acked_through: Some(1) }, "the turn row decided the line: no second wake, only the ack");
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 0, turns: 0, ended: None, acked_through: Some(1) }, "the turn row decided the line: no second wake, only the ack");
     assert_eq!(rig.agent.seen.borrow().len(), 1);
 }
 
-/// W1-I2: a turn row that cannot be written decides nothing, so nothing is acked past its lines.
+/// W1-I2: a turn row that cannot be written decides nothing, so no ack follows the turn. The wake ends there (nothing of the turn is decided, so no
+/// later line is taken on a guess), and the wake record, which holds the lines no turn row did, is what decides them; the ack follows it.
 #[test]
-fn t_w1_a_turn_row_that_cannot_be_written_acks_nothing() {
+fn t_w1_a_turn_row_that_cannot_be_written_is_decided_by_the_wake_record_and_acked_behind_it() {
     let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
     *rig.trace.fail_suffix.borrow_mut() = "-t1".into();
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: None });
-    assert!(rig.acks().is_empty() && rig.turns().is_empty());
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 1, ended: Some(End::Failed), acked_through: Some(1) });
+    assert!(rig.turns().is_empty());
     assert_eq!(rig.records()[0]["held"], json!(["$e1"]), "the wake record holds the lines no turn row did");
+    assert_eq!(rig.log.all().iter().filter(|what| *what == "ack").count(), 1, "one ack, and it follows the wake record: {:?}", rig.log.all());
+    assert!(rig.log.all().iter().position(|what| what == "ack") > rig.log.all().iter().position(|what| what == "row:wake"));
 }
+
+mod open_wake;
