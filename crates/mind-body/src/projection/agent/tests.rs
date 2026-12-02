@@ -854,3 +854,16 @@ fn t_a2_shell_via_box_socket() {
     let gone = shell::Shell { socket: dir.path().join("nobody.sock") }.run(&call);
     assert_eq!((gone.status(), &gone.fields()["why"]), (Status::Error, &json!("the box could not be reached")));
 }
+
+/// The shell's receipt names the command it answers, answered or not, and holds no more of it than an output stream's tail: a
+/// longer command is clipped to `TAIL_BYTES`.
+#[test]
+fn the_shell_receipt_names_its_command_within_the_tail_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = shell::Shell { socket: dir.path().join("nobody.sock") };
+    let run = |command: &str| shell.run(&ToolCall { call_id: "c".into(), name: "shell".into(), arguments: json!({ "command": command }).to_string() });
+    assert_eq!(run("ls /srv/commons").fields()["command"], json!("ls /srv/commons"));
+    let long = format!("echo {}", "x".repeat(2 * crate::sandbox::TAIL_BYTES));
+    let named = run(&long).fields()["command"].as_str().unwrap().to_owned();
+    assert!(named.len() <= crate::sandbox::TAIL_BYTES && named.starts_with("echo xxx") && named.ends_with('…'), "{}", named.len());
+}

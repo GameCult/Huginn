@@ -1001,3 +1001,25 @@ fn t_h5_a_newest_line_over_the_budget_is_kept_and_the_older_one_is_left_out() {
     assert!(input.contains("\n1 older line(s) were not shown, the oldest in room=\"!dm-1:gamecult.org\" at "), "{}", &input[..400.min(input.len())]);
     assert_eq!(input.matches("event=").count(), 1);
 }
+
+/// What her agent did in this wake reaches this wake's Interpreter: its shell command stands in the prompt's ACTS section, and a
+/// wake whose agent made no call says so.
+#[test]
+fn t_a2_the_interpreter_reads_this_wakes_shell_command() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
+    let call = ToolCall { call_id: "sh".into(), name: "shell".into(), arguments: json!({ "command": "ls /srv/commons" }).to_string() };
+    rig.agent.answers.borrow_mut().push_back(Ok(Stepped { items: vec![InputItem::ToolCall { call_id: call.call_id.clone(), name: call.name.clone(), arguments: call.arguments.clone() }], text: String::new(), calls: vec![call], stop: StopReason::ToolUse, usage: spent() }));
+    let model = Tally::default();
+    rig.run(model.clone());
+    let interpreted = model.0.borrow().iter().filter(|prompt| prompt.starts_with(INTERPRETER)).cloned().collect::<Vec<_>>();
+    assert!(!interpreted.is_empty());
+    for prompt in &interpreted {
+        let acts = prompt.split("\nACTS\n").nth(1).unwrap_or_else(|| panic!("no ACTS section: {prompt}")).split("NARRATION").next().unwrap();
+        assert!(acts.contains("shell") && acts.contains("\"ls /srv/commons\""), "{acts}");
+    }
+
+    let quiet = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
+    let model = Tally::default();
+    quiet.run(model.clone());
+    assert!(model.0.borrow().iter().filter(|prompt| prompt.starts_with(INTERPRETER)).all(|prompt| prompt.contains("\nACTS\nHer agent made no tool call.\n")), "an earlier wake's commands do not leak into this one");
+}

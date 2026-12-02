@@ -370,3 +370,25 @@ fn an_intention_open_in_the_same_words_is_not_added_again() {
     let (meant_again, applied) = run(&dropped, add("Tobiah means to list the directory above the Aetheria path."));
     assert_eq!((open(&meant_again), reasons(&applied)), (open(&dropped) + 1, vec![]));
 }
+
+/// A batch's own drops come first, so dropping an intention and adding it again in the same words retires the old one and opens a
+/// fresh one; and an add in an open waiting intention's words, marked ready, makes that one ready rather than being refused.
+#[test]
+fn a_drop_frees_its_words_and_a_ready_re_add_readies_the_open_intention() {
+    let intentions = |state: &Value| state["candidateActions"]["actions"].as_array().unwrap().iter().filter(|action| action["customActionType"] == "intention").cloned().collect::<Vec<_>>();
+    let words = "Tobiah means to list the directory above the Aetheria path.";
+    let (first, _) = run(&state(), json!({ "intend": { "add": [{ "summary": words, "expires_in_hours": 24 }] } }));
+    let old = intentions(&first).last().unwrap().clone();
+    let (swapped, applied) = run(&first, json!({ "intend": { "drop": [old["id"]], "add": [{ "summary": words, "expires_in_hours": 24 }] } }));
+    let after = intentions(&swapped);
+    let (retired, fresh) = (after.iter().find(|action| action["id"] == old["id"]).unwrap(), after.last().unwrap());
+    assert_eq!((retired["status"].as_str(), fresh["status"].as_str(), fresh["summary"].as_str(), reasons(&applied)), (Some("retired"), Some("active"), Some(words), vec![]));
+    assert_ne!(fresh["id"], old["id"]);
+
+    assert_eq!(old["readiness"], "waiting");
+    let (readied, applied) = run(&first, json!({ "intend": { "add": [{ "summary": words.to_uppercase(), "expires_in_hours": 24, "readiness": "ready" }] } }));
+    let after = intentions(&readied);
+    assert_eq!((after.len(), after.last().unwrap()["id"].clone(), after.last().unwrap()["readiness"].as_str(), reasons(&applied)), (intentions(&first).len(), old["id"].clone(), Some("ready"), vec![]));
+    let (still, applied) = run(&first, json!({ "intend": { "add": [{ "summary": words, "expires_in_hours": 24, "readiness": "later" }] } }));
+    assert_eq!((intentions(&still).last().unwrap()["readiness"].as_str(), reasons(&applied)), (Some("waiting"), vec!["duplicate".to_owned()]), "only a ready add readies");
+}

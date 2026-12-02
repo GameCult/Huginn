@@ -21,7 +21,7 @@ pub const COMMONS_RW: [&str; 2] = ["/opt/commons/handoff", "/opt/commons/cast-ar
 /// The longest a command may run.
 pub(crate) const TIMEOUT_MAX_S: u64 = 120;
 /// How much of each output stream the receipt keeps: its tail.
-const TAIL_BYTES: usize = 4096;
+pub(crate) const TAIL_BYTES: usize = 4096;
 /// The most paths the receipt lists as written, and the most entries a walk for them visits.
 const WROTE_MAX: usize = 64;
 const WALK_MAX: usize = 20_000;

@@ -944,6 +944,25 @@ impl Commit<'_> {
     }
 
     fn intentions(&mut self, intend: &Intend) {
+        // Ready and drop come first, so the list an add checks for its words is the list the batch leaves: dropping an intention and
+        // adding it again in the same words retires the old one and opens a fresh one.
+        let stamp = self.stamp.clone();
+        for (ready, ids) in [(true, &intend.ready), (false, &intend.drop)] {
+            for id in ids {
+                let Some(action) = self.list(&["candidateActions", "actions"]).iter_mut().find(|action| action["id"] == id.as_str() && is_intention(action) && action["status"] == "active") else {
+                    self.refuse("intend", id, Why::UnknownId);
+                    continue;
+                };
+                if ready {
+                    action["readiness"] = json!("ready");
+                } else {
+                    action["status"] = json!("retired");
+                    action["readiness"] = json!("expired");
+                }
+                action["updatedAt"] = stamp.clone();
+                self.change("intend", if ready { "ready" } else { "dropped" }, id);
+            }
+        }
         let mut added = 0;
         for intention in &intend.add {
             let item = json!({ "summary": intention.summary });
@@ -972,8 +991,18 @@ impl Commit<'_> {
             // The one duplicate the code can tell without reading meaning: the same words as an open intention. A rewording is the model's to catch.
             let same = |text: &str| text.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
             let wanted = same(&summary);
-            if self.list(&["candidateActions", "actions"]).iter().any(|action| is_intention(action) && action["status"] == "active" && same(action["summary"].as_str().unwrap_or_default()) == wanted) {
-                self.refuse("intend", item, Why::Duplicate);
+            let open = self.list(&["candidateActions", "actions"]).iter().find(|action| is_intention(action) && action["status"] == "active" && same(action["summary"].as_str().unwrap_or_default()) == wanted).map(|action| (action["id"].as_str().unwrap_or_default().to_owned(), action["readiness"] == "waiting"));
+            if let Some((id, waiting)) = open {
+                // The same words name the open intention: marked ready, the add makes that one ready rather than being lost.
+                if waiting && readiness == "ready" {
+                    if let Some(action) = self.list(&["candidateActions", "actions"]).iter_mut().find(|action| action["id"] == id.as_str()) {
+                        action["readiness"] = json!("ready");
+                        action["updatedAt"] = stamp.clone();
+                    }
+                    self.change("intend", "ready", &id);
+                } else {
+                    self.refuse("intend", item, Why::Duplicate);
+                }
                 continue;
             }
             added += 1;
@@ -986,23 +1015,6 @@ impl Commit<'_> {
             let action = json!({ "id": id, "status": "active", "actionType": "custom", "customActionType": "intention", "readiness": readiness, "riskLevel": "low", "target": target, "summary": summary, "urgency": intention.urgency.unwrap_or(0.5).clamp(0.0, 1.0), "createdAt": self.stamp, "updatedAt": self.stamp, "expiresAt": expires });
             self.list(&["candidateActions", "actions"]).push(action);
             self.change("intend", "added", &id);
-        }
-        let stamp = self.stamp.clone();
-        for (ready, ids) in [(true, &intend.ready), (false, &intend.drop)] {
-            for id in ids {
-                let Some(action) = self.list(&["candidateActions", "actions"]).iter_mut().find(|action| action["id"] == id.as_str() && is_intention(action) && action["status"] == "active") else {
-                    self.refuse("intend", id, Why::UnknownId);
-                    continue;
-                };
-                if ready {
-                    action["readiness"] = json!("ready");
-                } else {
-                    action["status"] = json!("retired");
-                    action["readiness"] = json!("expired");
-                }
-                action["updatedAt"] = stamp.clone();
-                self.change("intend", if ready { "ready" } else { "dropped" }, id);
-            }
         }
     }
 }

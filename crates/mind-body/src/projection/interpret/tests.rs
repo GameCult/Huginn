@@ -233,7 +233,8 @@ fn the_prompt_carries_this_wakes_acts_and_her_open_intentions_with_their_ids() {
     assert_eq!(acts.trim_end(), "- shell ok: \"ls /opt/aetheria/..\" -> exit 0, \"Aetheria CultLib\"\n- read refused: \"repo\" \"Aetheria\" -> nothing can be read from here\n- say ok: \"minds\" \"Found it.\"");
     let index = asked.split("INDEX\n").nth(1).unwrap().split("ACTS").next().unwrap();
     assert!(index.contains("intentions:\n- ca-1: Tobiah means to ask Deru about the crossword."), "{index}");
-    assert!(asked.contains("An act that carried out an intention, or failed at it, settles it: drop it by id."), "{asked}");
+    assert!(asked.contains("An act that carried out an intention settles it: drop it by id."), "{asked}");
+    assert!(!asked.contains("failed at it") && asked.contains("name its id under ready, do not add it again"), "a failure alone retires nothing; a ready re-add goes by id: {asked}");
 
     heard.acts = Some(vec![]);
     assert!(prompt(&state(), &heard, "n", "p", 1).contains("\nACTS\nHer agent made no tool call.\n\nNARRATION"));

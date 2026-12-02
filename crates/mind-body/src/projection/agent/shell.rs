@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 
 use super::{Executor, Receipt, Status, arguments};
 use crate::projection::narrate::ToolCall;
-use crate::sandbox::TIMEOUT_MAX_S;
+use crate::projection::select::clip;
+use crate::sandbox::{TAIL_BYTES, TIMEOUT_MAX_S};
 
 /// How much longer than the command's own timeout the drain waits for the box's answer.
 const ANSWER_GRACE_S: u64 = 10;
@@ -50,9 +51,9 @@ impl Executor for Shell {
             Ok(answer) => passed_through(&answer),
             Err(why) => Receipt::new("shell", Status::Error, json!({ "why": why })),
         };
-        // The receipt names the command it answers, so what her trace holds says what was run, not only what came back.
+        // The receipt names the command it answers, so what her trace holds says what was run, not only what came back. It is bounded as its output is.
         let mut fields = receipt.fields().clone();
-        fields.insert("command".to_owned(), json!(args.command));
+        fields.insert("command".to_owned(), json!(clip(&args.command, TAIL_BYTES)));
         Receipt::new("shell", receipt.status(), Value::Object(fields))
     }
 }

@@ -33,7 +33,7 @@ Write every text you give in the third person, about {name}, in words of your ow
 - feeling: feelings are named feelings with a strength from 0 to 1 and what they are about; mood moves valence, arousal or dominance up or down.
 - drives: a need or pressure goes up, down, or met (need) or eased (pressure).
 - self: a stance or value changes only when the thought shows {obj} changing {poss} mind about who {subj} {be}; it is rare.
-- intend: something {subj} means to do, within a week; a short third-person sentence, when it will be due in hours, and later or ready. Name an intention from the index as ready or drop it. An act that carried out an intention, or failed at it, settles it: drop it by id. An intention already in the index is not added again in other words.";
+- intend: something {subj} means to do, within a week; a short third-person sentence, when it will be due in hours, and later or ready. Name an intention from the index as ready or drop it. An act that carried out an intention settles it: drop it by id. An intention already in the index is not added again in other words; to make an open intention ready, name its id under ready, do not add it again.";
 
 /// The sections each of the Interpreter's two calls answers. The API refuses a grammar that compiles too large, which all six
 /// sections in one schema are, so the answer is two strict calls whose halves together cover every `Deltas` section.
