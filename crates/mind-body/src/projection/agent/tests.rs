@@ -135,7 +135,7 @@ impl Rig {
         let clock = || self.clock.get();
         let executors: [&dyn Executor; 1] = [&self.stub];
         let agent = Agent { model, session: &self.session, executors: &executors, ledger: &self.ledger, bounds: &self.bounds, clock: &clock };
-        step(&agent, &Wake { id, instructions, input, fresh: "" }).unwrap()
+        step(&agent, &Wake { id, wake: id, opening: "", first: true, instructions, input, fresh: "" }).unwrap()
     }
 
     fn run(&self, model: &Script, input: &str) -> Turn {
@@ -250,14 +250,14 @@ fn t_a1_day_cap_survives_a_restart() {
     {
         let ledger = TraceLedger::new(&trace, "w1");
         let agent = Agent { model: &Script::new(vec![ends("Long.", usage(10, 400_000, 0, 0))]), session: &session, executors: &executors, ledger: &ledger, bounds: &bounds, clock: &clock };
-        assert_eq!(step(&agent, &Wake { id: "w1", instructions: "i", input: "x", fresh: "" }).unwrap().ended, Ended::EndTurn);
+        assert_eq!(step(&agent, &Wake { id: "w1", wake: "w1", opening: "", first: true, instructions: "i", input: "x", fresh: "" }).unwrap().ended, Ended::EndTurn);
     }
     // A restart: nothing of the first run is held but her trace and the session file.
     let trace = FileTrace::new(dir.path().join("trace.cc"));
     let ledger = TraceLedger::new(&trace, "w2");
     let model = Script::new(vec![]);
     let agent = Agent { model: &model, session: &session, executors: &executors, ledger: &ledger, bounds: &bounds, clock: &clock };
-    let turn = step(&agent, &Wake { id: "w2", instructions: "i", input: "y", fresh: "" }).unwrap();
+    let turn = step(&agent, &Wake { id: "w2", wake: "w2", opening: "", first: true, instructions: "i", input: "y", fresh: "" }).unwrap();
     assert_eq!(turn.ended, Ended::Cap(Cap::DaySpend));
     assert!(model.seen.borrow().is_empty());
     // Her trace holds the call, its settlement and the cap as agent rows, and none of them is a wake record.
@@ -419,14 +419,14 @@ fn two_executors_may_not_define_one_tool() {
     let clock = || noon();
     let model = Script::new(vec![]);
     let agent = Agent { model: &model, session: &rig.session, executors: &executors, ledger: &rig.ledger, bounds: &rig.bounds, clock: &clock };
-    assert!(step(&agent, &Wake { id: "w", instructions: "i", input: "x", fresh: "" }).is_err());
-    assert!(step(&Agent { executors: &[&first], ..agent }, &Wake { id: "w", instructions: "i", input: " ", fresh: "" }).is_err());
+    assert!(step(&agent, &Wake { id: "w", wake: "w", opening: "", first: true, instructions: "i", input: "x", fresh: "" }).is_err());
+    assert!(step(&Agent { executors: &[&first], ..agent }, &Wake { id: "w", wake: "w", opening: "", first: true, instructions: "i", input: " ", fresh: "" }).is_err());
 }
 
 #[test]
 fn her_agent_is_named_and_carries_no_persona_of_its_own() {
     let text = instructions("Eureka");
-    assert!(text.starts_with("You act for Eureka.") && text.contains("her own words where her prose gave them"));
+    assert!(text.starts_with("You act for Eureka.") && text.contains("her own words where her prose gave them") && text.contains("more lines may reach her"));
 }
 
 fn near(left: f64, right: f64) -> bool {
@@ -769,14 +769,14 @@ fn t_a2_fresh_seed_ready_intentions() {
     let clock = || rig.clock.get();
     let executors: [&dyn Executor; 1] = [&rig.stub];
     let agent = Agent { model: &model, session: &rig.session, executors: &executors, ledger: &rig.ledger, bounds: &rig.bounds, clock: &clock };
-    step(&agent, &Wake { id: "w1", instructions: "i", input: "She wakes.", fresh: &fresh }).unwrap();
+    step(&agent, &Wake { id: "w1", wake: "w1", opening: "", first: true, instructions: "i", input: "She wakes.", fresh: &fresh }).unwrap();
     let first = match &model.seen.borrow()[0][0] {
         InputItem::UserText { text } => text.clone(),
         other => panic!("{other:?}"),
     };
     assert!(first.contains("finish the map of the commons") && first.ends_with("She wakes."), "{first}");
     assert!(!first.contains("ask Kiko") && !first.contains("write to the operator"), "an expired or unready intention is not listed: {first}");
-    step(&agent, &Wake { id: "w2", instructions: "i", input: "Again.", fresh: &fresh }).unwrap();
+    step(&agent, &Wake { id: "w2", wake: "w2", opening: "", first: true, instructions: "i", input: "Again.", fresh: &fresh }).unwrap();
     let kept = model.seen.borrow()[1].clone();
     assert!(matches!(kept.last(), Some(InputItem::UserText { text }) if text == "Again."), "a kept session is not seeded again: {kept:?}");
     assert_eq!(ready_intentions(&json!({}), noon()), "");
@@ -866,4 +866,70 @@ fn the_shell_receipt_names_its_command_within_the_tail_bound() {
     let long = format!("echo {}", "x".repeat(2 * crate::sandbox::TAIL_BYTES));
     let named = run(&long).fields()["command"].as_str().unwrap().to_owned();
     assert!(named.len() <= crate::sandbox::TAIL_BYTES && named.starts_with("echo xxx") && named.ends_with('…'), "{}", named.len());
+}
+
+// ---- A wake of several turns: ids, opening and spend.
+
+impl Rig {
+    /// Turn `id` of wake `wake`, given `opening` when `first` or when the session starts fresh.
+    fn turn(&self, model: &Script, wake: &str, id: &str, opening: &str, input: &str, first: bool) -> Turn {
+        let clock = || self.clock.get();
+        let executors: [&dyn Executor; 1] = [&self.stub];
+        let agent = Agent { model, session: &self.session, executors: &executors, ledger: &self.ledger, bounds: &self.bounds, clock: &clock };
+        step(&agent, &Wake { id, wake, opening, instructions: "You act for her.", input, fresh: "", first }).unwrap()
+    }
+}
+
+/// W1-I3: two turns of one wake never share a request id: the connector would read the repeat as a replay of the first.
+#[test]
+fn t_w1_no_two_calls_of_one_wake_share_a_request_id() {
+    let rig = Rig::new();
+    let model = Script::new(vec![asks("c1", "alpha", small()), ends("One.", small()), ends("Two.", small())]);
+    rig.turn(&model, "n3-9", "n3-9-t1", "OPEN\n", "first line", true);
+    rig.turn(&model, "n3-9", "n3-9-t2", "OPEN\n", "second line", false);
+    let ids = model.ids.borrow().clone();
+    assert_eq!(ids, ["n3-9-t1-m1", "n3-9-t1-m2", "n3-9-t2-m1"]);
+    let calls: Vec<String> = rig.ledger.kinds("call").iter().map(|row| row["call"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(calls, ids, "and the rows of her trace name the same calls");
+}
+
+/// W1-I4: the opening is given on the wake's first turn, not again to a session that kept it, and again to a session discarded mid-wake:
+/// it is never reseeded with the bare lines.
+#[test]
+fn t_w1_a_session_discarded_mid_wake_is_reseeded_with_the_opening() {
+    let rig = Rig::new();
+    // The first turn's prompt is past what a session keeps, so the second turn finds it too long and discards it.
+    let model = Script::new(vec![ends("One.", usage(90_000, 5, 0, 0)), ends("Two.", small())]);
+    rig.turn(&model, "n3-9", "n3-9-t1", "OPEN: the narration\n", "first line", true);
+    rig.turn(&model, "n3-9", "n3-9-t2", "OPEN: the narration\n", "second line", false);
+    assert_eq!(rig.discards(), ["too_long"]);
+    assert_eq!(model.seen.borrow()[0], [InputItem::UserText { text: "OPEN: the narration\nfirst line".into() }]);
+    assert_eq!(model.seen.borrow()[1], [InputItem::UserText { text: "OPEN: the narration\nsecond line".into() }], "the new session starts with the wake's opening, then the new lines");
+
+    // A session that is kept carries the opening already: the next turn's input is its lines alone.
+    let rig = Rig::new();
+    let model = Script::new(vec![ends("One.", small()), ends("Two.", small())]);
+    rig.turn(&model, "n3-9", "n3-9-t1", "OPEN: the narration\n", "first line", true);
+    rig.turn(&model, "n3-9", "n3-9-t2", "OPEN: the narration\n", "second line", false);
+    assert!(rig.discards().is_empty());
+    assert_eq!(model.seen.borrow()[1].last(), Some(&InputItem::UserText { text: "second line".into() }));
+    assert_eq!(model.seen.borrow()[1].len(), 3, "the turn's lines follow the first turn's items");
+}
+
+/// W1: the wake's spend is summed across its turns: a second turn is stopped by what the first spent, though it has spent little itself.
+#[test]
+fn t_w1_the_wake_spend_cap_counts_every_turn_of_the_wake() {
+    let rig = Rig::new();
+    // 30k output tokens at $10 a million is $0.30 of the wake's $0.40.
+    let first = rig.turn(&Script::new(vec![ends("One.", usage(10, 30_000, 0, 0))]), "n3-9", "n3-9-t1", "OPEN\n", "first line", true);
+    assert!(first.usd > 0.25 && first.usd < 0.40, "{}", first.usd);
+    // The second turn's first call costs $0.15, which is under the cap on its own and over it with the first turn's $0.30.
+    let model = Script::new(vec![asks("c2", "alpha", usage(10, 15_000, 0, 0))]);
+    let second = rig.turn(&model, "n3-9", "n3-9-t2", "OPEN\n", "second line", false);
+    assert_eq!((second.ended, second.model_calls), (Ended::Cap(Cap::WakeSpend), 1), "no second call is made");
+    assert!(second.usd < 0.40, "the turn alone spent {}", second.usd);
+
+    // Another wake's turns are not this wake's.
+    let other = rig.turn(&Script::new(vec![ends("Fresh.", small())]), "n4-9", "n4-9-t1", "OPEN\n", "a line", true);
+    assert_eq!(other.ended, Ended::EndTurn);
 }

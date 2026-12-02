@@ -9,7 +9,7 @@
 //! her agent's receipts say is what she is told at her next wake (`outcome::told`); the session (`FileSession`) is a cache of her agent's turns and is discarded the moment the provider's cache
 //! behind it is gone or cannot be trusted.
 //!
-//! The bounds are enforced here, before each call: tool calls, model calls and spend per wake, and spend per Mind per UTC
+//! The bounds are enforced here, before each call: tool calls and model calls per turn, spend per wake (summed across its turns), and spend per Mind per UTC
 //! day. The day's spend is read back from her trace's `call` rows and priced by the tuning's table, so it survives a restart
 //! and no other store holds it. Past a bound the loop ends with a `cap` receipt; a call is never made past one.
 //!
@@ -319,13 +319,19 @@ pub struct Agent<'a> {
     pub clock: &'a dyn Fn() -> DateTime<Utc>,
 }
 
-/// One wake's offering: its identity (request ids and trace keys derive from it, so it is unique per wake), the fixed
-/// instructions and the input, and `fresh`, what opens the input when the session starts fresh (`ready_intentions`).
+/// One turn's offering. `id` is the turn's identity, `{wake}-t{k}`: request ids and the agent rows' `wake` derive from it, so no two
+/// model calls of one Mind share an id; `wake` is the wake's, whose turns' spend the wake's cap is read across. `instructions`
+/// are fixed. `opening` is the wake's own beginning (the narration and her prose), given before `input` on the wake's first turn and
+/// whenever the session starts fresh, so a session reseeded mid-wake is never given the bare lines. `fresh` is what a fresh session is
+/// seeded with before it (`ready_intentions`). `input` is the turn's own lines.
 pub struct Wake<'a> {
     pub id: &'a str,
+    pub wake: &'a str,
     pub instructions: &'a str,
+    pub opening: &'a str,
     pub input: &'a str,
     pub fresh: &'a str,
+    pub first: bool,
 }
 
 /// Her agent's instructions: fixed, naming her. Her prose is hers, and what is said aloud is hers to say, in her words
@@ -334,6 +340,7 @@ pub fn instructions(name: &str) -> String {
     format!(
         "You act for {name}. Each wake you are given what {name} has just lived and thought, in her own prose, with the lines that woke her and what came of her last acts. \
 You act for her only through your tools; each tool call is answered with a receipt, and the receipt is the only truth about what happened. \
+While she is awake more lines may reach her; each arrives as a new message, and is what she has just heard. \
 Her prose is hers: do not rewrite it and do not speak as yourself. What is said aloud in chat is hers to say: when you say something, use her own words where her prose gave them, and add no voice of your own. \
 When nothing needs doing, end your turn without acting."
     )
@@ -343,7 +350,7 @@ When nothing needs doing, end your turn without acting."
 /// caller (two executors defining one tool, an empty input) is an `Err`; everything the world does, her own trace
 /// failing included, is in `Turn::ended`.
 pub fn step(agent: &Agent<'_>, wake: &Wake<'_>) -> Result<Turn> {
-    if wake.input.trim().is_empty() {
+    if wake.input.trim().is_empty() && !(wake.first && !wake.opening.trim().is_empty()) {
         bail!("a wake with no input");
     }
     let mut tools: Vec<ToolDefinition> = Vec::new();
@@ -369,7 +376,9 @@ fn drive(run: &mut Run<'_>, tools: &[ToolDefinition], owners: &[(String, usize)]
     let (agent, wake) = (run.agent, run.wake);
     let bounds = agent.bounds;
     let now = (agent.clock)();
-    let day_before = day_usd(&agent.ledger.rows().map_err(|fault| ledger_failed(&fault))?, now, bounds);
+    let rows = agent.ledger.rows().map_err(|fault| ledger_failed(&fault))?;
+    let day_before = day_usd(&rows, now, bounds);
+    let wake_before = wake_usd(&rows, wake.wake, bounds);
     if day_before >= bounds.day_usd {
         return run.cap(Cap::DaySpend, day_before);
     }
@@ -393,7 +402,9 @@ fn drive(run: &mut Run<'_>, tools: &[ToolDefinition], owners: &[(String, usize)]
     let mut last_usage = kept.as_ref().and_then(|held| held.last_usage.clone());
     // The prefix the provider is expected to hold for the next call: what the last call sent, when the session is kept.
     let mut warm_prefix = last_usage.as_ref().map_or(0, prompt_tokens);
-    let text = if kept.is_some() { wake.input.to_owned() } else { format!("{}{}", wake.fresh, wake.input) };
+    // A session that starts fresh, at any turn of the wake, is seeded with her intentions and this wake's opening before the lines; a kept one
+    // had both when its wake began, and takes the opening again only on the wake's first turn.
+    let text = format!("{}{}{}", if kept.is_none() { wake.fresh } else { "" }, if kept.is_none() || wake.first { wake.opening } else { "" }, wake.input);
     let mut items = kept.map_or_else(Vec::new, |held| held.items);
     items.push(InputItem::UserText { text });
 
@@ -403,8 +414,8 @@ fn drive(run: &mut Run<'_>, tools: &[ToolDefinition], owners: &[(String, usize)]
         if run.model_calls >= bounds.model_calls {
             break run.cap(Cap::ModelCalls, bounds.model_calls as f64)?;
         }
-        if run.usd >= bounds.wake_usd {
-            break run.cap(Cap::WakeSpend, run.usd)?;
+        if wake_before + run.usd >= bounds.wake_usd {
+            break run.cap(Cap::WakeSpend, wake_before + run.usd)?;
         }
         if day_before + run.usd >= bounds.day_usd {
             break run.cap(Cap::DaySpend, day_before + run.usd)?;
@@ -546,15 +557,26 @@ fn charge(bounds: &AgentTuning, usage: &Spent) -> f64 {
     if prompt_tokens(usage) + usage.output_tokens == 0 { unmetered_usd(bounds) } else { price(bounds, usage) }
 }
 
-/// The UTC day's spend so far, from the `call` rows of her trace dated `now`'s day. A call row is priced by its own usage, or by
-/// the `settle` row that names it: the settle's `reserved` is the call row's `seq`, its place in her trace, which no other row
-/// holds, where a call id repeats when a wake is retried under its id. A call with neither, or with a usage that does not
-/// read or counts no token, is `unmetered_usd`. A row whose time does not read counts as today's.
+/// The UTC day's spend so far, from the `call` rows of her trace dated `now`'s day (`spent`). A row whose time does not read counts as today's.
 pub(crate) fn day_usd(rows: &[Value], now: DateTime<Utc>, bounds: &AgentTuning) -> f64 {
+    spent(rows, bounds, |row| row["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).is_none_or(|at| at.with_timezone(&Utc).date_naive() == now.date_naive()))
+}
+
+/// What the wake `wake` has spent so far, across all its turns: the `call` rows whose `wake` is one of its turns' ids (`{wake}-t{k}`),
+/// priced as the day's are.
+pub(crate) fn wake_usd(rows: &[Value], wake: &str, bounds: &AgentTuning) -> f64 {
+    let turns = format!("{wake}-t");
+    spent(rows, bounds, |row| row["wake"].as_str().is_some_and(|id| id.starts_with(&turns)))
+}
+
+/// The spend of the `call` rows `keep` takes. A call row is priced by its own usage, or by the `settle` row that names it: the
+/// settle's `reserved` is the call row's `seq`, its place in her trace, which no other row holds, where a call id repeats when a
+/// wake is retried under its id. A call with neither, or with a usage that does not read or counts no token, is `unmetered_usd`.
+fn spent(rows: &[Value], bounds: &AgentTuning, keep: impl Fn(&Value) -> bool) -> f64 {
     let settled: BTreeMap<u64, &Value> = rows.iter().filter(|row| row["agent"] == "settle").filter_map(|row| Some((row["reserved"].as_u64()?, row))).collect();
     rows.iter()
         .filter(|row| row["agent"] == "call")
-        .filter(|row| row["at"].as_str().and_then(|at| DateTime::parse_from_rfc3339(at).ok()).is_none_or(|at| at.with_timezone(&Utc).date_naive() == now.date_naive()))
+        .filter(|row| keep(row))
         .map(|row| {
             let usage = if row.get("usage").is_some() { &row["usage"] } else { row["seq"].as_u64().and_then(|place| settled.get(&place)).map_or(&Value::Null, |settle| &settle["usage"]) };
             serde_json::from_value::<Spent>(usage.clone()).map_or_else(|_| unmetered_usd(bounds), |usage| charge(bounds, &usage))

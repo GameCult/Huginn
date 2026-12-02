@@ -12,7 +12,7 @@
 //! The row is the one record of what became of a send. The receipt the model reads, and the receipt row a settlement writes
 //! at the next start, are what she is told; the row is what the mouth is asked again from.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
@@ -44,16 +44,22 @@ pub(crate) enum Sent {
 pub(crate) struct Mouth<'a> {
     pub chat: &'a dyn Chat,
     pub persona: String,
-    /// The newest event of each room her input held, by the room's alias; a room her input did not hold has none.
-    pub seen: BTreeMap<String, String>,
+    /// The newest event of each room her input has shown, by the room's alias; a room her input did not show has none. It grows as lines
+    /// are shown (`shown`): a say is sent against it, and the mouth refuses one when another sender reached the room after it.
+    pub seen: RefCell<BTreeMap<String, String>>,
     /// When her process began.
     pub since_unix_ms: u64,
 }
 
 impl Mouth<'_> {
+    /// Her input has shown `event`, the newest of `room`: a say there is sent against it from now on. The one writer of `seen`.
+    pub(crate) fn shown(&self, room: &str, event: &str) {
+        self.seen.borrow_mut().insert(room.to_owned(), event.to_owned());
+    }
+
     /// A line of hers: sent against what she had seen of the room.
     pub(crate) fn send(&self, id: &str, room: &str, text: &str, resend: bool) -> Sent {
-        let basis = SendBasis { seen_event_id: self.seen.get(room).cloned(), since_unix_ms: self.since_unix_ms };
+        let basis = SendBasis { seen_event_id: self.seen.borrow().get(room).cloned(), since_unix_ms: self.since_unix_ms };
         self.post(id, room, text, Some(basis), resend)
     }
 

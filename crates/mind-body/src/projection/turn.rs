@@ -3,8 +3,9 @@
 //! rows beside it. What she last showed and when she last woke are read back from the records (`history`), what she is told
 //! from them (`outcome::told`), and none of it is kept anywhere else.
 //!
-//! A wake record is the row that holds lines (`held`). A line is decided, for whoever asks (`decided`), when a wake record that
-//! did not fail holds it, or a row set it aside.
+//! Two kinds of row hold lines (`held`): a turn row, one per agent turn (`persona::drain`), and the wake record a start writes
+//! when it closes. A line is decided, for whoever asks (`decided`), when a row that did not fail holds it, or a row set it aside.
+//! Only the wake record is a wake (`is_wake`): wakes are what the poll, the window and her last-woke time count, turns are not.
 
 use std::collections::BTreeSet;
 
@@ -27,9 +28,10 @@ pub(crate) struct Taken<'a> {
     pub instance: &'a Slug,
 }
 
-/// Whether `record` is a wake record: the one row a start writes for the lines it held.
+/// Whether `record` is a wake record: the row a start writes when it closes, the only row that names its `rooms`. A turn row
+/// holds lines too, and is no wake.
 pub(crate) fn is_wake(record: &Value) -> bool {
-    record["held"].is_array()
+    record["rooms"].is_array()
 }
 
 /// Whether `record` says it failed.
@@ -42,12 +44,13 @@ pub(crate) fn completed(record: &Value) -> bool {
     is_wake(record) && !failed(record)
 }
 
-/// The events her trace shows she has decided: every line a completed wake held and every line set aside. A decision is made
-/// once, when it is written. The one reader of "was this line decided", for the drain and the poll alike.
+/// The events her trace shows she has decided: every line a row that did not fail holds, turn row and wake record alike, and
+/// every line set aside. A decision is made once, when it is written. The one reader of "was this line decided", for the drain
+/// and the poll alike.
 pub(crate) fn decided(records: &[Value]) -> BTreeSet<&str> {
     let mut done = BTreeSet::new();
     for record in records {
-        if completed(record) {
+        if !failed(record) {
             done.extend(record["held"].as_array().into_iter().flatten().filter_map(Value::as_str));
         }
         done.extend(record["set_aside"].as_array().into_iter().flatten().filter_map(|aside| aside["event"].as_str()));

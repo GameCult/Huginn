@@ -8,7 +8,7 @@ fn at(minute: i64) -> String {
 }
 
 fn wake(seq: u64, ids: &[&str]) -> Value {
-    json!({ "held": [format!("$e{seq}")], "selected": ids, "at": at(seq as i64), "seq": seq, "began": seq, "status": "completed" })
+    json!({ "rooms": [], "held": [format!("$e{seq}")], "selected": ids, "at": at(seq as i64), "seq": seq, "began": seq, "status": "completed" })
 }
 
 #[test]
@@ -18,7 +18,7 @@ fn t_l1_history_from_records() {
     let past = history(&records);
     assert_eq!(past.recent, [["m2"], ["m3"], ["m4"], ["m5"], ["m6"]], "the last five selections, oldest first");
     assert_eq!(past.last_wake.map(|wake| wake.to_rfc3339()), Some(at(6)));
-    records.push(json!({ "held": ["$e7"], "failed": "Overloaded", "selected": ["m7"], "at": at(7), "seq": 7 }));
+    records.push(json!({ "rooms": [], "held": ["$e7"], "failed": "Overloaded", "selected": ["m7"], "at": at(7), "seq": 7 }));
     let past = history(&records);
     assert_eq!(past.last_wake.map(|wake| wake.to_rfc3339()), Some(at(6)), "a failed wake is no wake");
     assert_eq!(past.recent.last(), Some(&vec!["m6".to_owned()]), "what a failed wake selected is not remembered");
@@ -32,7 +32,7 @@ fn t_l1_history_from_records() {
 /// backs off by. (Soul s4 outage-rewake-floods-records.) Her agent's rows between wakes are no wakes and break no run.
 #[test]
 fn t_l2_failed_records_never_push_her_real_turns_out_of_the_window() {
-    let failed = |n: u64| json!({ "held": [], "failed": "the connector did not answer: unavailable", "outage": true, "at": format!("2026-11-27T11:{:02}:00Z", n % 60), "seq": n + 3 });
+    let failed = |n: u64| json!({ "rooms": [], "held": [], "failed": "the connector did not answer: unavailable", "outage": true, "at": format!("2026-11-27T11:{:02}:00Z", n % 60), "seq": n + 3 });
     let mut records: Vec<Value> = (0..3).map(|n| wake(n, &[&format!("m{n}")])).collect();
     records.extend((0..200).map(failed));
     records.push(json!({ "agent": "receipt", "seq": 203, "receipt": { "tool": "say", "status": "ok" } }));
@@ -61,8 +61,8 @@ fn t_l2_a_line_is_decided_by_the_record_that_holds_it() {
 #[test]
 fn t_h4_a_day_cap_hold_row_counts_as_a_failed_start_in_the_run() {
     let hold = |at: &str, seq: u64| json!({ "held_by": "day_cap", "at": at, "seq": seq });
-    let failed = json!({ "held": [], "failed": "the connector did not answer: unavailable", "at": "2026-11-27T10:00:00Z", "seq": 4 });
-    let done = json!({ "held": ["$a"], "at": "2026-11-27T09:00:00Z", "seq": 3 });
+    let failed = json!({ "rooms": [], "held": [], "failed": "the connector did not answer: unavailable", "at": "2026-11-27T10:00:00Z", "seq": 4 });
+    let done = json!({ "rooms": [], "held": ["$a"], "at": "2026-11-27T09:00:00Z", "seq": 3 });
     let now: DateTime<Utc> = "2026-11-27T12:00:00Z".parse().unwrap();
     let holds = [hold("2026-11-27T11:00:00Z", 5), hold("2026-11-27T11:00:20Z", 6), hold("2026-11-27T11:01:00Z", 7)];
     assert_eq!(failed_run(&[vec![done.clone()], holds.to_vec()].concat(), now), (3, Some("2026-11-27T11:01:00Z".parse().unwrap())));
@@ -79,4 +79,39 @@ fn t_h5_hold_rows_never_enter_her_packets_window() {
     let mut records: Vec<Value> = (0..3).map(|n| wake(n, &[&format!("m{n}")])).collect();
     records.extend((0..150).map(|n| json!({ "held_by": "day_cap", "at": "2026-11-27T11:00:00Z", "seq": n + 3 })));
     assert_eq!(history(&records).records.len(), 3);
+}
+
+/// A turn row: what a start writes after each of her agent's turns.
+fn turn_row(seq: u64, held: &[&str]) -> Value {
+    json!({ "wake": "n0-1", "turn": 1, "held": held, "status": "completed", "at": at(seq as i64), "seq": seq })
+}
+
+/// W1-I1: a line is decided by the one row that holds it, turn row or wake record, when that row did not fail; a failed turn row decides
+/// nothing, and a wake record from before turn rows (`held`, `rooms`) decides its lines as it always did.
+#[test]
+fn t_w1_a_turn_row_that_did_not_fail_decides_its_lines() {
+    let mut failed = turn_row(1, &["$failed"]);
+    failed["status"] = json!("failed");
+    failed["failed"] = json!("the agent's turn ended early: Refusal");
+    let old = json!({ "rooms": ["#a"], "room": "#a", "held": ["$old"], "kind": "chat", "status": "completed", "at": at(3), "seq": 3, "began": 3 });
+    let records = vec![turn_row(0, &["$turn"]), failed, json!({ "rooms": ["#a"], "held": [], "status": "completed", "at": at(2), "seq": 2 }), old];
+    assert_eq!(decided(&records).into_iter().collect::<Vec<_>>(), ["$old", "$turn"]);
+}
+
+/// W1: a turn row is no wake. Wakes are what the poll's backoff, her window and her last-woke time count, and a turn is part of one.
+#[test]
+fn t_w1_a_turn_row_is_never_a_wake() {
+    let turn = turn_row(1, &["$a"]);
+    assert!(!is_wake(&turn) && !completed(&turn));
+    assert!(is_wake(&wake(0, &["m0"])), "the wake record names its rooms");
+
+    // A turn row between wakes breaks no run of failures and is no last wake.
+    let failed_wake = json!({ "rooms": ["#a"], "held": [], "failed": "x", "at": "2026-11-27T11:00:00Z", "seq": 3 });
+    let records = vec![wake(0, &["m0"]), failed_wake.clone(), json!({ "wake": "n3-1", "turn": 1, "held": ["$a"], "status": "completed", "at": "2026-11-27T11:01:00Z", "seq": 4 })];
+    let now: DateTime<Utc> = "2026-11-27T12:00:00Z".parse().unwrap();
+    assert_eq!(failed_run(&records, now), (1, Some("2026-11-27T11:00:00Z".parse().unwrap())), "a completed turn row does not end the run: only a completed wake does");
+    assert_eq!(last_wake(&records).map(|at| at.to_rfc3339()), Some(at(0)), "and is not when she last woke");
+    let past = history(&records);
+    assert_eq!(past.recent, [["m0"]], "nor what her last wakes selected");
+    assert_eq!(past.told, [failed_wake], "nor does it tell her anything: the failed wake is told, the turn is not");
 }

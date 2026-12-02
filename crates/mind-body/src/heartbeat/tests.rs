@@ -300,14 +300,14 @@ impl Rig {
     fn finish_turn(&self, who: usize) {
         self.end_unit(who);
         let held: Vec<String> = self.chats[who].deliveries.borrow().iter().map(|line| line.event_id.clone()).collect();
-        self.traces[who].rows.borrow_mut().push(serde_json::json!({ "held": held, "at": self.now().to_rfc3339() }));
+        self.traces[who].rows.borrow_mut().push(serde_json::json!({ "rooms": [], "held": held, "at": self.now().to_rfc3339() }));
         self.chats[who].deliveries.borrow_mut().clear();
     }
 
     /// Her turn failed: her unit ends, her trace holds a failed record, and her chat still holds the lines.
     fn fail_turn(&self, who: usize) {
         self.end_unit(who);
-        self.traces[who].rows.borrow_mut().push(serde_json::json!({ "held": [], "failed": "the connector did not answer: unavailable", "outage": true, "at": self.now().to_rfc3339() }));
+        self.traces[who].rows.borrow_mut().push(serde_json::json!({ "rooms": [], "held": [], "failed": "the connector did not answer: unavailable", "outage": true, "at": self.now().to_rfc3339() }));
     }
 
     /// Her unit is active.
@@ -1047,7 +1047,7 @@ mod wake_rule {
     fn an_old_hello_whose_taken_key_was_forgotten_wakes_no_one_and_the_keys_are_bounded() {
         let rig = quiet_rig();
         let old: Vec<String> = (0..70).map(|at| format!("$old{at}")).collect();
-        rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": old, "at": rig.now().to_rfc3339() }));
+        rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "rooms": [], "held": old, "at": rig.now().to_rfc3339() }));
         rig.with_state(|state| state.handled_mentions = (0..70).map(|at| format!("ann:$old{at}")).collect());
         said_in_general(&rig, general(1, "@newcomer:chat", "hello everyone!"));
         assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
@@ -1233,7 +1233,7 @@ fn a_hello_she_decided_whose_ack_is_held_is_not_given_to_a_second_mind() {
     wake_rule::said_in_general(&rig, wake_rule::general(1, "@newcomer:chat", "hello everyone!"));
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
     rig.end_unit(ANN);
-    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "at": rig.now().to_rfc3339() }));
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "rooms": [], "held": ["$e1"], "at": rig.now().to_rfc3339() }));
     assert!(!rig.chats[ANN].deliveries.borrow().is_empty(), "the ack is held: the hello is still in her queue");
     for _ in 0..5 {
         rig.advance(60);
@@ -1248,7 +1248,7 @@ fn only_her_trace_decides_whether_a_line_is_woken_for() {
     rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![Slug("ann".into())] });
     rig.end_unit(ANN);
-    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "at": rig.now().to_rfc3339() }));
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "rooms": [], "held": ["$e1"], "at": rig.now().to_rfc3339() }));
     rig.advance(120);
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "decided");
     rig.say(ANN, delivery(2, "@op:chat", "Ann, again", &[]));
@@ -1306,7 +1306,7 @@ fn a_hello_she_decided_is_not_given_to_a_second_mind_and_starts_no_one() {
     wake_rule::said_in_general(&rig, wake_rule::general(1, "@newcomer:chat", "hello everyone!"));
     rig.poll();
     rig.end_unit(ANN);
-    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "#general:chat", "text": "hi" }], "at": rig.now().to_rfc3339() }));
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "rooms": [], "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "#general:chat", "text": "hi" }], "at": rig.now().to_rfc3339() }));
     rig.advance(60);
     let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
     assert_eq!(launched, vec![], "no one is started, and no one is given the hello");
@@ -1352,7 +1352,7 @@ fn t_l3_an_owed_list_in_her_trace_starts_no_one() {
     rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
     rig.poll();
     rig.end_unit(ANN);
-    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "rooms": [], "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
     for minute in 1..=29 {
         rig.advance(60);
         let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
@@ -1365,7 +1365,7 @@ fn t_l3_an_owed_list_in_her_trace_starts_no_one() {
 #[test]
 fn t_l3_a_send_settled_starts_no_one() {
     let rig = quiet_rig();
-    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "posted": [{ "event": "$sent-1", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "rooms": [], "held": ["$e1"], "posted": [{ "event": "$sent-1", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
     rig.advance(60);
     let Outcome::Polled { launched } = rig.poll() else { panic!("held") };
     assert!(launched.is_empty(), "{launched:?}");
@@ -1379,7 +1379,7 @@ fn t_l3_a_new_waking_line_is_woken_for_by_the_wake_rule_with_an_owed_list_in_her
     rig.say(ANN, delivery(1, "@op:chat", "Ann, please", &[]));
     rig.poll();
     rig.end_unit(ANN);
-    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
+    rig.traces[ANN].rows.borrow_mut().push(serde_json::json!({ "rooms": [], "held": ["$e1"], "owed": [{ "id": "l$e1:s0", "room": "!op", "text": "On it." }], "at": rig.now().to_rfc3339() }));
     rig.say(ANN, delivery(2, "@op:chat", "Ann, again", &[]));
     rig.advance(60);
     let Outcome::Polled { launched } = rig.poll() else { panic!("held") };

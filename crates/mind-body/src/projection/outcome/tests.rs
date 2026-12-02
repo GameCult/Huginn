@@ -46,14 +46,14 @@ fn receipt(seq: u64, tool: &str, status: &str, fields: serde_json::Value) -> Val
 fn told_is_every_row_since_her_last_wake_began() {
     let mut records = vec![
         receipt(0, "say", "ok", json!({ "room": "#a", "text": "OLDLINE" })),
-        json!({ "held": [], "seq": 1, "began": 0, "status": "completed" }),
+        json!({ "rooms": [], "held": [], "seq": 1, "began": 0, "status": "completed" }),
         receipt(2, "say", "refused", json!({ "room": "#a", "text": "REFUSEDLINE", "refusal": "RoomMoved" })),
         json!({ "agent": "say", "seq": 3, "room": "#a", "text": "REFUSEDLINE", "status": "refused" }),
         json!({ "agent": "call", "seq": 4 }),
         json!({ "kind": "interpreter", "status": "error", "seq": 5 }),
-        json!({ "held": [], "seq": 6, "began": 2, "status": "completed" }),
-        json!({ "held": [], "seq": 7, "failed": "x" }),
-        json!({ "held": [], "seq": 8, "failed": "y" }),
+        json!({ "rooms": [], "held": [], "seq": 6, "began": 2, "status": "completed" }),
+        json!({ "rooms": [], "held": [], "seq": 7, "failed": "x" }),
+        json!({ "rooms": [], "held": [], "seq": 8, "failed": "y" }),
     ];
     let told = told(&records);
     assert_eq!(told.iter().map(|row| row["seq"].as_u64().unwrap()).collect::<Vec<_>>(), [2, 5, 7, 8], "{told:?}");
@@ -61,10 +61,10 @@ fn told_is_every_row_since_her_last_wake_began() {
     assert_eq!(lines.iter().filter(|line| line.contains("broke off")).count(), 1, "{lines:?}");
     assert!(lines.iter().any(|line| line.contains("REFUSEDLINE") && line.contains("did not go out")) && !lines.iter().any(|line| line.contains("OLDLINE")), "{lines:?}");
     assert!(lines.iter().any(|line| line.contains("was not kept")), "{lines:?}");
-    records.push(json!({ "held": [], "seq": 9, "began": 9, "status": "completed" }));
+    records.push(json!({ "rooms": [], "held": [], "seq": 9, "began": 9, "status": "completed" }));
     assert!(super::told(&records).is_empty(), "the next completed wake moves the window past them");
     // A wake recorded before wakes said where they began opens the window one past its own place.
-    let old = vec![json!({ "set_aside": [], "seq": 0 }), json!({ "held": [], "seq": 1 }), json!({ "set_aside": [{ "room": "#a" }], "seq": 2 })];
+    let old = vec![json!({ "set_aside": [], "seq": 0 }), json!({ "rooms": [], "held": [], "seq": 1 }), json!({ "set_aside": [{ "room": "#a" }], "seq": 2 })];
     assert_eq!(super::told(&old), [old[2].clone()]);
 }
 

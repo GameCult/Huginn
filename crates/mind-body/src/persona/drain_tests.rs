@@ -162,7 +162,7 @@ impl Trace for Rc<MemTrace> {
             bail!("no space left on device");
         }
         let mut rows = self.rows.borrow_mut();
-        let kind = if is_wake(record) { "row:wake".to_owned() } else { format!("row:{}", record["agent"].as_str().or(record["kind"].as_str()).unwrap_or("other")) };
+        let kind = if is_wake(record) { "row:wake".to_owned() } else if record.get("turn").is_some() { "row:turn".to_owned() } else { format!("row:{}", record["agent"].as_str().or(record["kind"].as_str()).unwrap_or("other")) };
         self.log.push(&kind);
         match rows.iter_mut().find(|(held, _)| held == key) {
             Some(row) => row.1 = record.clone(),
@@ -339,6 +339,11 @@ impl Rig {
         self.trace.rows.borrow().iter().map(|(_, record)| record.clone()).collect()
     }
 
+    /// Her agent's turn rows, oldest first: the rows that hold the lines each turn took.
+    fn turns(&self) -> Vec<Value> {
+        self.all_records().into_iter().filter(|record| record.get("turn").is_some()).collect()
+    }
+
     /// Her wake records and the rows that set lines aside.
     fn records(&self) -> Vec<Value> {
         self.all_records().into_iter().filter(|record| is_wake(record) || record.get("set_aside").is_some()).collect()
@@ -365,7 +370,8 @@ fn t_p1_one_projector_one_persona() {
     assert!(prompts[0].starts_with("You are a private Projector."));
     let records = rig.records();
     assert_eq!(records.len(), 1, "one wake record");
-    assert_eq!((records[0]["status"].as_str(), records[0]["kind"].as_str(), records[0]["held"].clone()), (Some("completed"), Some("chat"), json!(["$e1", "$e2", "$e3"])));
+    assert_eq!((records[0]["status"].as_str(), records[0]["kind"].as_str(), rig.turns()[0]["held"].clone()), (Some("completed"), Some("chat"), json!(["$e1", "$e2", "$e3"])));
+    assert_eq!(records[0]["held"], json!([]), "the wake record holds only the lines no turn held");
     assert!(rig.mouth.sent.borrow().is_empty(), "her agent said nothing, so nothing is posted");
 }
 
@@ -400,13 +406,13 @@ fn t_p1_a_failed_blended_wake_strikes_nothing_and_acks_nothing() {
     assert!(rig.acks().is_empty());
     let records = rig.records();
     assert_eq!(records[0]["status"], "failed");
-    assert!(records[0].get("strike").is_none(), "{:?}", records[0]);
+    assert!(rig.all_records().iter().all(|record| record.get("strike").is_none()), "{:?}", rig.all_records());
     let tally = Tally::default();
     assert_eq!(rig.run(tally.clone()), Outcome::Drained { wakes: 1, acked_through: Some(1) }, "the next wake takes room 1 alone, and acks through its lines");
     let prompts = tally.0.borrow();
     assert!(prompts[1].contains("morning, are you there") && !prompts[1].contains("evening, a question") && !prompts[1].contains("night, one more"), "{}", prompts[1]);
     assert_eq!(rig.records()[1]["rooms"], json!([room(1)]));
-    assert_eq!(rig.records()[1]["held"], json!(["$e1"]), "the rooms it did not take are not held");
+    assert_eq!(rig.turns()[0]["held"], json!(["$e1"]), "the rooms it did not take are not held");
     drop(prompts);
     assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(3) }, "the rooms after it, when it did not fail, are blended again");
 }
@@ -496,7 +502,7 @@ fn t_p1_each_waking_room_is_named_once() {
 fn t_p1_a_wake_holds_only_its_own_rooms_lines() {
     let rig = Rig::new(vec![line(1, &room(1), META, "hello"), line(2, "#minds:gamecult.org", LIBBY, "status: green")]);
     assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(2) }, "the other room's line is cleaned up behind her");
-    assert_eq!(rig.records()[0]["held"], json!(["$e1"]));
+    assert_eq!(rig.turns()[0]["held"], json!(["$e1"]));
 }
 
 /// A start no line woke is the beat's, and says so; a record it cannot write acks nothing.
@@ -519,7 +525,7 @@ fn t_p1_lines_the_page_had_no_room_for_are_not_held_or_acked() {
     lines.extend((2..=61).map(|seq| line(seq, &room(2), META, &format!("line {seq} of a long talk elsewhere, said at some length so that the page fills"))));
     let rig = Rig::new(lines);
     assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(1) }, "acked only below the oldest line she was not shown");
-    let held: Vec<String> = rig.records()[0]["held"].as_array().unwrap().iter().map(|event| event.as_str().unwrap().to_owned()).collect();
+    let held: Vec<String> = rig.turns()[0]["held"].as_array().unwrap().iter().map(|event| event.as_str().unwrap().to_owned()).collect();
     assert!(held.contains(&"$e1".to_owned()) && held.contains(&"$e61".to_owned()), "{held:?}");
     assert!(!held.contains(&"$e2".to_owned()) && held.len() < 61, "the oldest of the long room were not shown, so not held: {held:?}");
     assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(61) }, "the lines left in the mouth wake her again, now in the turn's room");
@@ -555,7 +561,7 @@ fn t_p1_an_overflowed_turn_room_tells_her_the_count_and_acks_every_held_line_onc
     assert!(matches!(rig.run(tally.clone()), Outcome::Drained { wakes: 1, .. }));
     let prompt = tally.0.borrow()[1].clone();
     let told: usize = prompt.split("(").find_map(|part| part.split_once(" more said to ").map(|(n, _)| n.trim().parse().unwrap())).expect("she is told the count");
-    let held: Vec<u64> = rig.records()[0]["held"].as_array().unwrap().iter().map(|event| event.as_str().unwrap().trim_start_matches("$e").parse().unwrap()).collect();
+    let held: Vec<u64> = rig.turns()[0]["held"].as_array().unwrap().iter().map(|event| event.as_str().unwrap().trim_start_matches("$e").parse().unwrap()).collect();
     assert!(told > 0 && told < 200, "{told}");
     let acks = rig.acks();
     assert_eq!(held.iter().copied().collect::<std::collections::BTreeSet<u64>>(), (1..=200).collect(), "the turn room's every event is held");
@@ -754,8 +760,8 @@ fn t_p2_schema_refusal_no_put() {
 // ---------------------------------------------------------------------------------------------
 // A2: the wake runs its four stages in order, and her agent's acts are told to her once.
 
-/// One wake: the Projector, the Persona, her agent's calls and what they did, the Interpreter's put and receipt, the wake record,
-/// then the ack, in that order, and in that order in her trace.
+/// One wake: the Projector, the Persona, her agent's calls and what they did, the turn row, then the ack of its lines, then the Interpreter's put
+/// and receipt and the wake record, in that order, and in that order in her trace.
 #[test]
 fn t_a2_order() {
     let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
@@ -764,15 +770,15 @@ fn t_a2_order() {
     let log = rig.log.all();
     let first = |what: &str| log.iter().position(|done| done == what).unwrap_or_else(|| panic!("{what} never happened: {log:?}"));
     let last = |what: &str| log.iter().rposition(|done| done == what).unwrap();
-    let order = [first("projector"), first("persona"), first("agent"), first("row:say"), first("send"), last("row:receipt"), first("interpreter"), first("put"), first("row:interpreter"), first("row:wake"), first("ack")];
+    let order = [first("projector"), first("persona"), first("agent"), first("row:say"), first("send"), last("row:receipt"), first("row:turn"), first("ack"), first("interpreter"), first("put"), first("row:interpreter"), first("row:wake")];
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?} in {log:?}");
     let sent = rig.mouth.sent.borrow();
     assert_eq!((sent.len(), sent[0].text.as_str(), sent[0].room_alias.as_str()), (1, "Morning. I am here.", room(1).as_str()));
     // Her trace holds them in the same order, each at its own place.
     let records = rig.all_records();
     let seq = |found: &dyn Fn(&Value) -> bool| records.iter().find(|record| found(record)).and_then(|record| record["seq"].as_u64()).unwrap();
-    let (interpreter, say, wake) = (seq(&|record| record["kind"] == "interpreter"), seq(&|record| record["agent"] == "say"), seq(&|record| is_wake(record)));
-    assert!(say < interpreter && interpreter < wake, "{records:?}");
+    let (interpreter, say, turn, wake) = (seq(&|record| record["kind"] == "interpreter"), seq(&|record| record["agent"] == "say"), seq(&|record| record.get("turn").is_some()), seq(&|record| is_wake(record)));
+    assert!(say < turn && turn < interpreter && interpreter < wake, "{records:?}");
     let places: Vec<u64> = records.iter().filter_map(|record| record["seq"].as_u64()).collect();
     assert_eq!(places, (0..records.len() as u64).collect::<Vec<_>>(), "no two rows hold one place");
     assert_eq!(records.iter().find(|record| record["agent"] == "say").unwrap()["status"], "ok");
@@ -840,11 +846,13 @@ fn t_a2_an_agent_outage_strikes_nothing() {
     rig.agent.answers.borrow_mut().push_back(Err(Failed { reason: "the provider failed the call: Authentication".into(), outage: true, usage: None }));
     assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: None });
     let records = rig.records();
-    assert_eq!((records[0]["status"].as_str(), records[0]["outage"].clone(), records[0].get("strike")), (Some("failed"), json!(true), None), "{records:?}");
+    assert_eq!((records[0]["status"].as_str(), records[0]["outage"].clone(), rig.turns()[0]["outage"].clone()), (Some("failed"), json!(true), json!(true)), "the wake and its turn say outage: {records:?}");
+    assert!(rig.all_records().iter().all(|record| record.get("strike").is_none()), "an outage strikes nothing");
     rig.agent.answers.borrow_mut().push_back(Err(Failed { reason: "the agent's turn ended early: Refusal".into(), outage: false, usage: None }));
     rig.run(Tally::default());
-    let records = rig.records();
-    assert_eq!(records[1]["strike"], "$e1", "{records:?}");
+    assert_eq!(rig.turns()[1]["strike"], "$e1", "the turn strikes its line");
+    let strikes = rig.all_records().iter().filter(|record| record.get("strike").is_some()).count();
+    assert_eq!(strikes, 1, "and the wake record does not strike it again: {:?}", rig.all_records());
     assert!(rig.acks().is_empty());
 }
 
@@ -1022,4 +1030,71 @@ fn t_a2_the_interpreter_reads_this_wakes_shell_command() {
     let model = Tally::default();
     quiet.run(model.clone());
     assert!(model.0.borrow().iter().filter(|prompt| prompt.starts_with(INTERPRETER)).all(|prompt| prompt.contains("\nACTS\nHer agent made no tool call.\n")), "an earlier wake's commands do not leak into this one");
+}
+
+/// W1: a one-turn wake writes one turn row, which holds the lines and names the turn; the wake record is no longer the row that holds them. Every
+/// call of her agent is named for the turn, so a second turn of the wake cannot repeat a request id.
+#[test]
+fn t_w1_a_one_turn_wake_writes_one_turn_row() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
+    rig.agent.answers.borrow_mut().push_back(says(&room(1), "Morning. I am here."));
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(1) });
+    let turns = rig.turns();
+    assert_eq!(turns.len(), 1);
+    let turn = &turns[0];
+    assert!(!is_wake(turn));
+    assert_eq!((turn["turn"].clone(), turn["status"].as_str(), turn["held"].clone(), turn["model_calls"].clone(), turn["tool_calls"].clone()), (json!(1), Some("completed"), json!(["$e1"]), json!(2), json!(1)));
+    let wake = turn["wake"].as_str().unwrap();
+    assert!(wake.starts_with("n0-"), "{wake}");
+    let records = rig.records();
+    assert_eq!((records.len(), records[0]["held"].clone(), records[0].get("acted")), (1, json!([]), None), "the wake record holds no line a turn held");
+    let calls: Vec<String> = rig.all_records().iter().filter(|row| row["agent"] == "call").map(|row| row["call"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(calls, [format!("{wake}-t1-m1"), format!("{wake}-t1-m2")], "a request id names the wake, the turn and the call");
+    assert!(rig.all_records().iter().filter(|row| row.get("agent").is_some()).all(|row| row["wake"] == format!("{wake}-t1")), "her agent's rows say which turn they belong to");
+}
+
+/// W1-I2 and the kill: a start that dies after its agent's turn and before its wake record has decided the lines it answered, and
+/// acked them, and its next wake is told what the turn did.
+#[test]
+fn t_w1_a_start_killed_after_its_turn_has_decided_and_acked_its_lines_and_is_told_next_wake() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
+    rig.mouth.refuses.set(Some(Refusal::RoomMoved));
+    rig.agent.answers.borrow_mut().push_back(says(&room(1), "QUIETLINE"));
+    // The wake record is the last thing a start writes: one that cannot be written is a start that died before it.
+    *rig.trace.fail_suffix.borrow_mut() = "-w".into();
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: Some(1) }, "the turn row decided the line, and the ack followed it");
+    assert!(rig.records().is_empty(), "no wake record exists");
+    assert_eq!(rig.turns().len(), 1);
+    *rig.trace.fail_suffix.borrow_mut() = String::new();
+    rig.mouth.refuses.set(None);
+    rig.mouth.held.borrow_mut().push(line(2, &room(1), META, "still there?"));
+    let second = Tally::default();
+    rig.run(second.clone());
+    let input = format!("{:?}", rig.agent.seen.borrow().last().unwrap());
+    assert!(input.contains("still there?") && !input.contains("morning, are you there"), "the first line was not answered again: {input}");
+    let persona = second.0.borrow().iter().find(|prompt| !prompt.starts_with("You are a private Projector.") && !prompt.starts_with(INTERPRETER)).cloned().unwrap();
+    assert!(persona.contains("QUIETLINE") && persona.contains("did not go out"), "the turn's receipt is told at her next wake: {persona}");
+}
+
+/// W1-I1: without the ack, the row alone keeps a start that answered a line from waking for it again.
+#[test]
+fn t_w1_the_turn_row_alone_keeps_an_answered_line_from_waking_her_again() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
+    *rig.trace.fail_suffix.borrow_mut() = "-w".into();
+    rig.mouth.ack_fails.set(true);
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: None }, "neither the wake record nor the ack landed");
+    *rig.trace.fail_suffix.borrow_mut() = String::new();
+    rig.mouth.ack_fails.set(false);
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 0, acked_through: Some(1) }, "the turn row decided the line: no second wake, only the ack");
+    assert_eq!(rig.agent.seen.borrow().len(), 1);
+}
+
+/// W1-I2: a turn row that cannot be written decides nothing, so nothing is acked past its lines.
+#[test]
+fn t_w1_a_turn_row_that_cannot_be_written_acks_nothing() {
+    let rig = Rig::new(vec![line(1, &room(1), META, "morning, are you there")]);
+    *rig.trace.fail_suffix.borrow_mut() = "-t1".into();
+    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, acked_through: None });
+    assert!(rig.acks().is_empty() && rig.turns().is_empty());
+    assert_eq!(rig.records()[0]["held"], json!(["$e1"]), "the wake record holds the lines no turn row did");
 }

@@ -92,7 +92,7 @@ impl Rig {
     }
 
     fn mouth(&self) -> Mouth<'_> {
-        Mouth { chat: &self.chat, persona: "eureka".into(), seen: BTreeMap::from([("#minds".to_owned(), "$seen".to_owned())]), since_unix_ms: 1 }
+        Mouth { chat: &self.chat, persona: "eureka".into(), seen: RefCell::new(BTreeMap::from([("#minds".to_owned(), "$seen".to_owned())])), since_unix_ms: 1 }
     }
 
     /// One say through a fresh executor at `began`.
@@ -211,4 +211,18 @@ fn a_resends_answers_settle_by_the_mouths_reading() {
         settle_handed(&rig.trace, &rig.mouth(), "n9", noon());
         assert_eq!(rig.says()[0]["status"], status);
     }
+}
+
+/// A line shown to her is the newest she has seen of its room: her say there is sent against it, and a say in another room is not.
+#[test]
+fn t_w1_a_say_is_sent_against_the_newest_line_shown() {
+    let rig = Rig::new(vec![posted("$e1"), posted("$e2")]);
+    let mouth = rig.mouth();
+    mouth.shown("#minds", "$newer");
+    let say = Say { mouth: &mouth, trace: &rig.trace, wake: "n4-99", began: 0, clock: &noon, said: Cell::new(0) };
+    let call = |room: &str| ToolCall { call_id: "c".into(), name: "say".into(), arguments: json!({ "room": room, "text": "hi" }).to_string() };
+    say.run(&call("#minds"));
+    say.run(&call("#other"));
+    let seen: Vec<Option<String>> = rig.sent().iter().map(|request| request.basis.as_ref().and_then(|basis| basis.seen_event_id.clone())).collect();
+    assert_eq!(seen, [Some("$newer".to_owned()), None], "the room she was shown a newer line of is sent against it; one she was shown nothing of is not");
 }
