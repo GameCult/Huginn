@@ -94,3 +94,7 @@ path = "src/bin/mind-persona.rs"
 [[bin]]
 name = "mind-heartbeat"
 path = "src/bin/mind-heartbeat.rs"
+
+[[bin]]
+name = "mind-chat"
+path = "src/bin/mind-chat.rs"
