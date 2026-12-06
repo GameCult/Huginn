@@ -6,7 +6,7 @@
 
 use cultcache_rs::DatabaseEntry;
 use cultnet_rs::{CultMeshCdnArtifactManifest, Selection};
-use eureka_pipeline::{Line, OrgRepo, PIPELINE_SCHEMA_EPOCH, PipelineKind, PipelineRef, Short, Slug};
+use eureka_pipeline::{Label, Line, MemoryOrigin, OrgRepo, PIPELINE_SCHEMA_EPOCH, PipelineKind, PipelineRef, Short, Slug};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -108,6 +108,17 @@ pub enum HuginnMindRequest {
     /// Every root the mind holds a document under, with its newest admission and a campaign's repos in force: the mind's own
     /// records, one pass at the head.
     RootsTouched { instance: Slug },
+    /// Escalates a follow-up brief from a Persona session to Self on the persona door.
+    EscalateGoal {
+        instance: Slug,
+        provenance: PipelineProvenance,
+        campaign: Slug,
+        label: Label,
+        repo: OrgRepo,
+        item: Line,
+        why_it_can_wait: Line,
+        origin: Option<MemoryOrigin>,
+    },
 }
 
 /// The most repos one activity read names.
@@ -427,6 +438,7 @@ impl HuginnMindRequest {
             Self::ChatWindow { .. } => "chat_window",
             Self::StewardedActivity { .. } => "stewarded_activity",
             Self::RootsTouched { .. } => "roots_touched",
+            Self::EscalateGoal { .. } => "escalate_goal",
         }
     }
 
@@ -447,7 +459,8 @@ impl HuginnMindRequest {
             | Self::SearchChat { .. }
             | Self::ChatWindow { .. }
             | Self::StewardedActivity { .. }
-            | Self::RootsTouched { .. } => true,
+            | Self::RootsTouched { .. }
+            | Self::EscalateGoal { .. } => true,
             Self::Admit(_) => false,
         }
     }
@@ -465,7 +478,8 @@ impl HuginnMindRequest {
             | Self::SearchChat { instance, .. }
             | Self::ChatWindow { instance, .. }
             | Self::StewardedActivity { instance, .. }
-            | Self::RootsTouched { instance } => Some(instance),
+            | Self::RootsTouched { instance }
+            | Self::EscalateGoal { instance, .. } => Some(instance),
         }
     }
 }
@@ -626,6 +640,19 @@ mod tests {
             },
             HuginnMindRequest::ChatWindow { instance: slug(INSTANCE), query: ChatWindowQuery { event_id: Short("$a".into()), before: 5, after: 0 } },
             HuginnMindRequest::RootsTouched { instance: slug(INSTANCE) },
+            HuginnMindRequest::EscalateGoal {
+                instance: slug(INSTANCE),
+                provenance: provenance(Faculty::Member),
+                campaign: slug(CAMPAIGN),
+                label: Label("esc-1".into()),
+                repo: OrgRepo("GameCult/Huginn".into()),
+                item: Line("Investigate lock stall.".into()),
+                why_it_can_wait: Line("Next Self run.".into()),
+                origin: Some(MemoryOrigin::Room {
+                    rooms: Short("#swarm:gamecult.org".into()),
+                    heard_from: vec![Short("@alice:gamecult.org".into())],
+                }),
+            },
         ]
     }
 
@@ -713,13 +740,42 @@ mod tests {
     #[test]
     fn the_wire_vocabulary_is_the_minds_methods_and_status_is_derived_from_the_response() {
         let names: Vec<&str> = requests().iter().map(|request| request.operation()).collect();
-        assert_eq!(names, ["whoami", "admit", "view", "query", "persona_get", "persona_put", "search_sources", "search_sources", "search_chat", "chat_window", "roots_touched"]);
+        assert_eq!(
+            names,
+            [
+                "whoami",
+                "admit",
+                "view",
+                "query",
+                "persona_get",
+                "persona_put",
+                "search_sources",
+                "search_sources",
+                "search_chat",
+                "chat_window",
+                "roots_touched",
+                "escalate_goal",
+            ]
+        );
         for request in requests() {
+            assert_eq!(request.reaches_persona_door(), !matches!(request, HuginnMindRequest::Admit(_)), "{request:?}");
             let declared = request.instance().is_none();
             assert_eq!(declared, matches!(request, HuginnMindRequest::Whoami), "{request:?}");
             let bytes = rmp_serde::to_vec_named(&request).unwrap();
             assert_eq!(rmp_serde::from_slice::<HuginnMindRequest>(&bytes).unwrap(), request);
         }
+        let escalate_no_origin = HuginnMindRequest::EscalateGoal {
+            instance: slug(INSTANCE),
+            provenance: provenance(Faculty::Member),
+            campaign: slug(CAMPAIGN),
+            label: Label("esc-2".into()),
+            repo: OrgRepo("GameCult/Huginn".into()),
+            item: Line("Follow up.".into()),
+            why_it_can_wait: Line("Next run.".into()),
+            origin: None,
+        };
+        let bytes = rmp_serde::to_vec_named(&escalate_no_origin).unwrap();
+        assert_eq!(rmp_serde::from_slice::<HuginnMindRequest>(&bytes).unwrap(), escalate_no_origin);
         assert_eq!(
             requests()[3].instance(),
             Some(&slug(OTHER_INSTANCE)),
