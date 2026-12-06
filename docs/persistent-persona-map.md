@@ -86,3 +86,72 @@ Target spec: `eureka-body:cut_spec:cut-persona-delta-verbs.r1` (`GameCult/Huginn
 3. **Cut 2 (Follow-up):** `eureka-body:follow_up:persistent-persona-hydrogen-prototype`.
 4. **Cut 3 (Follow-up):** `eureka-body:follow_up:retire-four-stage-persona-pipeline`.
 5. **Considered alternatives recorded as `idea`s (`Recorded`):** `eureka-body:idea:persistent-persona-map.seed-strips-stored-private`, `eureka-body:idea:persistent-persona-map.identity-delta-verbs-in-cut1`, `eureka-body:idea:persistent-persona-map.whole-doc-cas-wrapper-script`, `eureka-body:idea:persistent-persona-map.persona-seed-json-flag`.
+
+---
+
+# Cut 2 Addendum: Persistent Hydrogen Persona (`nibu`) — Real Substrate & CLI Split
+
+Addendum to [`docs/persistent-persona-map.md`](F:/Projects/Huginn/docs/persistent-persona-map.md) grounded against `GameCult/Huginn` `main` (`70079777a8dcf1d5c2160745a5f827f09057fb5f`, after Cut 1 `cut-persona-delta-verbs.r1`), live `yggdrasil`, `Bifrost/tools/persona-matrix-mouth.mjs`, and official Antigravity CLI docs.
+
+## 1. Verified Antigravity CLI (`agy`) Findings & Cut 2b Probe Plan
+
+Source docs verified from `antigravity.google/docs`: `getting-started.md`, `install.md`, `install.sh`, `cli/headless.md`, `cli/reference.md`, `cli/conversations.md`, `commands/compact.md`, `models.md`, `sandbox.md`, `cli/modes.md`, `cli/troubleshooting.md`, `hooks.md`, `settings.md`.
+
+- **Install mechanism:** `curl -fsSL https://antigravity.google/cli/install.sh | bash` (supports `-d <dir>`) installs `~/.local/bin/agy` by fetching SHA-512 verified `linux_amd64.json` from `https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json`.
+- **Live Yggdrasil status:** Neither `agy`, `antigravity`, nor `claude` is installed on `yggdrasil`; `/usr/bin/bwrap` and `/usr/bin/node` exist. `mind-nibu` (`uid=963`) has `homedir=/nonexistent`, `nologin`, no user D-Bus session, and `fence.nft` permits `80/443`, `127.0.0.1:17884` (chat RUDP), `127.0.0.1:3310` (Forgejo), `10.77.0.1:18878` (`huginn` persona door), while dropping `17878` (`huginn_full`).
+- **Auto-updater vs `ProtectSystem=strict`:** `agy` normally checks/updates itself in the background (`update.lock`); `AGY_CLI_DISABLE_AUTO_UPDATE=true` disables background auto-updating and must be set in the systemd/sandbox environment.
+- **Auth & Keyring Constraint (`mind-nibu` headless service):** `install.md` documents Remote SSH manual URL/code OAuth (`agy auth login`) and `cli-troubleshooting.md` explicitly states Linux stores OAuth tokens using **`Linux secret-service through D-Bus`** (`dbus-launch`). Because `mind-nibu` is a headless systemd unit with `homedir=/nonexistent` and no user D-Bus session (unlike interactive login users), Cut 2b Step 0 must empirically test how `agy` reads/persists credentials under `mind-nibu` inside a private runtime/state home + D-Bus keyring (or `GEMINI_API_KEY` + `modelProvider: gemini` if Meta elects API key mode). Meta performs a one-time interactive `agy auth login` during Cut 2b deploy.
+- **Model slugs (`models.md`):** Gemini 4 Hydrogen slugs are `gemini-4-hydrogen-low`, `gemini-4-hydrogen-medium`, `gemini-4-hydrogen-high`, and `gemini-4-hydrogen-xhigh` (available across plans).
+- **Persistent streaming CLI contract (`cli-headless.md`, `cli-reference.md`):**
+  - Persistent session flags: `--conversation <id>` (or `-c`/`--continue`), `--model <slug>`, `--output-format stream-json`, `--input-format stream-json`, `--dangerously-skip-permissions` / `--mode agent` / `--sandbox`.
+  - **CRITICAL:** `cli-headless.md` warns **not to pass `-p` with `--input-format stream-json`**. Bidirectional host-driven streaming uses `agy --input-format stream-json --output-format stream-json --conversation <id> ...` without `-p`.
+- **Token-tracking discrepancy requiring Cut 2b Step 0 empirical probe:**
+  - `result.usage` in `agy` is **cumulative across the whole session**, never current context window occupancy.
+  - `step_update.usage` is per-step, but `cli-headless.md` contains an internal ambiguity between examples: its single-turn example shows `input_tokens: 10302, cache_read_tokens: 8113` while its multi-turn example shows `input_tokens: 278, cache_read_tokens: 30214` (uncached suffix vs inclusive total). Therefore Cut 2b Step 0 must run a real 2-turn `stream-json` probe comparing `step_update.usage` against `/context` before locking the host flush-and-clear ceiling formula (~150k-160k tokens).
+  - Native hooks (`hooks.md`: `PreInvocation` / `PostInvocation` / `Stop`) and slash commands (`/clear`, `/compact`, `/context`, `/usage`) exist as backup controls.
+
+## 2. Live Matrix Mouth & Security Findings
+
+- **Single shared secret hazard (`persona-matrix-mouth.mjs:1256`):** `/etc/gamecult/swarm/chat-key` is one swarm-wide key for all 8 Personas (`RudpChat` derives a single `connection_id` from it and passes `persona` inside each MessagePack payload).
+- **Existing isolation (`sandbox.rs:43`):** Inside `bwrap`, `--tmpfs /run` hides systemd credentials (`/run/credentials/.../chat-key`). Putting `chat-key` inside `bwrap` would let a sandboxed tool impersonate `eureka` or any peer Mind.
+- **Consequence:** A host-side gate (`mind-chat gate`) must sit outside `bwrap` holding `BIFROST_CHAT_KEY_FILE` and `BIFROST_CHAT_ENDPOINT`, pin `persona = --instance` on every request, enforce `MIND_RUN_BACKSTOP` + UTC daily outbound say cap + unsettled `SEND_REQUEST_V3` resend safety (`1800s`), and expose a `0600` Unix socket (`MIND_CHAT_SOCKET`) for `bwrap` clients.
+- **Door isolation & Persona -> Self escalation:** `huginn@nibu` serves `Door::Persona` on `10.77.0.1:18878` (`17705` docs, `nibu:instance:self` and `nibu-body:campaign:self` in force). `Door::Persona` rejects arbitrary `HuginnMindRequest::Admit(_)` (`wire.rs:451`, `daemon.rs:195`) with `NotThisDoor`. Meanwhile `self_run::inbox::open_briefs` (`inbox.rs:61`) already reads `PipelineKind::FollowUp` where `owner == "self-run"` and `summary.admission.provenance.agent == "mind-persona"`. Adding narrow `HuginnMindRequest::EscalateGoal` (`reaches_persona_door() => true`) lets `huginn-daemon` force `owner = "self-run"`, `provenance.agent = "mind-persona"`, `locations = []`, and `source = "<campaign>:campaign:self"` and feed `self_run::inbox` with zero duplicate queue and zero widening of `fence.nft` or `Door::Persona` (`Admit` remains refused).
+- **Forge activity gap (`main.rs:772`):** `HuginnMindRequest::StewardedActivity` already passes `reaches_persona_door()` and queries `huginn-daemon --forge-url` (`http://127.0.0.1:3310` on Yggdrasil), filtering the Mind's own login out of `RepoActivity`, but the `huginn` CLI had no subcommand calling it. Exposing `huginn activity` fixes work/forge visibility without raw shell `curl` scraping.
+
+## 3. Cut 2 Split: Cut 2a (Dispatchable Now) vs Cut 2b (`follow_up`)
+
+Because `agy` is not yet installed on `yggdrasil` and requires live Step 0 telemetry/keyring/sandbox verification plus Meta's interactive SSH OAuth login, Cut 2 splits cleanly into two non-blocked cuts:
+
+- **Cut 2a (`eureka-body:cut_spec:cut-persistent-persona-cli-tools.r1` — branch `hands/persistent-persona-cli-tools`):**
+  1. `HuginnMindRequest::EscalateGoal` (`huginn-mind`, `schemas/cultnet/huginn.mind_request.v1.schema.json`) + server-enforced admission & indexing in `huginn-daemon`.
+  2. `huginn escalate` and `huginn activity` plain-text CLI commands in `crates/eureka-state/src/bin/huginn/{main.rs,render.rs}` (no `--json`, reuses `read_back` and `Stewardship` selection).
+  3. `mind_body::chat_gate` + `mind-chat` binary (`crates/mind-body/src/bin/mind-chat.rs`, clap-free per `dependency_graph.rs`) implementing host `gate` (`0600` Unix socket, key outside sandbox, persona pinning) and shared `Engine` (`pending`, `tail`, `say` with `SendBasis` + `RoomMoved` + unsettled `1800s` `resend`, `ack`, `mark-read`, `open-direct`, `status`), reusing `heartbeat::{line_facts, MIND_RUN_BACKSTOP, EXCHANGE_MINUTES}` and persisting cursors/UTC daily cap in `chat-gate.json`.
+- **Cut 2b (`eureka-body:follow_up:persistent-persona-hydrogen-driver`):**
+  1. Install `agy` on `yggdrasil` (`AGY_CLI_DISABLE_AUTO_UPDATE=true`) and probe live keyring auth under `mind-nibu` (with Meta's one-time interactive `agy auth login`), nested `--sandbox` inside `bwrap`, and 2-turn `step_update.usage` vs `/context` token counter.
+  2. Build host `mind-persona-hydrogen` driver managing `mind-chat gate`, `bwrap` workspace + `MIND_CHAT_SOCKET` bind-mount, persistent `--conversation` Hydrogen session seeded via `huginn persona seed`, host-triggered flush-and-clear at ~150k-160k tokens + long-idle sweep + UTC daily turn cap.
+  3. Add `mind-persona-hydrogen@.service` (`Conflicts=mind-persona@%i`), update `huginn@nibu` binary for `EscalateGoal`, and run live `#minds`/`#swarm` voice + memory curation verification for Nibu (`nibu`).
+
+## 4. Cut 2a Authority Map & Pre-Implementation Statement
+
+- **Objective:** Deliver shared, dual-mode, self-validating Matrix mouth (`mind-chat`), Forge work visibility (`huginn activity`), and constrained Persona -> Self escalation (`huginn escalate` over `EscalateGoal`) that work identically under both `agy` subscription sandboxes and API tool loops, with zero OAuth dependency.
+- **Current mechanism:** Today a sandboxed agent has no CLI for Matrix RUDP (`127.0.0.1:17884` requires the shared `/etc/gamecult/swarm/chat-key`), `huginn` leaves `StewardedActivity` unexposed (`main.rs:772`), and `Door::Persona` rejects all admissions so a Persona session cannot escalate a brief to `self_run::inbox`.
+- **Invariants:**
+  - `BIFROST_CHAT_KEY_FILE` stays outside `bwrap`; `mind-chat gate` pins `persona = instance` so sandboxed clients cannot impersonate peers.
+  - Only `pending`/`tail` updates `seen_event_id`; `RoomMoved` refuses `say` and returns `newer` IDs without blindly advancing `seen_event_id`; unsettled sends block same-room follow-on sends (`1800s`) unless explicitly retried with `resend: true`.
+  - `MIND_RUN_BACKSTOP = 4` (`heartbeat::line_facts` + per-room outbound count, `EXCHANGE_MINUTES = 30`) and UTC daily outbound cap hold at the host gate.
+  - `Door::Persona` continues rejecting `HuginnMindRequest::Admit(_)` (`NotThisDoor`); `EscalateGoal` enforces `owner = "self-run"`, `provenance.agent = "mind-persona"`, `locations = []`, `source = <campaign>:campaign:self`, and rejects `imported_from`.
+  - No `clap` in `mind-body` (`dependency_graph.rs`); no `--json` flags on new `huginn` CLI verbs (`recall-lives-in-huginn-no-cli-json`); no writes to `gamecult.persona_state.v0` by `mind-chat`.
+- **Intended change:** Consolidate chat cursor, backstop, unsettled-send tracking, and daily cap in one `chat_gate::Engine` shared between `mind-chat gate` socket mode and direct mode; expose `EscalateGoal` through `huginn-daemon`'s existing `self.mind.admit` + `self.index.committed` pipeline; wire `huginn activity` directly to `StewardedActivity`.
+- **Cut line:** Live 4-stage `mind-persona` (`projection/`, `persona.rs`, `persona/live.rs`, `mind-persona@.service`) remains untouched under held `swarm.cc` during Cut 2a/2b and is scheduled for deletion in `eureka-body:follow_up:retire-four-stage-persona-pipeline`. `crates/eureka-state/src/main.rs` (deprecated MCP) receives nothing.
+- **Subtraction budget:** Zero new external crate dependencies (`0` added); zero new wire response structs (reuses `HuginnMindResponse::Admit`, `HuginnMindResponse::Activity`, and `PipelineFollowUp`); zero new queue readers (`self_run::inbox::derive` consumes `EscalateGoal` directly); zero duplicate backstop rules (`chat_gate` reuses `heartbeat::{line_facts, MIND_RUN_BACKSTOP, EXCHANGE_MINUTES}` directly). Net additive surface (`[[bin]] name = "mind-chat"`, `HuginnMindRequest::EscalateGoal`, `huginn escalate`/`activity`) is the minimum surface required by `cli-over-mcp-agent-surface` and `dual-mode-cli-turn-boundary`.
+
+| Component | Decision | Reason |
+|---|---|---|
+| `RudpChat`, `Chat` (`chat_rudp.rs`, `chat_client.rs`) | **Keep** | Verified RUDP/MessagePack v3 mouth transport and `SendBasis`/`RoomMoved`/`resend` semantics. |
+| `heartbeat::line_facts`, `MIND_RUN_BACKSTOP` | **Keep (Reuse)** | Single source of truth for consecutive Mind-line backstop and 30m exchange window. |
+| `self_run::inbox::open_briefs` | **Keep (Reuse)** | Already reads `owner="self-run"` + `provenance.agent="mind-persona"` `FollowUp` briefs. |
+| `HuginnMindRequest::StewardedActivity` | **Keep (Expose)** | Daemon already implements Forge query; `huginn activity` exposes it via CLI. |
+| Opening `HuginnMindRequest::Admit` on `Door::Persona` | **Cut (Rejected)** | Replaced by narrow server-enforced `EscalateGoal`. |
+| Mounting `chat-key` into `bwrap` | **Cut (Rejected)** | Replaced by `mind-chat gate` `0600` Unix socket + host persona pinning. |
+| Raw Forge HTTP `curl` from Persona prompt | **Cut (Rejected)** | Replaced by `huginn activity` over `StewardedActivity`. |
+| 4-stage `projection/` + `persona/live.rs` | **Defer (Cut 3)** | Held until Cut 2b prototype validates Hydrogen voice & curation on Nibu. |
