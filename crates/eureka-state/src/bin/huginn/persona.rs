@@ -1734,4 +1734,174 @@ mod tests {
             assert!(!rendered.contains(forbidden), "leaked `{forbidden}` in:\n{rendered}");
         }
     }
+
+    #[test]
+    fn render_seed_exercises_optional_fields_and_empty_omissions() {
+        let rich = json!({
+            "personaId": "eureka",
+            "publicName": "Eureka",
+            "presentation": {
+                "voiceSummary": "clear and dry",
+                "jurisdiction": "GameCult",
+                "homeContext": { "kind": "room", "id": "#swarm:gamecult.org", "label": "Swarm" },
+                "publicHandles": [
+                    { "system": "matrix", "handle": "@eureka:gamecult.org" },
+                    { "system": "", "handle": "SKIP-NO-SYS" },
+                    { "system": "SKIP-NO-HANDLE", "handle": "" }
+                ]
+            },
+            "activationProfile": {
+                "underlyingOrganization": {},
+                "stableDispositions": {},
+                "behavioralDimensions": {},
+                "presentationStrategy": {},
+                "voiceStyle": {},
+                "situationalState": {
+                    "valence": { "mean": 0.5, "plasticity": 0.3, "currentActivation": 0.6 }
+                }
+            },
+            "thoughtMemory": {
+                "shortTerm": [
+                    {
+                        "id": "st-full",
+                        "status": "active",
+                        "target": { "kind": "self", "id": "eureka" },
+                        "summary": "Full thought",
+                        "claim": "Claim A",
+                        "question": "Question A",
+                        "tension": "Tension A",
+                        "actionImplication": "Action A"
+                    },
+                    {
+                        "id": "st-bare",
+                        "status": "active",
+                        "target": {},
+                        "summary": "Bare thought"
+                    },
+                    {
+                        "id": "st-kind-only",
+                        "status": "active",
+                        "target": { "kind": "room", "id": "" },
+                        "summary": "Kind-only target"
+                    }
+                ]
+            },
+            "embodiment": {
+                "senses": [
+                    { "id": "s1", "status": "active", "label": "Matrix", "summary": "Reads rooms", "lacks": "audio" }
+                ],
+                "actuators": [
+                    { "id": "a1", "status": "active", "label": "Mouth", "summary": "Speaks" }
+                ]
+            },
+            "affect": {
+                "socialBonds": [
+                    {
+                        "id": "b-claim", "status": "active",
+                        "object": { "kind": "person", "id": "p1" },
+                        "relationshipKind": "ally", "summary": "Bond 1",
+                        "lastEvidence": { "claim": "Claim only" }
+                    },
+                    {
+                        "id": "b-sum", "status": "active",
+                        "object": { "kind": "person", "id": "p2" },
+                        "relationshipKind": "ally", "summary": "Bond 2",
+                        "lastEvidence": { "summary": "Summary only" }
+                    },
+                    {
+                        "id": "b-empty-ev", "status": "active",
+                        "object": { "kind": "person", "id": "p3" },
+                        "relationshipKind": "ally", "summary": "Bond 3",
+                        "lastEvidence": { "claim": "", "summary": "" }
+                    }
+                ],
+                "statusReads": [
+                    {
+                        "id": "sr-priv-ev", "status": "active",
+                        "target": { "kind": "person", "id": "p1" },
+                        "statusKind": "trust", "summary": "Read 1",
+                        "lastEvidence": { "claim": "LEAK-SR-EV", "extensions": { "privacy": "private" } }
+                    },
+                    {
+                        "id": "sr-claim", "status": "active",
+                        "target": { "kind": "person", "id": "p2" },
+                        "statusKind": "trust", "summary": "Read 2",
+                        "lastEvidence": { "claim": "Read claim" }
+                    },
+                    {
+                        "id": "sr-empty-ev", "status": "active",
+                        "target": { "kind": "person", "id": "p3" },
+                        "statusKind": "trust", "summary": "Read 3",
+                        "lastEvidence": { "claim": "", "summary": "" }
+                    }
+                ]
+            },
+            "candidateActions": {
+                "actions": [
+                    {
+                        "id": "i-full", "status": "active", "actionType": "custom", "customActionType": "intention",
+                        "readiness": "ready", "target": { "kind": "self", "id": "eureka" },
+                        "summary": "Full intention", "rationale": "Why do this"
+                    },
+                    {
+                        "id": "i-bare", "status": "active", "actionType": "custom", "customActionType": "intention",
+                        "readiness": "waiting", "target": {},
+                        "summary": "Bare intention"
+                    }
+                ]
+            }
+        });
+        let rendered = render_seed(&rich, "2026-12-06T00:00:00Z", "r-1");
+        for expected in [
+            "Voice: clear and dry\n",
+            "Jurisdiction: GameCult\n",
+            "Home: room:#swarm:gamecult.org (Swarm)\n",
+            "Handles: matrix:@eureka:gamecult.org\n",
+            "- [st-full] (active, self:eureka): Full thought | claim: Claim A | question: Question A | tension: Tension A | action: Action A\n",
+            "- [st-bare] (active): Bare thought\n",
+            "- [st-kind-only] (active, room:): Kind-only target\n",
+            "- sense [s1] Matrix: Reads rooms (lacks: audio)\n",
+            "- actuator [a1] Mouth: Speaks\n",
+            "Situational State:\n",
+            "- [b-claim] p1 [ally] trust=0.50 tension=0.20: Bond 1 | lastEvidence: Claim only (was: )\n",
+            "- [b-sum] p2 [ally] trust=0.50 tension=0.20: Bond 2 | lastEvidence:  (was: Summary only)\n",
+            "- [b-empty-ev] p3 [ally] trust=0.50 tension=0.20: Bond 3\n",
+            "- [sr-priv-ev] person:p1 [trust, conf=0.50]: Read 1\n",
+            "- [sr-claim] person:p2 [trust, conf=0.50]: Read 2 | lastEvidence: Read claim (was: )\n",
+            "- [sr-empty-ev] person:p3 [trust, conf=0.50]: Read 3\n",
+            "- [i-full] (intention, ready, self:eureka): Full intention | rationale: Why do this\n",
+            "- [i-bare] (intention, waiting): Bare intention\n",
+        ] {
+            assert!(rendered.contains(expected), "missing `{expected}` in:\n{rendered}");
+        }
+        for absent in [
+            "SKIP-NO-SYS",
+            "SKIP-NO-HANDLE",
+            "LEAK-SR-EV",
+            "xyzzy",
+            "Stable Dispositions:",
+            "Behavioral Dimensions:",
+            "Presentation Strategy:",
+            "Voice Style:",
+            "Underlying Organization:",
+        ] {
+            assert!(!rendered.contains(absent), "unexpected `{absent}` in:\n{rendered}");
+        }
+
+        // Minimal document omits optional headers when absent, and actuators alone still render Embodiment.
+        let actuators_only = json!({
+            "personaId": "eureka",
+            "publicName": "Eureka",
+            "presentation": { "homeContext": {} },
+            "embodiment": {
+                "senses": [],
+                "actuators": [{ "id": "a1", "status": "active", "label": "Mouth", "summary": "Speaks" }]
+            }
+        });
+        let min_rendered = render_seed(&actuators_only, "2026-12-06T00:00:00Z", "r-2");
+        assert!(min_rendered.contains("Embodiment:\n- actuator [a1] Mouth: Speaks\n"), "{min_rendered}");
+        for absent in ["Voice:", "Jurisdiction:", "Home:", "Handles:"] {
+            assert!(!min_rendered.contains(absent), "unexpected `{absent}` in:\n{min_rendered}");
+        }
+    }
 }
