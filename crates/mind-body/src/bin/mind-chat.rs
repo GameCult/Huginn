@@ -236,7 +236,7 @@ fn parse_client_request(cmd: &str, args: &[String]) -> Result<Request> {
             if !args.is_empty() {
                 bail!("{USAGE}");
             }
-            Ok(Request::Status)
+            Ok(Request::Status {})
         }
         _ => bail!("{USAGE}"),
     }
@@ -370,7 +370,7 @@ mod tests {
         );
         assert!(parse_client_request("open-direct", &s(&["--user", "@u:x"])).is_err());
 
-        assert_eq!(parse_client_request("status", &[]).unwrap(), Request::Status);
+        assert_eq!(parse_client_request("status", &[]).unwrap(), Request::Status {});
         assert!(parse_client_request("status", &s(&["extra"])).is_err());
         assert!(parse_client_request("unknown", &[]).is_err());
     }

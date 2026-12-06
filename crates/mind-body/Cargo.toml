@@ -61,7 +61,7 @@ libc = "0.2"
 # duplicates, as safe calls (the library forbids unsafe code). Already in the
 # graph through tempfile; this adds its `net` feature, and `fs` for the attachment
 # saver's descriptor-relative writes (openat, linkat, unlinkat).
-rustix = { version = "1", default-features = false, features = ["std", "net", "fs"] }
+rustix = { version = "1", default-features = false, features = ["std", "net", "fs", "process"] }
 
 # `syn`, `quote` and `proc-macro2` read the library's own source for
 # tests/public_surface.rs, which pins its public surface. All three are already
