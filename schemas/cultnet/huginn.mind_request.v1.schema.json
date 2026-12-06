@@ -264,6 +264,61 @@
       "required": [
         "RootsTouched"
       ]
+    },
+    {
+      "description": "Escalates a follow-up brief from a Persona session to Self on the persona door.",
+      "type": "object",
+      "properties": {
+        "EscalateGoal": {
+          "type": "object",
+          "properties": {
+            "campaign": {
+              "$ref": "#/$defs/Slug"
+            },
+            "instance": {
+              "$ref": "#/$defs/Slug"
+            },
+            "item": {
+              "$ref": "#/$defs/Line"
+            },
+            "label": {
+              "$ref": "#/$defs/Label"
+            },
+            "origin": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MemoryOrigin"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "provenance": {
+              "$ref": "#/$defs/PipelineProvenance"
+            },
+            "repo": {
+              "$ref": "#/$defs/OrgRepo"
+            },
+            "why_it_can_wait": {
+              "$ref": "#/$defs/Line"
+            }
+          },
+          "required": [
+            "instance",
+            "provenance",
+            "campaign",
+            "label",
+            "repo",
+            "item",
+            "why_it_can_wait"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "EscalateGoal"
+      ]
     }
   ],
   "$defs": {

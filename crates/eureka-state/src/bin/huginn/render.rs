@@ -3,7 +3,10 @@
 use std::fmt::Write;
 
 use huginn_mind::eureka_pipeline::{PipelineResolution, ResolutionOutcome};
-use huginn_mind::{ChatHits, ChatWindow, SourceHits, IndexStatus, PersonaStatus, PipelineDocumentSummary, PipelineDocumentView, PipelineStatus, PipelineStatusSummary};
+use huginn_mind::{
+    ChatHits, ChatWindow, IndexStatus, PersonaStatus, PipelineDocumentSummary, PipelineDocumentView, PipelineStatus,
+    PipelineStatusSummary, RepoActivity, RepoChange, SourceHits,
+};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -208,6 +211,47 @@ pub fn chat_window(found: &ChatWindow) -> String {
     }
     if found.more_after {
         out.push_str("  (later messages exist)\n");
+    }
+    out.pop();
+    out
+}
+
+/// Forge activity as plain text: `head <cursor>`, then events, open PRs, and
+/// any `capped`, `unseen`, or `moved` repositories.
+pub fn activity(found: &RepoActivity) -> String {
+    let mut out = format!("head {}\n", found.head);
+    for event in &found.events {
+        let what = match event.change {
+            RepoChange::Pushed { commits } => format!("pushed {commits}"),
+            RepoChange::Pr { number, action } => format!("pr #{number} {}", name_of(&action)),
+        };
+        let _ = writeln!(
+            out,
+            "event {} {} {} {} {what}",
+            event.id,
+            crate::chat::shown(event.at),
+            event.repo.0,
+            event.actor.0
+        );
+    }
+    for pr in &found.open_prs {
+        let _ = writeln!(
+            out,
+            "open_pr {} #{} {} {}",
+            pr.repo.0,
+            pr.number,
+            pr.author.0,
+            crate::chat::shown(pr.updated_at)
+        );
+    }
+    for repo in &found.capped {
+        let _ = writeln!(out, "capped {}", repo.0);
+    }
+    for repo in &found.unseen {
+        let _ = writeln!(out, "unseen {}", repo.0);
+    }
+    for moved in &found.moved {
+        let _ = writeln!(out, "moved {} -> {}", moved.from.0, moved.to.0);
     }
     out.pop();
     out

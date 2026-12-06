@@ -4035,3 +4035,326 @@ fn persona_bond_custom_kind_and_expired_intention_semantics() {
     assert_eq!(seed_after.code, 0, "{} {}", seed_after.out, seed_after.err);
     assert!(seed_after.out.contains("deru [my_custom]"), "{}", seed_after.out);
 }
+
+fn serve_with_persona(
+    root: TempDir,
+    mut daemon: huginn_daemon::Daemon<huginn_mind::OwnedRedbMessagePackBackingStore, Inert>,
+) -> (Server, SocketAddr) {
+    let mut hub = huginn_daemon::serve::bind("127.0.0.1:0".parse().unwrap(), &daemon.runtime_id()).unwrap();
+    let mut persona_hub = huginn_daemon::serve::bind("127.0.0.1:0".parse().unwrap(), &daemon.runtime_id()).unwrap();
+    let addr = hub.local_addr().unwrap();
+    let persona_addr = persona_hub.local_addr().unwrap();
+    let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let loop_stopping = Arc::clone(&stopping);
+    let registry = huginn_daemon::serve::schema_registry().unwrap();
+    let thread = std::thread::spawn(move || {
+        huginn_daemon::serve::run(
+            &mut daemon,
+            &mut hub,
+            Some(&mut persona_hub),
+            &registry,
+            None,
+            &loop_stopping,
+            &huginn_daemon::ServeOptions::default(),
+        )
+        .unwrap();
+    });
+    (Server { addr, stopping, thread: Some(thread), ended: Arc::default(), _root: Some(root) }, persona_addr)
+}
+
+#[test]
+fn huginn_escalate_and_activity_cli_round_trip() {
+    use huginn_mind::eureka_pipeline::{MemoryOrigin, PipelineFollowUp};
+    use huginn_mind::{
+        ACTIVITY_REPOS_MAX, OpenPr, PipelineDocumentSummary, PipelineFacts, PipelineStatusSummary, PrAction, RepoActivity,
+        RepoChange, RepoEvent, RepoMoved,
+    };
+
+    // 1. Live daemon with Door::Persona: escalate commits FollowUp with server-pinned fields,
+    //    read_back verifies, while plain `admit` is still refused with NotThisDoor, and
+    //    `activity` exits 3 when the daemon has no forge.
+    let (root, daemon) = mind(vec![vec![campaign(), stewardship()]]);
+    let (_server, persona_addr) = serve_with_persona(root, daemon);
+
+    let escalated = at(
+        persona_addr,
+        &[
+            "escalate",
+            "--campaign",
+            CAMPAIGN,
+            "--repo",
+            REPO,
+            "--label",
+            "esc-cli-1",
+            "--item",
+            "Investigate mutex contention.",
+            "--why-it-can-wait",
+            "Next Self run can inspect.",
+            "--room",
+            "#swarm:gamecult.org",
+            "--heard-from",
+            "@meta:gamecult.org",
+            "--agent",
+            "spoofed-agent",
+            "--session",
+            "p-session-1",
+        ],
+        None,
+    );
+    assert_eq!(escalated.code, 0, "{} {}", escalated.out, escalated.err);
+    assert!(escalated.out.contains("Committed mind-commit-"), "{}", escalated.out);
+    assert!(escalated.out.contains(&format!("wrote {CAMPAIGN}:follow_up:esc-cli-1")), "{}", escalated.out);
+    assert!(escalated.out.contains("read back 1 equal"), "{}", escalated.out);
+
+    let viewed = at(persona_addr, &["view", &format!("{CAMPAIGN}:follow_up:esc-cli-1")], None);
+    assert_eq!(viewed.code, 0, "{} {}", viewed.out, viewed.err);
+    assert!(viewed.out.contains("Member/mind-persona session p-session-1"), "{}", viewed.out);
+    let raw = at(persona_addr, &["view", "--raw", &format!("{CAMPAIGN}:follow_up:esc-cli-1")], None);
+    assert_eq!(raw.code, 0, "{} {}", raw.out, raw.err);
+    let doc: PipelineDocument = serde_json::from_str(&raw.out).unwrap();
+    let PipelineDocument::FollowUp(PipelineFollowUp { source, owner, locations, origin, .. }) = doc else {
+        panic!("expected FollowUp");
+    };
+    assert_eq!(owner.0, "self-run");
+    assert!(locations.is_empty());
+    assert_eq!(source, PipelineRef { kind: PipelineKind::Campaign, id: Short(format!("{CAMPAIGN}:campaign:self")) });
+    assert_eq!(
+        origin,
+        Some(MemoryOrigin::Room {
+            rooms: Short("#swarm:gamecult.org".into()),
+            heard_from: vec![Short("@meta:gamecult.org".into())],
+        })
+    );
+
+    // Omitting --label auto-generates a valid label and --dm sets Direct origin.
+    let dm_escalated = at(
+        persona_addr,
+        &[
+            "escalate",
+            "--campaign",
+            CAMPAIGN,
+            "--repo",
+            REPO,
+            "--item",
+            "Follow up from DM.",
+            "--why-it-can-wait",
+            "Next Self run.",
+            "--dm",
+            "!dm:gamecult.org",
+            "--heard-from",
+            "@meta:gamecult.org",
+            "--session",
+            "p-session-2",
+        ],
+        None,
+    );
+    assert_eq!(dm_escalated.code, 0, "{} {}", dm_escalated.out, dm_escalated.err);
+    assert!(dm_escalated.out.contains("read back 1 equal"), "{}", dm_escalated.out);
+
+    // Admit still refuses over Door::Persona.
+    let dir = tempfile::tempdir().unwrap();
+    let batch_file = write(&dir, "c.json", &json!([campaign_json()]));
+    let admit_refused = at(persona_addr, &admit_args(&batch_file), None);
+    assert_eq!(admit_refused.code, 1, "{} {}", admit_refused.out, admit_refused.err);
+    assert!(admit_refused.out.contains("NotThisDoor"), "{}", admit_refused.out);
+
+    // escalate negative validations: no --json, no --heard-from without --room/--dm, no blank item.
+    for bad in [
+        vec!["escalate", "--json", "--campaign", CAMPAIGN, "--repo", REPO, "--item", "x", "--why-it-can-wait", "y", "--session", "s"],
+        vec!["escalate", "--campaign", CAMPAIGN, "--repo", REPO, "--item", "x", "--why-it-can-wait", "y", "--heard-from", "@a", "--session", "s"],
+        vec!["escalate", "--campaign", CAMPAIGN, "--repo", REPO, "--item", "   ", "--why-it-can-wait", "y", "--session", "s"],
+    ] {
+        let ran = at(persona_addr, &bad, None);
+        assert_eq!(ran.code, 2, "{bad:?}: {} {}", ran.out, ran.err);
+    }
+
+    // activity against a daemon without a forge exits 3 (Unavailable).
+    let no_forge = at(persona_addr, &["activity"], None);
+    assert_eq!(no_forge.code, 3, "{} {}", no_forge.out, no_forge.err);
+    assert!(no_forge.err.starts_with("Unavailable: "), "{}", no_forge.err);
+
+    // 2. Scripted server verifying Stewardship autodiscovery, --repo/--after, and plain-text rendering.
+    let seen = Arc::new(Mutex::new(Vec::<HuginnMindRequest>::new()));
+    let sink = Arc::clone(&seen);
+    let activity_payload = RepoActivity {
+        head: 42,
+        events: vec![RepoEvent {
+            id: 41,
+            at: 1_765_000_000_000,
+            repo: OrgRepo("GameCult/Huginn".into()),
+            actor: Short("alice".into()),
+            change: RepoChange::Pr { number: 12, action: PrAction::Opened },
+        }],
+        capped: vec![OrgRepo("GameCult/Capped".into())],
+        open_prs: vec![OpenPr {
+            repo: OrgRepo("GameCult/Huginn".into()),
+            number: 12,
+            author: Short("alice".into()),
+            updated_at: 1_765_000_000_000,
+        }],
+        unseen: vec![OrgRepo("GameCult/Secret".into())],
+        moved: vec![RepoMoved {
+            from: OrgRepo("GameCult/Old".into()),
+            to: OrgRepo("GameCult/New".into()),
+        }],
+    };
+    let payload_for_srv = activity_payload.clone();
+    let spy = scripted(move |message| {
+        let (_, request) = decode_request(message).unwrap();
+        sink.lock().unwrap().push(request.clone());
+        match request {
+            HuginnMindRequest::Query { .. } => {
+                let make_hdr = |id: &str, inst: &str, repo_name: &str| PipelineDocumentSummary {
+                    id: PipelineRef { kind: PipelineKind::Stewardship, id: Short(id.into()) },
+                    status: PipelineStatusSummary::InForce,
+                    admission: AdmissionFacts {
+                        receipt_id: "r1".into(),
+                        admitted_at: "2026-10-10T10:00:00Z".into(),
+                        provenance: provenance(),
+                        ordinal: 1,
+                    },
+                    facts: PipelineFacts::Stewardship {
+                        instance: slug(inst),
+                        repo: OrgRepo(repo_name.into()),
+                        sequence: 1,
+                        assigned_on: Date("2026-10-10".into()),
+                        note: "assigned".into(),
+                        names: vec![],
+                    },
+                };
+                let page = PipelineSelectionPage {
+                    matched: 2,
+                    as_of: 1,
+                    next: None,
+                    items: PipelinePageItems::Headers(vec![
+                        make_hdr(&format!("{INSTANCE}:stewardship:GameCult.Huginn.s1"), INSTANCE, "GameCult/Huginn"),
+                        make_hdr("other-mind:stewardship:GameCult.Foreign.s1", "other-mind", "GameCult/Foreign"),
+                    ]),
+                    edges: None,
+                    scores: None,
+                };
+                answer("query", &HuginnMindResponse::Query(page))
+            }
+            HuginnMindRequest::StewardedActivity { .. } => {
+                answer("stewarded_activity", &HuginnMindResponse::Activity(payload_for_srv.clone()))
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    });
+
+    let auto = at(spy.addr, &["activity"], None);
+    assert_eq!(auto.code, 0, "{} {}", auto.out, auto.err);
+    assert!(auto.out.contains("head 42"), "{}", auto.out);
+    assert!(auto.out.contains("event 41 "), "{}", auto.out);
+    assert!(auto.out.contains("GameCult/Huginn alice pr #12 Opened"), "{}", auto.out);
+    assert!(auto.out.contains("open_pr GameCult/Huginn #12 alice "), "{}", auto.out);
+    assert!(auto.out.contains("capped GameCult/Capped"), "{}", auto.out);
+    assert!(auto.out.contains("unseen GameCult/Secret"), "{}", auto.out);
+    assert!(auto.out.contains("moved GameCult/Old -> GameCult/New"), "{}", auto.out);
+
+    let explicit = at(spy.addr, &["activity", "--repo", "GameCult/Epiphany", "--after", "10"], None);
+    assert_eq!(explicit.code, 0, "{} {}", explicit.out, explicit.err);
+
+    let recorded = seen.lock().unwrap();
+    assert_eq!(recorded.len(), 3, "{recorded:?}");
+    assert!(matches!(&recorded[0], HuginnMindRequest::Query { .. }));
+    assert_eq!(
+        recorded[1],
+        HuginnMindRequest::StewardedActivity {
+            instance: slug(INSTANCE),
+            repos: vec![OrgRepo("GameCult/Huginn".into())],
+            after: None,
+        }
+    );
+    assert_eq!(
+        recorded[2],
+        HuginnMindRequest::StewardedActivity {
+            instance: slug(INSTANCE),
+            repos: vec![OrgRepo("GameCult/Epiphany".into())],
+            after: Some(10),
+        }
+    );
+
+    // Negative activity flags: no --json, invalid --repo.
+    for bad in [vec!["activity", "--json"], vec!["activity", "--repo", "not-org-repo"]] {
+        let ran = at(spy.addr, &bad, None);
+        assert_eq!(ran.code, 2, "{bad:?}: {} {}", ran.out, ran.err);
+    }
+
+    // Boundary checks on ACTIVITY_REPOS_MAX (64): autodiscovery collects all up to the cap
+    // instead of stopping at 1, explicit --repo allows exact cap (64), and rejects cap + 1 (65).
+    let seen_cap = Arc::new(Mutex::new(Vec::<HuginnMindRequest>::new()));
+    let sink_cap = Arc::clone(&seen_cap);
+    let empty_activity = RepoActivity {
+        head: 1,
+        events: vec![],
+        capped: vec![],
+        open_prs: vec![],
+        unseen: vec![],
+        moved: vec![],
+    };
+    let cap_srv = scripted(move |message| {
+        let (_, request) = decode_request(message).unwrap();
+        sink_cap.lock().unwrap().push(request.clone());
+        match request {
+            HuginnMindRequest::Query { .. } => {
+                let items: Vec<PipelineDocumentSummary> = (0..=ACTIVITY_REPOS_MAX)
+                    .map(|idx| PipelineDocumentSummary {
+                        id: PipelineRef { kind: PipelineKind::Stewardship, id: Short(format!("{INSTANCE}:stewardship:r{idx}")) },
+                        status: PipelineStatusSummary::InForce,
+                        admission: AdmissionFacts {
+                            receipt_id: "r1".into(),
+                            admitted_at: "2026-10-10T10:00:00Z".into(),
+                            provenance: provenance(),
+                            ordinal: idx as u64 + 1,
+                        },
+                        facts: PipelineFacts::Stewardship {
+                            instance: slug(INSTANCE),
+                            repo: OrgRepo(format!("GameCult/R{idx:02}")),
+                            sequence: 1,
+                            assigned_on: Date("2026-10-10".into()),
+                            note: "assigned".into(),
+                            names: vec![],
+                        },
+                    })
+                    .collect();
+                let page = PipelineSelectionPage {
+                    matched: items.len() as u32,
+                    as_of: 1,
+                    next: None,
+                    items: PipelinePageItems::Headers(items),
+                    edges: None,
+                    scores: None,
+                };
+                answer("query", &HuginnMindResponse::Query(page))
+            }
+            HuginnMindRequest::StewardedActivity { .. } => {
+                answer("stewarded_activity", &HuginnMindResponse::Activity(empty_activity.clone()))
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    });
+    let capped_auto = at(cap_srv.addr, &["activity"], None);
+    assert_eq!(capped_auto.code, 0, "{} {}", capped_auto.out, capped_auto.err);
+
+    let exact_args: Vec<String> = std::iter::once("activity".to_string())
+        .chain((0..ACTIVITY_REPOS_MAX).flat_map(|idx| ["--repo".to_string(), format!("GameCult/R{idx:02}")]))
+        .collect();
+    let exact_refs: Vec<&str> = exact_args.iter().map(String::as_str).collect();
+    let exact_cap = at(cap_srv.addr, &exact_refs, None);
+    assert_eq!(exact_cap.code, 0, "{} {}", exact_cap.out, exact_cap.err);
+
+    let over_args: Vec<String> = std::iter::once("activity".to_string())
+        .chain((0..=ACTIVITY_REPOS_MAX).flat_map(|idx| ["--repo".to_string(), format!("GameCult/R{idx:02}")]))
+        .collect();
+    let over_refs: Vec<&str> = over_args.iter().map(String::as_str).collect();
+    let over_cap = at(cap_srv.addr, &over_refs, None);
+    assert_eq!(over_cap.code, 2, "{} {}", over_cap.out, over_cap.err);
+
+    let cap_recorded = seen_cap.lock().unwrap();
+    assert_eq!(cap_recorded.len(), 3, "over-cap must not send");
+    let HuginnMindRequest::StewardedActivity { repos: auto_repos, .. } = &cap_recorded[1] else {
+        panic!("expected StewardedActivity");
+    };
+    assert_eq!(auto_repos.len(), ACTIVITY_REPOS_MAX);
+}

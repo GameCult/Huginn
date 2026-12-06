@@ -39,11 +39,13 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use cultnet_rs::{PROJECTION_DOCUMENT, Selection};
 use eureka_state::hold;
 use huginn_mind::eureka_pipeline::{
-    Line, PipelineDocument, PipelineRef, Short, Slug, pipeline_key,
+    Label, Line, MemoryOrigin, OrgRepo, PipelineDocument, PipelineFollowUp, PipelineKind, PipelineRef, Short, Slug,
+    pipeline_key,
 };
 use huginn_mind::{
-    BATCH_MAX, ChatQuery, ChatWindowQuery, Faculty, HuginnMindRequest, HuginnMindResponse, MindRefusal, PipelineAdmissionBatch, PipelineAdmissionOutcome,
-    PipelinePageItems, PipelineProvenance, PipelineSelectionPage, SemanticQuery, SourceQuery,
+    ACTIVITY_REPOS_MAX, BATCH_MAX, ChatQuery, ChatWindowQuery, Faculty, HuginnMindRequest, HuginnMindResponse,
+    MindRefusal, PipelineAdmissionBatch, PipelineAdmissionOutcome, PipelineFacts, PipelinePageItems,
+    PipelineProvenance, PipelineSelectionPage, SemanticQuery, SourceQuery,
 };
 use serde_json::Value;
 
@@ -68,7 +70,7 @@ After Committed or AlreadyAdmitted the batch is read back and compared with what
 const IMPORT_HELP: &str = "Reads the giver's mind (it sends Query alone) and admits its receipts for the campaign into this one, one batch per source receipt, in order, each naming the giver's receipt in imported_from. It refuses unless the campaign is moved to this mind (exit 1), and when this mind already holds records under the campaign that it did not import from the giver, except follow-ups and ideas it admitted after the import began, which stay in place and are named (exit 1). A rerun after any stop resumes at the first batch this mind does not hold; it prints `imported <campaign> from <instance>: ... verified` only after comparing every document it holds with the giver's (exit 5 if one differs). Until it prints imported, this mind writes nothing else under the campaign; a write that collides stops the import with the refusal (exit 1). Exit 3 Unavailable (rerun), 4 the history cannot be replayed whole (a receipt over 64 documents, too many external referents, a receipt held in part). Only a Self run can run it: a Persona's traffic to a peer's huginn port is fenced.";
 
 #[derive(Parser, Debug)]
-#[command(name = "huginn", about = "Huginn's mind: whoami, view, query, recipes, persona, admit, import, recall, schema", arg_required_else_help = true)]
+#[command(name = "huginn", about = "Huginn's mind: whoami, view, query, recipes, persona, activity, escalate, admit, import, recall, schema", arg_required_else_help = true)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -220,6 +222,50 @@ enum Command {
     Persona {
         #[command(subcommand)]
         command: Box<PersonaCommand>,
+    },
+    /// Recent forge activity and open PRs in stewarded (or named) repositories.
+    Activity {
+        /// Repository as `Org/Repo`. Repeat for several; defaults to in-force stewardships for this instance.
+        #[arg(long = "repo")]
+        repos: Vec<String>,
+        /// Only events after this forge feed cursor (from a previous `head`).
+        #[arg(long)]
+        after: Option<u64>,
+    },
+    /// Escalate a follow-up brief to Self (usable over the persona door).
+    Escalate {
+        /// The campaign's slug; the brief's source is `<campaign>:campaign:self`.
+        #[arg(long)]
+        campaign: String,
+        /// The repository as `Org/Repo`.
+        #[arg(long)]
+        repo: String,
+        /// What needs attention in the next Self run.
+        #[arg(long)]
+        item: String,
+        /// Why this can wait for a Self run rather than blocking now.
+        #[arg(long)]
+        why_it_can_wait: String,
+        /// The follow-up's label; generated from the timestamp if omitted.
+        #[arg(long)]
+        label: Option<String>,
+        /// The room alias or id where the need arose (conflicts with --dm).
+        #[arg(long, conflicts_with = "dm")]
+        room: Option<String>,
+        /// The direct-message room id where the need arose (conflicts with --room).
+        #[arg(long, conflicts_with = "room")]
+        dm: Option<String>,
+        /// Sender(s) heard from in --room or --dm. Repeat for several.
+        #[arg(long = "heard-from")]
+        heard_from: Vec<String>,
+        #[arg(long, value_parser = faculty, default_value = "Member")]
+        faculty: Faculty,
+        /// The escalating agent's name (the daemon pins `mind-persona` on the receipt).
+        #[arg(long, default_value = "mind-persona")]
+        agent: String,
+        /// The escalating session; else HUGINN_SESSION.
+        #[arg(long)]
+        session: Option<String>,
     },
 }
 
@@ -375,6 +421,33 @@ fn run(settings: &Settings, command: Command) -> Result<u8, Trouble> {
             import::run(settings, import::Flags { campaign, from, from_endpoint, faculty, agent, session })
         }
         Command::Persona { command } => persona::run(settings, *command),
+        Command::Activity { repos, after } => activity(settings, repos, after),
+        Command::Escalate {
+            campaign,
+            repo,
+            item,
+            why_it_can_wait,
+            label,
+            room,
+            dm,
+            heard_from,
+            faculty,
+            agent,
+            session,
+        } => escalate(
+            settings,
+            campaign,
+            repo,
+            item,
+            why_it_can_wait,
+            label,
+            room,
+            dm,
+            heard_from,
+            faculty,
+            agent,
+            session,
+        ),
         Command::Recall { command: RecallCommand::Dispatch { top_k, max_anchors, budget, deadline_ms } } => Ok(recall::dispatch(
             settings,
             &recall::Flags { top_k: top_k as usize, max_anchors: max_anchors as usize, budget: budget as usize, deadline_ms },
@@ -652,17 +725,22 @@ fn admit(
     let request = |instance: &Slug| {
         HuginnMindRequest::Admit(PipelineAdmissionBatch { instance: instance.clone(), provenance, documents })
     };
-    match settings.ask(request)? {
+    let response = settings.ask(request)?;
+    handle_admit_outcome(settings, response, &sent)
+}
+
+fn handle_admit_outcome(settings: &Settings, response: HuginnMindResponse, sent: &[PipelineDocument]) -> Result<u8, Trouble> {
+    match response {
         HuginnMindResponse::Admit(PipelineAdmissionOutcome::Committed { receipt_id, committed_at, writes }) => {
             say(format_args!("Committed {receipt_id} at {committed_at}"));
             for write in &writes {
                 say(format_args!("wrote {}", write.id.0));
             }
-            read_back(settings, &sent)
+            read_back(settings, sent)
         }
         HuginnMindResponse::Admit(PipelineAdmissionOutcome::AlreadyAdmitted { receipt_id }) => {
             say(format_args!("AlreadyAdmitted {receipt_id}"));
-            read_back(settings, &sent)
+            read_back(settings, sent)
         }
         HuginnMindResponse::Admit(PipelineAdmissionOutcome::Refused(refusal)) | HuginnMindResponse::Refused(refusal) => {
             Ok(refused(&refusal))
@@ -676,6 +754,163 @@ fn admit(
         }
         other => Err(unexpected(&other)),
     }
+}
+
+fn stewarded_repos(settings: &Settings) -> Result<Vec<OrgRepo>, Trouble> {
+    let owner = settings.client()?.instance().0.clone();
+    let mut selection = door::selection_value(&serde_json::json!({
+        "schemas": [PipelineKind::Stewardship.type_id()],
+        "fields": [{ "index": "in_force", "op": "any_of", "values": ["true"] }],
+        "limit": DEFAULT_LIMIT,
+    }))?;
+    let mut repos: Vec<OrgRepo> = Vec::new();
+    loop {
+        let page = match settings.ask(|instance| HuginnMindRequest::Query {
+            instance: instance.clone(),
+            selection: selection.clone(),
+            semantic: None,
+        })? {
+            HuginnMindResponse::Query(page) => page,
+            HuginnMindResponse::Refused(refusal) => {
+                return Err(Trouble::Internal(format!("stewardship query refused: {refusal:?}")));
+            }
+            other => return Err(unexpected(&other)),
+        };
+        let PipelinePageItems::Headers(headers) = page.items else {
+            return Err(Trouble::Internal("stewardship query answered documents, not headers".into()));
+        };
+        for header in headers {
+            if let PipelineFacts::Stewardship { instance, repo, .. } = header.facts
+                && instance.0 == owner
+                && !repos.iter().any(|held| held.0.eq_ignore_ascii_case(&repo.0))
+            {
+                repos.push(repo);
+                if repos.len() >= ACTIVITY_REPOS_MAX {
+                    return Ok(repos);
+                }
+            }
+        }
+        let Some(next) = page.next else {
+            return Ok(repos);
+        };
+        selection.cursor = Some(next);
+    }
+}
+
+fn activity(settings: &Settings, repos: Vec<String>, after: Option<u64>) -> Result<u8, Trouble> {
+    let repos = if repos.is_empty() {
+        stewarded_repos(settings)?
+    } else {
+        if repos.len() > ACTIVITY_REPOS_MAX {
+            return Err(Trouble::invalid(format!(
+                "at most {ACTIVITY_REPOS_MAX} repositories may be queried at once"
+            )));
+        }
+        let mut parsed = Vec::with_capacity(repos.len());
+        for raw in repos {
+            let repo = OrgRepo(raw);
+            repo.validate_org_repo()
+                .map_err(|refusal| Trouble::invalid(format!("--repo is not Org/Repo: {refusal:?}")))?;
+            if !parsed.iter().any(|held: &OrgRepo| held.0.eq_ignore_ascii_case(&repo.0)) {
+                parsed.push(repo);
+            }
+        }
+        parsed
+    };
+    match settings.ask(|instance| HuginnMindRequest::StewardedActivity {
+        instance: instance.clone(),
+        repos,
+        after,
+    })? {
+        HuginnMindResponse::Activity(found) => {
+            say(render::activity(&found));
+            Ok(0)
+        }
+        HuginnMindResponse::Refused(MindRefusal::Unavailable { detail }) => Err(Trouble::Unavailable(detail)),
+        HuginnMindResponse::Refused(refusal) => Ok(refused(&refusal)),
+        other => Err(unexpected(&other)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn escalate(
+    settings: &Settings,
+    campaign: String,
+    repo: String,
+    item: String,
+    why_it_can_wait: String,
+    label: Option<String>,
+    room: Option<String>,
+    dm: Option<String>,
+    heard_from: Vec<String>,
+    faculty: Faculty,
+    agent: String,
+    session: Option<String>,
+) -> Result<u8, Trouble> {
+    let session = settings.session(session)?;
+    if !heard_from.is_empty() && room.is_none() && dm.is_none() {
+        return Err(Trouble::invalid("--heard-from requires --room or --dm"));
+    }
+    if item.trim().is_empty() {
+        return Err(Trouble::invalid("--item must not be blank"));
+    }
+    if why_it_can_wait.trim().is_empty() {
+        return Err(Trouble::invalid("--why-it-can-wait must not be blank"));
+    }
+    let campaign = Slug(campaign);
+    let label = Label(label.unwrap_or_else(|| {
+        format!("esc-{}-{}", chrono::Utc::now().timestamp_millis(), std::process::id())
+    }));
+    let repo = OrgRepo(repo);
+    let item = Line(item);
+    let why_it_can_wait = Line(why_it_can_wait);
+    let origin = match (room, dm) {
+        (Some(rooms), None) => Some(MemoryOrigin::Room {
+            rooms: Short(rooms),
+            heard_from: heard_from.into_iter().map(Short).collect(),
+        }),
+        (None, Some(room)) => Some(MemoryOrigin::Direct {
+            room: Short(room),
+            with: heard_from.into_iter().map(Short).collect(),
+        }),
+        (None, None) => None,
+        (Some(_), Some(_)) => return Err(Trouble::invalid("--room and --dm cannot both be given")),
+    };
+    let expected = PipelineDocument::FollowUp(PipelineFollowUp {
+        campaign: campaign.clone(),
+        label: label.clone(),
+        source: PipelineRef {
+            kind: PipelineKind::Campaign,
+            id: Short(format!("{}:campaign:self", campaign.0)),
+        },
+        repo: repo.clone(),
+        locations: Vec::new(),
+        item: item.clone(),
+        why_it_can_wait: why_it_can_wait.clone(),
+        owner: Short("self-run".into()),
+        origin: origin.clone(),
+    });
+    expected
+        .validate()
+        .map_err(|refusal| Trouble::invalid(format!("invalid escalation field: {refusal:?}")))?;
+    let provenance = PipelineProvenance {
+        faculty,
+        agent: Short(agent),
+        session: Short(session),
+        tool: Short(TOOL.to_string()),
+        imported_from: None,
+    };
+    let response = settings.ask(|instance| HuginnMindRequest::EscalateGoal {
+        instance: instance.clone(),
+        provenance,
+        campaign,
+        label,
+        repo,
+        item,
+        why_it_can_wait,
+        origin,
+    })?;
+    handle_admit_outcome(settings, response, &[expected])
 }
 
 /// The end-to-end check that the mind kept what was sent: one `keys` query,

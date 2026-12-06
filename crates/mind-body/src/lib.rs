@@ -35,6 +35,7 @@
 
 mod address;
 pub mod chat_client;
+pub mod chat_gate;
 #[allow(dead_code, reason = "the loader is kept for the three-stage turn's perception (map C3): its first caller removes this allow; `Image` is live through `self_run::session`")]
 mod chat_image;
 pub mod chat_rudp;
