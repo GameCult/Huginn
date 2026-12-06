@@ -120,7 +120,7 @@ fn parse_client_request(cmd: &str, args: &[String]) -> Result<Request> {
     match cmd {
         "pending" => {
             let mut ack = false;
-            while let Some(flag) = it.next() {
+            for flag in it {
                 match flag.as_str() {
                     "--ack" if !ack => ack = true,
                     _ => bail!("{USAGE}"),
