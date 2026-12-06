@@ -76,7 +76,7 @@ fn open_rudp(instance: &str) -> Result<RudpChat> {
     Ok(RudpChat::new(endpoint, conn_id, instance, CHAT_TIMEOUT).with_reply_link(true))
 }
 
-fn run_gate(args: &[String]) -> Result<()> {
+fn parse_gate_args(args: &[String], get_env: &dyn Fn(&str) -> Option<String>) -> Result<(Config, PathBuf)> {
     let (mut instance, mut socket, mut state_dir, mut minds, mut operators, mut own_sender, mut daily_cap) =
         (None, None, None, None, None, None, None);
     let mut it = args.iter();
@@ -99,19 +99,24 @@ fn run_gate(args: &[String]) -> Result<()> {
     let instance = Slug(instance.ok_or_else(|| anyhow!("--instance is required"))?);
     let socket = socket.ok_or_else(|| anyhow!("--socket is required"))?;
     let state_dir = state_dir.ok_or_else(|| anyhow!("--state-dir is required"))?;
-    let minds = minds.unwrap_or_else(|| setting("MIND_PERSONA_MINDS").map(|s| split_csv(&s)).unwrap_or_default());
-    let operators = operators.unwrap_or_else(|| setting("MIND_PERSONA_OPERATOR").map(|s| split_csv(&s)).unwrap_or_default());
+    let minds = minds.unwrap_or_else(|| get_env("MIND_PERSONA_MINDS").map(|s| split_csv(&s)).unwrap_or_default());
+    let operators =
+        operators.unwrap_or_else(|| get_env("MIND_PERSONA_OPERATOR").map(|s| split_csv(&s)).unwrap_or_default());
     let own_sender = own_sender
-        .or_else(|| setting("MIND_PERSONA_SELF_SENDER"))
+        .or_else(|| get_env("MIND_PERSONA_SELF_SENDER"))
         .ok_or_else(|| anyhow!("--own-sender is required"))?;
     let daily_cap = match daily_cap {
         Some(cap) => Some(cap),
-        None => setting("MIND_CHAT_DAILY_CAP")
+        None => get_env("MIND_CHAT_DAILY_CAP")
             .map(|v| v.parse::<u32>().map_err(|_| anyhow!("MIND_CHAT_DAILY_CAP must be an integer")))
             .transpose()?,
     };
-    let chat = open_rudp(&instance.0)?;
-    let config = Config { instance, state_dir, minds, operators, own_sender, daily_cap };
+    Ok((Config { instance, state_dir, minds, operators, own_sender, daily_cap }, socket))
+}
+
+fn run_gate(args: &[String]) -> Result<()> {
+    let (config, socket) = parse_gate_args(args, &setting)?;
+    let chat = open_rudp(&config.instance.0)?;
     serve_gate(config, chat, &socket, now_ms)
 }
 
@@ -314,4 +319,126 @@ fn main() {
         eprintln!("{}", answer.stderr);
     }
     std::process::exit(i32::from(answer.exit));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_client_requests_covers_every_subcommand_and_rejection() {
+        assert_eq!(parse_client_request("pending", &[]).unwrap(), Request::Pending { ack: false });
+        assert_eq!(parse_client_request("pending", &s(&["--ack"])).unwrap(), Request::Pending { ack: true });
+        assert!(parse_client_request("pending", &s(&["--ack", "--ack"])).is_err());
+        assert!(parse_client_request("pending", &s(&["--bad"])).is_err());
+
+        assert_eq!(parse_client_request("tail", &[]).unwrap(), Request::Tail { room: None });
+        assert_eq!(
+            parse_client_request("tail", &s(&["--room", "#r:x"])).unwrap(),
+            Request::Tail { room: Some("#r:x".into()) }
+        );
+        assert!(parse_client_request("tail", &s(&["--room", "a", "--room", "b"])).is_err());
+
+        assert_eq!(
+            parse_client_request("say", &s(&["--room", "#r:x", "--text", "hi"])).unwrap(),
+            Request::Say { room: "#r:x".into(), text: Some("hi".into()), resend: None }
+        );
+        assert_eq!(
+            parse_client_request("say", &s(&["--room", "#r:x", "--resend", "mc-1"])).unwrap(),
+            Request::Say { room: "#r:x".into(), text: None, resend: Some("mc-1".into()) }
+        );
+        assert!(parse_client_request("say", &s(&["--room", "#r:x"])).is_err());
+        assert!(parse_client_request("say", &s(&["--room", "#r:x", "--text", "hi", "--resend", "mc-1"])).is_err());
+
+        assert_eq!(parse_client_request("ack", &s(&["--through", "42"])).unwrap(), Request::Ack { through: 42 });
+        assert!(parse_client_request("ack", &s(&["--through", "nope"])).is_err());
+        assert!(parse_client_request("ack", &[]).is_err());
+
+        assert_eq!(
+            parse_client_request("mark-read", &s(&["--room", "!r:x", "--event", "$e1", "--at", "99"])).unwrap(),
+            Request::MarkRead { room: "!r:x".into(), event: "$e1".into(), at_unix_ms: 99 }
+        );
+        assert!(parse_client_request("mark-read", &s(&["--room", "!r:x", "--event", "$e1", "--at", "x"])).is_err());
+
+        assert_eq!(
+            parse_client_request("open-direct", &s(&["--user", "@u:x", "--text", "hello"])).unwrap(),
+            Request::OpenDirect { user: "@u:x".into(), text: "hello".into() }
+        );
+        assert!(parse_client_request("open-direct", &s(&["--user", "@u:x"])).is_err());
+
+        assert_eq!(parse_client_request("status", &[]).unwrap(), Request::Status);
+        assert!(parse_client_request("status", &s(&["extra"])).is_err());
+        assert!(parse_client_request("unknown", &[]).is_err());
+    }
+
+    #[test]
+    fn parse_gate_args_and_helpers() {
+        assert_eq!(split_csv(" @a:x , , @b:x "), s(&["@a:x", "@b:x"]));
+        assert_eq!(split_csv(" , "), Vec::<String>::new());
+        assert!(now_ms() > 1_700_000_000_000);
+
+        #[cfg(unix)]
+        {
+            restrict_umask();
+            // SAFETY: restores the prior umask after observing restrict_umask().
+            let prev = unsafe { libc::umask(0o022) };
+            assert_eq!(prev, 0o077);
+        }
+
+        let no_env = |_: &str| None;
+        let (cfg, sock) = parse_gate_args(
+            &s(&[
+                "--instance",
+                "nibu",
+                "--socket",
+                "/tmp/g.sock",
+                "--state-dir",
+                "/tmp/st",
+                "--minds",
+                "@nibu:x,@eureka:x",
+                "--operators",
+                "@meta:x",
+                "--own-sender",
+                "@nibu:x",
+                "--daily-cap",
+                "12",
+            ]),
+            &no_env,
+        )
+        .unwrap();
+        assert_eq!(cfg.instance.0, "nibu");
+        assert_eq!(sock, PathBuf::from("/tmp/g.sock"));
+        assert_eq!(cfg.state_dir, PathBuf::from("/tmp/st"));
+        assert_eq!(cfg.minds, s(&["@nibu:x", "@eureka:x"]));
+        assert_eq!(cfg.operators, s(&["@meta:x"]));
+        assert_eq!(cfg.own_sender, "@nibu:x");
+        assert_eq!(cfg.daily_cap, Some(12));
+
+        let from_env = |k: &str| match k {
+            "MIND_PERSONA_MINDS" => Some("@a:x,@b:x".into()),
+            "MIND_PERSONA_OPERATOR" => Some("@op:x".into()),
+            "MIND_PERSONA_SELF_SENDER" => Some("@a:x".into()),
+            "MIND_CHAT_DAILY_CAP" => Some("5".into()),
+            _ => None,
+        };
+        let (env_cfg, _) = parse_gate_args(
+            &s(&["--instance", "a", "--socket", "/tmp/s", "--state-dir", "/tmp/d"]),
+            &from_env,
+        )
+        .unwrap();
+        assert_eq!(env_cfg.minds, s(&["@a:x", "@b:x"]));
+        assert_eq!(env_cfg.operators, s(&["@op:x"]));
+        assert_eq!(env_cfg.own_sender, "@a:x");
+        assert_eq!(env_cfg.daily_cap, Some(5));
+
+        assert!(parse_gate_args(&s(&["--instance", "nibu", "--socket", "/s", "--state-dir", "/d", "--own-sender", "@a", "--daily-cap", "bad"]), &no_env).is_err());
+        assert!(parse_gate_args(&s(&["--socket", "/s", "--state-dir", "/d", "--own-sender", "@a"]), &no_env).is_err());
+        assert!(parse_gate_args(&s(&["--instance", "nibu", "--state-dir", "/d", "--own-sender", "@a"]), &no_env).is_err());
+        assert!(parse_gate_args(&s(&["--instance", "nibu", "--socket", "/s", "--own-sender", "@a"]), &no_env).is_err());
+        assert!(parse_gate_args(&s(&["--instance", "nibu", "--socket", "/s", "--state-dir", "/d"]), &no_env).is_err());
+    }
 }
