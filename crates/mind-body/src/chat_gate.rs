@@ -667,16 +667,14 @@ mod socket {
         fs::set_permissions(socket, Permissions::from_mode(0o600))
             .with_context(|| format!("failed to chmod 0600 {}", socket.display()))?;
 
-        let mut served = 0usize;
-        for stream in listener.incoming() {
+        for (served, stream) in listener.incoming().enumerate() {
             let mut stream = stream.context("accept failed on chat gate socket")?;
             let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
             let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
             let answer = handle_stream(&mut engine, &stream, &now_ms);
             let encoded = serde_json::to_string(&answer)?;
             let _ = writeln!(stream, "{encoded}").and_then(|()| stream.flush());
-            served += 1;
-            if max_requests.is_some_and(|max| served >= max) {
+            if max_requests.is_some_and(|max| served + 1 >= max) {
                 break;
             }
         }
