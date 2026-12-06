@@ -22,6 +22,7 @@ mod config;
 mod door;
 mod import;
 mod near;
+mod persona;
 mod recall;
 mod recipes;
 mod render;
@@ -42,7 +43,7 @@ use huginn_mind::eureka_pipeline::{
 };
 use huginn_mind::{
     BATCH_MAX, ChatQuery, ChatWindowQuery, Faculty, HuginnMindRequest, HuginnMindResponse, MindRefusal, PipelineAdmissionBatch, PipelineAdmissionOutcome,
-    PersonaPutOutcome, PipelinePageItems, PipelineProvenance, PipelineSelectionPage, SemanticQuery, SourceQuery,
+    PipelinePageItems, PipelineProvenance, PipelineSelectionPage, SemanticQuery, SourceQuery,
 };
 use serde_json::Value;
 
@@ -261,9 +262,31 @@ enum PersonaCommand {
         /// The whole document file, or - for stdin.
         file: String,
     },
+    /// Render the privacy-stripped public-Matrix session bootstrap prompt; `absent` (exit 1) until the first put.
+    Seed,
+    /// Add or retire/resolve/crystallize an anchored thought in thoughtMemory.
+    Memory {
+        #[command(subcommand)]
+        command: persona::MemoryCommand,
+    },
+    /// Create or update a person bond in affect.socialBonds.
+    Bond {
+        #[command(subcommand)]
+        command: persona::BondCommand,
+    },
+    /// Set/clear named feelings or update situationalState mood axes.
+    Mood {
+        #[command(subcommand)]
+        command: persona::MoodCommand,
+    },
+    /// Add or drop an intention in candidateActions.actions.
+    Intention {
+        #[command(subcommand)]
+        command: persona::IntentionCommand,
+    },
 }
 
-fn faculty(text: &str) -> Result<Faculty, String> {
+pub(crate) fn faculty(text: &str) -> Result<Faculty, String> {
     serde_json::from_value(Value::String(text.to_string())).map_err(|error| error.to_string())
 }
 
@@ -315,7 +338,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn say(text: impl std::fmt::Display) {
+pub(crate) fn say(text: impl std::fmt::Display) {
     let _ = writeln!(std::io::stdout(), "{text}");
 }
 
@@ -351,10 +374,7 @@ fn run(settings: &Settings, command: Command) -> Result<u8, Trouble> {
             let session = settings.session(session)?;
             import::run(settings, import::Flags { campaign, from, from_endpoint, faculty, agent, session })
         }
-        Command::Persona { command: PersonaCommand::Get } => persona_get(settings),
-        Command::Persona { command: PersonaCommand::Put { faculty, agent, session, expected_updated_at, file } } => {
-            persona_put(settings, faculty, agent, session, expected_updated_at, &file)
-        }
+        Command::Persona { command } => persona::run(settings, command),
         Command::Recall { command: RecallCommand::Dispatch { top_k, max_anchors, budget, deadline_ms } } => Ok(recall::dispatch(
             settings,
             &recall::Flags { top_k: top_k as usize, max_anchors: max_anchors as usize, budget: budget as usize, deadline_ms },
@@ -733,56 +753,12 @@ fn differences(sent: &Value, held: &Value, path: &str, out: &mut Vec<String>) {
 }
 
 /// A refusal is the mind's answer: stdout, exit 1.
-fn refused(refusal: &MindRefusal) -> u8 {
+pub(crate) fn refused(refusal: &MindRefusal) -> u8 {
     say(format_args!("Refused {refusal:?}"));
     1
 }
 
-fn persona_get(settings: &Settings) -> Result<u8, Trouble> {
-    match settings.client()?.persona_get().map_err(Trouble::from)? {
-        HuginnMindResponse::Persona(Some(view)) => {
-            say(serde_json::to_string_pretty(&view.value).map_err(|error| Trouble::Internal(error.to_string()))?);
-            say(format_args!("updatedAt {} receipt {}", view.updated_at, view.receipt_id));
-            Ok(0)
-        }
-        HuginnMindResponse::Persona(None) => {
-            say("absent");
-            Ok(1)
-        }
-        HuginnMindResponse::Refused(refusal) => Ok(refused(&refusal)),
-        other => Err(unexpected(&other)),
-    }
-}
-
-fn persona_put(
-    settings: &Settings,
-    faculty: Faculty,
-    agent: String,
-    session: Option<String>,
-    expected_updated_at: Option<String>,
-    file: &str,
-) -> Result<u8, Trouble> {
-    let session = settings.session(session)?;
-    let text = door::file_or_stdin(file)?;
-    let state: Value = serde_json::from_str(&text)
-        .map_err(|error| Trouble::invalid(format!("the persona document is not JSON: {error}")))?;
-    if !state.is_object() {
-        return Err(Trouble::invalid("the persona document is one JSON object, the whole gamecult.persona_state.v0"));
-    }
-    let provenance = PipelineProvenance { faculty, agent: Short(agent), session: Short(session), tool: Short(TOOL.to_string()), imported_from: None };
-    match settings.client()?.persona_put(provenance, state, expected_updated_at).map_err(Trouble::from)? {
-        HuginnMindResponse::PersonaPut(PersonaPutOutcome::Committed { receipt_id }) => {
-            say(format_args!("Committed {receipt_id}"));
-            Ok(0)
-        }
-        HuginnMindResponse::PersonaPut(PersonaPutOutcome::Refused(refusal)) | HuginnMindResponse::Refused(refusal) => {
-            Ok(refused(&refusal))
-        }
-        other => Err(unexpected(&other)),
-    }
-}
-
-fn unexpected(answer: &HuginnMindResponse) -> Trouble {
+pub(crate) fn unexpected(answer: &HuginnMindResponse) -> Trouble {
     let name = match answer {
         HuginnMindResponse::Whoami(_) => "whoami",
         HuginnMindResponse::Admit(_) => "admit",
