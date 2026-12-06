@@ -3574,6 +3574,74 @@ fn persona_delta_retries_stale_cas_bounded_and_preserves_identity() {
     assert!(fail.out.starts_with("Refused PersonaStale"), "{}", fail.out);
     assert_eq!(stale_puts.load(std::sync::atomic::Ordering::SeqCst), 3);
 
+    // 3b. Non-PersonaStale PersonaPut refusal fails immediately on attempt 1 without retrying.
+    let non_stale_gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let non_stale_puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let nsg = Arc::clone(&non_stale_gets);
+    let nsp = Arc::clone(&non_stale_puts);
+    let non_stale = scripted(move |message| {
+        let (_, req) = decode_request(message).unwrap();
+        match req {
+            HuginnMindRequest::PersonaGet { .. } => {
+                nsg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                answer("persona_get", &HuginnMindResponse::Persona(Some(PersonaStateView {
+                    value: persona(INSTANCE, "2026-10-10T10:00:00Z"),
+                    updated_at: "2026-10-10T10:00:00Z".into(),
+                    receipt_id: "r-0".into(),
+                })))
+            }
+            HuginnMindRequest::PersonaPut { .. } => {
+                nsp.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                answer("persona_put", &HuginnMindResponse::PersonaPut(PersonaPutOutcome::Refused(
+                    MindRefusal::PersonaNotCanonical,
+                )))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let non_stale_fail = at(
+        non_stale.addr,
+        &["persona", "mood", "set", "--faculty", "Hands", "--agent", "a", "--session", "s", "--feeling", "calm", "--value", "0.5"],
+        None,
+    );
+    assert_eq!(non_stale_fail.code, 1, "{} {}", non_stale_fail.out, non_stale_fail.err);
+    assert!(non_stale_fail.out.starts_with("Refused PersonaNotCanonical"), "{}", non_stale_fail.out);
+    assert_eq!(non_stale_gets.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(non_stale_puts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 3c. Client-side validate_document gate rejects invalid mutated state before PersonaPut is sent.
+    let validate_puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let vp = Arc::clone(&validate_puts);
+    let invalid_stored = scripted(move |message| {
+        let (_, req) = decode_request(message).unwrap();
+        match req {
+            HuginnMindRequest::PersonaGet { .. } => {
+                let mut doc = persona(INSTANCE, "2026-10-10T10:00:00Z");
+                doc["provenance"]["authority"] = json!("imported");
+                answer("persona_get", &HuginnMindResponse::Persona(Some(PersonaStateView {
+                    value: doc,
+                    updated_at: "2026-10-10T10:00:00Z".into(),
+                    receipt_id: "r-0".into(),
+                })))
+            }
+            HuginnMindRequest::PersonaPut { .. } => {
+                vp.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                answer("persona_put", &HuginnMindResponse::PersonaPut(PersonaPutOutcome::Committed {
+                    receipt_id: "mind-commit-should-not-happen".into(),
+                }))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let invalid_gate = at(
+        invalid_stored.addr,
+        &["persona", "mood", "set", "--faculty", "Hands", "--agent", "a", "--session", "s", "--feeling", "calm", "--value", "0.5"],
+        None,
+    );
+    assert_eq!(invalid_gate.code, 2, "{} {}", invalid_gate.out, invalid_gate.err);
+    assert!(invalid_gate.err.starts_with("InvalidInput: "), "{}", invalid_gate.err);
+    assert_eq!(validate_puts.load(std::sync::atomic::Ordering::SeqCst), 0);
+
     // 3. Unavailable exits 3 without retry; absent exits 1.
     let unavail = at(
         closed_port(),
@@ -3657,10 +3725,13 @@ fn persona_seed_strips_all_legacy_private_markers_without_json() {
         },
         "thoughtMemory": {
             "shortTerm": [
-                { "id": "st-pub", "status": "active", "target": { "kind": "self", "id": INSTANCE }, "summary": "KEEP-PUBLIC-ST", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T10:00:00Z", "updatedAt": "2026-10-10T10:00:00Z", "tags": ["room:#swarm:gamecult.org"] },
+                { "id": "st-pub", "status": "active", "target": { "kind": "self", "id": INSTANCE }, "summary": "KEEP-PUBLIC-ST", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T10:00:00Z", "updatedAt": "2026-10-10T10:00:00Z", "tags": ["Room:#swarm:gamecult.org"], "extensions": { "privacy": "public" } },
                 { "id": "st-ext", "status": "active", "target": { "kind": "self", "id": INSTANCE }, "summary": "LEAK-ST-EXT", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T10:00:00Z", "updatedAt": "2026-10-10T10:00:00Z", "extensions": { "privacy": "private" } },
+                { "id": "st-ext-case", "status": "active", "target": { "kind": "self", "id": INSTANCE }, "summary": "LEAK-ST-EXT-CASE", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T10:00:00Z", "updatedAt": "2026-10-10T10:00:00Z", "extensions": { "privacy": " Private " } },
                 { "id": "st-tag", "status": "active", "target": { "kind": "self", "id": INSTANCE }, "summary": "LEAK-ST-TAG", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T10:00:00Z", "updatedAt": "2026-10-10T10:00:00Z", "tags": ["private"] },
+                { "id": "st-tag-case", "status": "active", "target": { "kind": "self", "id": INSTANCE }, "summary": "LEAK-ST-TAG-CASE", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T10:00:00Z", "updatedAt": "2026-10-10T10:00:00Z", "tags": ["Private"] },
                 { "id": "st-dm", "status": "active", "target": { "kind": "self", "id": INSTANCE }, "summary": "LEAK-ST-DM", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T10:00:00Z", "updatedAt": "2026-10-10T10:00:00Z", "tags": ["room:!dm123:gamecult.org"] },
+                { "id": "st-dm-case", "status": "active", "target": { "kind": "self", "id": INSTANCE }, "summary": "LEAK-ST-DM-CASE", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T10:00:00Z", "updatedAt": "2026-10-10T10:00:00Z", "tags": [" Room:!abc:gamecult.org "] },
                 { "id": "st-ret", "status": "retired", "target": { "kind": "self", "id": INSTANCE }, "summary": "LEAK-ST-RETIRED", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T10:00:00Z", "updatedAt": "2026-10-10T10:00:00Z" }
             ],
             "memories": [
@@ -3669,6 +3740,7 @@ fn persona_seed_strips_all_legacy_private_markers_without_json() {
             ],
             "incubation": [
                 { "id": "w-pub", "status": "active", "target": { "kind": "self", "id": INSTANCE }, "summary": "KEEP-PUBLIC-INC", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T10:00:00Z", "updatedAt": "2026-10-10T10:00:00Z" },
+                { "id": "w-priv", "status": "active", "target": { "kind": "self", "id": INSTANCE }, "summary": "LEAK-INC-PRIVATE", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T10:00:00Z", "updatedAt": "2026-10-10T10:00:00Z", "extensions": { "privacy": "Private" } },
                 { "id": "w-res", "status": "resolved", "target": { "kind": "self", "id": INSTANCE }, "summary": "LEAK-INC-RESOLVED", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T10:00:00Z", "updatedAt": "2026-10-10T10:00:00Z" }
             ]
         },
@@ -3781,10 +3853,14 @@ fn persona_seed_strips_all_legacy_private_markers_without_json() {
     for leaked in [
         "LEAK-PRIVATE-NOTE",
         "LEAK-ST-EXT",
+        "LEAK-ST-EXT-CASE",
         "LEAK-ST-TAG",
+        "LEAK-ST-TAG-CASE",
         "LEAK-ST-DM",
+        "LEAK-ST-DM-CASE",
         "LEAK-ST-RETIRED",
         "LEAK-MEM-DM",
+        "LEAK-INC-PRIVATE",
         "LEAK-INC-RESOLVED",
         "LEAK-PRESSURE",
         "LEAK-ACTION-EVIDENCE",
@@ -3839,6 +3915,8 @@ fn persona_deltas_reject_private_tags_and_bad_bounds_before_wire() {
         &["persona", "mood", "set", "--faculty", "Hands", "--agent", "a", "--session", "s", "--clear-feeling", "calm", "--mean", "0.5"],
         &["persona", "mood", "set", "--faculty", "Hands", "--agent", "a", "--session", "s", "--clear-feeling", "calm", "--plasticity", "0.5"],
         &["persona", "bond", "update", "--faculty", "Hands", "--agent", "a", "--session", "s", "--person", "meta"],
+        &["persona", "bond", "update", "--faculty", "Hands", "--agent", "a", "--session", "s", "--person", "meta", "--why", "missing summary"],
+        &["persona", "bond", "update", "--faculty", "Hands", "--agent", "a", "--session", "s", "--person", "meta", "--trust", "+0.1", "--why", "missing summary"],
         &["persona", "bond", "update", "--faculty", "Hands", "--agent", "a", "--session", "s", "--person", "meta", "--trust", "1.5", "--summary", "x"],
         &["persona", "bond", "update", "--faculty", "Hands", "--agent", "a", "--session", "s", "--person", "meta", "--kind", "bogus", "--summary", "x"],
         &["persona", "bond", "update", "--faculty", "Hands", "--agent", "a", "--session", "s", "--person", "meta", "--status", "bogus", "--summary", "x"],
@@ -3854,13 +3932,106 @@ fn persona_deltas_reject_private_tags_and_bad_bounds_before_wire() {
     }
     assert!(seen.lock().unwrap().is_empty(), "invalid inputs must not hit the wire: {:?}", *seen.lock().unwrap());
 
-    // Creating a brand-new bond without --summary or --kind custom without --custom-kind exits 2 without sending PersonaPut.
+    // Creating a brand-new bond without --summary, creating with --custom-kind without --kind custom,
+    // or --kind custom without --custom-kind exits 2 without sending PersonaPut.
     for args in [
         &["persona", "bond", "update", "--faculty", "Hands", "--agent", "a", "--session", "s", "--person", "stranger", "--trust", "0.6"][..],
+        &["persona", "bond", "update", "--faculty", "Hands", "--agent", "a", "--session", "s", "--person", "stranger", "--custom-kind", "my_custom", "--summary", "x"],
         &["persona", "bond", "update", "--faculty", "Hands", "--agent", "a", "--session", "s", "--person", "meta", "--kind", "custom", "--summary", "x"],
     ] {
         let ran = at(spy.addr, args, None);
         assert_eq!(ran.code, 2, "{args:?}: {} {}", ran.out, ran.err);
     }
     assert!(seen.lock().unwrap().iter().all(|req| matches!(req, HuginnMindRequest::PersonaGet { .. })));
+}
+
+#[test]
+fn persona_bond_custom_kind_and_expired_intention_semantics() {
+    let (root, daemon) = mind(vec![]);
+    let server = serve(root, daemon);
+    let mut initial = persona(INSTANCE, "2026-10-10T10:00:00Z");
+    initial["candidateActions"]["actions"] = json!([
+        {
+            "id": "i-past", "status": "active", "actionType": "custom", "customActionType": "intention",
+            "readiness": "ready", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+            "summary": "Past expiry intention",
+            "createdAt": "2020-01-01T00:00:00Z", "updatedAt": "2020-01-01T00:00:00Z",
+            "expiresAt": "2020-01-02T00:00:00Z"
+        },
+        {
+            "id": "i-readiness-exp", "status": "active", "actionType": "custom", "customActionType": "intention",
+            "readiness": "expired", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+            "summary": "Readiness expired intention",
+            "createdAt": "2026-10-10T10:00:00Z", "updatedAt": "2026-10-10T10:00:00Z",
+            "expiresAt": "2099-01-01T00:00:00Z"
+        },
+        {
+            "id": "i-future", "status": "active", "actionType": "custom", "customActionType": "intention",
+            "readiness": "waiting", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+            "summary": "Future active intention",
+            "createdAt": "2026-10-10T10:00:00Z", "updatedAt": "2026-10-10T10:00:00Z",
+            "expiresAt": "2099-01-01T00:00:00Z"
+        }
+    ]);
+    seed_persona(server.addr, &initial);
+
+    // Seed hides expired intentions (both past expiresAt and readiness == expired) and keeps future ones.
+    let seed_before = at(server.addr, &["persona", "seed"], None);
+    assert_eq!(seed_before.code, 0, "{} {}", seed_before.out, seed_before.err);
+    assert!(seed_before.out.contains("Future active intention"), "{}", seed_before.out);
+    assert!(!seed_before.out.contains("Past expiry intention"), "{}", seed_before.out);
+    assert!(!seed_before.out.contains("Readiness expired intention"), "{}", seed_before.out);
+
+    // Re-adding an intention whose previous entry expired succeeds; duplicating the unexpired future one still fails exit 2.
+    for summary in ["Past expiry intention", "Readiness expired intention"] {
+        let ok = at(
+            server.addr,
+            &["persona", "intention", "add", "--faculty", "Hands", "--agent", "a", "--session", "s", "--summary", summary],
+            None,
+        );
+        assert_eq!(ok.code, 0, "{summary}: {} {}", ok.out, ok.err);
+    }
+    let dup_future = at(
+        server.addr,
+        &["persona", "intention", "add", "--faculty", "Hands", "--agent", "a", "--session", "s", "--summary", "future active intention"],
+        None,
+    );
+    assert_eq!(dup_future.code, 2, "{} {}", dup_future.out, dup_future.err);
+    assert!(dup_future.err.starts_with("InvalidInput: "), "{}", dup_future.err);
+
+    // Creating a new bond with --custom-kind without --kind custom fails exit 2; with --kind custom it commits and renders in seed.
+    let bad_custom = at(
+        server.addr,
+        &["persona", "bond", "update", "--faculty", "Hands", "--agent", "a", "--session", "s", "--person", "deru", "--custom-kind", "my_custom", "--summary", "Peer"],
+        None,
+    );
+    assert_eq!(bad_custom.code, 2, "{} {}", bad_custom.out, bad_custom.err);
+    assert!(bad_custom.err.starts_with("InvalidInput: "), "{}", bad_custom.err);
+
+    let good_custom = at(
+        server.addr,
+        &["persona", "bond", "update", "--faculty", "Hands", "--agent", "a", "--session", "s", "--person", "deru", "--kind", "custom", "--custom-kind", "my_custom", "--summary", "Peer"],
+        None,
+    );
+    assert_eq!(good_custom.code, 0, "{} {}", good_custom.out, good_custom.err);
+
+    // Updating that bond with --why without --summary fails exit 2 without mutating trust or lastEvidence.
+    let bad_why = at(
+        server.addr,
+        &["persona", "bond", "update", "--faculty", "Hands", "--agent", "a", "--session", "s", "--person", "deru", "--trust", "+0.2", "--why", "Should not silently drop"],
+        None,
+    );
+    assert_eq!(bad_why.code, 2, "{} {}", bad_why.out, bad_why.err);
+    assert!(bad_why.err.starts_with("InvalidInput: "), "{}", bad_why.err);
+
+    let doc_after = fetch_persona_json(server.addr);
+    let deru_bond = doc_after["affect"]["socialBonds"].as_array().unwrap().iter().find(|b| b["object"]["id"] == "deru").unwrap();
+    assert_eq!(deru_bond["relationshipKind"], "custom");
+    assert_eq!(deru_bond["customRelationshipKind"], "my_custom");
+    assert_eq!(deru_bond["trust"], 0.5);
+    assert!(deru_bond.get("lastEvidence").is_none());
+
+    let seed_after = at(server.addr, &["persona", "seed"], None);
+    assert_eq!(seed_after.code, 0, "{} {}", seed_after.out, seed_after.err);
+    assert!(seed_after.out.contains("deru [my_custom]"), "{}", seed_after.out);
 }

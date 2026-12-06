@@ -611,14 +611,16 @@ fn build_target(
     Ok(target)
 }
 
+fn is_private_tag(tag: &str) -> bool {
+    let lower = tag.trim().to_ascii_lowercase();
+    lower == "private" || lower.starts_with("room:!")
+}
+
 fn validate_public_tags(tags: &[String]) -> Result<Vec<String>, Trouble> {
     let mut out = Vec::with_capacity(tags.len());
     for raw in tags {
         let tag = require_non_empty("--tag", raw)?;
-        if tag.eq_ignore_ascii_case("private")
-            || tag.strip_prefix("room:").is_some_and(|room| room.starts_with('!'))
-            || tag.to_ascii_lowercase().starts_with("room:!")
-        {
+        if is_private_tag(&tag) {
             return Err(Trouble::invalid(format!("tag `{tag}` is forbidden on public-Matrix persona entries")));
         }
         out.push(tag);
@@ -851,6 +853,9 @@ fn bond_update(
     }
     let summary = args.summary.as_deref().map(|s| require_non_empty("--summary", s)).transpose()?;
     let why = args.why.as_deref().map(|s| require_non_empty("--why", s)).transpose()?;
+    if why.is_some() && summary.is_none() {
+        return Err(Trouble::invalid("--why requires --summary"));
+    }
     let trust = args.trust.as_deref().map(|s| parse_bound_or_delta("--trust", s)).transpose()?;
     let tension = args.tension.as_deref().map(|s| parse_bound_or_delta("--tension", s)).transpose()?;
     let intensity = args.intensity.as_deref().map(|s| parse_bound_or_delta("--intensity", s)).transpose()?;
@@ -952,6 +957,9 @@ fn bond_update(
             let new_summary = summary
                 .as_ref()
                 .ok_or_else(|| Trouble::invalid("--summary is required when creating a new bond"))?;
+            if custom_kind.is_some() && kind.as_deref() != Some("custom") {
+                return Err(Trouble::invalid("--custom-kind requires --kind custom when creating a new bond"));
+            }
             let rel_kind = kind.as_deref().unwrap_or("unknown");
             if rel_kind == "custom" && custom_kind.is_none() {
                 return Err(Trouble::invalid("--custom-kind is required when --kind is custom"));
@@ -1161,9 +1169,11 @@ fn intention_add(
             })
             .transpose()?;
         let actions = array_mut(state, &["candidateActions", "actions"])?;
+        let now = Utc::now();
         if actions.iter().any(|action| {
             is_intention(action)
                 && action.get("status").and_then(Value::as_str) == Some("active")
+                && !is_expired_action(action, now)
                 && normalized_words(action.get("summary").and_then(Value::as_str).unwrap_or_default()) == wanted_words
         }) {
             return Err(Trouble::invalid("an active intention with the same summary already exists"));
@@ -1233,16 +1243,18 @@ fn intention_drop(
 
 /// Legacy Persona State Standard privacy predicate (`select.rs:1818-1831`):
 /// true when `extensions.privacy == "private"`, a `"private"` tag is present,
-/// or any tag starts with `"room:!"` (DM room).
+/// or any tag starts with `"room:!"` (DM room), matched ASCII case-insensitively after trimming.
 pub(crate) fn is_private_entry(item: &Value) -> bool {
-    if item.pointer("/extensions/privacy").and_then(Value::as_str).map(str::trim) == Some("private") {
+    if item
+        .pointer("/extensions/privacy")
+        .and_then(Value::as_str)
+        .is_some_and(|privacy| privacy.trim().eq_ignore_ascii_case("private"))
+    {
         return true;
     }
-    item.get("tags").and_then(Value::as_array).is_some_and(|tags| {
-        tags.iter().filter_map(Value::as_str).map(str::trim).any(|tag| {
-            tag == "private" || tag.strip_prefix("room:").is_some_and(|room| room.starts_with('!'))
-        })
-    })
+    item.get("tags")
+        .and_then(Value::as_array)
+        .is_some_and(|tags| tags.iter().filter_map(Value::as_str).any(is_private_tag))
 }
 
 fn is_live_entry(item: &Value) -> bool {
@@ -1250,6 +1262,15 @@ fn is_live_entry(item: &Value) -> bool {
         item.get("status").and_then(Value::as_str).map(str::trim),
         Some("retired" | "resolved" | "cooled")
     )
+}
+
+fn is_expired_action(action: &Value, now: DateTime<Utc>) -> bool {
+    if str_at(action, &["readiness"]) == "expired" {
+        return true;
+    }
+    let expires_at = str_at(action, &["expiresAt"]);
+    !expires_at.is_empty()
+        && DateTime::parse_from_rfc3339(expires_at).is_ok_and(|at| at.with_timezone(&Utc) <= now)
 }
 
 fn persona_seed(settings: &Settings) -> Result<u8, Trouble> {
@@ -1345,6 +1366,10 @@ fn render_thought_lines(out: &mut String, heading: &str, items: &[Value]) {
 }
 
 pub(crate) fn render_seed(state: &Value, updated_at: &str, receipt_id: &str) -> String {
+    render_seed_at(state, updated_at, receipt_id, Utc::now())
+}
+
+fn render_seed_at(state: &Value, updated_at: &str, receipt_id: &str, now: DateTime<Utc>) -> String {
     let mut out = String::new();
     let persona_id = str_at(state, &["personaId"]);
     let public_name = one_line(str_at(state, &["publicName"]));
@@ -1589,7 +1614,7 @@ pub(crate) fn render_seed(state: &Value, updated_at: &str, receipt_id: &str) -> 
     // Candidate actions / intentions
     let actions: Vec<&Value> = slice_at(state, &["candidateActions", "actions"])
         .iter()
-        .filter(|item| !is_private_entry(item) && is_live_entry(item))
+        .filter(|item| !is_private_entry(item) && is_live_entry(item) && !is_expired_action(item, now))
         .collect();
     if !actions.is_empty() {
         let _ = writeln!(out, "Intentions & Candidate Actions:");
@@ -1637,10 +1662,13 @@ mod tests {
 
     #[test]
     fn is_private_entry_matches_persona_state_standard() {
-        assert!(!is_private_entry(&json!({ "id": "m1", "tags": ["about:meta", "room:#swarm:gamecult.org"] })));
+        assert!(!is_private_entry(&json!({ "id": "m1", "tags": ["about:meta", "room:#swarm:gamecult.org", "Room:#swarm:gamecult.org"], "extensions": { "privacy": "public" } })));
         assert!(is_private_entry(&json!({ "id": "m2", "extensions": { "privacy": "private" } })));
+        assert!(is_private_entry(&json!({ "id": "m2b", "extensions": { "privacy": " Private " } })));
         assert!(is_private_entry(&json!({ "id": "m3", "tags": ["private"] })));
+        assert!(is_private_entry(&json!({ "id": "m3b", "tags": [" Private "] })));
         assert!(is_private_entry(&json!({ "id": "m4", "tags": ["room:!abc:gamecult.org"] })));
+        assert!(is_private_entry(&json!({ "id": "m4b", "tags": [" Room:!abc:gamecult.org "] })));
     }
 
     #[test]
@@ -1680,7 +1708,8 @@ mod tests {
                     { "id": "mem2", "status": "crystallized", "target": { "kind": "self", "id": "eureka" }, "summary": "SECRET-DM", "tags": ["room:!dm:gamecult.org"] }
                 ],
                 "incubation": [
-                    { "id": "inc1", "status": "resolved", "target": { "kind": "self", "id": "eureka" }, "summary": "RESOLVED-INC" }
+                    { "id": "inc1", "status": "resolved", "target": { "kind": "self", "id": "eureka" }, "summary": "RESOLVED-INC" },
+                    { "id": "inc2", "status": "active", "target": { "kind": "self", "id": "eureka" }, "summary": "SECRET-INC-PRIV", "tags": ["Private"] }
                 ]
             },
             "agencyPressure": {
@@ -1730,7 +1759,7 @@ mod tests {
         for public_text in ["Public description", "Public value", "Public short term", "Public memory", "Public intention", "Public evidence", "Public bond", "Public sense", "curious", "updatedAt 2026-12-06T00:00:00Z receipt mind-commit-1"] {
             assert!(rendered.contains(public_text), "missing `{public_text}` in:\n{rendered}");
         }
-        for forbidden in ["SECRET-PRIVATE-NOTE", "SECRET-VALUE", "SECRET-EXT", "RETIRED-ST", "SECRET-DM", "RESOLVED-INC", "SECRET-PRESSURE", "SECRET-EVIDENCE", "SECRET-VOIDBOT", "SECRET-LAST-EV", "SECRET-CLAIM", "SECRET-ACTUATOR"] {
+        for forbidden in ["SECRET-PRIVATE-NOTE", "SECRET-VALUE", "SECRET-EXT", "RETIRED-ST", "SECRET-DM", "RESOLVED-INC", "SECRET-INC-PRIV", "SECRET-PRESSURE", "SECRET-EVIDENCE", "SECRET-VOIDBOT", "SECRET-LAST-EV", "SECRET-CLAIM", "SECRET-ACTUATOR"] {
             assert!(!rendered.contains(forbidden), "leaked `{forbidden}` in:\n{rendered}");
         }
     }
@@ -1902,6 +1931,44 @@ mod tests {
         assert!(min_rendered.contains("Embodiment:\n- actuator [a1] Mouth: Speaks\n"), "{min_rendered}");
         for absent in ["Voice:", "Jurisdiction:", "Home:", "Handles:"] {
             assert!(!min_rendered.contains(absent), "unexpected `{absent}` in:\n{min_rendered}");
+        }
+    }
+
+    #[test]
+    fn render_seed_at_filters_expired_intentions_at_exact_boundary() {
+        let now = DateTime::parse_from_rfc3339("2026-12-06T12:00:00Z").unwrap().with_timezone(&Utc);
+        let doc = json!({
+            "personaId": "eureka",
+            "publicName": "Eureka",
+            "candidateActions": {
+                "actions": [
+                    {
+                        "id": "i-live", "status": "active", "actionType": "custom", "customActionType": "intention",
+                        "readiness": "ready", "target": { "kind": "self", "id": "eureka" },
+                        "summary": "KEEP-FUTURE-INTENTION", "expiresAt": "2026-12-06T12:00:01Z"
+                    },
+                    {
+                        "id": "i-eq", "status": "active", "actionType": "custom", "customActionType": "intention",
+                        "readiness": "ready", "target": { "kind": "self", "id": "eureka" },
+                        "summary": "HIDE-BOUNDARY-INTENTION", "expiresAt": "2026-12-06T12:00:00Z"
+                    },
+                    {
+                        "id": "i-past", "status": "active", "actionType": "custom", "customActionType": "intention",
+                        "readiness": "waiting", "target": { "kind": "self", "id": "eureka" },
+                        "summary": "HIDE-PAST-INTENTION", "expiresAt": "2026-12-06T11:59:59Z"
+                    },
+                    {
+                        "id": "i-readiness", "status": "active", "actionType": "custom", "customActionType": "intention",
+                        "readiness": "expired", "target": { "kind": "self", "id": "eureka" },
+                        "summary": "HIDE-EXPIRED-READINESS", "expiresAt": "2026-12-06T13:00:00Z"
+                    }
+                ]
+            }
+        });
+        let rendered = render_seed_at(&doc, "2026-12-06T12:00:00Z", "r-exp", now);
+        assert!(rendered.contains("KEEP-FUTURE-INTENTION"), "{rendered}");
+        for hidden in ["HIDE-BOUNDARY-INTENTION", "HIDE-PAST-INTENTION", "HIDE-EXPIRED-READINESS"] {
+            assert!(!rendered.contains(hidden), "expired `{hidden}` leaked in:\n{rendered}");
         }
     }
 }
