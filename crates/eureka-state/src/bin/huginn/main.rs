@@ -219,7 +219,7 @@ enum Command {
     /// The mind's persona document (gamecult.persona_state.v0).
     Persona {
         #[command(subcommand)]
-        command: PersonaCommand,
+        command: Box<PersonaCommand>,
     },
 }
 
@@ -374,7 +374,7 @@ fn run(settings: &Settings, command: Command) -> Result<u8, Trouble> {
             let session = settings.session(session)?;
             import::run(settings, import::Flags { campaign, from, from_endpoint, faculty, agent, session })
         }
-        Command::Persona { command } => persona::run(settings, command),
+        Command::Persona { command } => persona::run(settings, *command),
         Command::Recall { command: RecallCommand::Dispatch { top_k, max_anchors, budget, deadline_ms } } => Ok(recall::dispatch(
             settings,
             &recall::Flags { top_k: top_k as usize, max_anchors: max_anchors as usize, budget: budget as usize, deadline_ms },
