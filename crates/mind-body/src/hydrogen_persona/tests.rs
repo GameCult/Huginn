@@ -21,6 +21,8 @@ struct MockChatHandle {
     pending_replies: Arc<Mutex<VecDeque<Result<ChatPending>>>>,
     send_replies: Arc<Mutex<VecDeque<Result<ChatSendReceipt>>>>,
     acks: Arc<Mutex<Vec<u64>>>,
+    empty_polls: Arc<Mutex<usize>>,
+    on_empty: Arc<Mutex<Option<Box<dyn FnMut(usize) + Send>>>>,
 }
 
 impl MockChatHandle {
@@ -35,6 +37,15 @@ impl MockChatHandle {
     fn acks(&self) -> Vec<u64> {
         self.acks.lock().unwrap().clone()
     }
+
+    fn stop_on_empty(&self, stop: Arc<AtomicBool>, after_empty: usize) {
+        *self.empty_polls.lock().unwrap() = 0;
+        *self.on_empty.lock().unwrap() = Some(Box::new(move |n| {
+            if n >= after_empty {
+                stop.store(true, Ordering::Release);
+            }
+        }));
+    }
 }
 
 struct MockChat(MockChatHandle);
@@ -48,14 +59,25 @@ impl MockChat {
 
 impl Chat for MockChat {
     fn pending(&self, _after_seq: u64) -> Result<ChatPending> {
-        match self.0.pending_replies.lock().unwrap().pop_front() {
+        let next = self.0.pending_replies.lock().unwrap().pop_front();
+        match next {
             Some(reply) => reply,
-            None => Ok(ChatPending {
-                persona: "nibu".into(),
-                deliveries: vec![],
-                tail: None,
-                tail_gaps: vec![],
-            }),
+            None => {
+                let n = {
+                    let mut guard = self.0.empty_polls.lock().unwrap();
+                    *guard += 1;
+                    *guard
+                };
+                if let Some(cb) = self.0.on_empty.lock().unwrap().as_mut() {
+                    cb(n);
+                }
+                Ok(ChatPending {
+                    persona: "nibu".into(),
+                    deliveries: vec![],
+                    tail: None,
+                    tail_gaps: vec![],
+                })
+            }
         }
     }
 
@@ -382,7 +404,7 @@ fn hydrogen_driver_bootstrap_resume_and_waking_batch() {
     let seed = FakeSeed::new("SEED: Nibu persona");
     let clock = FakeClock::at(t0_s);
     let stop = Arc::new(AtomicBool::new(false));
-    let stop_cb = Arc::clone(&stop);
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
 
     let spawner = ScriptedSpawner::new();
     let writes1 = Arc::new(Mutex::new(Vec::new()));
@@ -435,12 +457,6 @@ fn hydrogen_driver_bootstrap_resume_and_waking_batch() {
         eof_on_close: true,
     });
 
-    *clock.on_sleep.borrow_mut() = Some(Box::new(move |count, _| {
-        if count >= 4 {
-            stop_cb.store(true, Ordering::Release);
-        }
-    }));
-
     let mind = TestMind::seeded_as("nibu");
     let organs = Organs {
         engine: &engine,
@@ -487,13 +503,8 @@ fn hydrogen_driver_bootstrap_resume_and_waking_batch() {
 
     // Restarting from disk with persisted cid-1 resumes without re-seeding.
     let stop2 = Arc::new(AtomicBool::new(false));
-    let stop2_cb = Arc::clone(&stop2);
+    chat_handle.stop_on_empty(Arc::clone(&stop2), 1);
     let clock2 = FakeClock::at(t0_s + 10);
-    *clock2.on_sleep.borrow_mut() = Some(Box::new(move |c, _| {
-        if c >= 1 {
-            stop2_cb.store(true, Ordering::Release);
-        }
-    }));
     chat_handle.push_pending(ChatPending {
         persona: "nibu".into(),
         deliveries: vec![delivery(
@@ -627,7 +638,7 @@ fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
     let seed = FakeSeed::new("SEED-TEXT");
     let clock = FakeClock::at(t0_s);
     let stop = Arc::new(AtomicBool::new(false));
-    let stop_cb = Arc::clone(&stop);
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
 
     let spawner = ScriptedSpawner::new();
     let child1_writes = Arc::new(Mutex::new(Vec::new()));
@@ -676,12 +687,6 @@ fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
         eof_on_close: true,
     });
 
-    *clock.on_sleep.borrow_mut() = Some(Box::new(move |c, _| {
-        if c >= 1 {
-            stop_cb.store(true, Ordering::Release);
-        }
-    }));
-
     let organs = Organs {
         engine: &engine,
         mind: None,
@@ -700,7 +705,7 @@ fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
 
     // 3. Idle flush after 86400s when needs_flush == true, and bounded flush failures force-clear.
     let stop3 = Arc::new(AtomicBool::new(false));
-    let stop3_cb = Arc::clone(&stop3);
+    chat_handle.stop_on_empty(Arc::clone(&stop3), 3);
     let clock3 = FakeClock::at(t0_s + 86_500);
     let spawner3 = ScriptedSpawner::new();
     for _ in 0..3 {
@@ -716,11 +721,6 @@ fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
             eof_on_close: true,
         });
     }
-    *clock3.on_sleep.borrow_mut() = Some(Box::new(move |c, _| {
-        if c >= 3 {
-            stop3_cb.store(true, Ordering::Release);
-        }
-    }));
     let organs3 = Organs {
         engine: &engine,
         mind: None,
@@ -743,6 +743,7 @@ fn hydrogen_driver_daily_turn_cap_brake_isolation_and_sigterm() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config(dir.path());
     cfg.daily_turn_cap = 1;
+    cfg.poll_s = 1;
 
     let t_before_midnight = Utc.with_ymd_and_hms(2026, 12, 8, 23, 59, 50).unwrap().timestamp();
     let t0_ms = (t_before_midnight as u64) * 1000;
@@ -791,7 +792,7 @@ fn hydrogen_driver_daily_turn_cap_brake_isolation_and_sigterm() {
     let seed = FakeSeed::new("SEED");
     let clock = FakeClock::at(t_before_midnight);
     let stop = Arc::new(AtomicBool::new(false));
-    let stop_cb = Arc::clone(&stop);
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
 
     let spawner = ScriptedSpawner::new();
     spawner.push_child(ScriptedChild {
@@ -838,8 +839,6 @@ fn hydrogen_driver_daily_turn_cap_brake_isolation_and_sigterm() {
         if sleep_count == 1 {
             assert_eq!(chat_handle_cb.acks(), vec![1]);
             now.set(now.get() + ChronoDuration::seconds(15));
-        } else if sleep_count >= 2 {
-            stop_cb.store(true, Ordering::Release);
         }
     }));
 
@@ -1130,12 +1129,7 @@ fn hydrogen_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
         let seed = FakeSeed::new("SEED-SH");
         let clock = FakeClock::at(t0_s);
         let driver_stop = Arc::new(AtomicBool::new(false));
-        let driver_stop_cb = Arc::clone(&driver_stop);
-        *clock.on_sleep.borrow_mut() = Some(Box::new(move |c, _| {
-            if c >= 1 {
-                driver_stop_cb.store(true, Ordering::Release);
-            }
-        }));
+        chat_handle.stop_on_empty(Arc::clone(&driver_stop), 1);
 
         let organs = Organs {
             engine: &engine,

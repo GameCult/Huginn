@@ -585,7 +585,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
         )?;
 
         match turn {
-            TurnOutcome::Success { .. } => {
+            TurnOutcome::Success => {
                 resume_failures = 0;
                 let end_ms = unix_ms(organs.clock.now());
                 session.last_turn_at_unix_ms = Some(end_ms);
@@ -733,7 +733,7 @@ fn maybe_flush<C: Chat>(
 }
 
 enum TurnOutcome {
-    Success { saw_init: bool },
+    Success,
     Failed { saw_init: bool, reason: String },
     Stopped,
     Dead(HeldReason),
@@ -799,7 +799,7 @@ fn run_turn<C: Chat>(
                         save_session(session_path, session)?;
                     }
                     if success {
-                        return Ok(TurnOutcome::Success { saw_init });
+                        return Ok(TurnOutcome::Success);
                     }
                     return Ok(TurnOutcome::Failed {
                         saw_init,
