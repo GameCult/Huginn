@@ -742,6 +742,8 @@ mod socket {
     use anyhow::{Context, Result};
 
     use super::{Answer, Engine, Request};
+    #[cfg(test)]
+    use super::Config;
     use crate::chat_client::Chat;
 
     const MAX_LINE_BYTES: u64 = 1024 * 1024;
@@ -915,6 +917,8 @@ mod socket {
     use anyhow::{Result, bail};
 
     use super::{Answer, Engine, Request};
+    #[cfg(test)]
+    use super::Config;
     use crate::chat_client::Chat;
 
     pub(super) struct InnerListener;
@@ -1101,6 +1105,7 @@ fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::sync::atomic::Ordering;
 
     use super::*;
     use crate::chat_client::{
