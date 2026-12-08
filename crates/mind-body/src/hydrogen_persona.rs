@@ -818,6 +818,7 @@ fn run_turn<C: Chat>(
     let timeout_s = i64::try_from(config.turn_timeout_s).unwrap_or(i64::MAX);
     let deadline = organs.clock.now() + ChronoDuration::seconds(timeout_s);
     let mut saw_init = false;
+    let mut exited_at: Option<(DateTime<Utc>, Option<i32>)> = None;
 
     loop {
         if stop.load(Ordering::Acquire) {
@@ -865,7 +866,16 @@ fn run_turn<C: Chat>(
                 StreamEvent::Other | StreamEvent::Unreadable => {}
             },
             ChildRead::Timeout => {
-                if organs.clock.now() >= deadline {
+                let now = organs.clock.now();
+                if let Some((at, code)) = exited_at
+                    && (now - at).num_milliseconds() >= FLUSH_GRACE_MS
+                {
+                    return Ok(TurnOutcome::Failed {
+                        saw_init,
+                        reason: format!("agy exited ({code:?}) before result"),
+                    });
+                }
+                if now >= deadline {
                     return Ok(TurnOutcome::Failed {
                         saw_init,
                         reason: "turn timed out".to_string(),
@@ -873,16 +883,16 @@ fn run_turn<C: Chat>(
                 }
             }
             ChildRead::Eof => {
-                return Ok(TurnOutcome::Failed {
-                    saw_init,
-                    reason: "agy stdout closed before result".to_string(),
-                });
+                let reason = match exited_at {
+                    Some((_, code)) => format!("agy exited ({code:?}) before result"),
+                    None => "agy stdout closed before result".to_string(),
+                };
+                return Ok(TurnOutcome::Failed { saw_init, reason });
             }
             ChildRead::Exited(code) => {
-                return Ok(TurnOutcome::Failed {
-                    saw_init,
-                    reason: format!("agy exited ({code:?}) before result"),
-                });
+                if exited_at.is_none() {
+                    exited_at = Some((organs.clock.now(), code));
+                }
             }
         }
     }
