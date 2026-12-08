@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -741,7 +741,7 @@ mod socket {
 
     use anyhow::{Context, Result};
 
-    use super::{Answer, Config, Engine, Request};
+    use super::{Answer, Engine, Request};
     use crate::chat_client::Chat;
 
     const MAX_LINE_BYTES: u64 = 1024 * 1024;
@@ -875,6 +875,7 @@ mod socket {
         serde_json::from_str(&line).map_err(|err| Answer::invalid(format!("InvalidInput: malformed gate request: {err}")))
     }
 
+    #[cfg(test)]
     pub(super) fn handle_stream<C: Chat>(
         engine: &mut Engine<C>,
         stream: &UnixStream,
