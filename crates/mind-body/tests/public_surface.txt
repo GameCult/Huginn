@@ -5,6 +5,7 @@ mind_body: mod cli
 mind_body: mod connector
 mind_body: mod control
 mind_body: mod heartbeat
+mind_body: mod hydrogen_persona
 mind_body: mod launch
 mind_body: mod lease_client
 mind_body: mod persona

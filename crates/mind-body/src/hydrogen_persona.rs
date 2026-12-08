@@ -1,0 +1,1366 @@
+//! Host driver for one persistent, sandboxed Hydrogen (`agy`) Persona session.
+//!
+//! Runs on the host outside `bwrap`, sharing one `Arc<Mutex<chat_gate::Engine<C>>>`
+//! with the `0600` Unix gate socket (`MIND_CHAT_SOCKET`), keeping
+//! `BIFROST_CHAT_KEY_FILE` and `BIFROST_CHAT_ENDPOINT` strictly out of the
+//! sandbox. Checks only `<CONTROL_ROOT>/<instance>/control.cc` via
+//! `control::instance_brake_released` so the 1-Mind prototype can run while
+//! `swarm.cc` holds legacy units.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
+use eureka_pipeline::{OrgRepo, Slug};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::address::{Addressee, Name, localpart};
+use crate::chat_client::{Chat, ChatDelivery, ReplyLink};
+use crate::chat_gate::Engine;
+use crate::control::{HeldReason, instance_brake_released};
+use crate::heartbeat::{EXCHANGE_MINUTES, Speaker, own_rooms, pending_facts, stewardships_of, wakes};
+use crate::queue::MindPort;
+
+/// Default Hydrogen model slug (never falls back to legacy persona model vars).
+pub const DEFAULT_MODEL: &str = "gemini-4-hydrogen-medium";
+/// Default context occupancy ceiling (tokens) triggering host flush-and-clear.
+pub const DEFAULT_FLUSH_CEILING: u64 = 155_000;
+/// Default idle duration (seconds) after a turn before host flush-and-clear.
+pub const DEFAULT_IDLE_FLUSH_S: u64 = 86_400;
+/// Default UTC daily waking-turn cap.
+pub const DEFAULT_DAILY_TURN_CAP: u32 = 60;
+/// Default mouth poll interval (seconds).
+pub const DEFAULT_POLL_S: u64 = 5;
+/// Default per-turn wait timeout (seconds).
+pub const DEFAULT_TURN_TIMEOUT_S: u64 = 300;
+/// Default consecutive failed flushes before force-clearing `conversation_id`.
+pub const DEFAULT_MAX_FLUSH_FAILURES: u32 = 3;
+
+/// Persisted session state file inside `state_dir`.
+pub const SESSION_FILE: &str = "hydrogen-session.json";
+/// Fixed socket path visible inside `bwrap`.
+pub const SANDBOX_CHAT_SOCKET: &str = "/run/mind-chat/gate.sock";
+/// Fixed home directory visible inside `bwrap`.
+pub const SANDBOX_HOME: &str = "/home/sandbox";
+/// Fixed work directory visible inside `bwrap`.
+pub const SANDBOX_WORK: &str = "/work";
+/// Default PATH inside `bwrap`.
+pub const SANDBOX_PATH: &str = "/opt/gamecult/agy/bin:/opt/gamecult/agy:/opt/gamecult/huginn/current:/usr/local/bin:/usr/bin:/bin";
+
+const HANDLED_EVENTS_CAP: usize = 512;
+const CHILD_READ_SLICE: Duration = Duration::from_millis(100);
+const FLUSH_GRACE_MS: i64 = 2_000;
+const SIGNAL_STEP_MS: i64 = 2_000;
+const KILL_WAIT_MS: i64 = 1_000;
+const MAX_RESUME_FAILURES_BEFORE_RESET: u32 = 3;
+const STEWARDSHIP_REFRESH_S: i64 = 3_600;
+
+/// Host driver configuration (populated by the binary from CLI/env).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub instance: Slug,
+    pub state_dir: PathBuf,
+    pub socket_dir: PathBuf,
+    pub huginn_endpoint: String,
+    pub huginn_session: String,
+    pub model: String,
+    pub oauth_file: Option<PathBuf>,
+    pub flush_ceiling: u64,
+    pub idle_flush_s: u64,
+    pub daily_turn_cap: u32,
+    pub poll_s: u64,
+    pub turn_timeout_s: u64,
+    pub max_flush_failures: u32,
+    pub agy_program: String,
+    pub path_env: String,
+}
+
+/// Parameters describing one `bwrap` + `agy` sandbox invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxSpec {
+    pub instance: Slug,
+    pub huginn_endpoint: String,
+    pub huginn_session: String,
+    pub model: String,
+    pub conversation_id: Option<String>,
+    pub agy_home: PathBuf,
+    pub work_dir: PathBuf,
+    pub socket_dir: PathBuf,
+    pub agy_program: String,
+    pub path_env: String,
+}
+
+/// Prepared host directories mounted into `bwrap`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedPaths {
+    pub agy_home: PathBuf,
+    pub work_dir: PathBuf,
+}
+
+/// Persisted UTC daily turn counter.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyTurns {
+    pub utc_day: String,
+    pub count: u32,
+}
+
+/// Host-persisted session metadata (`<state_dir>/hydrogen-session.json`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionState {
+    pub instance: String,
+    pub conversation_id: Option<String>,
+    pub context_tokens: u64,
+    pub last_turn_at_unix_ms: Option<u64>,
+    pub needs_flush: bool,
+    pub flush_failures: u32,
+    pub daily_turns: DailyTurns,
+    #[serde(default)]
+    pub handled_events: Vec<String>,
+}
+
+/// One read event from an `agy` child process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChildRead {
+    Line(String),
+    Timeout,
+    Eof,
+    Exited(Option<i32>),
+}
+
+/// Escalating stop signals for a child process group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildStop {
+    Interrupt,
+    Terminate,
+    Kill,
+}
+
+/// Running `agy` child handle.
+pub trait AgyChild {
+    fn write_line(&mut self, line: &str) -> Result<()>;
+    fn close_input(&mut self);
+    fn next(&mut self, timeout: Duration) -> ChildRead;
+    fn stop(&mut self, how: ChildStop) -> bool;
+}
+
+/// Spawns sandboxed `agy` children.
+pub trait AgySpawner {
+    fn spawn(&self, spec: &SandboxSpec) -> Result<Box<dyn AgyChild>>;
+}
+
+/// Checks whether the instance brake permits running.
+pub trait BrakeCheck {
+    fn check(&self, instance: &Slug) -> std::result::Result<(), HeldReason>;
+}
+
+/// Fetches the privacy-stripped bootstrap seed (`huginn persona seed`).
+pub trait SeedSource {
+    fn seed(&self, instance: &Slug) -> Result<String>;
+}
+
+/// Clock and sleep seam for deterministic testing.
+pub trait Clock {
+    fn now(&self) -> DateTime<Utc>;
+    fn sleep(&self, duration: Duration);
+}
+
+/// Real instance-only brake checker (`<CONTROL_ROOT>/<instance>/control.cc`).
+pub struct SystemBrakeCheck;
+
+impl BrakeCheck for SystemBrakeCheck {
+    fn check(&self, instance: &Slug) -> std::result::Result<(), HeldReason> {
+        instance_brake_released(instance)
+    }
+}
+
+/// Real `SystemClock` backed by `Utc::now` and `std::thread::sleep`.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// Real seed source invoking `huginn persona seed` on the host.
+pub struct HuginnSeedSource {
+    huginn_bin: PathBuf,
+    endpoint: String,
+    path_env: String,
+}
+
+impl HuginnSeedSource {
+    pub fn new(
+        huginn_bin: impl Into<PathBuf>,
+        endpoint: impl Into<String>,
+        path_env: impl Into<String>,
+    ) -> Self {
+        Self {
+            huginn_bin: huginn_bin.into(),
+            endpoint: endpoint.into(),
+            path_env: path_env.into(),
+        }
+    }
+}
+
+impl SeedSource for HuginnSeedSource {
+    fn seed(&self, instance: &Slug) -> Result<String> {
+        let output = Command::new(&self.huginn_bin)
+            .args(["persona", "seed"])
+            .env_clear()
+            .env("PATH", &self.path_env)
+            .env("EUREKA_INSTANCE", &instance.0)
+            .env("HUGINN_ENDPOINT", &self.endpoint)
+            .output()
+            .with_context(|| format!("failed to run {} persona seed", self.huginn_bin.display()))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "huginn persona seed failed (exit {:?}): {}",
+                output.status.code(),
+                err.trim()
+            );
+        }
+        let seed = String::from_utf8(output.stdout).context("huginn persona seed output was not UTF-8")?;
+        ensure!(!seed.trim().is_empty(), "huginn persona seed returned empty output");
+        Ok(seed)
+    }
+}
+
+/// Real `bwrap` spawner launching `agy` inside its sandbox.
+pub struct BwrapSpawner {
+    bwrap_bin: PathBuf,
+}
+
+impl BwrapSpawner {
+    pub fn new(bwrap_bin: impl Into<PathBuf>) -> Self {
+        Self { bwrap_bin: bwrap_bin.into() }
+    }
+}
+
+impl AgySpawner for BwrapSpawner {
+    fn spawn(&self, spec: &SandboxSpec) -> Result<Box<dyn AgyChild>> {
+        process::spawn_bwrap(&self.bwrap_bin, spec)
+    }
+}
+
+/// Organs wired into the host driver loop.
+pub struct Organs<'a, C: Chat> {
+    pub engine: &'a Arc<Mutex<Engine<C>>>,
+    pub mind: Option<&'a dyn MindPort>,
+    pub brake: &'a dyn BrakeCheck,
+    pub seed: &'a dyn SeedSource,
+    pub spawner: &'a dyn AgySpawner,
+    pub clock: &'a dyn Clock,
+}
+
+/// Why the host driver exited cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Dead(HeldReason),
+    Stopped,
+}
+
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dead(reason) => write!(f, "dead: {reason:?}"),
+            Self::Stopped => f.write_str("stopped"),
+        }
+    }
+}
+
+/// Builds the bubblewrap argv for one sandboxed `agy` child.
+///
+/// Masks `/etc/gamecult` and `/run`, mounts `agy-home`, `work`, and `socket_dir`,
+/// clears host environment variables so `BIFROST_CHAT_KEY_FILE` and
+/// `BIFROST_CHAT_ENDPOINT` never cross into the sandbox, and launches `agy`
+/// with bidirectional `stream-json` (never `-p`).
+pub fn bwrap_args(spec: &SandboxSpec) -> Vec<String> {
+    let agy_home = spec.agy_home.to_string_lossy().into_owned();
+    let work_dir = spec.work_dir.to_string_lossy().into_owned();
+    let socket_dir = spec.socket_dir.to_string_lossy().into_owned();
+    let mut args: Vec<String> = vec![
+        "--ro-bind".into(), "/usr".into(), "/usr".into(),
+        "--ro-bind".into(), "/etc".into(), "/etc".into(),
+        "--tmpfs".into(), "/etc/gamecult".into(),
+        "--ro-bind-try".into(), "/lib".into(), "/lib".into(),
+        "--ro-bind-try".into(), "/lib64".into(), "/lib64".into(),
+        "--ro-bind-try".into(), "/bin".into(), "/bin".into(),
+        "--ro-bind".into(), "/opt/gamecult/agy".into(), "/opt/gamecult/agy".into(),
+        "--ro-bind".into(), "/opt/gamecult/huginn".into(), "/opt/gamecult/huginn".into(),
+        "--dev".into(), "/dev".into(),
+        "--proc".into(), "/proc".into(),
+        "--tmpfs".into(), "/tmp".into(),
+        "--tmpfs".into(), "/run".into(),
+        "--ro-bind-try".into(), "/run/systemd/resolve".into(), "/run/systemd/resolve".into(),
+        "--bind".into(), agy_home, SANDBOX_HOME.into(),
+        "--bind".into(), work_dir, SANDBOX_WORK.into(),
+        "--bind".into(), socket_dir, "/run/mind-chat".into(),
+        "--unshare-pid".into(),
+        "--die-with-parent".into(),
+        "--new-session".into(),
+        "--chdir".into(), SANDBOX_WORK.into(),
+        "--clearenv".into(),
+        "--setenv".into(), "HOME".into(), SANDBOX_HOME.into(),
+        "--setenv".into(), "PATH".into(), spec.path_env.clone(),
+        "--setenv".into(), "AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into(),
+        "--setenv".into(), "EUREKA_INSTANCE".into(), spec.instance.0.clone(),
+        "--setenv".into(), "HUGINN_ENDPOINT".into(), spec.huginn_endpoint.clone(),
+        "--setenv".into(), "HUGINN_SESSION".into(), spec.huginn_session.clone(),
+        "--setenv".into(), "MIND_CHAT_SOCKET".into(), SANDBOX_CHAT_SOCKET.into(),
+        "--".into(),
+        spec.agy_program.clone(),
+        "--model".into(),
+        spec.model.clone(),
+    ];
+    if let Some(cid) = &spec.conversation_id {
+        args.push("--conversation".into());
+        args.push(cid.clone());
+    }
+    args.extend([
+        "--input-format".into(),
+        "stream-json".into(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--dangerously-skip-permissions".into(),
+    ]);
+    args
+}
+
+/// Prepares `<state_dir>/agy-home/.gemini/antigravity-cli` (`0700`) and
+/// `<state_dir>/work` (`0750`), staging `oauth_source` to
+/// `antigravity-oauth-token` (`0600`) when missing or newer without logging contents.
+pub fn prepare_home_and_oauth(state_dir: &Path, oauth_source: Option<&Path>) -> Result<PreparedPaths> {
+    let agy_home = state_dir.join("agy-home");
+    let gemini_dir = agy_home.join(".gemini");
+    let cli_dir = gemini_dir.join("antigravity-cli");
+    let work_dir = state_dir.join("work");
+
+    fs_perm::create_dir_mode(&agy_home, 0o700)?;
+    fs_perm::create_dir_mode(&gemini_dir, 0o700)?;
+    fs_perm::create_dir_mode(&cli_dir, 0o700)?;
+    fs_perm::create_dir_mode(&work_dir, 0o750)?;
+
+    if let Some(src) = oauth_source {
+        let src_meta = fs::metadata(src)
+            .with_context(|| format!("failed to stat OAuth token source {}", src.display()))?;
+        let dest = cli_dir.join("antigravity-oauth-token");
+        let needs_copy = match fs::metadata(&dest) {
+            Ok(dest_meta) => match (src_meta.modified(), dest_meta.modified()) {
+                (Ok(src_m), Ok(dest_m)) => src_m > dest_m,
+                _ => true,
+            },
+            Err(_) => true,
+        };
+        if needs_copy {
+            let bytes = fs::read(src)
+                .with_context(|| format!("failed to read OAuth token source {}", src.display()))?;
+            let tmp = cli_dir.join(format!(".oauth.tmp.{}", std::process::id()));
+            fs_perm::write_restricted(&tmp, &bytes)?;
+            fs::rename(&tmp, &dest)
+                .with_context(|| format!("failed to stage OAuth token to {}", dest.display()))?;
+        } else {
+            fs_perm::ensure_mode(&dest, 0o600)?;
+        }
+    }
+
+    Ok(PreparedPaths { agy_home, work_dir })
+}
+
+/// Runs the persistent host loop until `stop` is raised or the instance brake holds.
+pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) -> Result<Outcome> {
+    config
+        .instance
+        .validate_slug()
+        .map_err(|r| anyhow!("invalid instance slug: {r:?}"))?;
+
+    if let Err(reason) = organs.brake.check(&config.instance) {
+        return Ok(Outcome::Dead(reason));
+    }
+
+    let prepared = prepare_home_and_oauth(&config.state_dir, config.oauth_file.as_deref())?;
+    let session_path = config.state_dir.join(SESSION_FILE);
+    let now_ms = unix_ms(organs.clock.now());
+    let mut session = load_or_init_session(&session_path, &config.instance, now_ms)?;
+    let mut child: Option<Box<dyn AgyChild>> = None;
+    let mut stewardship_cache: Option<(DateTime<Utc>, Vec<Name>, Vec<OrgRepo>)> = None;
+    let mut resume_failures: u32 = 0;
+
+    loop {
+        if stop.load(Ordering::Acquire) {
+            stop_child(&mut child, organs.clock);
+            return Ok(Outcome::Stopped);
+        }
+        if let Err(reason) = organs.brake.check(&config.instance) {
+            stop_child(&mut child, organs.clock);
+            return Ok(Outcome::Dead(reason));
+        }
+
+        // Clean up impossible state if a session was marked needs_flush without a conversation.
+        if session.needs_flush && session.conversation_id.is_none() {
+            session.needs_flush = false;
+            session.context_tokens = 0;
+            session.flush_failures = 0;
+            save_session(&session_path, &session)?;
+        }
+
+        // Check ceiling or idle flush before waiting on new deliveries.
+        if let Some(outcome) = maybe_flush(
+            config,
+            organs,
+            &prepared,
+            &session_path,
+            &mut session,
+            &mut child,
+            stop,
+        )? {
+            stop_child(&mut child, organs.clock);
+            return Ok(outcome);
+        }
+
+        // Poll mouth and drain client_shown outside the turn lock.
+        let poll_res = {
+            let mut guard = organs
+                .engine
+                .lock()
+                .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+            let shown = guard.take_client_shown();
+            let pending = guard.fetch_pending();
+            (shown, pending)
+        };
+
+        let (shown, pending) = match poll_res {
+            (shown, Ok(pending)) => {
+                if add_handled_events(&mut session, shown) {
+                    save_session(&session_path, &session)?;
+                }
+                pending
+            }
+            (shown, Err(err)) => {
+                if add_handled_events(&mut session, shown) {
+                    save_session(&session_path, &session)?;
+                }
+                eprintln!("mind-persona-hydrogen: mouth pending failed: {err:#}");
+                sleep_poll(organs.clock, config.poll_s, stop);
+                continue;
+            }
+        };
+
+        let mut deliveries: Vec<&ChatDelivery> = pending.deliveries.iter().collect();
+        deliveries.sort_by_key(|d| d.seq);
+        let max_seq = deliveries.iter().fold(0_u64, |acc, d| acc.max(d.seq));
+        let handled_set: BTreeSet<&str> = session.handled_events.iter().map(String::as_str).collect();
+        let unhandled: Vec<&ChatDelivery> = deliveries
+            .into_iter()
+            .filter(|d| !handled_set.contains(d.event_id.as_str()))
+            .collect();
+
+        if unhandled.is_empty() {
+            if max_seq > 0 {
+                let mut guard = organs
+                    .engine
+                    .lock()
+                    .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+                if let Err(err) = guard.ack_through(max_seq) {
+                    eprintln!("mind-persona-hydrogen: ack_through({max_seq}) failed: {err:#}");
+                }
+            }
+            sleep_poll(organs.clock, config.poll_s, stop);
+            continue;
+        }
+
+        let (minds, operators, own_sender) = {
+            let guard = organs
+                .engine
+                .lock()
+                .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+            let cfg = guard.config();
+            let mut all_minds = cfg.minds.clone();
+            if !all_minds.iter().any(|m| m == &cfg.own_sender) {
+                all_minds.push(cfg.own_sender.clone());
+            }
+            (all_minds, cfg.operators.clone(), cfg.own_sender.clone())
+        };
+
+        let (names, repos) = match resolve_stewardships(organs.mind, &mut stewardship_cache, organs.clock.now()) {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("mind-persona-hydrogen: stewardships_of failed: {err:#}");
+                sleep_poll(organs.clock, config.poll_s, stop);
+                continue;
+            }
+        };
+
+        let own = own_rooms(
+            repos.iter().map(|r| r.0.as_str()),
+            unhandled.iter().map(|d| d.room_alias.as_str()),
+        );
+        let addressee = build_addressee(&config.instance, &own_sender, names, repos);
+        let facts = pending_facts(&unhandled, &own_sender, &minds, &own);
+        let any_waking = unhandled.iter().zip(&facts).any(|(delivery, line_facts)| {
+            let speaker = speaker_of(&own_sender, &operators, &minds, delivery);
+            wakes(&addressee, delivery, speaker, *line_facts).is_some()
+        });
+
+        if !any_waking {
+            let owned: Vec<ChatDelivery> = unhandled.iter().map(|d| (*d).clone()).collect();
+            let ids: Vec<String> = owned.iter().map(|d| d.event_id.clone()).collect();
+            let ack_ok = {
+                let mut guard = organs
+                    .engine
+                    .lock()
+                    .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+                guard.record_deliveries(&owned, false)?;
+                guard.ack_through(max_seq)
+            };
+            match ack_ok {
+                Ok(()) => {
+                    if add_handled_events(&mut session, ids) {
+                        save_session(&session_path, &session)?;
+                    }
+                }
+                Err(err) => {
+                    eprintln!("mind-persona-hydrogen: non-waking ack failed: {err:#}");
+                }
+            }
+            sleep_poll(organs.clock, config.poll_s, stop);
+            continue;
+        }
+
+        let now_ms = unix_ms(organs.clock.now());
+        if daily_turns_used(&session, now_ms) >= config.daily_turn_cap {
+            sleep_poll(organs.clock, config.poll_s, stop);
+            continue;
+        }
+
+        let batch_text = format_waking_batch(&unhandled);
+        let is_fresh = session.conversation_id.is_none();
+        let prompt = if is_fresh {
+            match organs.seed.seed(&config.instance) {
+                Ok(seed_text) => format_bootstrap_prompt(&seed_text, &batch_text),
+                Err(err) => {
+                    eprintln!("mind-persona-hydrogen: seed failed: {err:#}");
+                    sleep_poll(organs.clock, config.poll_s, stop);
+                    continue;
+                }
+            }
+        } else {
+            batch_text
+        };
+
+        let resumed_start = child.is_none() && session.conversation_id.is_some();
+        if child.is_none() {
+            let spec = sandbox_spec(config, &prepared, session.conversation_id.clone());
+            match organs.spawner.spawn(&spec) {
+                Ok(spawned) => child = Some(spawned),
+                Err(err) => {
+                    eprintln!("mind-persona-hydrogen: failed to spawn agy: {err:#}");
+                    sleep_poll(organs.clock, config.poll_s, stop);
+                    continue;
+                }
+            }
+        }
+
+        let turn = run_turn(
+            child.as_mut().expect("child spawned"),
+            &prompt,
+            config,
+            organs,
+            &session_path,
+            &mut session,
+            stop,
+        )?;
+
+        match turn {
+            TurnOutcome::Success { .. } => {
+                resume_failures = 0;
+                let end_ms = unix_ms(organs.clock.now());
+                session.last_turn_at_unix_ms = Some(end_ms);
+                session.needs_flush = true;
+                increment_daily_turns(&mut session, end_ms);
+
+                let owned: Vec<ChatDelivery> = unhandled.iter().map(|d| (*d).clone()).collect();
+                let batch_ids: Vec<String> = owned.iter().map(|d| d.event_id.clone()).collect();
+                let shown = {
+                    let mut guard = organs
+                        .engine
+                        .lock()
+                        .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+                    guard.record_deliveries(&owned, true)?;
+                    guard.ack_through(max_seq)?;
+                    guard.take_client_shown()
+                };
+                add_handled_events(&mut session, batch_ids);
+                add_handled_events(&mut session, shown);
+                save_session(&session_path, &session)?;
+
+                // Ceiling flush runs immediately after the turn, even if daily_turn_cap was reached.
+                if let Some(outcome) = maybe_flush(
+                    config,
+                    organs,
+                    &prepared,
+                    &session_path,
+                    &mut session,
+                    &mut child,
+                    stop,
+                )? {
+                    stop_child(&mut child, organs.clock);
+                    return Ok(outcome);
+                }
+            }
+            TurnOutcome::Stopped => {
+                stop_child(&mut child, organs.clock);
+                return Ok(Outcome::Stopped);
+            }
+            TurnOutcome::Dead(reason) => {
+                stop_child(&mut child, organs.clock);
+                return Ok(Outcome::Dead(reason));
+            }
+            TurnOutcome::Failed { saw_init, reason } => {
+                eprintln!("mind-persona-hydrogen: turn failed ({reason})");
+                stop_child(&mut child, organs.clock);
+                if resumed_start && !saw_init {
+                    resume_failures = resume_failures.saturating_add(1);
+                    if resume_failures >= MAX_RESUME_FAILURES_BEFORE_RESET {
+                        clear_session_fields(&mut session);
+                        save_session(&session_path, &session)?;
+                        resume_failures = 0;
+                    }
+                }
+                sleep_poll(organs.clock, config.poll_s, stop);
+            }
+        }
+    }
+}
+
+fn maybe_flush<C: Chat>(
+    config: &Config,
+    organs: &Organs<'_, C>,
+    prepared: &PreparedPaths,
+    session_path: &Path,
+    session: &mut SessionState,
+    child: &mut Option<Box<dyn AgyChild>>,
+    stop: &AtomicBool,
+) -> Result<Option<Outcome>> {
+    if !session.needs_flush {
+        return Ok(None);
+    }
+    let now_ms = unix_ms(organs.clock.now());
+    let ceiling_due = session.context_tokens >= config.flush_ceiling;
+    let idle_ms = config.idle_flush_s.saturating_mul(1000);
+    let idle_due = session
+        .last_turn_at_unix_ms
+        .is_some_and(|last| now_ms.saturating_sub(last) >= idle_ms);
+
+    if !ceiling_due && !idle_due {
+        return Ok(None);
+    }
+
+    if session.flush_failures >= config.max_flush_failures {
+        stop_child(child, organs.clock);
+        clear_session_fields(session);
+        save_session(session_path, session)?;
+        return Ok(None);
+    }
+
+    if child.is_none() {
+        let spec = sandbox_spec(config, prepared, session.conversation_id.clone());
+        match organs.spawner.spawn(&spec) {
+            Ok(spawned) => *child = Some(spawned),
+            Err(err) => {
+                eprintln!("mind-persona-hydrogen: flush spawn failed: {err:#}");
+                session.flush_failures = session.flush_failures.saturating_add(1);
+                if session.flush_failures >= config.max_flush_failures {
+                    clear_session_fields(session);
+                }
+                save_session(session_path, session)?;
+                return Ok(None);
+            }
+        }
+    }
+
+    let turn = run_turn(
+        child.as_mut().expect("child spawned"),
+        FLUSH_PROMPT,
+        config,
+        organs,
+        session_path,
+        session,
+        stop,
+    )?;
+
+    match turn {
+        TurnOutcome::Success { .. } => {
+            stop_child(child, organs.clock);
+            clear_session_fields(session);
+            let shown = {
+                let mut guard = organs
+                    .engine
+                    .lock()
+                    .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+                guard.take_client_shown()
+            };
+            add_handled_events(session, shown);
+            save_session(session_path, session)?;
+            Ok(None)
+        }
+        TurnOutcome::Stopped => Ok(Some(Outcome::Stopped)),
+        TurnOutcome::Dead(reason) => Ok(Some(Outcome::Dead(reason))),
+        TurnOutcome::Failed { reason, .. } => {
+            eprintln!("mind-persona-hydrogen: flush turn failed ({reason})");
+            stop_child(child, organs.clock);
+            session.flush_failures = session.flush_failures.saturating_add(1);
+            if session.flush_failures >= config.max_flush_failures {
+                clear_session_fields(session);
+            }
+            save_session(session_path, session)?;
+            Ok(None)
+        }
+    }
+}
+
+enum TurnOutcome {
+    Success { saw_init: bool },
+    Failed { saw_init: bool, reason: String },
+    Stopped,
+    Dead(HeldReason),
+}
+
+fn run_turn<C: Chat>(
+    child: &mut Box<dyn AgyChild>,
+    content: &str,
+    config: &Config,
+    organs: &Organs<'_, C>,
+    session_path: &Path,
+    session: &mut SessionState,
+    stop: &AtomicBool,
+) -> Result<TurnOutcome> {
+    let encoded = serde_json::to_string(&json!({
+        "event": "user",
+        "message": { "content": content }
+    }))?;
+    if let Err(err) = child.write_line(&encoded) {
+        return Ok(TurnOutcome::Failed {
+            saw_init: false,
+            reason: format!("stdin write failed: {err:#}"),
+        });
+    }
+
+    let timeout_s = i64::try_from(config.turn_timeout_s).unwrap_or(i64::MAX);
+    let deadline = organs.clock.now() + ChronoDuration::seconds(timeout_s);
+    let mut saw_init = false;
+
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(TurnOutcome::Stopped);
+        }
+        if let Err(reason) = organs.brake.check(&config.instance) {
+            return Ok(TurnOutcome::Dead(reason));
+        }
+
+        match child.next(CHILD_READ_SLICE) {
+            ChildRead::Line(line) => match parse_stream_line(&line) {
+                StreamEvent::Init { conversation_id } => {
+                    saw_init = true;
+                    if !conversation_id.is_empty()
+                        && session.conversation_id.as_deref() != Some(conversation_id.as_str())
+                    {
+                        session.conversation_id = Some(conversation_id);
+                        save_session(session_path, session)?;
+                    }
+                }
+                StreamEvent::StepDoneUsage { context_tokens } => {
+                    session.context_tokens = context_tokens;
+                    save_session(session_path, session)?;
+                }
+                StreamEvent::Result {
+                    success,
+                    conversation_id,
+                    status,
+                } => {
+                    if session.conversation_id.is_none()
+                        && let Some(cid) = conversation_id
+                        && !cid.is_empty()
+                    {
+                        session.conversation_id = Some(cid);
+                        save_session(session_path, session)?;
+                    }
+                    if success {
+                        return Ok(TurnOutcome::Success { saw_init });
+                    }
+                    return Ok(TurnOutcome::Failed {
+                        saw_init,
+                        reason: format!("result status={status}"),
+                    });
+                }
+                StreamEvent::Other | StreamEvent::Unreadable => {}
+            },
+            ChildRead::Timeout => {
+                if organs.clock.now() >= deadline {
+                    return Ok(TurnOutcome::Failed {
+                        saw_init,
+                        reason: "turn timed out".to_string(),
+                    });
+                }
+            }
+            ChildRead::Eof => {
+                return Ok(TurnOutcome::Failed {
+                    saw_init,
+                    reason: "agy stdout closed before result".to_string(),
+                });
+            }
+            ChildRead::Exited(code) => {
+                return Ok(TurnOutcome::Failed {
+                    saw_init,
+                    reason: format!("agy exited ({code:?}) before result"),
+                });
+            }
+        }
+    }
+}
+
+/// Parsed `agy --output-format stream-json` line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StreamEvent {
+    Init {
+        conversation_id: String,
+    },
+    StepDoneUsage {
+        context_tokens: u64,
+    },
+    Result {
+        success: bool,
+        conversation_id: Option<String>,
+        status: String,
+    },
+    Other,
+    Unreadable,
+}
+
+/// Parses one `agy` `stream-json` line.
+///
+/// Updates context occupancy strictly on `step_update` where `state == "DONE"`,
+/// `step_type != "checkpoint"`, `subagent_info` is absent/null, and `usage` is an
+/// object (`input_tokens + cache_read_tokens + output_tokens`), ignoring cumulative
+/// `result.usage`.
+pub(crate) fn parse_stream_line(line: &str) -> StreamEvent {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return StreamEvent::Other;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return StreamEvent::Unreadable;
+    };
+    let kind = val
+        .get("event")
+        .or_else(|| val.get("type"))
+        .and_then(Value::as_str);
+
+    match kind {
+        Some("init") => StreamEvent::Init {
+            conversation_id: val
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        },
+        Some("step_update") => {
+            let is_done = val.get("state").and_then(Value::as_str) == Some("DONE");
+            let is_checkpoint = val.get("step_type").and_then(Value::as_str) == Some("checkpoint");
+            let has_subagent = val.get("subagent_info").is_some_and(|v| !v.is_null());
+            let usage = val.get("usage").and_then(Value::as_object);
+            if is_done && !is_checkpoint && !has_subagent && let Some(usage) = usage {
+                let input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let cache_read = usage.get("cache_read_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let output = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                StreamEvent::StepDoneUsage {
+                    context_tokens: input.saturating_add(cache_read).saturating_add(output),
+                }
+            } else {
+                StreamEvent::Other
+            }
+        }
+        Some("result") => {
+            let status = val
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("UNKNOWN")
+                .to_string();
+            let conversation_id = val
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            StreamEvent::Result {
+                success: status == "SUCCESS",
+                conversation_id,
+                status,
+            }
+        }
+        _ => StreamEvent::Other,
+    }
+}
+
+fn stop_child(slot: &mut Option<Box<dyn AgyChild>>, clock: &dyn Clock) {
+    let Some(mut child) = slot.take() else {
+        return;
+    };
+    child.close_input();
+    if drain_until_exit(&mut *child, clock, FLUSH_GRACE_MS) {
+        return;
+    }
+    if child.stop(ChildStop::Interrupt) && drain_until_exit(&mut *child, clock, SIGNAL_STEP_MS) {
+        return;
+    }
+    if child.stop(ChildStop::Terminate) && drain_until_exit(&mut *child, clock, SIGNAL_STEP_MS) {
+        return;
+    }
+    let _ = child.stop(ChildStop::Kill);
+    let _ = drain_until_exit(&mut *child, clock, KILL_WAIT_MS);
+}
+
+fn drain_until_exit(child: &mut dyn AgyChild, clock: &dyn Clock, wait_ms: i64) -> bool {
+    let deadline = clock.now() + ChronoDuration::milliseconds(wait_ms);
+    let max_slices = (wait_ms / 100).max(1) as usize + 2;
+    for _ in 0..max_slices {
+        match child.next(CHILD_READ_SLICE) {
+            ChildRead::Eof | ChildRead::Exited(_) => return true,
+            ChildRead::Line(_) => {}
+            ChildRead::Timeout => {
+                if clock.now() >= deadline {
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn sleep_poll(clock: &dyn Clock, poll_s: u64, stop: &AtomicBool) {
+    if poll_s == 0 || stop.load(Ordering::Acquire) {
+        return;
+    }
+    let deadline = clock.now() + ChronoDuration::seconds(i64::try_from(poll_s).unwrap_or(i64::MAX));
+    let mut remaining_ms = poll_s.saturating_mul(1000);
+    while remaining_ms > 0 && !stop.load(Ordering::Acquire) {
+        let step_ms = remaining_ms.min(250);
+        clock.sleep(Duration::from_millis(step_ms));
+        remaining_ms = remaining_ms.saturating_sub(step_ms);
+        if clock.now() >= deadline {
+            break;
+        }
+    }
+}
+
+fn sandbox_spec(config: &Config, prepared: &PreparedPaths, conversation_id: Option<String>) -> SandboxSpec {
+    SandboxSpec {
+        instance: config.instance.clone(),
+        huginn_endpoint: config.huginn_endpoint.clone(),
+        huginn_session: config.huginn_session.clone(),
+        model: config.model.clone(),
+        conversation_id,
+        agy_home: prepared.agy_home.clone(),
+        work_dir: prepared.work_dir.clone(),
+        socket_dir: config.socket_dir.clone(),
+        agy_program: config.agy_program.clone(),
+        path_env: config.path_env.clone(),
+    }
+}
+
+fn load_or_init_session(path: &Path, instance: &Slug, now_ms: u64) -> Result<SessionState> {
+    if path.exists() {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let loaded: SessionState = serde_json::from_str(&text)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        ensure!(
+            loaded.instance == instance.0,
+            "hydrogen session belongs to instance {}, not {}",
+            loaded.instance,
+            instance.0
+        );
+        Ok(loaded)
+    } else {
+        let fresh = SessionState {
+            instance: instance.0.clone(),
+            conversation_id: None,
+            context_tokens: 0,
+            last_turn_at_unix_ms: None,
+            needs_flush: false,
+            flush_failures: 0,
+            daily_turns: DailyTurns {
+                utc_day: utc_day(now_ms),
+                count: 0,
+            },
+            handled_events: Vec::new(),
+        };
+        save_session(path, &fresh)?;
+        Ok(fresh)
+    }
+}
+
+fn save_session(path: &Path, state: &SessionState) -> Result<()> {
+    let json = serde_json::to_string_pretty(state)?;
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    fs_perm::write_restricted(&tmp, json.as_bytes())?;
+    fs::rename(&tmp, path)
+        .with_context(|| format!("failed to rename {} to {}", tmp.display(), path.display()))
+}
+
+fn clear_session_fields(session: &mut SessionState) {
+    session.conversation_id = None;
+    session.context_tokens = 0;
+    session.needs_flush = false;
+    session.flush_failures = 0;
+}
+
+fn add_handled_events(session: &mut SessionState, ids: impl IntoIterator<Item = String>) -> bool {
+    let mut changed = false;
+    for id in ids {
+        if !session.handled_events.contains(&id) {
+            session.handled_events.push(id);
+            changed = true;
+        }
+    }
+    if session.handled_events.len() > HANDLED_EVENTS_CAP {
+        let excess = session.handled_events.len() - HANDLED_EVENTS_CAP;
+        session.handled_events.drain(..excess);
+    }
+    changed
+}
+
+fn daily_turns_used(session: &SessionState, now_ms: u64) -> u32 {
+    let today = utc_day(now_ms);
+    if session.daily_turns.utc_day == today {
+        session.daily_turns.count
+    } else {
+        0
+    }
+}
+
+fn increment_daily_turns(session: &mut SessionState, now_ms: u64) {
+    let today = utc_day(now_ms);
+    if session.daily_turns.utc_day == today {
+        session.daily_turns.count = session.daily_turns.count.saturating_add(1);
+    } else {
+        session.daily_turns = DailyTurns {
+            utc_day: today,
+            count: 1,
+        };
+    }
+}
+
+fn resolve_stewardships(
+    mind: Option<&dyn MindPort>,
+    cache: &mut Option<(DateTime<Utc>, Vec<Name>, Vec<OrgRepo>)>,
+    now: DateTime<Utc>,
+) -> Result<(Vec<Name>, Vec<OrgRepo>)> {
+    let Some(mind) = mind else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    if let Some((fetched_at, names, repos)) = cache
+        && (now - *fetched_at).num_seconds() < STEWARDSHIP_REFRESH_S
+    {
+        return Ok((names.clone(), repos.clone()));
+    }
+    match stewardships_of(mind) {
+        Ok((names, repos)) => {
+            *cache = Some((now, names.clone(), repos.clone()));
+            Ok((names, repos))
+        }
+        Err(err) => {
+            if let Some((_, names, repos)) = cache {
+                eprintln!("mind-persona-hydrogen: stewardship refresh failed, using cached table: {err:#}");
+                Ok((names.clone(), repos.clone()))
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn build_addressee(
+    instance: &Slug,
+    own_sender: &str,
+    names: Vec<Name>,
+    repos: Vec<OrgRepo>,
+) -> Addressee {
+    let local = localpart(own_sender);
+    let own_names: Vec<&str> = if local == instance.0 {
+        vec![instance.0.as_str()]
+    } else {
+        vec![instance.0.as_str(), local]
+    };
+    Addressee::new(own_sender, own_names).with_stewardships(names, repos)
+}
+
+fn speaker_of(own_sender: &str, operators: &[String], minds: &[String], delivery: &ChatDelivery) -> Speaker {
+    if delivery.sender == own_sender {
+        Speaker::Her
+    } else if operators.contains(&delivery.sender) {
+        Speaker::Operator
+    } else if minds.contains(&delivery.sender) {
+        Speaker::Mind
+    } else {
+        Speaker::Member
+    }
+}
+
+const OPERATIONAL_RULES: &str = "\
+Operational rules (tools already configured in your environment):
+- Matrix chat (`mind-chat`, connected over `MIND_CHAT_SOCKET`; Matrix is public):
+  - `mind-chat pending` / `mind-chat tail [--room <room>]`
+  - `mind-chat say --room <room> --text \"...\"` (on `Unavailable`, retry with `--resend <request_id>`; on `RoomMoved`, run `mind-chat tail --room <room>` first)
+  - `mind-chat open-direct --user <mxid> --text \"...\"`
+  - `mind-chat mark-read --room <room_id> --event <event_id> --at <unix_ms>`
+  - `mind-chat status`
+- Surgical persona state deltas (`huginn persona`, pass `--faculty Member --agent mind-persona`):
+  - `huginn persona memory add --faculty Member --agent mind-persona --summary \"...\" [--kind short-term|memory|incubation]`
+  - `huginn persona memory retire --faculty Member --agent mind-persona [--status retired|resolved|crystallized] <id>`
+  - `huginn persona bond update --faculty Member --agent mind-persona --person <id> [--kind ...] [--summary \"...\"] [--why \"...\"] [--trust ...] [--tension ...] [--intensity ...]`
+  - `huginn persona mood set --faculty Member --agent mind-persona [--feeling <name> --value <0..1>] [--clear-feeling <name>] [--axis <name> --activation <0..1|+N|-N>]`
+  - `huginn persona intention add --faculty Member --agent mind-persona --summary \"...\" [--readiness waiting|ready|draft]` / `drop <id>`
+- Forge work visibility: `huginn activity [--repo <Org/Repo>] [--after <cursor>]`
+- Escalate work needing Self: `huginn escalate --campaign <slug> --repo <Org/Repo> --item \"...\" --why-it-can-wait \"...\" [--room <room> | --dm <room_id>] [--heard-from <sender>]`
+Reply only through `mind-chat` when you want to speak in Matrix; your stdout turn text is not posted automatically.";
+
+const FLUSH_PROMPT: &str = "\
+Host flush before session reset: save any memories, bonds, mood shifts, or intentions worth keeping using `huginn persona` delta verbs (`memory`, `bond`, `mood`, `intention`) and escalate anything needing Self via `huginn escalate`. Reply briefly when done.";
+
+fn format_bootstrap_prompt(seed: &str, batch: &str) -> String {
+    format!("{}\n\n{OPERATIONAL_RULES}\n\n{batch}", seed.trim_end())
+}
+
+fn format_waking_batch(deliveries: &[&ChatDelivery]) -> String {
+    let mut out = String::from("Incoming Matrix messages (oldest first):\n");
+    for d in deliveries {
+        let sender = if d.sender_display.is_empty() || d.sender_display == d.sender {
+            d.sender.clone()
+        } else {
+            format!("{} ({})", d.sender_display, d.sender)
+        };
+        let dm_tag = if d.is_direct { " [DM]" } else { "" };
+        out.push_str(&format!(
+            "\n--- room={} room_id={} event={} at={}{} sender={}\n",
+            d.room_alias,
+            d.room_id,
+            d.event_id,
+            rfc3339_ms(d.at_unix_ms),
+            dm_tag,
+            sender,
+        ));
+        for ctx in &d.context {
+            out.push_str(&format!(
+                "  [context {} {}] {}\n",
+                rfc3339_ms(ctx.at_unix_ms),
+                ctx.sender,
+                ctx.text
+            ));
+        }
+        if let ReplyLink::Quote(reply) = &d.reply_to {
+            let excerpt = reply.excerpt.as_deref().unwrap_or("");
+            out.push_str(&format!("  [reply_to {} {}] {}\n", reply.event_id, reply.sender, excerpt));
+        }
+        if let Some(image) = &d.image {
+            out.push_str(&format!("  [image {} {} ({} bytes)]\n", image.path, image.mime, image.size));
+        }
+        out.push_str(&d.text);
+        out.push('\n');
+    }
+    let _ = EXCHANGE_MINUTES;
+    out
+}
+
+fn unix_ms(dt: DateTime<Utc>) -> u64 {
+    u64::try_from(dt.timestamp_millis()).unwrap_or(0)
+}
+
+fn rfc3339_ms(ms: u64) -> String {
+    DateTime::from_timestamp_millis(i64::try_from(ms).unwrap_or(i64::MAX))
+        .map_or_else(|| ms.to_string(), |dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
+fn utc_day(ms: u64) -> String {
+    DateTime::from_timestamp_millis(i64::try_from(ms).unwrap_or(i64::MAX))
+        .map_or_else(|| "1970-01-01".to_string(), |dt| dt.format("%Y-%m-%d").to_string())
+}
+
+#[cfg(unix)]
+mod fs_perm {
+    use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::path::Path;
+
+    use anyhow::{Context, Result};
+
+    pub(super) fn create_dir_mode(path: &Path, mode: u32) -> Result<()> {
+        if !path.exists() {
+            let mut builder = DirBuilder::new();
+            builder.recursive(true).mode(mode);
+            builder
+                .create(path)
+                .with_context(|| format!("failed to create directory {}", path.display()))?;
+        }
+        ensure_mode(path, mode)
+    }
+
+    pub(super) fn ensure_mode(path: &Path, mode: u32) -> Result<()> {
+        fs::set_permissions(path, Permissions::from_mode(mode))
+            .with_context(|| format!("failed to chmod {:o} on {}", mode, path.display()))
+    }
+
+    pub(super) fn write_restricted(path: &Path, bytes: &[u8]) -> Result<()> {
+        let _ = fs::remove_file(path);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("failed to create {}", path.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        ensure_mode(path, 0o600)
+    }
+}
+
+#[cfg(not(unix))]
+mod fs_perm {
+    use std::fs;
+    use std::path::Path;
+
+    use anyhow::{Context, Result};
+
+    pub(super) fn create_dir_mode(path: &Path, _mode: u32) -> Result<()> {
+        fs::create_dir_all(path)
+            .with_context(|| format!("failed to create directory {}", path.display()))
+    }
+
+    pub(super) fn ensure_mode(_path: &Path, _mode: u32) -> Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn write_restricted(path: &Path, bytes: &[u8]) -> Result<()> {
+        fs::write(path, bytes).with_context(|| format!("failed to write {}", path.display()))
+    }
+}
+
+#[cfg(unix)]
+mod process {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+    use std::process::{ChildStdin, Command, Stdio};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+    use std::time::Duration;
+
+    use anyhow::{Context, Result, anyhow};
+
+    use super::{AgyChild, ChildRead, ChildStop, SandboxSpec, bwrap_args};
+
+    pub(super) fn spawn_bwrap(bwrap_bin: &Path, spec: &SandboxSpec) -> Result<Box<dyn AgyChild>> {
+        let mut command = Command::new(bwrap_bin);
+        command
+            .args(bwrap_args(spec))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .env_clear();
+        command.process_group(0);
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("failed to spawn {}", bwrap_bin.display()))?;
+        let group = child.id();
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().ok_or_else(|| anyhow!("agy child has no stdout"))?;
+        let (sender, facts) = channel();
+        let lines = sender.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).split(b'\n') {
+                let Ok(bytes) = line else { break };
+                if lines
+                    .send(ChildRead::Line(String::from_utf8_lossy(&bytes).into_owned()))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = lines.send(ChildRead::Eof);
+        });
+        std::thread::spawn(move || {
+            let _ = sender.send(ChildRead::Exited(child.wait().ok().and_then(|s| s.code())));
+        });
+        Ok(Box::new(BwrapChild { stdin, facts, group }))
+    }
+
+    struct BwrapChild {
+        stdin: Option<ChildStdin>,
+        facts: Receiver<ChildRead>,
+        group: u32,
+    }
+
+    impl AgyChild for BwrapChild {
+        fn write_line(&mut self, line: &str) -> Result<()> {
+            let stdin = self.stdin.as_mut().ok_or_else(|| anyhow!("child stdin is closed"))?;
+            stdin.write_all(line.as_bytes())?;
+            stdin.write_all(b"\n")?;
+            stdin.flush()?;
+            Ok(())
+        }
+
+        fn close_input(&mut self) {
+            self.stdin = None;
+        }
+
+        fn next(&mut self, timeout: Duration) -> ChildRead {
+            match self.facts.recv_timeout(timeout) {
+                Ok(fact) => fact,
+                Err(RecvTimeoutError::Timeout) => ChildRead::Timeout,
+                Err(RecvTimeoutError::Disconnected) => ChildRead::Eof,
+            }
+        }
+
+        fn stop(&mut self, how: ChildStop) -> bool {
+            let signal = match how {
+                ChildStop::Interrupt => "INT",
+                ChildStop::Terminate => "TERM",
+                ChildStop::Kill => "KILL",
+            };
+            Command::new("kill")
+                .args(["-s", signal, "--", &format!("-{}", self.group)])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod process {
+    use std::path::Path;
+
+    use anyhow::{Result, bail};
+
+    use super::{AgyChild, SandboxSpec};
+
+    pub(super) fn spawn_bwrap(_bwrap_bin: &Path, _spec: &SandboxSpec) -> Result<Box<dyn AgyChild>> {
+        bail!("bwrap sandbox is only supported on Unix")
+    }
+}
+
+#[cfg(test)]
+mod tests;

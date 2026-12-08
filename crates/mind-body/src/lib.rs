@@ -43,6 +43,7 @@ pub mod cli;
 pub mod connector;
 pub mod control;
 pub mod heartbeat;
+pub mod hydrogen_persona;
 pub mod launch;
 pub mod lease_client;
 pub mod persona;

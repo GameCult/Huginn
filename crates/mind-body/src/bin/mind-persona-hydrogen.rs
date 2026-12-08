@@ -1,0 +1,579 @@
+//! `mind-persona-hydrogen`: persistent, sandboxed Hydrogen (`agy`) Persona host driver.
+//!
+//! Runs outside `bwrap`, holding `BIFROST_CHAT_KEY_FILE` and `BIFROST_CHAT_ENDPOINT`
+//! on the host, binding a `0600` Unix `mind-chat` gate socket for the sandbox,
+//! checking `<CONTROL_ROOT>/<instance>/control.cc` via `instance_brake_released`
+//! (so `swarm.cc` can remain held), and driving host flush-and-clear cycles.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::Utc;
+use eureka_pipeline::Slug;
+use eureka_state::HuginnClient;
+use mind_body::chat_gate::{Config as GateConfig, Engine, bind_gate, serve_bound};
+use mind_body::chat_rudp::{RudpChat, connection_id};
+use mind_body::hydrogen_persona::{
+    BrakeCheck, BwrapSpawner, Config, DEFAULT_DAILY_TURN_CAP, DEFAULT_FLUSH_CEILING,
+    DEFAULT_IDLE_FLUSH_S, DEFAULT_MAX_FLUSH_FAILURES, DEFAULT_MODEL, DEFAULT_POLL_S,
+    DEFAULT_TURN_TIMEOUT_S, HuginnSeedSource, Organs, Outcome, SANDBOX_PATH, SystemBrakeCheck,
+    SystemClock, run,
+};
+use mind_body::queue::HuginnMind;
+
+const CHAT_TIMEOUT: Duration = Duration::from_secs(20);
+const HUGINN_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_HUGINN_BIN: &str = "/opt/gamecult/huginn/current/huginn";
+
+const USAGE: &str = "\
+usage:
+  mind-persona-hydrogen [--instance <slug>] [--endpoint <rudp://ip:port>] [--state-dir <dir>]
+    [--socket <path>] [--minds <csv>] [--operators <csv>] [--self-sender <mxid>]
+    [--model <slug>] [--oauth-file <path>] [--flush-ceiling <tokens>] [--idle-flush-s <secs>]
+    [--daily-turns <cap>] [--daily-cap <cap>] [--poll-s <secs>] [--turn-timeout-s <secs>]";
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_stop_signal(_sig: libc::c_int) {
+    STOP.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() {
+    // SAFETY: handle_stop_signal only performs an async-signal-safe AtomicBool::store.
+    unsafe {
+        libc::signal(libc::SIGTERM, handle_stop_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, handle_stop_signal as *const () as libc::sighandler_t);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_signal_handlers() {}
+
+#[cfg(unix)]
+fn restrict_umask() {
+    // SAFETY: umask only sets this process's file-creation mask.
+    unsafe {
+        libc::umask(0o077);
+    }
+}
+
+#[cfg(not(unix))]
+fn restrict_umask() {}
+
+#[allow(clippy::disallowed_methods, reason = "the binary reads its own environment, and hands it to the library")]
+fn env_setting(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+fn split_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedSettings {
+    driver: Config,
+    gate: GateConfig,
+    socket_path: PathBuf,
+    huginn_addr: SocketAddr,
+    huginn_bin: PathBuf,
+    bwrap_bin: PathBuf,
+    chat_endpoint: SocketAddr,
+    chat_key_file: PathBuf,
+}
+
+fn parse_u64_flag(name: &str, raw: &str) -> Result<u64> {
+    raw.parse::<u64>()
+        .map_err(|_| anyhow!("{name} must be an unsigned integer"))
+}
+
+fn parse_u32_flag(name: &str, raw: &str) -> Result<u32> {
+    raw.parse::<u32>()
+        .map_err(|_| anyhow!("{name} must be an unsigned integer"))
+}
+
+fn parse_rudp_addr(name: &str, raw: &str) -> Result<SocketAddr> {
+    raw.strip_prefix("rudp://")
+        .and_then(|addr| addr.parse::<SocketAddr>().ok())
+        .ok_or_else(|| anyhow!("{name} is not rudp://<ip>:<port>"))
+}
+
+fn parse_args_and_env(
+    args: &[String],
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<ParsedSettings> {
+    let mut instance: Option<String> = None;
+    let mut endpoint: Option<String> = None;
+    let mut state_dir: Option<PathBuf> = None;
+    let mut socket: Option<PathBuf> = None;
+    let mut minds: Option<Vec<String>> = None;
+    let mut operators: Option<Vec<String>> = None;
+    let mut own_sender: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut oauth_file: Option<PathBuf> = None;
+    let mut flush_ceiling: Option<u64> = None;
+    let mut idle_flush_s: Option<u64> = None;
+    let mut daily_turns: Option<u32> = None;
+    let mut daily_cap: Option<u32> = None;
+    let mut poll_s: Option<u64> = None;
+    let mut turn_timeout_s: Option<u64> = None;
+    let mut huginn_bin: Option<PathBuf> = None;
+    let mut bwrap_bin: Option<PathBuf> = None;
+    let mut agy_bin: Option<String> = None;
+
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let mut next_val = || it.next().cloned().ok_or_else(|| anyhow!("{USAGE}"));
+        match flag.as_str() {
+            "--instance" => {
+                if instance.replace(next_val()?).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--endpoint" => {
+                if endpoint.replace(next_val()?).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--state-dir" => {
+                if state_dir.replace(PathBuf::from(next_val()?)).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--socket" => {
+                if socket.replace(PathBuf::from(next_val()?)).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--minds" => {
+                if minds.replace(split_csv(&next_val()?)).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--operators" | "--operator" => {
+                if operators.replace(split_csv(&next_val()?)).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--self-sender" => {
+                if own_sender.replace(next_val()?).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--model" => {
+                if model.replace(next_val()?).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--oauth-file" => {
+                if oauth_file.replace(PathBuf::from(next_val()?)).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--flush-ceiling" => {
+                let parsed = parse_u64_flag("--flush-ceiling", &next_val()?)?;
+                if flush_ceiling.replace(parsed).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--idle-flush-s" => {
+                let parsed = parse_u64_flag("--idle-flush-s", &next_val()?)?;
+                if idle_flush_s.replace(parsed).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--daily-turns" => {
+                let parsed = parse_u32_flag("--daily-turns", &next_val()?)?;
+                if daily_turns.replace(parsed).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--daily-cap" => {
+                let parsed = parse_u32_flag("--daily-cap", &next_val()?)?;
+                if daily_cap.replace(parsed).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--poll-s" => {
+                let parsed = parse_u64_flag("--poll-s", &next_val()?)?;
+                if poll_s.replace(parsed).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--turn-timeout-s" => {
+                let parsed = parse_u64_flag("--turn-timeout-s", &next_val()?)?;
+                if turn_timeout_s.replace(parsed).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--huginn-bin" => {
+                if huginn_bin.replace(PathBuf::from(next_val()?)).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--bwrap-bin" => {
+                if bwrap_bin.replace(PathBuf::from(next_val()?)).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--agy-bin" => {
+                if agy_bin.replace(next_val()?).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            _ => bail!("{USAGE}"),
+        }
+    }
+
+    let instance_raw = instance
+        .or_else(|| lookup("EUREKA_INSTANCE"))
+        .ok_or_else(|| anyhow!("EUREKA_INSTANCE or --instance is required"))?;
+    let instance = Slug(instance_raw);
+    instance
+        .validate_slug()
+        .map_err(|r| anyhow!("invalid instance slug: {r:?}"))?;
+
+    let huginn_endpoint = endpoint
+        .or_else(|| lookup("HUGINN_ENDPOINT"))
+        .ok_or_else(|| anyhow!("HUGINN_ENDPOINT or --endpoint is required"))?;
+    let huginn_addr = parse_rudp_addr("HUGINN_ENDPOINT", &huginn_endpoint)?;
+
+    let state_dir = state_dir
+        .or_else(|| lookup("STATE_DIRECTORY").map(PathBuf::from))
+        .ok_or_else(|| anyhow!("STATE_DIRECTORY or --state-dir is required"))?;
+
+    let socket_path = socket
+        .or_else(|| lookup("MIND_CHAT_SOCKET").map(PathBuf::from))
+        .unwrap_or_else(|| {
+            lookup("RUNTIME_DIRECTORY")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| state_dir.clone())
+                .join("mind-chat")
+                .join("gate.sock")
+        });
+    let socket_dir = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| anyhow!("chat gate socket path must have a parent directory"))?;
+
+    let minds = minds
+        .or_else(|| lookup("MIND_PERSONA_MINDS").map(|s| split_csv(&s)))
+        .unwrap_or_default();
+    let operators = operators
+        .or_else(|| lookup("MIND_PERSONA_OPERATOR").map(|s| split_csv(&s)))
+        .unwrap_or_default();
+    let own_sender = own_sender
+        .or_else(|| lookup("MIND_PERSONA_SELF_SENDER"))
+        .unwrap_or_else(|| format!("@{}:gamecult.org", instance.0));
+
+    let model = model
+        .or_else(|| lookup("MIND_HYDROGEN_MODEL"))
+        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+    let oauth_file = oauth_file.or_else(|| lookup("MIND_HYDROGEN_OAUTH_FILE").map(PathBuf::from));
+
+    let flush_ceiling = match flush_ceiling {
+        Some(v) => v,
+        None => lookup("MIND_HYDROGEN_FLUSH_CEILING")
+            .map(|v| parse_u64_flag("MIND_HYDROGEN_FLUSH_CEILING", &v))
+            .transpose()?
+            .unwrap_or(DEFAULT_FLUSH_CEILING),
+    };
+    let idle_flush_s = match idle_flush_s {
+        Some(v) => v,
+        None => lookup("MIND_HYDROGEN_IDLE_FLUSH_S")
+            .map(|v| parse_u64_flag("MIND_HYDROGEN_IDLE_FLUSH_S", &v))
+            .transpose()?
+            .unwrap_or(DEFAULT_IDLE_FLUSH_S),
+    };
+    let daily_turn_cap = match daily_turns {
+        Some(v) => v,
+        None => lookup("MIND_HYDROGEN_DAILY_TURNS")
+            .map(|v| parse_u32_flag("MIND_HYDROGEN_DAILY_TURNS", &v))
+            .transpose()?
+            .unwrap_or(DEFAULT_DAILY_TURN_CAP),
+    };
+    let daily_cap = match daily_cap {
+        Some(v) => Some(v),
+        None => lookup("MIND_CHAT_DAILY_CAP")
+            .map(|v| parse_u32_flag("MIND_CHAT_DAILY_CAP", &v))
+            .transpose()?,
+    };
+    let poll_s = match poll_s {
+        Some(v) => v,
+        None => lookup("MIND_HYDROGEN_POLL_S")
+            .map(|v| parse_u64_flag("MIND_HYDROGEN_POLL_S", &v))
+            .transpose()?
+            .unwrap_or(DEFAULT_POLL_S),
+    };
+    let turn_timeout_s = match turn_timeout_s {
+        Some(v) => v,
+        None => lookup("MIND_HYDROGEN_TURN_TIMEOUT_S")
+            .map(|v| parse_u64_flag("MIND_HYDROGEN_TURN_TIMEOUT_S", &v))
+            .transpose()?
+            .unwrap_or(DEFAULT_TURN_TIMEOUT_S),
+    };
+    let max_flush_failures = lookup("MIND_HYDROGEN_MAX_FLUSH_FAILURES")
+        .map(|v| parse_u32_flag("MIND_HYDROGEN_MAX_FLUSH_FAILURES", &v))
+        .transpose()?
+        .unwrap_or(DEFAULT_MAX_FLUSH_FAILURES);
+
+    let chat_endpoint_raw = lookup("BIFROST_CHAT_ENDPOINT")
+        .ok_or_else(|| anyhow!("BIFROST_CHAT_ENDPOINT is not set"))?;
+    let chat_endpoint = parse_rudp_addr("BIFROST_CHAT_ENDPOINT", &chat_endpoint_raw)?;
+    let chat_key_file = lookup("BIFROST_CHAT_KEY_FILE")
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("BIFROST_CHAT_KEY_FILE is not set"))?;
+
+    let huginn_session = lookup("HUGINN_SESSION")
+        .unwrap_or_else(|| format!("{}-hydrogen", instance.0));
+    let huginn_bin = huginn_bin
+        .or_else(|| lookup("MIND_HYDROGEN_HUGINN_BIN").map(PathBuf::from))
+        .unwrap_or_else(|| {
+            let preferred = Path::new(DEFAULT_HUGINN_BIN);
+            if preferred.exists() {
+                preferred.to_path_buf()
+            } else {
+                PathBuf::from("huginn")
+            }
+        });
+    let bwrap_bin = bwrap_bin
+        .or_else(|| lookup("MIND_HYDROGEN_BWRAP_BIN").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/bwrap"));
+    let agy_program = agy_bin
+        .or_else(|| lookup("MIND_HYDROGEN_AGY_BIN"))
+        .unwrap_or_else(|| "agy".to_string());
+    let path_env = lookup("PATH")
+        .map(|host| format!("{SANDBOX_PATH}:{host}"))
+        .unwrap_or_else(|| SANDBOX_PATH.to_string());
+
+    Ok(ParsedSettings {
+        driver: Config {
+            instance: instance.clone(),
+            state_dir: state_dir.clone(),
+            socket_dir,
+            huginn_endpoint,
+            huginn_session,
+            model,
+            oauth_file,
+            flush_ceiling,
+            idle_flush_s,
+            daily_turn_cap,
+            poll_s,
+            turn_timeout_s,
+            max_flush_failures,
+            agy_program,
+            path_env,
+        },
+        gate: GateConfig {
+            instance,
+            state_dir,
+            minds,
+            operators,
+            own_sender,
+            daily_cap,
+        },
+        socket_path,
+        huginn_addr,
+        huginn_bin,
+        bwrap_bin,
+        chat_endpoint,
+        chat_key_file,
+    })
+}
+
+fn open_rudp(settings: &ParsedSettings) -> Result<RudpChat> {
+    let key_text = std::fs::read_to_string(&settings.chat_key_file).with_context(|| {
+        format!(
+            "failed to read BIFROST_CHAT_KEY_FILE {}",
+            settings.chat_key_file.display()
+        )
+    })?;
+    let conn_id = connection_id(&key_text);
+    Ok(
+        RudpChat::new(settings.chat_endpoint, conn_id, &settings.gate.instance.0, CHAT_TIMEOUT)
+            .with_reply_link(true),
+    )
+}
+
+fn run_binary(settings: ParsedSettings) -> Result<Outcome> {
+    let brake = SystemBrakeCheck;
+    if let Err(reason) = brake.check(&settings.driver.instance) {
+        return Ok(Outcome::Dead(reason));
+    }
+
+    let chat = open_rudp(&settings)?;
+    let engine = Arc::new(Mutex::new(Engine::open(settings.gate.clone(), chat, now_ms())?));
+    let listener = bind_gate(&settings.socket_path)?;
+    let gate_engine = Arc::clone(&engine);
+    let gate_thread = std::thread::Builder::new()
+        .name("mind-chat-gate".into())
+        .spawn(move || serve_bound(listener, &gate_engine, &STOP, now_ms))
+        .context("failed to spawn chat gate thread")?;
+
+    let client = HuginnClient::new(
+        settings.huginn_addr,
+        settings.driver.instance.clone(),
+        HUGINN_TIMEOUT,
+    );
+    let mind = HuginnMind::new(client);
+    let seed = HuginnSeedSource::new(
+        &settings.huginn_bin,
+        &settings.driver.huginn_endpoint,
+        &settings.driver.path_env,
+    );
+    let spawner = BwrapSpawner::new(&settings.bwrap_bin);
+    let clock = SystemClock;
+
+    let organs = Organs {
+        engine: &engine,
+        mind: Some(&mind),
+        brake: &brake,
+        seed: &seed,
+        spawner: &spawner,
+        clock: &clock,
+    };
+
+    let outcome = run(&settings.driver, &organs, &STOP);
+    STOP.store(true, Ordering::Release);
+    let gate_res = gate_thread
+        .join()
+        .map_err(|_| anyhow!("chat gate thread panicked"))?;
+
+    let outcome = outcome?;
+    gate_res?;
+    Ok(outcome)
+}
+
+#[allow(clippy::disallowed_methods, reason = "the binary reads its own arguments")]
+fn main() {
+    restrict_umask();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
+        println!("{USAGE}");
+        return;
+    }
+
+    let settings = match parse_args_and_env(&args, &env_setting) {
+        Ok(settings) => settings,
+        Err(err) => {
+            eprintln!("Misconfigured: {err:#}");
+            std::process::exit(2);
+        }
+    };
+
+    install_signal_handlers();
+
+    match run_binary(settings) {
+        Ok(outcome) => {
+            println!("{outcome}");
+        }
+        Err(err) => {
+            eprintln!("mind-persona-hydrogen: {err:#}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_env(key: &str) -> Option<String> {
+        match key {
+            "EUREKA_INSTANCE" => Some("nibu".into()),
+            "HUGINN_ENDPOINT" => Some("rudp://10.77.0.1:18878".into()),
+            "STATE_DIRECTORY" => Some("/var/lib/mind-persona-nibu".into()),
+            "RUNTIME_DIRECTORY" => Some("/run/mind-persona-nibu".into()),
+            "BIFROST_CHAT_ENDPOINT" => Some("rudp://127.0.0.1:17884".into()),
+            "BIFROST_CHAT_KEY_FILE" => Some("/run/credentials/chat-key".into()),
+            "MIND_PERSONA_MINDS" => Some("@nibu:gamecult.org,@eureka:gamecult.org".into()),
+            "MIND_PERSONA_OPERATOR" => Some("@meta:gamecult.org".into()),
+            "MIND_PERSONA_SELF_SENDER" => Some("@nibu:gamecult.org".into()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn parses_defaults_and_hydrogen_model_without_legacy_model_var() {
+        let parsed = parse_args_and_env(&[], &base_env).unwrap();
+        assert_eq!(parsed.driver.instance.0, "nibu");
+        assert_eq!(parsed.driver.model, DEFAULT_MODEL);
+        assert_eq!(parsed.driver.flush_ceiling, DEFAULT_FLUSH_CEILING);
+        assert_eq!(parsed.driver.idle_flush_s, DEFAULT_IDLE_FLUSH_S);
+        assert_eq!(parsed.driver.daily_turn_cap, DEFAULT_DAILY_TURN_CAP);
+        assert_eq!(parsed.driver.poll_s, DEFAULT_POLL_S);
+        assert_eq!(parsed.driver.turn_timeout_s, DEFAULT_TURN_TIMEOUT_S);
+        assert_eq!(
+            parsed.socket_path,
+            PathBuf::from("/run/mind-persona-nibu/mind-chat/gate.sock")
+        );
+        assert_eq!(
+            parsed.driver.socket_dir,
+            PathBuf::from("/run/mind-persona-nibu/mind-chat")
+        );
+        assert_eq!(parsed.gate.daily_cap, None);
+    }
+
+    #[test]
+    fn env_and_cli_overrides_apply_and_reject_invalid_inputs() {
+        let custom_env = |key: &str| match key {
+            "MIND_HYDROGEN_MODEL" => Some("gemini-4-hydrogen-high".into()),
+            "MIND_HYDROGEN_OAUTH_FILE" => Some("/run/cred/agy-oauth".into()),
+            "MIND_HYDROGEN_FLUSH_CEILING" => Some("150000".into()),
+            "MIND_HYDROGEN_IDLE_FLUSH_S" => Some("3600".into()),
+            "MIND_HYDROGEN_DAILY_TURNS" => Some("45".into()),
+            "MIND_CHAT_DAILY_CAP" => Some("20".into()),
+            "MIND_HYDROGEN_POLL_S" => Some("2".into()),
+            "MIND_HYDROGEN_TURN_TIMEOUT_S" => Some("120".into()),
+            "MIND_CHAT_SOCKET" => Some("/tmp/custom/gate.sock".into()),
+            other => base_env(other),
+        };
+        let parsed = parse_args_and_env(&[], &custom_env).unwrap();
+        assert_eq!(parsed.driver.model, "gemini-4-hydrogen-high");
+        assert_eq!(
+            parsed.driver.oauth_file,
+            Some(PathBuf::from("/run/cred/agy-oauth"))
+        );
+        assert_eq!(parsed.driver.flush_ceiling, 150_000);
+        assert_eq!(parsed.driver.idle_flush_s, 3_600);
+        assert_eq!(parsed.driver.daily_turn_cap, 45);
+        assert_eq!(parsed.gate.daily_cap, Some(20));
+        assert_eq!(parsed.driver.poll_s, 2);
+        assert_eq!(parsed.driver.turn_timeout_s, 120);
+        assert_eq!(parsed.socket_path, PathBuf::from("/tmp/custom/gate.sock"));
+
+        // CLI overrides win over env.
+        let cli_args = vec![
+            "--model".into(),
+            "gemini-4-hydrogen-low".into(),
+            "--daily-turns".into(),
+            "10".into(),
+        ];
+        let over = parse_args_and_env(&cli_args, &custom_env).unwrap();
+        assert_eq!(over.driver.model, "gemini-4-hydrogen-low");
+        assert_eq!(over.driver.daily_turn_cap, 10);
+
+        // Missing BIFROST_CHAT_KEY_FILE fails loudly.
+        let no_key = |key: &str| if key == "BIFROST_CHAT_KEY_FILE" { None } else { base_env(key) };
+        assert!(parse_args_and_env(&[], &no_key).is_err());
+
+        // Unknown flag or non-numeric ceiling fails loudly.
+        assert!(parse_args_and_env(&["--nope".into()], &base_env).is_err());
+        assert!(
+            parse_args_and_env(&["--flush-ceiling".into(), "abc".into()], &base_env).is_err()
+        );
+    }
+}

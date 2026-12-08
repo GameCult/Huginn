@@ -102,6 +102,33 @@ fn either_held_brake_or_an_absent_one_holds_with_its_own_reason() {
     assert_eq!(effective(&store_path(other.path())), held(HeldReason::BrakeAbsent), "no swarm store is no swarm brake");
 }
 
+#[test]
+fn instance_brake_released_ignores_swarm_and_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let slug = Slug("eureka".into());
+    let path = store_path(dir.path());
+
+    // Absent instance store -> BrakeAbsent.
+    assert_eq!(with_root(dir.path(), || instance_brake_released(&slug)), Err(HeldReason::BrakeAbsent));
+
+    // Held instance brake -> BrakeHeld.
+    ControlWriter::open(&path).unwrap().set_brake(false, at(0), "op").unwrap();
+    assert_eq!(with_root(dir.path(), || instance_brake_released(&slug)), Err(HeldReason::BrakeHeld));
+
+    // Released instance brake succeeds even when swarm.cc is absent or held.
+    ControlWriter::open(&path).unwrap().set_brake(true, at(1), "op").unwrap();
+    assert_eq!(with_root(dir.path(), || instance_brake_released(&slug)), Ok(()));
+    SwarmWriter::open(swarm_path(dir.path())).unwrap().set_brake(false, at(2), "op").unwrap();
+    assert_eq!(with_root(dir.path(), || instance_brake_released(&slug)), Ok(()));
+    assert_eq!(effective(&path), held(HeldReason::BrakeHeld));
+
+    // Undecodable instance store (directory or bad slug) -> Undecodable.
+    let bad_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(store_path(bad_dir.path())).unwrap();
+    assert_eq!(with_root(bad_dir.path(), || instance_brake_released(&slug)), Err(HeldReason::Undecodable));
+    assert_eq!(with_root(dir.path(), || instance_brake_released(&Slug("../bad".into()))), Err(HeldReason::Undecodable));
+}
+
 /// A document of the dollar-metering days, standing in for what an old `swarm.cc` holds.
 #[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
 #[cultcache(type = "eureka.control.swarm_dial.v1", schema = "OldSwarmDial")]

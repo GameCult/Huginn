@@ -10,15 +10,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::DateTime;
 use eureka_pipeline::Slug;
 use serde::{Deserialize, Serialize};
 
 use crate::chat_client::{
-    Chat, ChatDelivery, ChatOpenDirectRequest, ChatRead, ChatSendRequest, DirectOutcome, MouthRefused, Reading,
-    Refusal, SendBasis, TailLine, reply_warnings,
+    Chat, ChatDelivery, ChatOpenDirectRequest, ChatPending, ChatRead, ChatSendRequest, DirectOutcome, MouthRefused,
+    Reading, Refusal, SendBasis, TailLine, reply_warnings,
 };
 use crate::heartbeat::{EXCHANGE_MINUTES, FactLine, MIND_RUN_BACKSTOP, line_facts};
 
@@ -131,6 +133,7 @@ pub struct Engine<C: Chat> {
     state_path: PathBuf,
     state: GateState,
     warned_replies: BTreeSet<String>,
+    client_shown: BTreeSet<String>,
 }
 
 impl<C: Chat> Engine<C> {
@@ -166,7 +169,84 @@ impl<C: Chat> Engine<C> {
             write_state_atomic(&state_path, &fresh)?;
             fresh
         };
-        Ok(Self { config, chat, state_path, state, warned_replies: BTreeSet::new() })
+        Ok(Self {
+            config,
+            chat,
+            state_path,
+            state,
+            warned_replies: BTreeSet::new(),
+            client_shown: BTreeSet::new(),
+        })
+    }
+
+    pub(crate) fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Reads pending deliveries from the mouth at the persisted `after_seq` cursor.
+    pub(crate) fn fetch_pending(&self) -> Result<ChatPending> {
+        let pending = self.chat.pending(self.state.after_seq)?;
+        if pending.persona != self.config.instance.0 {
+            bail!(
+                "Refused PersonaMismatch: mouth answered for {}, expected {}",
+                pending.persona,
+                self.config.instance.0
+            );
+        }
+        Ok(pending)
+    }
+
+    /// Records `deliveries` into room history (for `MIND_RUN_BACKSTOP` and aliases)
+    /// and advances `seen_event_id` only when `shown` is true.
+    pub(crate) fn record_deliveries(&mut self, deliveries: &[ChatDelivery], shown: bool) -> Result<()> {
+        if deliveries.is_empty() {
+            return Ok(());
+        }
+        for delivery in deliveries {
+            if delivery.room_id != delivery.room_alias {
+                self.state.aliases.insert(delivery.room_id.clone(), delivery.room_alias.clone());
+            }
+            let room = self.state.rooms.entry(delivery.room_alias.clone()).or_default();
+            for ctx in &delivery.context {
+                record_line(
+                    room,
+                    RecordedLine {
+                        event_id: format!("ctx:{}:{}", ctx.at_unix_ms, ctx.sender),
+                        sender: ctx.sender.clone(),
+                        at_unix_ms: ctx.at_unix_ms,
+                    },
+                    true,
+                );
+            }
+            record_line(
+                room,
+                RecordedLine {
+                    event_id: delivery.event_id.clone(),
+                    sender: delivery.sender.clone(),
+                    at_unix_ms: delivery.at_unix_ms,
+                },
+                false,
+            );
+            if shown {
+                advance_seen(room, &delivery.event_id, delivery.at_unix_ms);
+            }
+        }
+        write_state_atomic(&self.state_path, &self.state)
+    }
+
+    /// Advances and persists the mouth ack cursor through `through`.
+    pub(crate) fn ack_through(&mut self, through: u64) -> Result<()> {
+        if through <= self.state.after_seq {
+            return Ok(());
+        }
+        self.chat.ack(through)?;
+        self.state.after_seq = through;
+        write_state_atomic(&self.state_path, &self.state)
+    }
+
+    /// Drains event IDs displayed to sandboxed clients via `mind-chat pending`/`tail`.
+    pub(crate) fn take_client_shown(&mut self) -> BTreeSet<String> {
+        std::mem::take(&mut self.client_shown)
     }
 
     /// Executes one gate request against the mouth and updates state atomically.
@@ -259,6 +339,7 @@ impl<C: Chat> Engine<C> {
                 false,
             );
             advance_seen(room, &delivery.event_id, delivery.at_unix_ms);
+            self.client_shown.insert(delivery.event_id.clone());
             lines.push(format_delivery(delivery));
         }
 
@@ -323,6 +404,7 @@ impl<C: Chat> Engine<C> {
                 false,
             );
             advance_seen(room, &entry.event_id, entry.at_unix_ms);
+            self.client_shown.insert(entry.event_id.clone());
             lines.push(format_tail_line(entry));
         }
 
@@ -615,9 +697,30 @@ impl<C: Chat> Engine<C> {
     }
 }
 
+/// Bound `0600` Unix gate socket ready to accept client requests.
+pub(crate) struct GateListener(socket::InnerListener);
+
+/// Binds the `0600` Unix gate socket without starting the accept loop.
+pub(crate) fn bind_gate(socket: &Path) -> Result<GateListener> {
+    socket::bind(socket).map(GateListener)
+}
+
+/// Runs the non-blocking accept loop over a shared `Arc<Mutex<Engine<C>>>` until `stop` is raised.
+pub(crate) fn serve_bound<C: Chat>(
+    listener: GateListener,
+    engine: &Arc<Mutex<Engine<C>>>,
+    stop: &AtomicBool,
+    now_ms: impl Fn() -> u64,
+) -> Result<()> {
+    socket::serve_bound(listener.0, engine, stop, now_ms)
+}
+
 /// Runs the host gate on a `0600` Unix socket until stopped or an I/O error occurs.
 pub fn serve_gate(config: Config, chat: impl Chat, socket: &Path, now_ms: impl Fn() -> u64) -> Result<()> {
-    socket::serve(config, chat, socket, now_ms, None)
+    let engine = Arc::new(Mutex::new(Engine::open(config, chat, now_ms())?));
+    let listener = bind_gate(socket)?;
+    let stop = AtomicBool::new(false);
+    serve_bound(listener, &engine, &stop, now_ms)
 }
 
 /// Sends one `Request` to a running `mind-chat gate` Unix socket.
@@ -632,17 +735,21 @@ mod socket {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use anyhow::{Context, Result};
+    use anyhow::{Context, Result, anyhow};
 
     use super::{Answer, Config, Engine, Request};
     use crate::chat_client::Chat;
 
     const MAX_LINE_BYTES: u64 = 1024 * 1024;
     const IO_TIMEOUT: Duration = Duration::from_secs(30);
+    const ACCEPT_POLL: Duration = Duration::from_millis(25);
     static BIND_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) struct InnerListener(UnixListener);
 
     fn bind_restricted(socket: &Path) -> Result<UnixListener> {
         let parent = socket.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
@@ -671,6 +778,25 @@ mod socket {
         outcome
     }
 
+    pub(super) fn bind(socket: &Path) -> Result<InnerListener> {
+        let listener = bind_restricted(socket)?;
+        listener
+            .set_nonblocking(true)
+            .with_context(|| format!("failed to set non-blocking mode on {}", socket.display()))?;
+        Ok(InnerListener(listener))
+    }
+
+    pub(super) fn serve_bound<C: Chat>(
+        listener: InnerListener,
+        engine: &Arc<Mutex<Engine<C>>>,
+        stop: &AtomicBool,
+        now_ms: impl Fn() -> u64,
+    ) -> Result<()> {
+        let expected_uid = rustix::process::geteuid().as_raw();
+        serve_bound_with_uid(listener, engine, expected_uid, stop, now_ms, None)
+    }
+
+    #[cfg(test)]
     pub(super) fn serve(
         config: Config,
         chat: impl Chat,
@@ -679,29 +805,49 @@ mod socket {
         max_requests: Option<usize>,
     ) -> Result<()> {
         let expected_uid = rustix::process::geteuid().as_raw();
-        serve_with_uid(config, chat, socket, expected_uid, now_ms, max_requests)
+        let engine = Arc::new(Mutex::new(Engine::open(config, chat, now_ms())?));
+        let listener = bind(socket)?;
+        let stop = AtomicBool::new(false);
+        serve_bound_with_uid(listener, &engine, expected_uid, &stop, now_ms, max_requests)
     }
 
-    pub(super) fn serve_with_uid(
-        config: Config,
-        chat: impl Chat,
-        socket: &Path,
+    fn serve_bound_with_uid<C: Chat>(
+        listener: InnerListener,
+        engine: &Arc<Mutex<Engine<C>>>,
         expected_uid: u32,
+        stop: &AtomicBool,
         now_ms: impl Fn() -> u64,
         max_requests: Option<usize>,
     ) -> Result<()> {
-        let mut engine = Engine::open(config, chat, now_ms())?;
-        let listener = bind_restricted(socket)?;
-
-        for (served, stream) in listener.incoming().enumerate() {
-            let mut stream = stream.context("accept failed on chat gate socket")?;
-            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-            let answer = handle_stream(&mut engine, &stream, expected_uid, &now_ms);
-            let encoded = serde_json::to_string(&answer)?;
-            let _ = writeln!(stream, "{encoded}").and_then(|()| stream.flush());
-            if max_requests.is_some_and(|max| served + 1 >= max) {
-                break;
+        let mut served = 0usize;
+        while !stop.load(Ordering::Acquire) {
+            match listener.0.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                    let answer = match read_request(&stream, expected_uid) {
+                        Ok(request) => match engine.lock() {
+                            Ok(mut guard) => match guard.handle(request, now_ms()) {
+                                Ok(answer) => answer,
+                                Err(err) => Answer::unavailable(format!("Unavailable: {err:#}")),
+                            },
+                            Err(_) => Answer::unavailable("Unavailable: chat gate engine lock poisoned"),
+                        },
+                        Err(answer) => answer,
+                    };
+                    let encoded = serde_json::to_string(&answer)?;
+                    let _ = writeln!(stream, "{encoded}").and_then(|()| stream.flush());
+                    served += 1;
+                    if max_requests.is_some_and(|max| served >= max) {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(ACCEPT_POLL);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err).context("accept failed on chat gate socket"),
             }
         }
         Ok(())
@@ -719,27 +865,28 @@ mod socket {
         Ok(())
     }
 
+    fn read_request(stream: &UnixStream, expected_uid: u32) -> std::result::Result<Request, Answer> {
+        check_peer_uid(stream, expected_uid)?;
+        let mut reader = BufReader::new(stream.take(MAX_LINE_BYTES));
+        let mut line = String::new();
+        if let Err(err) = reader.read_line(&mut line) {
+            return Err(Answer::unavailable(format!("Unavailable: socket read failed: {err}")));
+        }
+        serde_json::from_str(&line).map_err(|err| Answer::invalid(format!("InvalidInput: malformed gate request: {err}")))
+    }
+
     pub(super) fn handle_stream<C: Chat>(
         engine: &mut Engine<C>,
         stream: &UnixStream,
         expected_uid: u32,
         now_ms: &dyn Fn() -> u64,
     ) -> Answer {
-        if let Err(refused) = check_peer_uid(stream, expected_uid) {
-            return refused;
-        }
-        let mut reader = BufReader::new(stream.take(MAX_LINE_BYTES));
-        let mut line = String::new();
-        if let Err(err) = reader.read_line(&mut line) {
-            return Answer::unavailable(format!("Unavailable: socket read failed: {err}"));
-        }
-        let request: Request = match serde_json::from_str(&line) {
-            Ok(request) => request,
-            Err(err) => return Answer::invalid(format!("InvalidInput: malformed gate request: {err}")),
-        };
-        match engine.handle(request, now_ms()) {
-            Ok(answer) => answer,
-            Err(err) => Answer::unavailable(format!("Unavailable: {err:#}")),
+        match read_request(stream, expected_uid) {
+            Ok(request) => match engine.handle(request, now_ms()) {
+                Ok(answer) => answer,
+                Err(err) => Answer::unavailable(format!("Unavailable: {err:#}")),
+            },
+            Err(answer) => answer,
         }
     }
 
@@ -761,18 +908,25 @@ mod socket {
 #[cfg(not(unix))]
 mod socket {
     use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
 
     use anyhow::{Result, bail};
 
-    use super::{Answer, Config, Request};
+    use super::{Answer, Engine, Request};
     use crate::chat_client::Chat;
 
-    pub(super) fn serve(
-        _config: Config,
-        _chat: impl Chat,
-        _socket: &Path,
+    pub(super) struct InnerListener;
+
+    pub(super) fn bind(_socket: &Path) -> Result<InnerListener> {
+        bail!("mind-chat Unix socket gate is only supported on Unix")
+    }
+
+    pub(super) fn serve_bound<C: Chat>(
+        _listener: InnerListener,
+        _engine: &Arc<Mutex<Engine<C>>>,
+        _stop: &AtomicBool,
         _now_ms: impl Fn() -> u64,
-        _max_requests: Option<usize>,
     ) -> Result<()> {
         bail!("mind-chat Unix socket gate is only supported on Unix")
     }
@@ -1772,5 +1926,129 @@ mod tests {
         let admitted = socket::handle_stream(&mut eng, &ok_server, my_uid, &|| t0);
         assert_eq!(admitted.exit, 0, "{admitted:?}");
         assert!(admitted.stdout.contains("instance nibu"), "{}", admitted.stdout);
+    }
+
+    #[test]
+    fn host_engine_methods_and_client_shown_tracking() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_765_500_000_000_u64;
+        let mut engine = Engine::open(cfg(dir.path(), None), MockChat::new(), t0).unwrap();
+
+        // 1. fetch_pending checks PersonaMismatch.
+        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+            persona: "eureka".into(),
+            deliveries: vec![],
+            tail: None,
+            tail_gaps: vec![],
+        }));
+        assert!(engine.fetch_pending().is_err());
+
+        // 2. record_deliveries with shown=false records room lines for backstop without advancing seen_event_id.
+        let d1 = delivery(3, "#swarm:gamecult.org", "$ev_hidden", "@meta:gamecult.org", t0 + 1000, "chatter");
+        engine.record_deliveries(std::slice::from_ref(&d1), false).unwrap();
+        let room = engine.state.rooms.get("#swarm:gamecult.org").unwrap();
+        assert_eq!(room.seen_event_id, None);
+        assert_eq!(room.lines.len(), 1);
+        assert_eq!(
+            engine.state.aliases.get("!#swarm:gamecult.org:gamecult.org").map(String::as_str),
+            Some("#swarm:gamecult.org")
+        );
+
+        // 3. record_deliveries with shown=true advances seen_event_id.
+        let d2 = delivery(4, "#swarm:gamecult.org", "$ev_shown", "@meta:gamecult.org", t0 + 2000, "wake");
+        engine.record_deliveries(std::slice::from_ref(&d2), true).unwrap();
+        assert_eq!(engine.state.rooms.get("#swarm:gamecult.org").unwrap().seen_event_id.as_deref(), Some("$ev_shown"));
+
+        // 4. ack_through skips <= after_seq and persists > after_seq.
+        engine.ack_through(0).unwrap();
+        assert!(engine.chat.acks.borrow().is_empty());
+        engine.ack_through(4).unwrap();
+        assert_eq!(*engine.chat.acks.borrow(), vec![4]);
+        assert_eq!(engine.state.after_seq, 4);
+        engine.ack_through(4).unwrap();
+        assert_eq!(engine.chat.acks.borrow().len(), 1);
+
+        // 5. Pending ack failure does NOT populate client_shown.
+        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+            persona: "nibu".into(),
+            deliveries: vec![delivery(5, "#swarm:gamecult.org", "$ev_fail", "@meta:gamecult.org", t0 + 3000, "x")],
+            tail: None,
+            tail_gaps: vec![],
+        }));
+        engine.chat.ack_replies.borrow_mut().push_back(Err(anyhow!("ack fail")));
+        assert_eq!(engine.handle(Request::Pending { ack: true }, t0 + 3000).unwrap().exit, 3);
+        assert!(engine.take_client_shown().is_empty());
+
+        // 6. Request::Pending and Request::Tail populate client_shown, drained by take_client_shown.
+        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+            persona: "nibu".into(),
+            deliveries: vec![delivery(5, "#swarm:gamecult.org", "$ev_p1", "@meta:gamecult.org", t0 + 3000, "p1")],
+            tail: None,
+            tail_gaps: vec![],
+        }));
+        assert_eq!(engine.handle(Request::Pending { ack: false }, t0 + 3000).unwrap().exit, 0);
+        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+            persona: "nibu".into(),
+            deliveries: vec![],
+            tail: Some(vec![
+                TailLine {
+                    room: "#swarm:gamecult.org".into(),
+                    event_id: "$ev_t1".into(),
+                    at_unix_ms: t0 + 4000,
+                    sender: "@meta:gamecult.org".into(),
+                    form: Form::Message,
+                    basis: Some(Basis::Room),
+                    body: "tail".into(),
+                    reply_to: ReplyLink::Absent,
+                },
+                TailLine {
+                    room: "#other:gamecult.org".into(),
+                    event_id: "$ev_t_skip".into(),
+                    at_unix_ms: t0 + 4100,
+                    sender: "@meta:gamecult.org".into(),
+                    form: Form::Message,
+                    basis: Some(Basis::Room),
+                    body: "skip".into(),
+                    reply_to: ReplyLink::Absent,
+                },
+            ]),
+            tail_gaps: vec![],
+        }));
+        assert_eq!(engine.handle(Request::Tail { room: Some("#swarm:gamecult.org".into()) }, t0 + 4100).unwrap().exit, 0);
+        let shown = engine.take_client_shown();
+        assert_eq!(shown, BTreeSet::from(["$ev_p1".to_string(), "$ev_t1".to_string()]));
+        assert!(engine.take_client_shown().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_gate_and_serve_bound_share_engine_and_stop_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("gate.sock");
+        let t0 = 1_765_600_000_000_u64;
+        let engine = Arc::new(Mutex::new(Engine::open(cfg(dir.path(), None), MockChat::new(), t0).unwrap()));
+        let listener = bind_gate(&sock).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let eng_srv = Arc::clone(&engine);
+        let handle = std::thread::spawn(move || serve_bound(listener, &eng_srv, &stop_srv, || t0));
+
+        let ans = call_socket(&sock, &Request::Status {}).unwrap();
+        assert_eq!(ans.exit, 0);
+        assert!(ans.stdout.contains("instance nibu"), "{}", ans.stdout);
+
+        engine
+            .lock()
+            .unwrap()
+            .record_deliveries(
+                &[delivery(9, "#swarm:gamecult.org", "$ev9", "@meta:gamecult.org", t0 + 1000, "hi")],
+                true,
+            )
+            .unwrap();
+        let status_after = call_socket(&sock, &Request::Status {}).unwrap();
+        assert!(status_after.stdout.contains("seen=$ev9"), "{}", status_after.stdout);
+
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap().unwrap();
     }
 }
