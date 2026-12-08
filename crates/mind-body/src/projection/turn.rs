@@ -100,7 +100,7 @@ pub(crate) fn history(records: &[Value]) -> Past {
     recent.drain(..recent.len().saturating_sub(RECENT));
     // A failed wake or a day-cap hold row is in her trace and not in her packet's window: an outage that fails every wake for an hour must not push
     // what she did out of it.
-    let kept: Vec<&Value> = records.iter().filter(|record| !(is_wake(record) && failed(record)) && !is_hold(record)).collect();
+    let kept: Vec<&Value> = records.iter().filter(|record| !(is_hold(record) || is_wake(record) && failed(record))).collect();
     Past { told: outcome::told(records), recent, records: kept[kept.len().saturating_sub(RECORDS)..].iter().map(|record| (*record).clone()).collect(), last_wake: last_wake(records) }
 }
 

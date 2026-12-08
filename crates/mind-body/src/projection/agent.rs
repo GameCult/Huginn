@@ -350,7 +350,7 @@ When nothing needs doing, end your turn without acting."
 /// caller (two executors defining one tool, an empty input) is an `Err`; everything the world does, her own trace
 /// failing included, is in `Turn::ended`.
 pub fn step(agent: &Agent<'_>, wake: &Wake<'_>) -> Result<Turn> {
-    if wake.input.trim().is_empty() && !(wake.first && !wake.opening.trim().is_empty()) {
+    if (wake.opening.trim().is_empty() || !wake.first) && wake.input.trim().is_empty() {
         bail!("a wake with no input");
     }
     let mut tools: Vec<ToolDefinition> = Vec::new();

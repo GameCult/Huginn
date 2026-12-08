@@ -16,13 +16,17 @@ use crate::chat_gate::{Config as GateConfig, Request as GateRequest, bind_gate, 
 use crate::control::{ControlWriter, SwarmWriter, control_path, swarm_path, with_root};
 use crate::testkit::TestMind;
 
+type EmptyCallback = Box<dyn FnMut(usize) + Send>;
+type SleepCallback = Box<dyn FnMut(usize, &Cell<DateTime<Utc>>)>;
+type WriteCallback = Box<dyn FnMut(&str)>;
+
 #[derive(Clone, Default)]
 struct MockChatHandle {
     pending_replies: Arc<Mutex<VecDeque<Result<ChatPending>>>>,
     send_replies: Arc<Mutex<VecDeque<Result<ChatSendReceipt>>>>,
     acks: Arc<Mutex<Vec<u64>>>,
     empty_polls: Arc<Mutex<usize>>,
-    on_empty: Arc<Mutex<Option<Box<dyn FnMut(usize) + Send>>>>,
+    on_empty: Arc<Mutex<Option<EmptyCallback>>>,
 }
 
 impl MockChatHandle {
@@ -150,7 +154,7 @@ impl SeedSource for FakeSeed {
 struct FakeClock {
     now: Cell<DateTime<Utc>>,
     sleeps: Cell<usize>,
-    on_sleep: RefCell<Option<Box<dyn FnMut(usize, &Cell<DateTime<Utc>>)>>>,
+    on_sleep: RefCell<Option<SleepCallback>>,
 }
 
 impl FakeClock {
@@ -183,7 +187,7 @@ impl Clock for FakeClock {
 
 struct ScriptedTurn {
     lines: Vec<ChildRead>,
-    on_write: Option<Box<dyn FnMut(&str)>>,
+    on_write: Option<WriteCallback>,
 }
 
 struct ScriptedChild {

@@ -759,7 +759,7 @@ fn maybe_flush<C: Chat>(
     )?;
 
     match turn {
-        TurnOutcome::Success { .. } => {
+        TurnOutcome::Success => {
             stop_child(child, organs.clock);
             clear_session_fields(session);
             let shown = {
