@@ -31,3 +31,259 @@ fn mind_persona_hydrogen_binary_usage_and_misconfigured_exit() {
         text(&missing.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn fake_agy_script_invokes_real_mind_chat_over_gate_socket() {
+    use std::collections::VecDeque;
+    use std::fs;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use anyhow::{Result, bail};
+    use chrono::{DateTime, Utc};
+    use eureka_pipeline::Slug;
+    use mind_body::chat_client::{
+        Basis, Chat, ChatDelivery, ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt,
+        ChatOpenDirectRequest, ChatPending, ChatRead, ChatSendReceipt, ChatSendRequest, Form,
+        ReplyLink,
+    };
+    use mind_body::chat_gate::Config as GateConfig;
+    use mind_body::control::HeldReason;
+    use mind_body::hydrogen_persona::{
+        AgyChild, AgySpawner, BrakeCheck, ChildRead, ChildStop, Clock, Config, DEFAULT_MODEL,
+        Outcome, SANDBOX_PATH, SandboxSpec, SeedSource, SessionState, SESSION_FILE, serve_and_run,
+    };
+
+    struct TestChat {
+        pending: Mutex<VecDeque<ChatPending>>,
+        acks: Arc<Mutex<Vec<u64>>>,
+        sent_texts: Arc<Mutex<Vec<String>>>,
+        stop_after_empty: &'static AtomicBool,
+    }
+
+    impl Chat for TestChat {
+        fn pending(&self, _after_seq: u64) -> Result<ChatPending> {
+            match self.pending.lock().unwrap().pop_front() {
+                Some(p) => Ok(p),
+                None => {
+                    self.stop_after_empty.store(true, Ordering::Release);
+                    Ok(ChatPending {
+                        persona: "nibu".into(),
+                        deliveries: vec![],
+                        tail: None,
+                        tail_gaps: vec![],
+                    })
+                }
+            }
+        }
+        fn send(&self, req: &ChatSendRequest) -> Result<ChatSendReceipt> {
+            self.sent_texts.lock().unwrap().push(req.text.clone());
+            Ok(ChatSendReceipt {
+                request_id: req.request_id.clone(),
+                event_id: Some("$posted-1".into()),
+                refusal: None,
+                newer: vec![],
+            })
+        }
+        fn open_direct(&self, _: &ChatOpenDirectRequest) -> Result<ChatOpenDirectReceipt> {
+            bail!("unused")
+        }
+        fn fetch(&self, _: &ChatFetchRequest) -> Result<ChatFetchReceipt> {
+            bail!("unused")
+        }
+        fn ack(&self, through: u64) -> Result<()> {
+            self.acks.lock().unwrap().push(through);
+            Ok(())
+        }
+        fn read(&self, _: &ChatRead) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct OkBrake;
+    impl BrakeCheck for OkBrake {
+        fn check(&self, _: &Slug) -> std::result::Result<(), HeldReason> {
+            Ok(())
+        }
+    }
+    struct FixedSeed;
+    impl SeedSource for FixedSeed {
+        fn seed(&self, _: &Slug) -> Result<String> {
+            Ok("SEED-BIN".into())
+        }
+    }
+    struct RealClock;
+    impl Clock for RealClock {
+        fn now(&self) -> DateTime<Utc> {
+            Utc::now()
+        }
+        fn sleep(&self, d: Duration) {
+            std::thread::sleep(d.min(Duration::from_millis(5)));
+        }
+    }
+    struct ScriptSpawner {
+        script: PathBuf,
+        sock: PathBuf,
+        mind_chat_bin: PathBuf,
+        chat_out: PathBuf,
+    }
+    impl AgySpawner for ScriptSpawner {
+        fn spawn(&self, _: &SandboxSpec) -> Result<Box<dyn AgyChild>> {
+            let mut cmd = Command::new(&self.script);
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .env_clear()
+                .env("MIND_CHAT_SOCKET", &self.sock)
+                .env("MIND_CHAT_BIN", &self.mind_chat_bin)
+                .env("CHAT_OUT", &self.chat_out);
+            cmd.process_group(0);
+            let mut child = cmd.spawn()?;
+            let stdin = child.stdin.take();
+            let stdout = child.stdout.take().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let tx_lines = tx.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).split(b'\n') {
+                    let Ok(b) = line else { break };
+                    let _ = tx_lines.send(ChildRead::Line(String::from_utf8_lossy(&b).into_owned()));
+                }
+                let _ = tx_lines.send(ChildRead::Eof);
+            });
+            std::thread::spawn(move || {
+                let _ = tx.send(ChildRead::Exited(child.wait().ok().and_then(|s| s.code())));
+            });
+            struct ShChild {
+                stdin: Option<std::process::ChildStdin>,
+                rx: std::sync::mpsc::Receiver<ChildRead>,
+            }
+            impl AgyChild for ShChild {
+                fn write_line(&mut self, line: &str) -> Result<()> {
+                    let s = self.stdin.as_mut().unwrap();
+                    s.write_all(line.as_bytes())?;
+                    s.write_all(b"\n")?;
+                    s.flush()?;
+                    Ok(())
+                }
+                fn close_input(&mut self) {
+                    self.stdin = None;
+                }
+                fn next(&mut self, timeout: Duration) -> ChildRead {
+                    self.rx.recv_timeout(timeout).unwrap_or(ChildRead::Timeout)
+                }
+                fn stop(&mut self, _: ChildStop) -> bool {
+                    true
+                }
+            }
+            Ok(Box::new(ShChild { stdin, rx }))
+        }
+    }
+
+    static BIN_TEST_STOP: AtomicBool = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let socket_dir = dir.path().join("sock");
+    let sock_path = socket_dir.join("gate.sock");
+    let chat_out = dir.path().join("mind-chat.out");
+    let script = dir.path().join("fake-agy.sh");
+    fs::write(
+        &script,
+        "#!/bin/sh\nset -e\nIFS= read -r line\n\"$MIND_CHAT_BIN\" status >\"$CHAT_OUT\"\n\"$MIND_CHAT_BIN\" say --room '#swarm:gamecult.org' --text 'hello via mind-chat' >>\"$CHAT_OUT\"\nprintf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"bin-cid-1\"}'\nprintf '%s\\n' '{\"event\":\"step_update\",\"state\":\"DONE\",\"step_type\":\"model\",\"subagent_info\":null,\"usage\":{\"input_tokens\":10,\"cache_read_tokens\":20,\"output_tokens\":3}}'\nprintf '%s\\n' '{\"event\":\"result\",\"status\":\"SUCCESS\"}'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let acks = Arc::new(Mutex::new(Vec::new()));
+    let sent_texts = Arc::new(Mutex::new(Vec::new()));
+    let now_ms = u64::try_from(Utc::now().timestamp_millis()).unwrap();
+    let chat = TestChat {
+        pending: Mutex::new(VecDeque::from([ChatPending {
+            persona: "nibu".into(),
+            deliveries: vec![ChatDelivery {
+                seq: 1,
+                room_alias: "#swarm:gamecult.org".into(),
+                room_id: "!swarm:gamecult.org".into(),
+                event_id: "$ev-bin-1".into(),
+                sender: "@meta:gamecult.org".into(),
+                sender_display: "Meta".into(),
+                text: "hey nibu".into(),
+                at_unix_ms: now_ms,
+                context: vec![],
+                mentions: vec![],
+                is_direct: false,
+                image: None,
+                basis: Some(Basis::Tag),
+                form: Form::Message,
+                reply_to: ReplyLink::Absent,
+            }],
+            tail: None,
+            tail_gaps: vec![],
+        }])),
+        acks: Arc::clone(&acks),
+        sent_texts: Arc::clone(&sent_texts),
+        stop_after_empty: &BIN_TEST_STOP,
+    };
+
+    let cfg = Config {
+        instance: Slug("nibu".into()),
+        state_dir: state_dir.clone(),
+        socket_dir,
+        huginn_endpoint: "rudp://10.77.0.1:18878".into(),
+        huginn_session: "nibu-hydrogen".into(),
+        model: DEFAULT_MODEL.into(),
+        oauth_file: None,
+        flush_ceiling: 155_000,
+        idle_flush_s: 86_400,
+        daily_turn_cap: 60,
+        poll_s: 0,
+        turn_timeout_s: 30,
+        max_flush_failures: 3,
+        agy_program: "agy".into(),
+        path_env: SANDBOX_PATH.into(),
+    };
+    let gate_cfg = GateConfig {
+        instance: Slug("nibu".into()),
+        state_dir: state_dir.clone(),
+        minds: vec!["@nibu:gamecult.org".into()],
+        operators: vec!["@meta:gamecult.org".into()],
+        own_sender: "@nibu:gamecult.org".into(),
+        daily_cap: Some(50),
+    };
+    let spawner = ScriptSpawner {
+        script,
+        sock: sock_path,
+        mind_chat_bin: PathBuf::from(env!("CARGO_BIN_EXE_mind-chat")),
+        chat_out: chat_out.clone(),
+    };
+
+    let outcome = serve_and_run(
+        &cfg,
+        gate_cfg,
+        chat,
+        &spawner.sock,
+        None,
+        &OkBrake,
+        &FixedSeed,
+        &spawner,
+        &RealClock,
+        &BIN_TEST_STOP,
+    )
+    .unwrap();
+    assert_eq!(outcome, Outcome::Stopped);
+    assert_eq!(*acks.lock().unwrap(), vec![1]);
+    assert_eq!(*sent_texts.lock().unwrap(), vec!["hello via mind-chat"]);
+    let out_text = fs::read_to_string(&chat_out).unwrap();
+    assert!(out_text.contains("instance nibu"), "{out_text}");
+    assert!(out_text.contains("Posted $posted-1"), "{out_text}");
+    let st: SessionState =
+        serde_json::from_str(&fs::read_to_string(state_dir.join(SESSION_FILE)).unwrap()).unwrap();
+    assert_eq!(st.conversation_id.as_deref(), Some("bin-cid-1"));
+    assert_eq!(st.context_tokens, 33);
+}

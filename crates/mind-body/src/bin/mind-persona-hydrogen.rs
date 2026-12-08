@@ -8,20 +8,18 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::Utc;
 use eureka_pipeline::Slug;
 use eureka_state::HuginnClient;
-use mind_body::chat_gate::{Config as GateConfig, Engine, bind_gate, serve_bound};
+use mind_body::chat_gate::Config as GateConfig;
 use mind_body::chat_rudp::{RudpChat, connection_id};
 use mind_body::hydrogen_persona::{
     BrakeCheck, BwrapSpawner, Config, DEFAULT_DAILY_TURN_CAP, DEFAULT_FLUSH_CEILING,
     DEFAULT_IDLE_FLUSH_S, DEFAULT_MAX_FLUSH_FAILURES, DEFAULT_MODEL, DEFAULT_POLL_S,
-    DEFAULT_TURN_TIMEOUT_S, HuginnSeedSource, Organs, Outcome, SANDBOX_PATH, SystemBrakeCheck,
-    SystemClock, run,
+    DEFAULT_TURN_TIMEOUT_S, HuginnSeedSource, Outcome, SANDBOX_PATH, SystemBrakeCheck,
+    SystemClock, serve_and_run,
 };
 use mind_body::queue::HuginnMind;
 
@@ -76,10 +74,6 @@ fn split_csv(raw: &str) -> Vec<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect()
-}
-
-fn now_ms() -> u64 {
-    u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -413,16 +407,7 @@ fn run_binary(settings: ParsedSettings) -> Result<Outcome> {
     if let Err(reason) = brake.check(&settings.driver.instance) {
         return Ok(Outcome::Dead(reason));
     }
-
     let chat = open_rudp(&settings)?;
-    let engine = Arc::new(Mutex::new(Engine::open(settings.gate.clone(), chat, now_ms())?));
-    let listener = bind_gate(&settings.socket_path)?;
-    let gate_engine = Arc::clone(&engine);
-    let gate_thread = std::thread::Builder::new()
-        .name("mind-chat-gate".into())
-        .spawn(move || serve_bound(listener, &gate_engine, &STOP, now_ms))
-        .context("failed to spawn chat gate thread")?;
-
     let client = HuginnClient::new(
         settings.huginn_addr,
         settings.driver.instance.clone(),
@@ -437,24 +422,18 @@ fn run_binary(settings: ParsedSettings) -> Result<Outcome> {
     let spawner = BwrapSpawner::new(&settings.bwrap_bin);
     let clock = SystemClock;
 
-    let organs = Organs {
-        engine: &engine,
-        mind: Some(&mind),
-        brake: &brake,
-        seed: &seed,
-        spawner: &spawner,
-        clock: &clock,
-    };
-
-    let outcome = run(&settings.driver, &organs, &STOP);
-    STOP.store(true, Ordering::Release);
-    let gate_res = gate_thread
-        .join()
-        .map_err(|_| anyhow!("chat gate thread panicked"))?;
-
-    let outcome = outcome?;
-    gate_res?;
-    Ok(outcome)
+    serve_and_run(
+        &settings.driver,
+        settings.gate,
+        chat,
+        &settings.socket_path,
+        Some(&mind),
+        &brake,
+        &seed,
+        &spawner,
+        &clock,
+        &STOP,
+    )
 }
 
 #[allow(clippy::disallowed_methods, reason = "the binary reads its own arguments")]

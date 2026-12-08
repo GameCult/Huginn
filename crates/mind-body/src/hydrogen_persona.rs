@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::address::{Addressee, Name, localpart};
 use crate::chat_client::{Chat, ChatDelivery, ReplyLink};
-use crate::chat_gate::Engine;
+use crate::chat_gate::{Config as GateConfig, Engine, bind_gate, serve_bound};
 use crate::control::{HeldReason, instance_brake_released};
 use crate::heartbeat::{EXCHANGE_MINUTES, Speaker, own_rooms, pending_facts, stewardships_of, wakes};
 use crate::queue::MindPort;
@@ -378,6 +378,62 @@ pub fn prepare_home_and_oauth(state_dir: &Path, oauth_source: Option<&Path>) -> 
     }
 
     Ok(PreparedPaths { agy_home, work_dir })
+}
+
+/// Checks the instance brake, opens `Engine`, binds the `0600` Unix gate
+/// socket before entering the loop, runs the host driver until `stop` or held
+/// brake, and shuts down the gate thread cleanly on return.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_and_run<C: Chat + Send + 'static>(
+    config: &Config,
+    gate_config: GateConfig,
+    chat: C,
+    socket_path: &Path,
+    mind: Option<&dyn MindPort>,
+    brake: &dyn BrakeCheck,
+    seed: &dyn SeedSource,
+    spawner: &dyn AgySpawner,
+    clock: &dyn Clock,
+    stop: &'static AtomicBool,
+) -> Result<Outcome> {
+    config
+        .instance
+        .validate_slug()
+        .map_err(|r| anyhow!("invalid instance slug: {r:?}"))?;
+
+    if let Err(reason) = brake.check(&config.instance) {
+        return Ok(Outcome::Dead(reason));
+    }
+
+    let engine = Arc::new(Mutex::new(Engine::open(
+        gate_config,
+        chat,
+        unix_ms(clock.now()),
+    )?));
+    let listener = bind_gate(socket_path)?;
+    let gate_engine = Arc::clone(&engine);
+    let gate_thread = std::thread::Builder::new()
+        .name("mind-chat-gate".into())
+        .spawn(move || serve_bound(listener, &gate_engine, stop, || unix_ms(Utc::now())))
+        .context("failed to spawn chat gate thread")?;
+
+    let organs = Organs {
+        engine: &engine,
+        mind,
+        brake,
+        seed,
+        spawner,
+        clock,
+    };
+
+    let outcome = run(config, &organs, stop);
+    stop.store(true, Ordering::Release);
+    let gate_res = gate_thread
+        .join()
+        .map_err(|_| anyhow!("chat gate thread panicked"))?;
+    let outcome = outcome?;
+    gate_res?;
+    Ok(outcome)
 }
 
 /// Runs the persistent host loop until `stop` is raised or the instance brake holds.
