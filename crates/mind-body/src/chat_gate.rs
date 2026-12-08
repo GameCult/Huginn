@@ -739,7 +739,7 @@ mod socket {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use anyhow::{Context, Result, anyhow};
+    use anyhow::{Context, Result};
 
     use super::{Answer, Config, Engine, Request};
     use crate::chat_client::Chat;

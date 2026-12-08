@@ -10,11 +10,9 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -444,7 +442,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
             (shown, pending)
         };
 
-        let (shown, pending) = match poll_res {
+        let pending = match poll_res {
             (shown, Ok(pending)) => {
                 if add_handled_events(&mut session, shown) {
                     save_session(&session_path, &session)?;
