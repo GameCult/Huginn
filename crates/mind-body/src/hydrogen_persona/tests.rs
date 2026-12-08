@@ -125,13 +125,13 @@ impl SeedSource for FakeSeed {
     }
 }
 
-struct FakeClock<'a> {
+struct FakeClock {
     now: Cell<DateTime<Utc>>,
     sleeps: Cell<usize>,
-    on_sleep: RefCell<Option<Box<dyn FnMut(usize) + 'a>>>,
+    on_sleep: RefCell<Option<Box<dyn FnMut(usize, &Cell<DateTime<Utc>>)>>>,
 }
 
-impl<'a> FakeClock<'a> {
+impl FakeClock {
     fn at(unix_s: i64) -> Self {
         Self {
             now: Cell::new(Utc.timestamp_opt(unix_s, 0).unwrap()),
@@ -139,13 +139,9 @@ impl<'a> FakeClock<'a> {
             on_sleep: RefCell::new(None),
         }
     }
-
-    fn advance_secs(&self, secs: i64) {
-        self.now.set(self.now.get() + ChronoDuration::seconds(secs));
-    }
 }
 
-impl Clock for FakeClock<'_> {
+impl Clock for FakeClock {
     fn now(&self) -> DateTime<Utc> {
         self.now.get()
     }
@@ -158,7 +154,7 @@ impl Clock for FakeClock<'_> {
                 + ChronoDuration::milliseconds(i64::try_from(duration.as_millis()).unwrap_or(0)),
         );
         if let Some(cb) = self.on_sleep.borrow_mut().as_mut() {
-            cb(count);
+            cb(count, &self.now);
         }
     }
 }
@@ -385,7 +381,8 @@ fn hydrogen_driver_bootstrap_resume_and_waking_batch() {
     let brake = FakeBrake::released();
     let seed = FakeSeed::new("SEED: Nibu persona");
     let clock = FakeClock::at(t0_s);
-    let stop = AtomicBool::new(false);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_cb = Arc::clone(&stop);
 
     let spawner = ScriptedSpawner::new();
     let writes1 = Arc::new(Mutex::new(Vec::new()));
@@ -438,9 +435,9 @@ fn hydrogen_driver_bootstrap_resume_and_waking_batch() {
         eof_on_close: true,
     });
 
-    *clock.on_sleep.borrow_mut() = Some(Box::new(|count| {
+    *clock.on_sleep.borrow_mut() = Some(Box::new(move |count, _| {
         if count >= 4 {
-            stop.store(true, Ordering::Release);
+            stop_cb.store(true, Ordering::Release);
         }
     }));
 
@@ -489,11 +486,12 @@ fn hydrogen_driver_bootstrap_resume_and_waking_batch() {
     assert!(persisted.handled_events.contains(&"$tail_already_shown".to_string()));
 
     // Restarting from disk with persisted cid-1 resumes without re-seeding.
-    let stop2 = AtomicBool::new(false);
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let stop2_cb = Arc::clone(&stop2);
     let clock2 = FakeClock::at(t0_s + 10);
-    *clock2.on_sleep.borrow_mut() = Some(Box::new(|c| {
+    *clock2.on_sleep.borrow_mut() = Some(Box::new(move |c, _| {
         if c >= 1 {
-            stop2.store(true, Ordering::Release);
+            stop2_cb.store(true, Ordering::Release);
         }
     }));
     chat_handle.push_pending(ChatPending {
@@ -628,7 +626,8 @@ fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
     let brake = FakeBrake::released();
     let seed = FakeSeed::new("SEED-TEXT");
     let clock = FakeClock::at(t0_s);
-    let stop = AtomicBool::new(false);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_cb = Arc::clone(&stop);
 
     let spawner = ScriptedSpawner::new();
     let child1_writes = Arc::new(Mutex::new(Vec::new()));
@@ -677,9 +676,9 @@ fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
         eof_on_close: true,
     });
 
-    *clock.on_sleep.borrow_mut() = Some(Box::new(|c| {
+    *clock.on_sleep.borrow_mut() = Some(Box::new(move |c, _| {
         if c >= 1 {
-            stop.store(true, Ordering::Release);
+            stop_cb.store(true, Ordering::Release);
         }
     }));
 
@@ -700,7 +699,8 @@ fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
     assert!(child2_writes.lock().unwrap()[0].contains("SEED-TEXT"));
 
     // 3. Idle flush after 86400s when needs_flush == true, and bounded flush failures force-clear.
-    let stop3 = AtomicBool::new(false);
+    let stop3 = Arc::new(AtomicBool::new(false));
+    let stop3_cb = Arc::clone(&stop3);
     let clock3 = FakeClock::at(t0_s + 86_500);
     let spawner3 = ScriptedSpawner::new();
     for _ in 0..3 {
@@ -716,9 +716,9 @@ fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
             eof_on_close: true,
         });
     }
-    *clock3.on_sleep.borrow_mut() = Some(Box::new(|c| {
+    *clock3.on_sleep.borrow_mut() = Some(Box::new(move |c, _| {
         if c >= 3 {
-            stop3.store(true, Ordering::Release);
+            stop3_cb.store(true, Ordering::Release);
         }
     }));
     let organs3 = Organs {
@@ -790,7 +790,8 @@ fn hydrogen_driver_daily_turn_cap_brake_isolation_and_sigterm() {
     let brake = FakeBrake::released();
     let seed = FakeSeed::new("SEED");
     let clock = FakeClock::at(t_before_midnight);
-    let stop = AtomicBool::new(false);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_cb = Arc::clone(&stop);
 
     let spawner = ScriptedSpawner::new();
     spawner.push_child(ScriptedChild {
@@ -832,12 +833,13 @@ fn hydrogen_driver_daily_turn_cap_brake_isolation_and_sigterm() {
         eof_on_close: true,
     });
 
-    *clock.on_sleep.borrow_mut() = Some(Box::new(|sleep_count| {
+    let chat_handle_cb = chat_handle.clone();
+    *clock.on_sleep.borrow_mut() = Some(Box::new(move |sleep_count, now| {
         if sleep_count == 1 {
-            assert_eq!(chat_handle.acks(), vec![1]);
-            clock.advance_secs(15);
+            assert_eq!(chat_handle_cb.acks(), vec![1]);
+            now.set(now.get() + ChronoDuration::seconds(15));
         } else if sleep_count >= 2 {
-            stop.store(true, Ordering::Release);
+            stop_cb.store(true, Ordering::Release);
         }
     }));
 
@@ -1127,10 +1129,11 @@ fn hydrogen_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
         let brake = FakeBrake::released();
         let seed = FakeSeed::new("SEED-SH");
         let clock = FakeClock::at(t0_s);
-        let driver_stop = AtomicBool::new(false);
-        *clock.on_sleep.borrow_mut() = Some(Box::new(|c| {
+        let driver_stop = Arc::new(AtomicBool::new(false));
+        let driver_stop_cb = Arc::clone(&driver_stop);
+        *clock.on_sleep.borrow_mut() = Some(Box::new(move |c, _| {
             if c >= 1 {
-                driver_stop.store(true, Ordering::Release);
+                driver_stop_cb.store(true, Ordering::Release);
             }
         }));
 
