@@ -73,6 +73,7 @@ impl Chat for MockChat {
                     *guard += 1;
                     *guard
                 };
+                assert!(n <= 200, "MockChat entered runaway empty-poll loop");
                 if let Some(cb) = self.0.on_empty.lock().unwrap().as_mut() {
                     cb(n);
                 }
@@ -902,6 +903,7 @@ fn hydrogen_driver_daily_turn_cap_brake_isolation_and_sigterm() {
 
     // Mid-turn stop signal cleanly stops running child via close_input + stop ladder.
     let stop_mid = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop_mid), 2);
     let stops_recorded = Arc::new(Mutex::new(Vec::new()));
     let closed_recorded = Arc::new(Mutex::new(false));
     chat_handle.push_pending(ChatPending {
@@ -1179,9 +1181,12 @@ fn hydrogen_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
 fn hydrogen_driver_oauth_mtime_seed_source_and_turn_recovery_edge_cases() {
     use std::time::{Duration as StdDuration, SystemTime};
 
-    // 1. Outcome::fmt variants.
+    // 1. Outcome::fmt variants and SystemClock::sleep.
     assert_eq!(Outcome::Stopped.to_string(), "stopped");
     assert_eq!(Outcome::Dead(HeldReason::BrakeHeld).to_string(), "dead: BrakeHeld");
+    let sleep_start = std::time::Instant::now();
+    SystemClock.sleep(Duration::from_millis(20));
+    assert!(sleep_start.elapsed() >= Duration::from_millis(15));
 
     // 2. prepare_home_and_oauth mtime rules: preserves dest when src_m <= dest_m, overwrites when src_m > dest_m.
     let dir = tempfile::tempdir().unwrap();
