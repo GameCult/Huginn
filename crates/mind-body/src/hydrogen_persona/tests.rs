@@ -14,6 +14,7 @@ use crate::chat_client::{
 };
 use crate::chat_gate::{Config as GateConfig, Request as GateRequest, bind_gate, call_socket, serve_bound};
 use crate::control::{ControlWriter, SwarmWriter, control_path, swarm_path, with_root};
+use crate::heartbeat::{LineFacts, MIND_RUN_BACKSTOP};
 use crate::testkit::TestMind;
 
 type EmptyCallback = Box<dyn FnMut(usize) + Send>;
@@ -1153,4 +1154,303 @@ fn hydrogen_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
         assert_eq!(st.conversation_id.as_deref(), Some("real-sh-cid"));
         assert_eq!(st.context_tokens, 65);
     }
+}
+
+#[test]
+fn hydrogen_driver_oauth_mtime_seed_source_and_turn_recovery_edge_cases() {
+    use std::time::{Duration as StdDuration, SystemTime};
+
+    // 1. Outcome::fmt variants.
+    assert_eq!(Outcome::Stopped.to_string(), "stopped");
+    assert_eq!(Outcome::Dead(HeldReason::BrakeHeld).to_string(), "dead: BrakeHeld");
+
+    // 2. prepare_home_and_oauth mtime rules: preserves dest when src_m <= dest_m, overwrites when src_m > dest_m.
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let src = dir.path().join("oauth-src");
+    fs::write(&src, b"token-v1").unwrap();
+    let prepared = prepare_home_and_oauth(&state_dir, Some(&src)).unwrap();
+    let dest = prepared
+        .agy_home
+        .join(".gemini/antigravity-cli/antigravity-oauth-token");
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "token-v1");
+
+    let base_t = SystemTime::now() - StdDuration::from_secs(120);
+    fs::write(&src, b"token-v2").unwrap();
+    fs::write(&dest, b"keep-dest").unwrap();
+    fs::File::options().write(true).open(&src).unwrap().set_modified(base_t).unwrap();
+    fs::File::options().write(true).open(&dest).unwrap().set_modified(base_t).unwrap();
+    prepare_home_and_oauth(&state_dir, Some(&src)).unwrap();
+    assert_eq!(
+        fs::read_to_string(&dest).unwrap(),
+        "keep-dest",
+        "equal mtime must not overwrite staged OAuth token"
+    );
+
+    fs::File::options()
+        .write(true)
+        .open(&dest)
+        .unwrap()
+        .set_modified(base_t + StdDuration::from_secs(60))
+        .unwrap();
+    prepare_home_and_oauth(&state_dir, Some(&src)).unwrap();
+    assert_eq!(
+        fs::read_to_string(&dest).unwrap(),
+        "keep-dest",
+        "newer dest must not be overwritten by older src"
+    );
+
+    fs::File::options()
+        .write(true)
+        .open(&src)
+        .unwrap()
+        .set_modified(base_t + StdDuration::from_secs(120))
+        .unwrap();
+    prepare_home_and_oauth(&state_dir, Some(&src)).unwrap();
+    assert_eq!(
+        fs::read_to_string(&dest).unwrap(),
+        "token-v2",
+        "newer src must overwrite older dest"
+    );
+
+    // 3. HuginnSeedSource::seed (success, nonzero exit, empty output).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.path().join("fake-huginn.sh");
+        fs::write(&script, "#!/bin/sh\nprintf 'SEED-FROM-HUGINN\\n'\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let src = HuginnSeedSource::new(&script, "rudp://10.77.0.1:18878", "/usr/bin:/bin");
+        assert_eq!(src.seed(&Slug("nibu".into())).unwrap(), "SEED-FROM-HUGINN\n");
+
+        fs::write(&script, "#!/bin/sh\nprintf '   \\n'\n").unwrap();
+        assert!(src.seed(&Slug("nibu".into())).is_err());
+
+        fs::write(&script, "#!/bin/sh\necho 'boom' >&2\nexit 1\n").unwrap();
+        assert!(src.seed(&Slug("nibu".into())).is_err());
+    }
+
+    // 4. run_turn: Timeout before deadline, Exited -> Timeout (< FLUSH_GRACE_MS) -> Result, empty result.conversation_id ignored.
+    let cfg = test_config(dir.path());
+    let t0_s = 1_765_800_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+    let (chat, chat_handle) = MockChat::new();
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![delivery(
+            1,
+            "#swarm:gamecult.org",
+            "$edge1",
+            "@meta:gamecult.org",
+            t0_ms + 1000,
+            "ping nibu",
+            Some(Basis::Tag),
+        )],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    let engine = Arc::new(Mutex::new(
+        Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap(),
+    ));
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED-EDGE");
+    let clock = FakeClock::at(t0_s);
+    let stop = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
+
+    let spawner = ScriptedSpawner::new();
+    spawner.push_child(ScriptedChild {
+        turns: VecDeque::from([ScriptedTurn {
+            lines: vec![
+                ChildRead::Timeout,
+                ChildRead::Exited(Some(0)),
+                ChildRead::Timeout,
+                ChildRead::Line(r#"{"event":"result","status":"SUCCESS","conversation_id":""}"#.into()),
+            ],
+            on_write: None,
+        }]),
+        current: VecDeque::new(),
+        writes: Arc::new(Mutex::new(Vec::new())),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+    let organs = Organs {
+        engine: &engine,
+        mind: None,
+        brake: &brake,
+        seed: &seed,
+        spawner: &spawner,
+        clock: &clock,
+    };
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    assert_eq!(chat_handle.acks(), vec![1]);
+    let st: SessionState =
+        serde_json::from_str(&fs::read_to_string(cfg.state_dir.join(SESSION_FILE)).unwrap()).unwrap();
+    assert_eq!(st.conversation_id, None, "empty conversation_id in result must not be persisted");
+}
+
+#[test]
+fn hydrogen_driver_stop_ladder_stewardship_cache_and_event_cap() {
+    use std::cell::Cell as StdCell;
+    use huginn_mind::{PipelineAdmissionOutcome, PipelineDocument, PipelineSelectionPage, Selection};
+
+    // 1. drain_until_exit & stop_child escalation ladder.
+    let clock = FakeClock::at(1_765_900_000);
+    let clean_stops = Arc::new(Mutex::new(Vec::new()));
+    let mut clean_child: Option<Box<dyn AgyChild>> = Some(Box::new(ScriptedChild {
+        turns: VecDeque::new(),
+        current: VecDeque::from(
+            std::iter::once(ChildRead::Timeout)
+                .chain((0..20).map(|i| ChildRead::Line(format!("line {i}"))))
+                .chain(std::iter::once(ChildRead::Exited(Some(0))))
+                .collect::<Vec<_>>(),
+        ),
+        writes: Arc::new(Mutex::new(Vec::new())),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::clone(&clean_stops),
+        eof_on_close: false,
+    }));
+    stop_child(&mut clean_child, &clock);
+    assert!(
+        clean_stops.lock().unwrap().is_empty(),
+        "clean exit within FLUSH_GRACE_MS must not send Interrupt/Terminate/Kill"
+    );
+
+    let stubborn = Arc::new(Mutex::new(Vec::new()));
+    struct RecordingStubborn(Arc<Mutex<Vec<ChildStop>>>);
+    impl AgyChild for RecordingStubborn {
+        fn write_line(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn close_input(&mut self) {}
+        fn next(&mut self, _: Duration) -> ChildRead {
+            ChildRead::Timeout
+        }
+        fn stop(&mut self, how: ChildStop) -> bool {
+            self.0.lock().unwrap().push(how);
+            true
+        }
+    }
+    let mut stubborn_slot: Option<Box<dyn AgyChild>> = Some(Box::new(RecordingStubborn(Arc::clone(&stubborn))));
+    stop_child(&mut stubborn_slot, &clock);
+    assert_eq!(
+        *stubborn.lock().unwrap(),
+        vec![ChildStop::Interrupt, ChildStop::Terminate, ChildStop::Kill]
+    );
+
+    // 2. add_handled_events cap at HANDLED_EVENTS_CAP (512) even when batch jumps past 512.
+    let mut session = SessionState {
+        instance: "nibu".into(),
+        conversation_id: None,
+        context_tokens: 0,
+        last_turn_at_unix_ms: None,
+        needs_flush: false,
+        flush_failures: 0,
+        daily_turns: DailyTurns { utc_day: "2026-12-09".into(), count: 0 },
+        handled_events: (0..505).map(|i| format!("$old{i}")).collect(),
+    };
+    let batch: Vec<String> = (505..520).map(|i| format!("$new{i}")).collect();
+    assert!(add_handled_events(&mut session, batch));
+    assert_eq!(session.handled_events.len(), HANDLED_EVENTS_CAP);
+    assert_eq!(session.handled_events.first().map(String::as_str), Some("$old8"));
+    assert_eq!(session.handled_events.last().map(String::as_str), Some("$new519"));
+
+    // 3. increment_daily_turns accumulates on same UTC day and resets on next UTC day.
+    let day1_ms = 1_765_238_400_000_u64; // 2025-12-09T00:00:00Z
+    increment_daily_turns(&mut session, day1_ms);
+    increment_daily_turns(&mut session, day1_ms + 1_000);
+    assert_eq!(session.daily_turns.count, 2);
+    increment_daily_turns(&mut session, day1_ms + 86_400_000);
+    assert_eq!(session.daily_turns.count, 1);
+
+    // 4. resolve_stewardships caches for STEWARDSHIP_REFRESH_S (3600s) and refreshes at 3600s.
+    struct CountingMind<'a> {
+        inner: &'a TestMind,
+        queries: &'a StdCell<u32>,
+    }
+    impl MindPort for CountingMind<'_> {
+        fn instance(&self) -> &Slug {
+            self.inner.instance()
+        }
+        fn query(&self, selection: &Selection) -> Result<PipelineSelectionPage> {
+            self.queries.set(self.queries.get() + 1);
+            self.inner.query(selection)
+        }
+        fn admit(&self, agent: &str, session: &str, docs: Vec<PipelineDocument>) -> Result<PipelineAdmissionOutcome> {
+            self.inner.admit(agent, session, docs)
+        }
+    }
+    let test_mind = TestMind::seeded_as("nibu");
+    let queries = StdCell::new(0);
+    let counting = CountingMind { inner: &test_mind, queries: &queries };
+    let mut cache = None;
+    let t_cache = Utc.timestamp_opt(1_765_900_000, 0).unwrap();
+    let _ = resolve_stewardships(Some(&counting), &mut cache, t_cache).unwrap();
+    assert_eq!(queries.get(), 1);
+    let _ = resolve_stewardships(
+        Some(&counting),
+        &mut cache,
+        t_cache + ChronoDuration::seconds(STEWARDSHIP_REFRESH_S - 1),
+    )
+    .unwrap();
+    assert_eq!(queries.get(), 1);
+    let _ = resolve_stewardships(
+        Some(&counting),
+        &mut cache,
+        t_cache + ChronoDuration::seconds(STEWARDSHIP_REFRESH_S),
+    )
+    .unwrap();
+    assert_eq!(queries.get(), 2);
+
+    // 5. build_addressee with distinct own_sender localpart includes localpart, and format_waking_batch sender formatting.
+    let addr = build_addressee(&Slug("nibu".into()), "@bot:gamecult.org", vec![], vec![]);
+    let msg_to_bot = delivery(1, "#swarm:gamecult.org", "$b1", "@meta:gamecult.org", day1_ms, "hey bot", None);
+    assert!(wakes(&addr, &msg_to_bot, Speaker::Operator, LineFacts::default()).is_some());
+
+    let mut d_empty_disp = delivery(1, "#swarm:gamecult.org", "$f1", "@meta:gamecult.org", day1_ms, "hi", None);
+    d_empty_disp.sender_display = String::new();
+    let mut d_named = delivery(2, "#swarm:gamecult.org", "$f2", "@meta:gamecult.org", day1_ms, "hi2", None);
+    d_named.sender_display = "Meta".into();
+    let formatted = format_waking_batch(&[&d_empty_disp, &d_named]);
+    assert!(formatted.contains("sender=@meta:gamecult.org\n"), "{formatted}");
+    assert!(formatted.contains("sender=Meta (@meta:gamecult.org)\n"), "{formatted}");
+
+    // 6. own_sender omitted from gate_config.minds still counts toward MIND_RUN_BACKSTOP.
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.poll_s = 0;
+    let mut gcfg = gate_config(dir.path());
+    gcfg.minds = vec!["@eureka:gamecult.org".into()];
+    let (chat, chat_handle) = MockChat::new();
+    let mut d_tag = delivery(4, "#swarm:gamecult.org", "$m4", "@eureka:gamecult.org", day1_ms + 4000, "tag", Some(Basis::Tag));
+    d_tag.mentions.push("@nibu:gamecult.org".into());
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![
+            delivery(1, "#swarm:gamecult.org", "$m1", "@nibu:gamecult.org", day1_ms + 1000, "m1", None),
+            delivery(2, "#swarm:gamecult.org", "$m2", "@eureka:gamecult.org", day1_ms + 2000, "m2", None),
+            delivery(3, "#swarm:gamecult.org", "$m3", "@nibu:gamecult.org", day1_ms + 3000, "m3", None),
+            d_tag,
+        ],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    let engine = Arc::new(Mutex::new(Engine::open(gcfg, chat, day1_ms).unwrap()));
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SHOULD-NOT-SEED");
+    let stop = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
+    let spawner = ScriptedSpawner::new();
+    let organs = Organs {
+        engine: &engine,
+        mind: None,
+        brake: &brake,
+        seed: &seed,
+        spawner: &spawner,
+        clock: &clock,
+    };
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    assert_eq!(seed.calls.get(), 0);
+    assert_eq!(chat_handle.acks(), vec![4]);
 }

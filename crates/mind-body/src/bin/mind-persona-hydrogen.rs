@@ -555,4 +555,112 @@ mod tests {
             parse_args_and_env(&["--flush-ceiling".into(), "abc".into()], &base_env).is_err()
         );
     }
+
+    #[test]
+    fn cli_flags_fallbacks_duplicate_rejection_and_legacy_model_isolation() {
+        // Legacy MIND_PERSONA_MODEL is ignored; RUNTIME_DIRECTORY unset falls back to STATE_DIRECTORY.
+        let legacy_env = |key: &str| match key {
+            "MIND_PERSONA_MODEL" => Some("legacy-4stage-model".into()),
+            "RUNTIME_DIRECTORY" => None,
+            "MIND_HYDROGEN_MAX_FLUSH_FAILURES" => Some("5".into()),
+            "HUGINN_SESSION" => Some("custom-session".into()),
+            "MIND_HYDROGEN_HUGINN_BIN" => Some("/custom/huginn".into()),
+            "MIND_HYDROGEN_BWRAP_BIN" => Some("/custom/bwrap".into()),
+            "MIND_HYDROGEN_AGY_BIN" => Some("custom-agy".into()),
+            "PATH" => Some("/usr/bin".into()),
+            other => base_env(other),
+        };
+        let parsed = parse_args_and_env(&[], &legacy_env).unwrap();
+        assert_eq!(parsed.driver.model, DEFAULT_MODEL);
+        assert_eq!(
+            parsed.socket_path,
+            PathBuf::from("/var/lib/mind-persona-nibu/mind-chat/gate.sock")
+        );
+        assert_eq!(parsed.driver.max_flush_failures, 5);
+        assert_eq!(parsed.driver.huginn_session, "custom-session");
+        assert_eq!(parsed.huginn_bin, PathBuf::from("/custom/huginn"));
+        assert_eq!(parsed.bwrap_bin, PathBuf::from("/custom/bwrap"));
+        assert_eq!(parsed.driver.agy_program, "custom-agy");
+        assert!(parsed.driver.path_env.ends_with(":/usr/bin"));
+
+        // Every CLI flag overrides env and trims CSV entries.
+        let cli_args: Vec<String> = [
+            "--instance", "eureka",
+            "--endpoint", "rudp://127.0.0.1:19001",
+            "--state-dir", "/tmp/st",
+            "--socket", "/tmp/sock/g.sock",
+            "--minds", " @a:gamecult.org , , @b:gamecult.org ",
+            "--operator", " @op:gamecult.org ",
+            "--self-sender", "@eureka:gamecult.org",
+            "--oauth-file", "/tmp/oauth",
+            "--flush-ceiling", "90000",
+            "--idle-flush-s", "1200",
+            "--daily-cap", "30",
+            "--poll-s", "3",
+            "--turn-timeout-s", "90",
+            "--huginn-bin", "/bin/hug",
+            "--bwrap-bin", "/bin/bw",
+            "--agy-bin", "my-agy",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let over = parse_args_and_env(&cli_args, &base_env).unwrap();
+        assert_eq!(over.driver.instance.0, "eureka");
+        assert_eq!(over.huginn_addr.port(), 19001);
+        assert_eq!(over.driver.state_dir, PathBuf::from("/tmp/st"));
+        assert_eq!(over.socket_path, PathBuf::from("/tmp/sock/g.sock"));
+        assert_eq!(over.gate.minds, vec!["@a:gamecult.org", "@b:gamecult.org"]);
+        assert_eq!(over.gate.operators, vec!["@op:gamecult.org"]);
+        assert_eq!(over.gate.own_sender, "@eureka:gamecult.org");
+        assert_eq!(over.driver.oauth_file, Some(PathBuf::from("/tmp/oauth")));
+        assert_eq!(over.driver.flush_ceiling, 90_000);
+        assert_eq!(over.driver.idle_flush_s, 1_200);
+        assert_eq!(over.gate.daily_cap, Some(30));
+        assert_eq!(over.driver.poll_s, 3);
+        assert_eq!(over.driver.turn_timeout_s, 90);
+        assert_eq!(over.huginn_bin, PathBuf::from("/bin/hug"));
+        assert_eq!(over.bwrap_bin, PathBuf::from("/bin/bw"));
+        assert_eq!(over.driver.agy_program, "my-agy");
+
+        // Duplicate flags, missing required env, invalid slugs/RUDP/socket parent fail loudly.
+        for dup in [
+            ["--instance", "a", "--instance", "b"],
+            ["--endpoint", "rudp://127.0.0.1:1", "--endpoint", "rudp://127.0.0.1:2"],
+            ["--state-dir", "/a", "--state-dir", "/b"],
+            ["--socket", "/a/s", "--socket", "/b/s"],
+            ["--minds", "a", "--minds", "b"],
+            ["--operators", "a", "--operator", "b"],
+            ["--self-sender", "a", "--self-sender", "b"],
+            ["--model", "a", "--model", "b"],
+            ["--oauth-file", "/a", "--oauth-file", "/b"],
+            ["--flush-ceiling", "1", "--flush-ceiling", "2"],
+            ["--idle-flush-s", "1", "--idle-flush-s", "2"],
+            ["--daily-turns", "1", "--daily-turns", "2"],
+            ["--daily-cap", "1", "--daily-cap", "2"],
+            ["--poll-s", "1", "--poll-s", "2"],
+            ["--turn-timeout-s", "1", "--turn-timeout-s", "2"],
+            ["--huginn-bin", "/a", "--huginn-bin", "/b"],
+            ["--bwrap-bin", "/a", "--bwrap-bin", "/b"],
+            ["--agy-bin", "a", "--agy-bin", "b"],
+        ] {
+            let v: Vec<String> = dup.into_iter().map(String::from).collect();
+            assert!(parse_args_and_env(&v, &base_env).is_err(), "expected dup failure: {dup:?}");
+        }
+        assert!(parse_args_and_env(&["--instance".into()], &base_env).is_err());
+        assert!(parse_args_and_env(&["--instance".into(), "Bad_Slug!".into()], &base_env).is_err());
+        assert!(parse_args_and_env(&["--endpoint".into(), "http://127.0.0.1:1".into()], &base_env).is_err());
+        assert!(parse_args_and_env(&["--socket".into(), "bare.sock".into()], &base_env).is_err());
+        assert!(parse_args_and_env(&["--daily-turns".into(), "nope".into()], &base_env).is_err());
+
+        for missing in [
+            "EUREKA_INSTANCE",
+            "HUGINN_ENDPOINT",
+            "STATE_DIRECTORY",
+            "BIFROST_CHAT_ENDPOINT",
+        ] {
+            let env_fn = |k: &str| if k == missing { None } else { base_env(k) };
+            assert!(parse_args_and_env(&[], &env_fn).is_err(), "expected missing {missing} error");
+        }
+    }
 }
