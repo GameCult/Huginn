@@ -54,7 +54,7 @@ pub enum Request {
         room: String,
         text: Option<String>,
         resend: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pose: Option<String>,
     },
     Ack { through: u64 },
@@ -62,7 +62,7 @@ pub enum Request {
     OpenDirect {
         user: String,
         text: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pose: Option<String>,
     },
     Status {},
@@ -2184,5 +2184,28 @@ mod tests {
             .unwrap();
         assert_eq!(dm.exit, 0);
         assert_eq!(reloaded.chat.opened.borrow()[0].pose.as_deref(), Some("thinking"));
+    }
+
+    #[test]
+    fn request_omits_none_pose_from_json_wire_for_rolling_upgrades() {
+        let say_none = Request::Say { room: "#r:x".into(), text: Some("hi".into()), resend: None, pose: None };
+        let say_none_json = serde_json::to_string(&say_none).unwrap();
+        assert!(!say_none_json.contains("\"pose\""), "{say_none_json}");
+        assert_eq!(serde_json::from_str::<Request>(&say_none_json).unwrap(), say_none);
+
+        let dm_none = Request::OpenDirect { user: "@u:x".into(), text: "hi".into(), pose: None };
+        let dm_none_json = serde_json::to_string(&dm_none).unwrap();
+        assert!(!dm_none_json.contains("\"pose\""), "{dm_none_json}");
+        assert_eq!(serde_json::from_str::<Request>(&dm_none_json).unwrap(), dm_none);
+
+        let say_some = Request::Say { room: "#r:x".into(), text: Some("hi".into()), resend: None, pose: Some("happy".into()) };
+        let say_some_json = serde_json::to_string(&say_some).unwrap();
+        assert!(say_some_json.contains("\"pose\":\"happy\""), "{say_some_json}");
+        assert_eq!(serde_json::from_str::<Request>(&say_some_json).unwrap(), say_some);
+
+        let dm_some = Request::OpenDirect { user: "@u:x".into(), text: "hi".into(), pose: Some("thinking".into()) };
+        let dm_some_json = serde_json::to_string(&dm_some).unwrap();
+        assert!(dm_some_json.contains("\"pose\":\"thinking\""), "{dm_some_json}");
+        assert_eq!(serde_json::from_str::<Request>(&dm_some_json).unwrap(), dm_some);
     }
 }
