@@ -200,8 +200,13 @@ struct ScriptedChild {
     eof_on_close: bool,
 }
 
+thread_local! {
+    static TIMEOUT_SPIN: Cell<usize> = const { Cell::new(0) };
+}
+
 impl AgyChild for ScriptedChild {
     fn write_line(&mut self, line: &str) -> Result<()> {
+        TIMEOUT_SPIN.with(|c| c.set(0));
         self.writes.lock().unwrap().push(line.to_string());
         if let Some(mut turn) = self.turns.pop_front() {
             if let Some(mut cb) = turn.on_write.take() {
@@ -220,7 +225,21 @@ impl AgyChild for ScriptedChild {
     }
 
     fn next(&mut self, _timeout: Duration) -> ChildRead {
-        self.current.pop_front().unwrap_or(ChildRead::Timeout)
+        match self.current.pop_front() {
+            Some(ev) => {
+                TIMEOUT_SPIN.with(|c| c.set(0));
+                ev
+            }
+            None => {
+                let n = TIMEOUT_SPIN.with(|c| {
+                    let next = c.get() + 1;
+                    c.set(next);
+                    next
+                });
+                assert!(n <= 2000, "ScriptedChild entered runaway Timeout loop");
+                ChildRead::Timeout
+            }
+        }
     }
 
     fn stop(&mut self, how: ChildStop) -> bool {
@@ -1178,6 +1197,11 @@ fn hydrogen_driver_oauth_mtime_seed_source_and_turn_recovery_edge_cases() {
     let base_t = SystemTime::now() - StdDuration::from_secs(120);
     fs::write(&src, b"token-v2").unwrap();
     fs::write(&dest, b"keep-dest").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o644)).unwrap();
+    }
     fs::File::options().write(true).open(&src).unwrap().set_modified(base_t).unwrap();
     fs::File::options().write(true).open(&dest).unwrap().set_modified(base_t).unwrap();
     prepare_home_and_oauth(&state_dir, Some(&src)).unwrap();
@@ -1186,6 +1210,15 @@ fn hydrogen_driver_oauth_mtime_seed_source_and_turn_recovery_edge_cases() {
         "keep-dest",
         "equal mtime must not overwrite staged OAuth token"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "existing staged OAuth token must have mode tightened to 0600"
+        );
+    }
 
     fs::File::options()
         .write(true)
@@ -1263,6 +1296,7 @@ fn hydrogen_driver_oauth_mtime_seed_source_and_turn_recovery_edge_cases() {
         turns: VecDeque::from([ScriptedTurn {
             lines: vec![
                 ChildRead::Timeout,
+                ChildRead::Line(r#"{"event":"init","conversation_id":""}"#.into()),
                 ChildRead::Exited(Some(0)),
                 ChildRead::Timeout,
                 ChildRead::Line(r#"{"event":"result","status":"SUCCESS","conversation_id":""}"#.into()),
@@ -1415,8 +1449,44 @@ fn hydrogen_driver_stop_ladder_stewardship_cache_and_event_cap() {
     let mut d_named = delivery(2, "#swarm:gamecult.org", "$f2", "@meta:gamecult.org", day1_ms, "hi2", None);
     d_named.sender_display = "Meta".into();
     let formatted = format_waking_batch(&[&d_empty_disp, &d_named]);
+    assert!(formatted.contains("at=2025-12-09T00:00:00.000Z "), "{formatted}");
     assert!(formatted.contains("sender=@meta:gamecult.org\n"), "{formatted}");
     assert!(formatted.contains("sender=Meta (@meta:gamecult.org)\n"), "{formatted}");
+
+    // 5b. drain_until_exit stops at max_slices (22) when flooded with lines without exiting.
+    let mut flood_child = ScriptedChild {
+        turns: VecDeque::new(),
+        current: (0..25)
+            .map(|i| ChildRead::Line(format!("flood-{i}")))
+            .chain(std::iter::once(ChildRead::Exited(Some(0))))
+            .collect(),
+        writes: Arc::new(Mutex::new(Vec::new())),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: false,
+    };
+    assert!(
+        !drain_until_exit(&mut flood_child, &clock, FLUSH_GRACE_MS),
+        "drain_until_exit must cap at max_slices instead of draining unbounded lines"
+    );
+
+    // 5c. sleep_poll sleeps the full poll_s duration and stops immediately when stop flips mid-sleep.
+    let sleep_clock = FakeClock::at(1_765_900_000);
+    let sleep_stop = AtomicBool::new(false);
+    sleep_poll(&sleep_clock, 1, &sleep_stop);
+    assert_eq!(sleep_clock.sleeps.get(), 4);
+    assert_eq!(sleep_clock.now().timestamp_millis(), 1_765_900_001_000);
+
+    let cancel_clock = FakeClock::at(1_765_900_000);
+    let cancel_stop = Arc::new(AtomicBool::new(false));
+    let cancel_cb = Arc::clone(&cancel_stop);
+    *cancel_clock.on_sleep.borrow_mut() = Some(Box::new(move |n, _| {
+        if n == 1 {
+            cancel_cb.store(true, Ordering::Release);
+        }
+    }));
+    sleep_poll(&cancel_clock, 1, &cancel_stop);
+    assert_eq!(cancel_clock.sleeps.get(), 1);
 
     // 6. own_sender omitted from gate_config.minds still counts toward MIND_RUN_BACKSTOP.
     let dir = tempfile::tempdir().unwrap();
@@ -1456,4 +1526,267 @@ fn hydrogen_driver_stop_ladder_stewardship_cache_and_event_cap() {
     assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
     assert_eq!(seed.calls.get(), 0);
     assert_eq!(chat_handle.acks(), vec![5]);
+}
+
+#[test]
+fn hydrogen_driver_resume_failure_ladder_and_flush_failure_bounds() {
+    // 1. Live-child failure + resumed failures WITH saw_init do not reset conversation_id;
+    //    only MAX_RESUME_FAILURES_BEFORE_RESET (3) resumed failures without init clear it.
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.max_flush_failures = 2;
+    let t0_s = 1_766_000_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+
+    let (chat, chat_handle) = MockChat::new();
+    let w1 = delivery(1, "#swarm:gamecult.org", "$r1", "@meta:gamecult.org", t0_ms + 1000, "wake 1", Some(Basis::Tag));
+    let w2 = delivery(2, "#swarm:gamecult.org", "$r2", "@meta:gamecult.org", t0_ms + 2000, "wake 2", Some(Basis::Tag));
+    // Poll 1: w1 succeeds -> cid-live.
+    chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![w1], tail: None, tail_gaps: vec![] });
+    // Poll 2..8: w2 fails on live child (turn 2, saw_init=false), then 3 resumed fails WITH init,
+    // then 2 resumed fails WITHOUT init (cid-live must still survive!), then 3rd resumed fail WITHOUT init (clears cid-live!).
+    for _ in 0..7 {
+        chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![w2.clone()], tail: None, tail_gaps: vec![] });
+    }
+
+    let engine = Arc::new(Mutex::new(Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap()));
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED-RESUME");
+    let clock = FakeClock::at(t0_s);
+    let stop = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
+
+    let spawner = ScriptedSpawner::new();
+    // Child 1: turn 1 succeeds with cid-live; turn 2 (same live child) fails without init.
+    spawner.push_child(ScriptedChild {
+        turns: VecDeque::from([
+            ScriptedTurn {
+                lines: vec![
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-live"}"#.into()),
+                    ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                ],
+                on_write: None,
+            },
+            ScriptedTurn {
+                lines: vec![ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into())],
+                on_write: None,
+            },
+        ]),
+        current: VecDeque::new(),
+        writes: Arc::new(Mutex::new(Vec::new())),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+    // Next 3 resumed children fail AFTER init (saw_init=true -> never reset!).
+    for _ in 0..3 {
+        spawner.push_child(ScriptedChild {
+            turns: VecDeque::from([ScriptedTurn {
+                lines: vec![
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-live"}"#.into()),
+                    ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into()),
+                ],
+                on_write: None,
+            }]),
+            current: VecDeque::new(),
+            writes: Arc::new(Mutex::new(Vec::new())),
+            closed: Arc::new(Mutex::new(false)),
+            stops: Arc::new(Mutex::new(Vec::new())),
+            eof_on_close: true,
+        });
+    }
+    // Next 2 resumed children fail WITHOUT init: after the 2nd, cid-live must still be present!
+    let state_file = cfg.state_dir.join(SESSION_FILE);
+    for _ in 0..2 {
+        spawner.push_child(ScriptedChild {
+            turns: VecDeque::from([ScriptedTurn {
+                lines: vec![ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into())],
+                on_write: None,
+            }]),
+            current: VecDeque::new(),
+            writes: Arc::new(Mutex::new(Vec::new())),
+            closed: Arc::new(Mutex::new(false)),
+            stops: Arc::new(Mutex::new(Vec::new())),
+            eof_on_close: true,
+        });
+    }
+    // 3rd resumed child without init fails -> clears cid-live, and 8th poll reseeds fresh!
+    let sf_check = state_file.clone();
+    spawner.push_child(ScriptedChild {
+        turns: VecDeque::from([ScriptedTurn {
+            lines: vec![ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into())],
+            on_write: Some(Box::new(move |_| {
+                let st: SessionState = serde_json::from_str(&fs::read_to_string(&sf_check).unwrap()).unwrap();
+                assert_eq!(st.conversation_id.as_deref(), Some("cid-live"), "must not clear before 3rd resume failure");
+            })),
+        }]),
+        current: VecDeque::new(),
+        writes: Arc::new(Mutex::new(Vec::new())),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+    spawner.push_child(ScriptedChild {
+        turns: VecDeque::from([ScriptedTurn {
+            lines: vec![
+                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-fresh"}"#.into()),
+                ChildRead::Line(
+                    r#"{"event":"step_update","state":"DONE","step_type":"model","subagent_info":null,"usage":{"input_tokens":160000,"cache_read_tokens":0,"output_tokens":0}}"#
+                        .into(),
+                ),
+                ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+            ],
+            on_write: None,
+        }]),
+        current: VecDeque::new(),
+        writes: Arc::new(Mutex::new(Vec::new())),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+    // Ceiling flush fails twice (max_flush_failures = 2) -> clears immediately on 2nd failure!
+    let stop_after_flush = Arc::clone(&stop);
+    let mut flush_calls = 0usize;
+    struct TwoFlushFailsSpawner {
+        inner: ScriptedSpawner,
+        flushes: std::cell::Cell<usize>,
+        stop_after: Arc<AtomicBool>,
+    }
+    impl AgySpawner for TwoFlushFailsSpawner {
+        fn spawn(&self, spec: &SandboxSpec) -> Result<Box<dyn AgyChild>> {
+            if !self.inner.spawns.borrow().is_empty() {
+                return self.inner.spawn(spec);
+            }
+            let n = self.flushes.get() + 1;
+            self.flushes.set(n);
+            if n == 1 {
+                // First flush fails inside turn -> flush_failures = 1 (not cleared yet).
+                return Ok(Box::new(ScriptedChild {
+                    turns: VecDeque::from([ScriptedTurn {
+                        lines: vec![ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into())],
+                        on_write: None,
+                    }]),
+                    current: VecDeque::new(),
+                    writes: Arc::new(Mutex::new(Vec::new())),
+                    closed: Arc::new(Mutex::new(false)),
+                    stops: Arc::new(Mutex::new(Vec::new())),
+                    eof_on_close: true,
+                }));
+            }
+            // Second flush fails on spawn -> flush_failures == 2 == max_flush_failures -> clears immediately!
+            self.stop_after.store(true, Ordering::Release);
+            bail!("flush spawn boom")
+        }
+    }
+    let _ = flush_calls;
+    let wrapped_spawner = TwoFlushFailsSpawner {
+        inner: spawner,
+        flushes: std::cell::Cell::new(0),
+        stop_after: stop_after_flush,
+    };
+
+    let organs = Organs {
+        engine: &engine,
+        mind: None,
+        brake: &brake,
+        seed: &seed,
+        spawner: &wrapped_spawner,
+        clock: &clock,
+    };
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    assert_eq!(seed.calls.get(), 2);
+    let st: SessionState = serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(st.conversation_id, None, "must clear immediately on reaching max_flush_failures");
+    assert!(!st.needs_flush);
+
+    // Also test TurnOutcome::Failed clearing immediately on max_flush_failures without a second loop.
+    let mut sess = SessionState {
+        instance: "nibu".into(),
+        conversation_id: Some("cid-f".into()),
+        context_tokens: 160_000,
+        last_turn_at_unix_ms: Some(t0_ms),
+        needs_flush: true,
+        flush_failures: 1,
+        daily_turns: DailyTurns { utc_day: "2026-12-09".into(), count: 1 },
+        handled_events: vec![],
+    };
+    let prepared = prepare_home_and_oauth(&cfg.state_dir, None).unwrap();
+    let fail_spawner = ScriptedSpawner::new();
+    fail_spawner.push_child(ScriptedChild {
+        turns: VecDeque::from([ScriptedTurn {
+            lines: vec![ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into())],
+            on_write: None,
+        }]),
+        current: VecDeque::new(),
+        writes: Arc::new(Mutex::new(Vec::new())),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+    let mut child_slot: Option<Box<dyn AgyChild>> = None;
+    let organs_fail = Organs {
+        engine: &engine,
+        mind: None,
+        brake: &brake,
+        seed: &seed,
+        spawner: &fail_spawner,
+        clock: &clock,
+    };
+    let stop_never = AtomicBool::new(false);
+    assert!(maybe_flush(&cfg, &organs_fail, &prepared, &state_file, &mut sess, &mut child_slot, &stop_never).unwrap().is_none());
+    assert_eq!(sess.conversation_id, None);
+    assert!(!sess.needs_flush);
+}
+
+#[cfg(unix)]
+#[test]
+fn bwrap_spawner_writes_stdin_closes_eof_and_signals_process_group() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("fake-bwrap.sh");
+    // Ignore bwrap argv, echo one stdin line, report EOF when stdin closes, then wait to be signaled.
+    fs::write(
+        &script,
+        "#!/bin/sh\nIFS= read -r line || exit 1\nprintf 'got:%s\\n' \"$line\"\nwhile IFS= read -r _; do :; done\nprintf 'eof-seen\\n'\nsleep 30\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let spec = SandboxSpec {
+        instance: Slug("nibu".into()),
+        huginn_endpoint: "rudp://10.77.0.1:18878".into(),
+        huginn_session: "nibu-hydrogen".into(),
+        model: DEFAULT_MODEL.into(),
+        conversation_id: None,
+        agy_home: dir.path().join("agy-home"),
+        work_dir: dir.path().join("work"),
+        socket_dir: dir.path().join("sock"),
+        agy_program: "agy".into(),
+        path_env: SANDBOX_PATH.into(),
+    };
+    let spawner = BwrapSpawner::new(&script);
+    let mut child = spawner.spawn(&spec).unwrap();
+    child.write_line("hello-bwrap").unwrap();
+    assert_eq!(
+        child.next(Duration::from_secs(2)),
+        ChildRead::Line("got:hello-bwrap".into())
+    );
+    child.close_input();
+    assert_eq!(
+        child.next(Duration::from_secs(2)),
+        ChildRead::Line("eof-seen".into())
+    );
+    assert!(child.stop(ChildStop::Terminate));
+    let mut saw_exit = false;
+    for _ in 0..20 {
+        match child.next(Duration::from_millis(200)) {
+            ChildRead::Exited(_) | ChildRead::Eof => {
+                saw_exit = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_exit, "BwrapChild::stop must signal and terminate child process group");
 }

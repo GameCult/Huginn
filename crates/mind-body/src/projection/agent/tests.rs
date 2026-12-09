@@ -421,6 +421,9 @@ fn two_executors_may_not_define_one_tool() {
     let agent = Agent { model: &model, session: &rig.session, executors: &executors, ledger: &rig.ledger, bounds: &rig.bounds, clock: &clock };
     assert!(step(&agent, &Wake { id: "w", wake: "w", opening: "", first: true, instructions: "i", input: "x", fresh: "" }).is_err());
     assert!(step(&Agent { executors: &[&first], ..agent }, &Wake { id: "w", wake: "w", opening: "", first: true, instructions: "i", input: " ", fresh: "" }).is_err());
+    assert!(step(&Agent { executors: &[&first], ..agent }, &Wake { id: "w", wake: "w", opening: "OPEN", first: false, instructions: "i", input: " ", fresh: "" }).is_err());
+    let ok_model = Script::new(vec![ends("Ok.", small())]);
+    assert!(step(&Agent { model: &ok_model, executors: &[&first], ..agent }, &Wake { id: "w", wake: "w", opening: "OPEN", first: true, instructions: "i", input: " ", fresh: "" }).is_ok());
 }
 
 #[test]

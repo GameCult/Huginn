@@ -663,4 +663,13 @@ mod tests {
             assert!(parse_args_and_env(&[], &env_fn).is_err(), "expected missing {missing} error");
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_signal_handler_sets_stop_flag() {
+        STOP.store(false, Ordering::Release);
+        handle_stop_signal(libc::SIGTERM);
+        assert!(STOP.load(Ordering::Acquire));
+        STOP.store(false, Ordering::Release);
+    }
 }

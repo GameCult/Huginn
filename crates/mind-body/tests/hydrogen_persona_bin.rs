@@ -30,6 +30,23 @@ fn mind_persona_hydrogen_binary_usage_and_misconfigured_exit() {
         "{}",
         text(&missing.stderr)
     );
+
+    let missing_key = run_bin(
+        &[
+            ("EUREKA_INSTANCE", "nibu"),
+            ("HUGINN_ENDPOINT", "rudp://127.0.0.1:18878"),
+            ("STATE_DIRECTORY", "/tmp/state"),
+            ("BIFROST_CHAT_ENDPOINT", "rudp://127.0.0.1:17884"),
+            ("BIFROST_CHAT_KEY_FILE", ""),
+        ],
+        &[],
+    );
+    assert_eq!(missing_key.status.code(), Some(2), "{}", text(&missing_key.stderr));
+    assert!(
+        text(&missing_key.stderr).contains("BIFROST_CHAT_KEY_FILE is not set"),
+        "{}",
+        text(&missing_key.stderr)
+    );
 }
 
 #[cfg(unix)]
