@@ -824,7 +824,7 @@ fn run_turn<C: Chat>(
     let timeout_s = i64::try_from(config.turn_timeout_s).unwrap_or(i64::MAX);
     let deadline = organs.clock.now() + ChronoDuration::seconds(timeout_s);
     let mut saw_init = false;
-    let mut last_usage: (u64, u64, u64) = (0, 0, 0);
+    let mut last_usage: Option<(u64, u64, u64)> = None;
     let mut exited_at: Option<(DateTime<Utc>, Option<i32>)> = None;
 
     loop {
@@ -853,7 +853,7 @@ fn run_turn<C: Chat>(
                     output_tokens,
                 } => {
                     session.context_tokens = context_tokens;
-                    last_usage = (input_tokens, cache_read_tokens, output_tokens);
+                    last_usage = Some((input_tokens, cache_read_tokens, output_tokens));
                     save_session(session_path, session)?;
                 }
                 StreamEvent::Result {
@@ -869,10 +869,16 @@ fn run_turn<C: Chat>(
                         save_session(session_path, session)?;
                     }
                     if success {
-                        eprintln!(
-                            "mind-persona-hydrogen: turn ok context={} input={} cache_read={} output={}",
-                            session.context_tokens, last_usage.0, last_usage.1, last_usage.2
-                        );
+                        match last_usage {
+                            Some((input, cache_read, output)) => eprintln!(
+                                "mind-persona-hydrogen: turn ok context={} input={input} cache_read={cache_read} output={output}",
+                                session.context_tokens
+                            ),
+                            None => eprintln!(
+                                "mind-persona-hydrogen: turn ok context={} step_usage=none",
+                                session.context_tokens
+                            ),
+                        }
                         return Ok(TurnOutcome::Success);
                     }
                     return Ok(TurnOutcome::Failed {
@@ -938,12 +944,12 @@ pub(crate) enum StreamEvent {
 
 /// Parses one `agy` `stream-json` line.
 ///
-/// Reads `step_update` and `result` payloads from their nested `agy` envelope
-/// objects (`val["step_update"]` and `val["result"]`). Updates context occupancy
-/// strictly on `step_update` where `state == "DONE"`, `step_type != "checkpoint"`,
-/// `subagent_info` is absent/null, and `usage` is an object
-/// (`input_tokens + cache_read_tokens + output_tokens`), ignoring cumulative
-/// `result.usage`.
+/// Reads `step_update` and `result` payloads strictly from their nested `agy`
+/// envelope objects (`val["step_update"]` and `val["result"]`). Updates context
+/// occupancy strictly on `step_update` where `state == "DONE"`,
+/// `step_type != "checkpoint"`, `subagent_info` is absent/null, and `usage` is an
+/// object summing to `> 0` (`input_tokens + cache_read_tokens + output_tokens`),
+/// ignoring cumulative `result.usage`.
 pub(crate) fn parse_stream_line(line: &str) -> StreamEvent {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -977,13 +983,18 @@ pub(crate) fn parse_stream_line(line: &str) -> StreamEvent {
                 let input_tokens = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                 let cache_read_tokens = usage.get("cache_read_tokens").and_then(Value::as_u64).unwrap_or(0);
                 let output_tokens = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                StreamEvent::StepDoneUsage {
-                    context_tokens: input_tokens
-                        .saturating_add(cache_read_tokens)
-                        .saturating_add(output_tokens),
-                    input_tokens,
-                    cache_read_tokens,
-                    output_tokens,
+                let context_tokens = input_tokens
+                    .saturating_add(cache_read_tokens)
+                    .saturating_add(output_tokens);
+                if context_tokens > 0 {
+                    StreamEvent::StepDoneUsage {
+                        context_tokens,
+                        input_tokens,
+                        cache_read_tokens,
+                        output_tokens,
+                    }
+                } else {
+                    StreamEvent::Other
                 }
             } else {
                 StreamEvent::Other
@@ -998,7 +1009,6 @@ pub(crate) fn parse_stream_line(line: &str) -> StreamEvent {
                 .to_string();
             let conversation_id = result
                 .and_then(|r| r.get("conversation_id"))
-                .or_else(|| val.get("conversation_id"))
                 .and_then(Value::as_str)
                 .map(str::to_string);
             StreamEvent::Result {

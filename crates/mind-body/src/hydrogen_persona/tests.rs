@@ -648,6 +648,29 @@ fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
             status: "SUCCESS".into(),
         }
     );
+    assert_eq!(
+        parse_stream_line(
+            r#"{"event":"result","result":{"conversation_id":"ed3662fa-b3af-4ba8-ab5c-452aca5bf18c","status":"ERROR","response":"","error":"upstream timeout","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"finished_reason":"error"}}"#
+        ),
+        StreamEvent::Result {
+            success: false,
+            conversation_id: Some("ed3662fa-b3af-4ba8-ab5c-452aca5bf18c".into()),
+            status: "ERROR".into(),
+        }
+    );
+    // Empty or all-zero usage on step_update must not emit StepDoneUsage or zero out context_tokens.
+    assert_eq!(
+        parse_stream_line(
+            r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"user_input","subagent_info":null,"usage":{}}}"#
+        ),
+        StreamEvent::Other
+    );
+    assert_eq!(
+        parse_stream_line(
+            r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","subagent_info":null,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0}}}"#
+        ),
+        StreamEvent::Other
+    );
     // Flat (non-nested) step_update and result lines are rejected (no compatibility fallback).
     assert_eq!(
         parse_stream_line(
@@ -661,7 +684,7 @@ fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
         ),
         StreamEvent::Result {
             success: false,
-            conversation_id: Some("flat-cid".into()),
+            conversation_id: None,
             status: "UNKNOWN".into(),
         }
     );
@@ -744,7 +767,23 @@ fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
             lines: vec![
                 ChildRead::Line(r#"{"event":"init","conversation_id":"c-reseeded","init":{"model":"gemini-4-hydrogen-medium"}}"#.into()),
                 ChildRead::Line(
+                    r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"user_input","subagent_info":null}}"#
+                        .into(),
+                ),
+                ChildRead::Line(
+                    r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":500,"cache_read_tokens":100,"output_tokens":25}}}"#
+                        .into(),
+                ),
+                ChildRead::Line(
+                    r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","subagent_info":null}}"#
+                        .into(),
+                ),
+                ChildRead::Line(
                     r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":2000,"cache_read_tokens":0,"output_tokens":500}}}"#
+                        .into(),
+                ),
+                ChildRead::Line(
+                    r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","subagent_info":null,"usage":{}}}"#
                         .into(),
                 ),
                 ChildRead::Line(r#"{"event":"result","result":{"conversation_id":"c-reseeded","status":"SUCCESS","usage":{"input_tokens":999999,"cache_read_tokens":0,"output_tokens":1}}}"#.into()),
