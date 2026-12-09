@@ -1628,28 +1628,34 @@ fn hydrogen_driver_resume_failure_ladder_and_flush_failure_bounds() {
         eof_on_close: true,
     });
     spawner.push_child(ScriptedChild {
-        turns: VecDeque::from([ScriptedTurn {
-            lines: vec![
-                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-fresh"}"#.into()),
-                ChildRead::Line(
-                    r#"{"event":"step_update","state":"DONE","step_type":"model","subagent_info":null,"usage":{"input_tokens":160000,"cache_read_tokens":0,"output_tokens":0}}"#
-                        .into(),
-                ),
-                ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
-            ],
-            on_write: None,
-        }]),
+        turns: VecDeque::from([
+            ScriptedTurn {
+                lines: vec![
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-fresh"}"#.into()),
+                    ChildRead::Line(
+                        r#"{"event":"step_update","state":"DONE","step_type":"model","subagent_info":null,"usage":{"input_tokens":160000,"cache_read_tokens":0,"output_tokens":0}}"#
+                            .into(),
+                    ),
+                    ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                ],
+                on_write: None,
+            },
+            // Flush #1 runs on the live child and fails (flush_failures = 1, not cleared yet).
+            ScriptedTurn {
+                lines: vec![ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into())],
+                on_write: None,
+            },
+        ]),
         current: VecDeque::new(),
         writes: Arc::new(Mutex::new(Vec::new())),
         closed: Arc::new(Mutex::new(false)),
         stops: Arc::new(Mutex::new(Vec::new())),
         eof_on_close: true,
     });
-    // Ceiling flush fails twice (max_flush_failures = 2) -> clears immediately on 2nd failure!
+    // Flush #2 spawns a new child and fails on spawn (flush_failures == 2 == max_flush_failures -> clears immediately!).
     let stop_after_flush = Arc::clone(&stop);
     struct TwoFlushFailsSpawner {
         inner: ScriptedSpawner,
-        flushes: std::cell::Cell<usize>,
         stop_after: Arc<AtomicBool>,
     }
     impl AgySpawner for TwoFlushFailsSpawner {
@@ -1657,30 +1663,12 @@ fn hydrogen_driver_resume_failure_ladder_and_flush_failure_bounds() {
             if !self.inner.spawns.borrow().is_empty() {
                 return self.inner.spawn(spec);
             }
-            let n = self.flushes.get() + 1;
-            self.flushes.set(n);
-            if n == 1 {
-                // First flush fails inside turn -> flush_failures = 1 (not cleared yet).
-                return Ok(Box::new(ScriptedChild {
-                    turns: VecDeque::from([ScriptedTurn {
-                        lines: vec![ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into())],
-                        on_write: None,
-                    }]),
-                    current: VecDeque::new(),
-                    writes: Arc::new(Mutex::new(Vec::new())),
-                    closed: Arc::new(Mutex::new(false)),
-                    stops: Arc::new(Mutex::new(Vec::new())),
-                    eof_on_close: true,
-                }));
-            }
-            // Second flush fails on spawn -> flush_failures == 2 == max_flush_failures -> clears immediately!
             self.stop_after.store(true, Ordering::Release);
             bail!("flush spawn boom")
         }
     }
     let wrapped_spawner = TwoFlushFailsSpawner {
         inner: spawner,
-        flushes: std::cell::Cell::new(0),
         stop_after: stop_after_flush,
     };
 
