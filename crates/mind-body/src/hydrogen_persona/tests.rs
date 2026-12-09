@@ -902,6 +902,7 @@ fn hydrogen_driver_daily_turn_cap_brake_isolation_and_sigterm() {
     });
 
     // Mid-turn stop signal cleanly stops running child via close_input + stop ladder.
+    cfg.daily_turn_cap = 10;
     let stop_mid = Arc::new(AtomicBool::new(false));
     chat_handle.stop_on_empty(Arc::clone(&stop_mid), 2);
     let stops_recorded = Arc::new(Mutex::new(Vec::new()));
