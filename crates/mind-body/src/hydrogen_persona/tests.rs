@@ -450,8 +450,8 @@ fn hydrogen_driver_bootstrap_resume_and_waking_batch() {
     spawner.push_child(ScriptedChild {
         turns: VecDeque::from([ScriptedTurn {
             lines: vec![
-                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-1"}"#.into()),
-                ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into()),
+                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-1","init":{"model":"gemini-4-hydrogen-medium"}}"#.into()),
+                ChildRead::Line(r#"{"event":"result","result":{"conversation_id":"cid-1","status":"ERROR"}}"#.into()),
             ],
             on_write: None,
         }]),
@@ -468,12 +468,12 @@ fn hydrogen_driver_bootstrap_resume_and_waking_batch() {
     spawner.push_child(ScriptedChild {
         turns: VecDeque::from([ScriptedTurn {
             lines: vec![
-                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-1"}"#.into()),
+                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-1","init":{"model":"gemini-4-hydrogen-medium"}}"#.into()),
                 ChildRead::Line(
-                    r#"{"event":"step_update","state":"DONE","step_type":"model","subagent_info":null,"usage":{"input_tokens":100,"cache_read_tokens":50,"output_tokens":20}}"#
+                    r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":100,"cache_read_tokens":50,"output_tokens":20}}}"#
                         .into(),
                 ),
-                ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                ChildRead::Line(r#"{"event":"result","result":{"conversation_id":"cid-1","status":"SUCCESS"}}"#.into()),
             ],
             on_write: Some(Box::new(move |_| {
                 let mut g = eng_for_turn.lock().unwrap();
@@ -562,7 +562,7 @@ fn hydrogen_driver_bootstrap_resume_and_waking_batch() {
         turns: VecDeque::from([ScriptedTurn {
             lines: vec![
                 ChildRead::Line(r#"{"event":"init","conversation_id":"cid-1"}"#.into()),
-                ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
             ],
             on_write: None,
         }]),
@@ -589,47 +589,80 @@ fn hydrogen_driver_bootstrap_resume_and_waking_batch() {
 
 #[test]
 fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
-    // 1. Stream-json parser rules.
+    // 1. Stream-json parser rules (real agy 1.5.26 nested wire envelope).
     assert_eq!(
-        parse_stream_line(r#"{"event":"init","conversation_id":"c-99"}"#),
+        parse_stream_line(
+            r#"{"event":"init","conversation_id":"ed3662fa-b3af-4ba8-ab5c-452aca5bf18c","init":{"model":"gemini-4-hydrogen-medium","cwd":"/home/gamecultadmin","permission_mode":"always-proceed"}}"#
+        ),
         StreamEvent::Init {
-            conversation_id: "c-99".into()
+            conversation_id: "ed3662fa-b3af-4ba8-ab5c-452aca5bf18c".into()
         }
     );
     assert_eq!(
         parse_stream_line(
-            r#"{"event":"step_update","state":"DONE","step_type":"model","subagent_info":null,"usage":{"input_tokens":100000,"cache_read_tokens":50000,"output_tokens":5000}}"#
+            r#"{"event":"step_update","step_update":{"conversation_id":"ed3662fa-b3af-4ba8-ab5c-452aca5bf18c","step_index":6,"state":"DONE","step_type":"agent_response","text_delta":"\n","duration_seconds":1.127109334,"usage":{"input_tokens":2139,"output_tokens":9,"thinking_tokens":7,"cache_read_tokens":8014,"total_tokens":2148}}}"#
         ),
         StreamEvent::StepDoneUsage {
-            context_tokens: 155_000
+            context_tokens: 10_162,
+            input_tokens: 2_139,
+            cache_read_tokens: 8_014,
+            output_tokens: 9,
         }
     );
     assert_eq!(
         parse_stream_line(
-            r#"{"event":"step_update","state":"DONE","step_type":"checkpoint","subagent_info":null,"usage":{"input_tokens":999,"cache_read_tokens":0,"output_tokens":1}}"#
+            r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":100000,"cache_read_tokens":50000,"output_tokens":5000}}}"#
+        ),
+        StreamEvent::StepDoneUsage {
+            context_tokens: 155_000,
+            input_tokens: 100_000,
+            cache_read_tokens: 50_000,
+            output_tokens: 5_000,
+        }
+    );
+    assert_eq!(
+        parse_stream_line(
+            r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"checkpoint","subagent_info":null,"usage":{"input_tokens":999,"cache_read_tokens":0,"output_tokens":1}}}"#
         ),
         StreamEvent::Other
     );
     assert_eq!(
         parse_stream_line(
-            r#"{"event":"step_update","state":"DONE","step_type":"model","subagent_info":{"id":"sub"},"usage":{"input_tokens":999,"cache_read_tokens":0,"output_tokens":1}}"#
+            r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":{"id":"sub"},"usage":{"input_tokens":999,"cache_read_tokens":0,"output_tokens":1}}}"#
         ),
         StreamEvent::Other
     );
     assert_eq!(
         parse_stream_line(
-            r#"{"event":"step_update","state":"RUNNING","step_type":"model","subagent_info":null,"usage":{"input_tokens":999,"cache_read_tokens":0,"output_tokens":1}}"#
+            r#"{"event":"step_update","step_update":{"state":"RUNNING","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":999,"cache_read_tokens":0,"output_tokens":1}}}"#
         ),
         StreamEvent::Other
     );
     assert_eq!(
         parse_stream_line(
-            r#"{"event":"result","status":"SUCCESS","usage":{"input_tokens":999999,"cache_read_tokens":0,"output_tokens":1}}"#
+            r#"{"event":"result","result":{"conversation_id":"ed3662fa-b3af-4ba8-ab5c-452aca5bf18c","status":"SUCCESS","response":"done\n","duration_seconds":35.358478969,"num_turns":2,"usage":{"input_tokens":14251,"output_tokens":85,"thinking_tokens":41,"cache_read_tokens":15800,"total_tokens":14336}}}"#
         ),
         StreamEvent::Result {
             success: true,
-            conversation_id: None,
+            conversation_id: Some("ed3662fa-b3af-4ba8-ab5c-452aca5bf18c".into()),
             status: "SUCCESS".into(),
+        }
+    );
+    // Flat (non-nested) step_update and result lines are rejected (no compatibility fallback).
+    assert_eq!(
+        parse_stream_line(
+            r#"{"event":"step_update","state":"DONE","step_type":"model","subagent_info":null,"usage":{"input_tokens":100,"cache_read_tokens":50,"output_tokens":20}}"#
+        ),
+        StreamEvent::Other
+    );
+    assert_eq!(
+        parse_stream_line(
+            r#"{"event":"result","status":"SUCCESS","conversation_id":"flat-cid","usage":{"input_tokens":999999,"cache_read_tokens":0,"output_tokens":1}}"#
+        ),
+        StreamEvent::Result {
+            success: false,
+            conversation_id: Some("flat-cid".into()),
+            status: "UNKNOWN".into(),
         }
     );
 
@@ -685,17 +718,17 @@ fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
         turns: VecDeque::from([
             ScriptedTurn {
                 lines: vec![
-                    ChildRead::Line(r#"{"event":"init","conversation_id":"c-ceiling"}"#.into()),
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"c-ceiling","init":{"model":"gemini-4-hydrogen-medium"}}"#.into()),
                     ChildRead::Line(
-                        r#"{"event":"step_update","state":"DONE","step_type":"model","subagent_info":null,"usage":{"input_tokens":100000,"cache_read_tokens":50000,"output_tokens":5000}}"#
+                        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":100000,"cache_read_tokens":50000,"output_tokens":5000}}}"#
                             .into(),
                     ),
-                    ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                    ChildRead::Line(r#"{"event":"result","result":{"conversation_id":"c-ceiling","status":"SUCCESS","usage":{"input_tokens":999999,"cache_read_tokens":0,"output_tokens":1}}}"#.into()),
                 ],
                 on_write: None,
             },
             ScriptedTurn {
-                lines: vec![ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into())],
+                lines: vec![ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())],
                 on_write: None,
             },
         ]),
@@ -709,12 +742,12 @@ fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
     spawner.push_child(ScriptedChild {
         turns: VecDeque::from([ScriptedTurn {
             lines: vec![
-                ChildRead::Line(r#"{"event":"init","conversation_id":"c-reseeded"}"#.into()),
+                ChildRead::Line(r#"{"event":"init","conversation_id":"c-reseeded","init":{"model":"gemini-4-hydrogen-medium"}}"#.into()),
                 ChildRead::Line(
-                    r#"{"event":"step_update","state":"DONE","step_type":"model","subagent_info":null,"usage":{"input_tokens":2000,"cache_read_tokens":0,"output_tokens":500}}"#
+                    r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":2000,"cache_read_tokens":0,"output_tokens":500}}}"#
                         .into(),
                 ),
-                ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                ChildRead::Line(r#"{"event":"result","result":{"conversation_id":"c-reseeded","status":"SUCCESS","usage":{"input_tokens":999999,"cache_read_tokens":0,"output_tokens":1}}}"#.into()),
             ],
             on_write: None,
         }]),
@@ -740,6 +773,12 @@ fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
     assert!(child1_writes.lock().unwrap()[1].contains("huginn persona"));
     assert_eq!(spawner.specs.borrow()[1].conversation_id, None);
     assert!(child2_writes.lock().unwrap()[0].contains("SEED-TEXT"));
+    let post_reseed_state: SessionState =
+        serde_json::from_str(&fs::read_to_string(cfg.state_dir.join(SESSION_FILE)).unwrap()).unwrap();
+    assert_eq!(
+        post_reseed_state.context_tokens, 2_500,
+        "cumulative result.usage must not overwrite step_update context_tokens"
+    );
 
     // 3. Idle flush after 86400s when needs_flush == true, and bounded flush failures force-clear.
     let stop3 = Arc::new(AtomicBool::new(false));
@@ -749,7 +788,7 @@ fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
     for _ in 0..3 {
         spawner3.push_child(ScriptedChild {
             turns: VecDeque::from([ScriptedTurn {
-                lines: vec![ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into())],
+                lines: vec![ChildRead::Line(r#"{"event":"result","result":{"status":"ERROR"}}"#.into())],
                 on_write: None,
             }]),
             current: VecDeque::new(),
@@ -837,17 +876,17 @@ fn hydrogen_driver_daily_turn_cap_brake_isolation_and_sigterm() {
         turns: VecDeque::from([
             ScriptedTurn {
                 lines: vec![
-                    ChildRead::Line(r#"{"event":"init","conversation_id":"c-cap"}"#.into()),
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"c-cap","init":{"model":"gemini-4-hydrogen-medium"}}"#.into()),
                     ChildRead::Line(
-                        r#"{"event":"step_update","state":"DONE","step_type":"model","subagent_info":null,"usage":{"input_tokens":155000,"cache_read_tokens":0,"output_tokens":0}}"#
+                        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":155000,"cache_read_tokens":0,"output_tokens":0}}}"#
                             .into(),
                     ),
-                    ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                    ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
                 ],
                 on_write: None,
             },
             ScriptedTurn {
-                lines: vec![ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into())],
+                lines: vec![ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())],
                 on_write: None,
             },
         ]),
@@ -861,7 +900,7 @@ fn hydrogen_driver_daily_turn_cap_brake_isolation_and_sigterm() {
         turns: VecDeque::from([ScriptedTurn {
             lines: vec![
                 ChildRead::Line(r#"{"event":"init","conversation_id":"c-nextday"}"#.into()),
-                ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
             ],
             on_write: None,
         }]),
@@ -1090,7 +1129,7 @@ fn hydrogen_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
         let script = dir.path().join("fake-agy.sh");
         fs::write(
             &script,
-            "#!/bin/sh\nIFS= read -r line || exit 1\nprintf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"real-sh-cid\"}'\nprintf '%s\\n' '{\"event\":\"step_update\",\"state\":\"DONE\",\"step_type\":\"model\",\"subagent_info\":null,\"usage\":{\"input_tokens\":50,\"cache_read_tokens\":10,\"output_tokens\":5}}'\nprintf '%s\\n' '{\"event\":\"result\",\"status\":\"SUCCESS\"}'\n",
+            "#!/bin/sh\nIFS= read -r line || exit 1\nprintf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"real-sh-cid\",\"init\":{\"model\":\"gemini-4-hydrogen-medium\"}}'\nprintf '%s\\n' '{\"event\":\"step_update\",\"step_update\":{\"state\":\"DONE\",\"step_type\":\"agent_response\",\"subagent_info\":null,\"usage\":{\"input_tokens\":50,\"cache_read_tokens\":10,\"output_tokens\":5}}}'\nprintf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"real-sh-cid\",\"status\":\"SUCCESS\"}}'\n",
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1318,7 +1357,7 @@ fn hydrogen_driver_oauth_mtime_seed_source_and_turn_recovery_edge_cases() {
                 ChildRead::Line(r#"{"event":"init","conversation_id":""}"#.into()),
                 ChildRead::Exited(Some(0)),
                 ChildRead::Timeout,
-                ChildRead::Line(r#"{"event":"result","status":"SUCCESS","conversation_id":""}"#.into()),
+                ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS","conversation_id":""}}"#.into()),
             ],
             on_write: None,
         }]),
@@ -1583,12 +1622,12 @@ fn hydrogen_driver_resume_failure_ladder_and_flush_failure_bounds() {
             ScriptedTurn {
                 lines: vec![
                     ChildRead::Line(r#"{"event":"init","conversation_id":"cid-live"}"#.into()),
-                    ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                    ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
                 ],
                 on_write: None,
             },
             ScriptedTurn {
-                lines: vec![ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into())],
+                lines: vec![ChildRead::Line(r#"{"event":"result","result":{"status":"ERROR"}}"#.into())],
                 on_write: None,
             },
         ]),
@@ -1604,7 +1643,7 @@ fn hydrogen_driver_resume_failure_ladder_and_flush_failure_bounds() {
             turns: VecDeque::from([ScriptedTurn {
                 lines: vec![
                     ChildRead::Line(r#"{"event":"init","conversation_id":"cid-live"}"#.into()),
-                    ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into()),
+                    ChildRead::Line(r#"{"event":"result","result":{"status":"ERROR"}}"#.into()),
                 ],
                 on_write: None,
             }]),
@@ -1620,7 +1659,7 @@ fn hydrogen_driver_resume_failure_ladder_and_flush_failure_bounds() {
     for _ in 0..2 {
         spawner.push_child(ScriptedChild {
             turns: VecDeque::from([ScriptedTurn {
-                lines: vec![ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into())],
+                lines: vec![ChildRead::Line(r#"{"event":"result","result":{"status":"ERROR"}}"#.into())],
                 on_write: None,
             }]),
             current: VecDeque::new(),
@@ -1634,7 +1673,7 @@ fn hydrogen_driver_resume_failure_ladder_and_flush_failure_bounds() {
     let sf_check = state_file.clone();
     spawner.push_child(ScriptedChild {
         turns: VecDeque::from([ScriptedTurn {
-            lines: vec![ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into())],
+            lines: vec![ChildRead::Line(r#"{"event":"result","result":{"status":"ERROR"}}"#.into())],
             on_write: Some(Box::new(move |_| {
                 let st: SessionState = serde_json::from_str(&fs::read_to_string(&sf_check).unwrap()).unwrap();
                 assert_eq!(st.conversation_id.as_deref(), Some("cid-live"), "must not clear before 3rd resume failure");
@@ -1650,18 +1689,18 @@ fn hydrogen_driver_resume_failure_ladder_and_flush_failure_bounds() {
         turns: VecDeque::from([
             ScriptedTurn {
                 lines: vec![
-                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-fresh"}"#.into()),
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-fresh","init":{"model":"gemini-4-hydrogen-medium"}}"#.into()),
                     ChildRead::Line(
-                        r#"{"event":"step_update","state":"DONE","step_type":"model","subagent_info":null,"usage":{"input_tokens":160000,"cache_read_tokens":0,"output_tokens":0}}"#
+                        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":160000,"cache_read_tokens":0,"output_tokens":0}}}"#
                             .into(),
                     ),
-                    ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                    ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
                 ],
                 on_write: None,
             },
             // Flush #1 runs on the live child and fails (flush_failures = 1, not cleared yet).
             ScriptedTurn {
-                lines: vec![ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into())],
+                lines: vec![ChildRead::Line(r#"{"event":"result","result":{"status":"ERROR"}}"#.into())],
                 on_write: None,
             },
         ]),
@@ -1720,7 +1759,7 @@ fn hydrogen_driver_resume_failure_ladder_and_flush_failure_bounds() {
     let fail_spawner = ScriptedSpawner::new();
     fail_spawner.push_child(ScriptedChild {
         turns: VecDeque::from([ScriptedTurn {
-            lines: vec![ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into())],
+            lines: vec![ChildRead::Line(r#"{"event":"result","result":{"status":"ERROR"}}"#.into())],
             on_write: None,
         }]),
         current: VecDeque::new(),
@@ -1943,7 +1982,7 @@ fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
         turns: VecDeque::from([ScriptedTurn {
             lines: vec![
                 ChildRead::Line(r#"{"event":"init","conversation_id":"cid-s1"}"#.into()),
-                ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into()),
+                ChildRead::Line(r#"{"event":"result","result":{"status":"ERROR"}}"#.into()),
             ],
             on_write: Some(Box::new(move |_| {
                 let mut g = eng_t1.lock().unwrap();
@@ -1965,12 +2004,12 @@ fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
         turns: VecDeque::from([
             ScriptedTurn {
                 lines: vec![
-                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-s1"}"#.into()),
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-s1","init":{"model":"gemini-4-hydrogen-medium"}}"#.into()),
                     ChildRead::Line(
-                        r#"{"event":"step_update","state":"DONE","step_type":"model","subagent_info":null,"usage":{"input_tokens":155000,"cache_read_tokens":0,"output_tokens":0}}"#
+                        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":155000,"cache_read_tokens":0,"output_tokens":0}}}"#
                             .into(),
                     ),
-                    ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                    ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
                 ],
                 on_write: Some(Box::new(move |_| {
                     *acks_check.lock().unwrap() = Some(chat_for_t1.acks());
@@ -1984,7 +2023,7 @@ fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
             },
             // Flush #1 runs on the live child right after Turn 2, calls Tail ($flush_tail), and FAILS.
             ScriptedTurn {
-                lines: vec![ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into())],
+                lines: vec![ChildRead::Line(r#"{"event":"result","result":{"status":"ERROR"}}"#.into())],
                 on_write: Some(Box::new(move |_| {
                     let mut g = eng_f1.lock().unwrap();
                     assert_eq!(g.handle(GateRequest::Tail { room: None }, t0_ms + 4_100).unwrap().exit, 0);
@@ -2000,7 +2039,7 @@ fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
     let eng_f2 = Arc::clone(&engine);
     spawner.push_child(ScriptedChild {
         turns: VecDeque::from([ScriptedTurn {
-            lines: vec![ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into())],
+            lines: vec![ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())],
             on_write: Some(Box::new(move |_| {
                 let mut g = eng_f2.lock().unwrap();
                 assert_eq!(g.handle(GateRequest::Pending { ack: false }, t0_ms + 5_100).unwrap().exit, 0);
@@ -2019,14 +2058,14 @@ fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
             ScriptedTurn {
                 lines: vec![
                     ChildRead::Line(r#"{"event":"init","conversation_id":"cid-post"}"#.into()),
-                    ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                    ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
                 ],
                 on_write: None,
             },
             ScriptedTurn {
                 lines: vec![
                     ChildRead::Line(r#"{"event":"init","conversation_id":"cid-post"}"#.into()),
-                    ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                    ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
                 ],
                 on_write: None,
             },
@@ -2132,7 +2171,7 @@ fn hydrogen_driver_open_floor_does_not_wake_on_public_human_chatter_or_other_min
         turns: VecDeque::from([ScriptedTurn {
             lines: vec![
                 ChildRead::Line(r#"{"event":"init","conversation_id":"cid-own"}"#.into()),
-                ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
             ],
             on_write: None,
         }]),
@@ -2227,18 +2266,18 @@ fn hydrogen_driver_persists_session_before_ack_on_success_at_flush_ceiling() {
         turns: VecDeque::from([
             ScriptedTurn {
                 lines: vec![
-                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-ack"}"#.into()),
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-ack","init":{"model":"gemini-4-hydrogen-medium"}}"#.into()),
                     ChildRead::Line(
-                        r#"{"event":"step_update","state":"DONE","step_type":"model","subagent_info":null,"usage":{"input_tokens":155000,"cache_read_tokens":0,"output_tokens":0}}"#
+                        r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":155000,"cache_read_tokens":0,"output_tokens":0}}}"#
                             .into(),
                     ),
-                    ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                    ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
                 ],
                 on_write: None,
             },
             // Ceiling flush runs right after Turn 1 despite transient ack error.
             ScriptedTurn {
-                lines: vec![ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into())],
+                lines: vec![ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())],
                 on_write: None,
             },
         ]),

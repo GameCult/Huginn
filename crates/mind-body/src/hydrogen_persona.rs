@@ -824,6 +824,7 @@ fn run_turn<C: Chat>(
     let timeout_s = i64::try_from(config.turn_timeout_s).unwrap_or(i64::MAX);
     let deadline = organs.clock.now() + ChronoDuration::seconds(timeout_s);
     let mut saw_init = false;
+    let mut last_usage: (u64, u64, u64) = (0, 0, 0);
     let mut exited_at: Option<(DateTime<Utc>, Option<i32>)> = None;
 
     loop {
@@ -845,8 +846,14 @@ fn run_turn<C: Chat>(
                         save_session(session_path, session)?;
                     }
                 }
-                StreamEvent::StepDoneUsage { context_tokens } => {
+                StreamEvent::StepDoneUsage {
+                    context_tokens,
+                    input_tokens,
+                    cache_read_tokens,
+                    output_tokens,
+                } => {
                     session.context_tokens = context_tokens;
+                    last_usage = (input_tokens, cache_read_tokens, output_tokens);
                     save_session(session_path, session)?;
                 }
                 StreamEvent::Result {
@@ -862,6 +869,10 @@ fn run_turn<C: Chat>(
                         save_session(session_path, session)?;
                     }
                     if success {
+                        eprintln!(
+                            "mind-persona-hydrogen: turn ok context={} input={} cache_read={} output={}",
+                            session.context_tokens, last_usage.0, last_usage.1, last_usage.2
+                        );
                         return Ok(TurnOutcome::Success);
                     }
                     return Ok(TurnOutcome::Failed {
@@ -912,6 +923,9 @@ pub(crate) enum StreamEvent {
     },
     StepDoneUsage {
         context_tokens: u64,
+        input_tokens: u64,
+        cache_read_tokens: u64,
+        output_tokens: u64,
     },
     Result {
         success: bool,
@@ -924,9 +938,11 @@ pub(crate) enum StreamEvent {
 
 /// Parses one `agy` `stream-json` line.
 ///
-/// Updates context occupancy strictly on `step_update` where `state == "DONE"`,
-/// `step_type != "checkpoint"`, `subagent_info` is absent/null, and `usage` is an
-/// object (`input_tokens + cache_read_tokens + output_tokens`), ignoring cumulative
+/// Reads `step_update` and `result` payloads from their nested `agy` envelope
+/// objects (`val["step_update"]` and `val["result"]`). Updates context occupancy
+/// strictly on `step_update` where `state == "DONE"`, `step_type != "checkpoint"`,
+/// `subagent_info` is absent/null, and `usage` is an object
+/// (`input_tokens + cache_read_tokens + output_tokens`), ignoring cumulative
 /// `result.usage`.
 pub(crate) fn parse_stream_line(line: &str) -> StreamEvent {
     let trimmed = line.trim();
@@ -950,29 +966,39 @@ pub(crate) fn parse_stream_line(line: &str) -> StreamEvent {
                 .to_string(),
         },
         Some("step_update") => {
-            let is_done = val.get("state").and_then(Value::as_str) == Some("DONE");
-            let is_checkpoint = val.get("step_type").and_then(Value::as_str) == Some("checkpoint");
-            let has_subagent = val.get("subagent_info").is_some_and(|v| !v.is_null());
-            let usage = val.get("usage").and_then(Value::as_object);
+            let Some(step) = val.get("step_update").and_then(Value::as_object) else {
+                return StreamEvent::Other;
+            };
+            let is_done = step.get("state").and_then(Value::as_str) == Some("DONE");
+            let is_checkpoint = step.get("step_type").and_then(Value::as_str) == Some("checkpoint");
+            let has_subagent = step.get("subagent_info").is_some_and(|v| !v.is_null());
+            let usage = step.get("usage").and_then(Value::as_object);
             if is_done && !is_checkpoint && !has_subagent && let Some(usage) = usage {
-                let input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let cache_read = usage.get("cache_read_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let output = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let input_tokens = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let cache_read_tokens = usage.get("cache_read_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let output_tokens = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
                 StreamEvent::StepDoneUsage {
-                    context_tokens: input.saturating_add(cache_read).saturating_add(output),
+                    context_tokens: input_tokens
+                        .saturating_add(cache_read_tokens)
+                        .saturating_add(output_tokens),
+                    input_tokens,
+                    cache_read_tokens,
+                    output_tokens,
                 }
             } else {
                 StreamEvent::Other
             }
         }
         Some("result") => {
-            let status = val
-                .get("status")
+            let result = val.get("result");
+            let status = result
+                .and_then(|r| r.get("status"))
                 .and_then(Value::as_str)
                 .unwrap_or("UNKNOWN")
                 .to_string();
-            let conversation_id = val
-                .get("conversation_id")
+            let conversation_id = result
+                .and_then(|r| r.get("conversation_id"))
+                .or_else(|| val.get("conversation_id"))
                 .and_then(Value::as_str)
                 .map(str::to_string);
             StreamEvent::Result {

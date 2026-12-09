@@ -212,7 +212,7 @@ fn fake_agy_script_invokes_real_mind_chat_over_gate_socket() {
     let script = dir.path().join("fake-agy.sh");
     fs::write(
         &script,
-        "#!/bin/sh\nset -e\nIFS= read -r line\n\"$MIND_CHAT_BIN\" status >\"$CHAT_OUT\"\n\"$MIND_CHAT_BIN\" say --room '#swarm:gamecult.org' --text 'hello via mind-chat' >>\"$CHAT_OUT\"\nprintf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"bin-cid-1\"}'\nprintf '%s\\n' '{\"event\":\"step_update\",\"state\":\"DONE\",\"step_type\":\"model\",\"subagent_info\":null,\"usage\":{\"input_tokens\":10,\"cache_read_tokens\":20,\"output_tokens\":3}}'\nprintf '%s\\n' '{\"event\":\"result\",\"status\":\"SUCCESS\"}'\n",
+        "#!/bin/sh\nset -e\nIFS= read -r line\n\"$MIND_CHAT_BIN\" status >\"$CHAT_OUT\"\n\"$MIND_CHAT_BIN\" say --room '#swarm:gamecult.org' --text 'hello via mind-chat' >>\"$CHAT_OUT\"\nprintf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"bin-cid-1\",\"init\":{\"model\":\"gemini-4-hydrogen-medium\"}}'\nprintf '%s\\n' '{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"bin-cid-1\",\"step_index\":1,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"subagent_info\":null,\"usage\":{\"input_tokens\":10,\"cache_read_tokens\":20,\"output_tokens\":3}}}'\nprintf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"bin-cid-1\",\"status\":\"SUCCESS\"}}'\n",
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
