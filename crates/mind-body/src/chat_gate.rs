@@ -2163,9 +2163,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(resent.exit, 0);
-        let resent_req = reloaded.chat.sent.borrow();
-        assert!(resent_req[0].resend);
-        assert_eq!(resent_req[0].pose.as_deref(), Some("hood-smug"));
+        {
+            let resent_req = reloaded.chat.sent.borrow();
+            assert!(resent_req[0].resend);
+            assert_eq!(resent_req[0].pose.as_deref(), Some("hood-smug"));
+        }
 
         // 4. Explicit pose on open_direct normalizes and forwards.
         reloaded.chat.open_replies.borrow_mut().push_back(Ok(ChatOpenDirectReceipt {
