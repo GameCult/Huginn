@@ -1814,15 +1814,43 @@ fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
         "first wake",
         Some(Basis::Tag),
     );
-    let w2 = delivery(
+    let w_other = delivery(
         2,
         "#swarm:gamecult.org",
-        "$tail_w2",
+        "$other2",
         "@meta:gamecult.org",
-        t0_ms + 2_000,
+        t0_ms + 2_500,
+        "unrelated wake after flush",
+        Some(Basis::Tag),
+    );
+    let w_future_fail = delivery(
+        3,
+        "#swarm:gamecult.org",
+        "$future_after_fail",
+        "@meta:gamecult.org",
+        t0_ms + 3_000,
         "arrived during failed turn",
         Some(Basis::Tag),
     );
+    let w_flush_tail = delivery(
+        4,
+        "#swarm:gamecult.org",
+        "$flush_tail",
+        "@meta:gamecult.org",
+        t0_ms + 4_000,
+        "arrived during failed flush",
+        Some(Basis::Tag),
+    );
+    let w_flush_pend = delivery(
+        5,
+        "#swarm:gamecult.org",
+        "$flush_pend",
+        "@meta:gamecult.org",
+        t0_ms + 5_000,
+        "arrived during succeeded flush",
+        Some(Basis::Tag),
+    );
+
     // Poll 1 delivers w1.
     chat_handle.push_pending(ChatPending {
         persona: "nibu".into(),
@@ -1830,7 +1858,7 @@ fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
         tail: None,
         tail_gaps: vec![],
     });
-    // During Turn 1, child calls Pending (sees w1) and Tail (sees $tail_w2).
+    // During Turn 1 (which fails), child calls Pending (sees w1) and Tail (sees $future_after_fail).
     chat_handle.push_pending(ChatPending {
         persona: "nibu".into(),
         deliveries: vec![w1.clone()],
@@ -1842,8 +1870,8 @@ fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
         deliveries: vec![],
         tail: Some(vec![TailLine {
             room: "#swarm:gamecult.org".into(),
-            event_id: "$tail_w2".into(),
-            at_unix_ms: t0_ms + 2_000,
+            event_id: "$future_after_fail".into(),
+            at_unix_ms: t0_ms + 3_000,
             sender: "@meta:gamecult.org".into(),
             form: Form::Message,
             basis: Some(Basis::Tag),
@@ -1852,10 +1880,47 @@ fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
         }]),
         tail_gaps: vec![],
     });
-    // Poll 2 delivers BOTH w1 and w2: Turn 1 failed so neither may be marked handled or acked!
+    // Poll 2 delivers only w1: Turn 1 failed so w1 is not marked handled or acked, and $future_after_fail must be discarded.
     chat_handle.push_pending(ChatPending {
         persona: "nibu".into(),
-        deliveries: vec![w1, w2],
+        deliveries: vec![w1],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    // Flush #1 (fails) calls Tail seeing $flush_tail.
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![],
+        tail: Some(vec![TailLine {
+            room: "#swarm:gamecult.org".into(),
+            event_id: "$flush_tail".into(),
+            at_unix_ms: t0_ms + 4_000,
+            sender: "@meta:gamecult.org".into(),
+            form: Form::Message,
+            basis: Some(Basis::Tag),
+            body: "arrived during failed flush".into(),
+            reply_to: ReplyLink::Absent,
+        }]),
+        tail_gaps: vec![],
+    });
+    // Flush #2 (succeeds) calls Pending seeing $flush_pend.
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![w_flush_pend.clone()],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    // Poll 3 delivers an unrelated waking message w_other -> Turn 3 succeeds (would sweep leaked client_shown if discard failed!).
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![w_other],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    // Poll 4 delivers all three events shown only during failed/flush turns: none may be skipped or acked early!
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![w_future_fail, w_flush_tail, w_flush_pend],
         tail: None,
         tail_gaps: vec![],
     });
@@ -1922,7 +1987,7 @@ fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
                 lines: vec![ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into())],
                 on_write: Some(Box::new(move |_| {
                     let mut g = eng_f1.lock().unwrap();
-                    assert_eq!(g.handle(GateRequest::Tail { room: None }, t0_ms + 3_100).unwrap().exit, 0);
+                    assert_eq!(g.handle(GateRequest::Tail { room: None }, t0_ms + 4_100).unwrap().exit, 0);
                 })),
             },
         ]),
@@ -1932,63 +1997,13 @@ fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
         stops: Arc::new(Mutex::new(Vec::new())),
         eof_on_close: true,
     });
-
-    // Trigger flush after Turn 2: Flush #1 called Tail ($flush_tail) and FAILED; Flush #2 calls Pending ($flush_pend) and SUCCEEDS.
-    // Neither flush turn may mark $flush_tail or $flush_pend as handled!
-    chat_handle.push_pending(ChatPending {
-        persona: "nibu".into(),
-        deliveries: vec![],
-        tail: Some(vec![TailLine {
-            room: "#swarm:gamecult.org".into(),
-            event_id: "$flush_tail".into(),
-            at_unix_ms: t0_ms + 3_000,
-            sender: "@meta:gamecult.org".into(),
-            form: Form::Message,
-            basis: Some(Basis::Tag),
-            body: "arrived during failed flush".into(),
-            reply_to: ReplyLink::Absent,
-        }]),
-        tail_gaps: vec![],
-    });
-    let w3 = delivery(
-        3,
-        "#swarm:gamecult.org",
-        "$flush_tail",
-        "@meta:gamecult.org",
-        t0_ms + 3_000,
-        "arrived during failed flush",
-        Some(Basis::Tag),
-    );
-    let w4 = delivery(
-        4,
-        "#swarm:gamecult.org",
-        "$flush_pend",
-        "@meta:gamecult.org",
-        t0_ms + 4_000,
-        "arrived during succeeded flush",
-        Some(Basis::Tag),
-    );
-    chat_handle.push_pending(ChatPending {
-        persona: "nibu".into(),
-        deliveries: vec![w4.clone()],
-        tail: None,
-        tail_gaps: vec![],
-    });
-    // Poll 3 after flush clears must still deliver BOTH w3 and w4 to a waking turn!
-    chat_handle.push_pending(ChatPending {
-        persona: "nibu".into(),
-        deliveries: vec![w3, w4],
-        tail: None,
-        tail_gaps: vec![],
-    });
-
     let eng_f2 = Arc::clone(&engine);
     spawner.push_child(ScriptedChild {
         turns: VecDeque::from([ScriptedTurn {
             lines: vec![ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into())],
             on_write: Some(Box::new(move |_| {
                 let mut g = eng_f2.lock().unwrap();
-                assert_eq!(g.handle(GateRequest::Pending { ack: false }, t0_ms + 4_100).unwrap().exit, 0);
+                assert_eq!(g.handle(GateRequest::Pending { ack: false }, t0_ms + 5_100).unwrap().exit, 0);
             })),
         }]),
         current: VecDeque::new(),
@@ -1997,6 +2012,22 @@ fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
         stops: Arc::new(Mutex::new(Vec::new())),
         eof_on_close: true,
     });
+    // Child 4 handles unrelated waking turn $other2 (Poll 3).
+    spawner.push_child(ScriptedChild {
+        turns: VecDeque::from([ScriptedTurn {
+            lines: vec![
+                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-post"}"#.into()),
+                ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+            ],
+            on_write: None,
+        }]),
+        current: VecDeque::new(),
+        writes: Arc::new(Mutex::new(Vec::new())),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+    // Child 5 handles all three deliveries from Poll 4.
     let writes_post_flush = Arc::new(Mutex::new(Vec::new()));
     spawner.push_child(ScriptedChild {
         turns: VecDeque::from([ScriptedTurn {
@@ -2026,12 +2057,12 @@ fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
 
     let t2_prompt = writes_t2.lock().unwrap()[0].clone();
     assert!(t2_prompt.contains("first wake"), "{t2_prompt}");
-    assert!(t2_prompt.contains("arrived during failed turn"), "{t2_prompt}");
 
     let post_prompt = writes_post_flush.lock().unwrap()[0].clone();
+    assert!(post_prompt.contains("arrived during failed turn"), "{post_prompt}");
     assert!(post_prompt.contains("arrived during failed flush"), "{post_prompt}");
     assert!(post_prompt.contains("arrived during succeeded flush"), "{post_prompt}");
-    assert_eq!(chat_handle.acks(), vec![2, 4]);
+    assert_eq!(chat_handle.acks(), vec![1, 2, 5]);
 }
 
 #[test]
