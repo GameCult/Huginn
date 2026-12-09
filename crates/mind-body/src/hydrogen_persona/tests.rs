@@ -14,7 +14,7 @@ use crate::chat_client::{
 };
 use crate::chat_gate::{Config as GateConfig, Request as GateRequest, bind_gate, call_socket, serve_bound};
 use crate::control::{ControlWriter, SwarmWriter, control_path, swarm_path, with_root};
-use crate::heartbeat::{LineFacts, MIND_RUN_BACKSTOP};
+use crate::heartbeat::LineFacts;
 use crate::testkit::TestMind;
 
 type EmptyCallback = Box<dyn FnMut(usize) + Send>;
@@ -1293,7 +1293,9 @@ fn hydrogen_driver_oauth_mtime_seed_source_and_turn_recovery_edge_cases() {
 #[test]
 fn hydrogen_driver_stop_ladder_stewardship_cache_and_event_cap() {
     use std::cell::Cell as StdCell;
-    use huginn_mind::{PipelineAdmissionOutcome, PipelineDocument, PipelineSelectionPage, Selection};
+    use cultnet_rs::Selection;
+    use eureka_pipeline::PipelineDocument;
+    use huginn_mind::{PipelineAdmissionOutcome, PipelineSelectionPage};
 
     // 1. drain_until_exit & stop_child escalation ladder.
     let clock = FakeClock::at(1_765_900_000);
