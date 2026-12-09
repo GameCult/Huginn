@@ -1646,7 +1646,6 @@ fn hydrogen_driver_resume_failure_ladder_and_flush_failure_bounds() {
     });
     // Ceiling flush fails twice (max_flush_failures = 2) -> clears immediately on 2nd failure!
     let stop_after_flush = Arc::clone(&stop);
-    let mut flush_calls = 0usize;
     struct TwoFlushFailsSpawner {
         inner: ScriptedSpawner,
         flushes: std::cell::Cell<usize>,
@@ -1678,7 +1677,6 @@ fn hydrogen_driver_resume_failure_ladder_and_flush_failure_bounds() {
             bail!("flush spawn boom")
         }
     }
-    let _ = flush_calls;
     let wrapped_spawner = TwoFlushFailsSpawner {
         inner: spawner,
         flushes: std::cell::Cell::new(0),
