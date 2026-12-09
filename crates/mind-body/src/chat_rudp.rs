@@ -30,8 +30,8 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 
 use crate::chat_client::{
-    ACK, Chat, ChatAck, ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, ChatPending, ChatPendingRequest, ChatRead, ChatRefusal, MouthRefused, Refusal, reply_warnings, ChatSendReceipt, ChatSendRequest, PENDING, PENDING_REQUEST, PENDING_REQUEST_V1, PENDING_REQUEST_V4, PENDING_V2, PENDING_V4, OPEN_DIRECT_RECEIPT, OPEN_DIRECT_REQUEST, FETCH_RECEIPT, FETCH_REQUEST, PENDING_V1, READ, REFUSAL, SEND_RECEIPT,
-    SEND_REQUEST, SEND_REQUEST_V3, decode, encode,
+    ACK, Chat, ChatAck, ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, ChatPending, ChatPendingRequest, ChatRead, ChatRefusal, MouthRefused, Refusal, reply_warnings, ChatSendReceipt, ChatSendRequest, PENDING, PENDING_REQUEST, PENDING_REQUEST_V1, PENDING_REQUEST_V4, PENDING_V2, PENDING_V4, OPEN_DIRECT_RECEIPT, OPEN_DIRECT_REQUEST, OPEN_DIRECT_REQUEST_V2, FETCH_RECEIPT, FETCH_REQUEST, PENDING_V1, READ, REFUSAL, SEND_RECEIPT,
+    SEND_REQUEST, SEND_REQUEST_V3, SEND_REQUEST_V4, decode, encode,
 };
 
 /// The tag every chat document carries; the mouth refuses any other.
@@ -171,6 +171,20 @@ impl RudpChat {
         let (_, payload) = self.exchange(kind, key, request, Some(&[answer]))?.ok_or_else(|| anyhow!("no answer payload"))?;
         decode(&payload)
     }
+
+    fn send_without_pose(&self, request: &ChatSendRequest) -> Result<ChatSendReceipt> {
+        if request.resend {
+            // A mouth that does not serve v3 answers `UnknownKind` keyed by the persona: heard here, the resend is known not made.
+            let answers = [(SEND_RECEIPT, request.request_id.as_str()), (REFUSAL, self.persona.as_str())];
+            let (kind, payload) = self.exchange(SEND_REQUEST_V3, &request.request_id, request, Some(&answers))?.ok_or_else(|| anyhow!("no answer payload"))?;
+            if kind == REFUSAL {
+                bail!("the mouth refused the resend: {}", decode::<ChatRefusal>(&payload)?.refusal.name());
+            }
+            decode(&payload)
+        } else {
+            self.call(SEND_REQUEST, &request.request_id, request, (SEND_RECEIPT, &request.request_id))
+        }
+    }
 }
 
 impl Chat for RudpChat {
@@ -202,16 +216,23 @@ impl Chat for RudpChat {
     }
 
     fn send(&self, request: &ChatSendRequest) -> Result<ChatSendReceipt> {
-        let receipt: ChatSendReceipt = if request.resend {
-            // A mouth that does not serve v3 answers `UnknownKind` keyed by the persona: heard here, the resend is known not made.
+        let receipt: ChatSendReceipt = if request.pose.is_some() {
             let answers = [(SEND_RECEIPT, request.request_id.as_str()), (REFUSAL, self.persona.as_str())];
-            let (kind, payload) = self.exchange(SEND_REQUEST_V3, &request.request_id, request, Some(&answers))?.ok_or_else(|| anyhow!("no answer payload"))?;
+            let (kind, payload) = self.exchange(SEND_REQUEST_V4, &request.request_id, request, Some(&answers))?.ok_or_else(|| anyhow!("no answer payload"))?;
             if kind == REFUSAL {
-                bail!("the mouth refused the resend: {}", decode::<ChatRefusal>(&payload)?.refusal.name());
+                let refusal: ChatRefusal = decode(&payload)?;
+                if refusal.persona == self.persona && refusal.refusal == Refusal::UnknownKind {
+                    eprintln!("mind-chat: mouth refused {SEND_REQUEST_V4} (UnknownKind); retrying without pose");
+                    let fallback = ChatSendRequest { pose: None, ..request.clone() };
+                    self.send_without_pose(&fallback)?
+                } else {
+                    bail!("the mouth refused the send: {}", refusal.refusal.name());
+                }
+            } else {
+                decode(&payload)?
             }
-            decode(&payload)?
         } else {
-            self.call(SEND_REQUEST, &request.request_id, request, (SEND_RECEIPT, &request.request_id))?
+            self.send_without_pose(request)?
         };
         if receipt.request_id != request.request_id {
             bail!("the mouth answered another send");
@@ -224,7 +245,23 @@ impl Chat for RudpChat {
         // it ends the wait, and the open is known not to have been sent.
         let p = self.persona.as_str();
         let answers = [(OPEN_DIRECT_RECEIPT, request.request_id.as_str()), (REFUSAL, p)];
-        let (kind, payload) = self.exchange(OPEN_DIRECT_REQUEST, &request.request_id, request, Some(&answers))?.ok_or_else(|| anyhow!("no answer payload"))?;
+        let (kind, payload) = if request.pose.is_some() {
+            let (kind, payload) = self.exchange(OPEN_DIRECT_REQUEST_V2, &request.request_id, request, Some(&answers))?.ok_or_else(|| anyhow!("no answer payload"))?;
+            if kind == REFUSAL {
+                let refusal: ChatRefusal = decode(&payload)?;
+                if refusal.persona == self.persona && refusal.refusal == Refusal::UnknownKind {
+                    eprintln!("mind-chat: mouth refused {OPEN_DIRECT_REQUEST_V2} (UnknownKind); retrying without pose");
+                    let fallback = ChatOpenDirectRequest { pose: None, ..request.clone() };
+                    self.exchange(OPEN_DIRECT_REQUEST, &fallback.request_id, &fallback, Some(&answers))?.ok_or_else(|| anyhow!("no answer payload"))?
+                } else {
+                    bail!("the mouth refused the open: {}", refusal.refusal.name());
+                }
+            } else {
+                (kind, payload)
+            }
+        } else {
+            self.exchange(OPEN_DIRECT_REQUEST, &request.request_id, request, Some(&answers))?.ok_or_else(|| anyhow!("no answer payload"))?
+        };
         if kind == REFUSAL {
             let refusal: ChatRefusal = decode(&payload)?;
             if refusal.persona != self.persona || refusal.refusal != Refusal::UnknownKind {

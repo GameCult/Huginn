@@ -6,10 +6,10 @@
 //! Client modes (sandboxed via `MIND_CHAT_SOCKET`, or direct host RUDP when unset):
 //!   `mind-chat pending [--ack]`
 //!   `mind-chat tail [--room <room>]`
-//!   `mind-chat say --room <room> (--text <text> | --resend <request_id>)`
+//!   `mind-chat say --room <room> (--text <text> | --resend <request_id>) [--pose <label>]`
 //!   `mind-chat ack --through <seq>`
 //!   `mind-chat mark-read --room <room_id> --event <event_id> --at <unix_ms>`
-//!   `mind-chat open-direct --user <mxid> --text <text>`
+//!   `mind-chat open-direct --user <mxid> --text <text> [--pose <label>]`
 //!   `mind-chat status`
 
 use std::net::SocketAddr;
@@ -29,10 +29,10 @@ usage:
   mind-chat gate --instance <slug> --socket <path> --state-dir <dir> --minds <csv> --operators <csv> --own-sender <mxid> [--daily-cap <n>]
   mind-chat pending [--ack]
   mind-chat tail [--room <room>]
-  mind-chat say --room <room> (--text <text> | --resend <request_id>)
+  mind-chat say --room <room> (--text <text> | --resend <request_id>) [--pose <label>]
   mind-chat ack --through <seq>
   mind-chat mark-read --room <room_id> --event <event_id> --at <unix_ms>
-  mind-chat open-direct --user <mxid> --text <text>
+  mind-chat open-direct --user <mxid> --text <text> [--pose <label>]
   mind-chat status";
 
 #[cfg(unix)]
@@ -149,13 +149,14 @@ fn parse_client_request(cmd: &str, args: &[String]) -> Result<Request> {
             Ok(Request::Tail { room })
         }
         "say" => {
-            let (mut room, mut text, mut resend) = (None, None, None);
+            let (mut room, mut text, mut resend, mut pose) = (None, None, None, None);
             while let Some(flag) = it.next() {
                 let val = it.next().cloned().ok_or_else(|| anyhow!("{USAGE}"))?;
                 let slot = match flag.as_str() {
                     "--room" => &mut room,
                     "--text" => &mut text,
                     "--resend" => &mut resend,
+                    "--pose" => &mut pose,
                     _ => bail!("{USAGE}"),
                 };
                 if slot.replace(val).is_some() {
@@ -166,7 +167,10 @@ fn parse_client_request(cmd: &str, args: &[String]) -> Result<Request> {
             if text.is_some() == resend.is_some() {
                 bail!("{USAGE}");
             }
-            Ok(Request::Say { room, text, resend })
+            if resend.is_some() && pose.is_some() {
+                bail!("--pose cannot be combined with --resend");
+            }
+            Ok(Request::Say { room, text, resend, pose })
         }
         "ack" => {
             let mut through = None;
@@ -215,12 +219,13 @@ fn parse_client_request(cmd: &str, args: &[String]) -> Result<Request> {
             })
         }
         "open-direct" => {
-            let (mut user, mut text) = (None, None);
+            let (mut user, mut text, mut pose) = (None, None, None);
             while let Some(flag) = it.next() {
                 let val = it.next().cloned().ok_or_else(|| anyhow!("{USAGE}"))?;
                 let slot = match flag.as_str() {
                     "--user" => &mut user,
                     "--text" => &mut text,
+                    "--pose" => &mut pose,
                     _ => bail!("{USAGE}"),
                 };
                 if slot.replace(val).is_some() {
@@ -230,6 +235,7 @@ fn parse_client_request(cmd: &str, args: &[String]) -> Result<Request> {
             Ok(Request::OpenDirect {
                 user: user.ok_or_else(|| anyhow!("{USAGE}"))?,
                 text: text.ok_or_else(|| anyhow!("{USAGE}"))?,
+                pose,
             })
         }
         "status" => {
@@ -345,14 +351,20 @@ mod tests {
 
         assert_eq!(
             parse_client_request("say", &s(&["--room", "#r:x", "--text", "hi"])).unwrap(),
-            Request::Say { room: "#r:x".into(), text: Some("hi".into()), resend: None }
+            Request::Say { room: "#r:x".into(), text: Some("hi".into()), resend: None, pose: None }
+        );
+        assert_eq!(
+            parse_client_request("say", &s(&["--room", "#r:x", "--text", "hi", "--pose", "happy"])).unwrap(),
+            Request::Say { room: "#r:x".into(), text: Some("hi".into()), resend: None, pose: Some("happy".into()) }
         );
         assert_eq!(
             parse_client_request("say", &s(&["--room", "#r:x", "--resend", "mc-1"])).unwrap(),
-            Request::Say { room: "#r:x".into(), text: None, resend: Some("mc-1".into()) }
+            Request::Say { room: "#r:x".into(), text: None, resend: Some("mc-1".into()), pose: None }
         );
         assert!(parse_client_request("say", &s(&["--room", "#r:x"])).is_err());
         assert!(parse_client_request("say", &s(&["--room", "#r:x", "--text", "hi", "--resend", "mc-1"])).is_err());
+        assert!(parse_client_request("say", &s(&["--room", "#r:x", "--resend", "mc-1", "--pose", "happy"])).is_err());
+        assert!(parse_client_request("say", &s(&["--room", "#r:x", "--text", "hi", "--pose", "a", "--pose", "b"])).is_err());
 
         assert_eq!(parse_client_request("ack", &s(&["--through", "42"])).unwrap(), Request::Ack { through: 42 });
         assert!(parse_client_request("ack", &s(&["--through", "nope"])).is_err());
@@ -366,9 +378,14 @@ mod tests {
 
         assert_eq!(
             parse_client_request("open-direct", &s(&["--user", "@u:x", "--text", "hello"])).unwrap(),
-            Request::OpenDirect { user: "@u:x".into(), text: "hello".into() }
+            Request::OpenDirect { user: "@u:x".into(), text: "hello".into(), pose: None }
+        );
+        assert_eq!(
+            parse_client_request("open-direct", &s(&["--user", "@u:x", "--text", "hello", "--pose", "thinking"])).unwrap(),
+            Request::OpenDirect { user: "@u:x".into(), text: "hello".into(), pose: Some("thinking".into()) }
         );
         assert!(parse_client_request("open-direct", &s(&["--user", "@u:x"])).is_err());
+        assert!(parse_client_request("open-direct", &s(&["--user", "@u:x", "--text", "hello", "--pose", "a", "--pose", "b"])).is_err());
 
         assert_eq!(parse_client_request("status", &[]).unwrap(), Request::Status {});
         assert!(parse_client_request("status", &s(&["extra"])).is_err());

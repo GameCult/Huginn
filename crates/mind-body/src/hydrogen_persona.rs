@@ -608,7 +608,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
         let is_fresh = session.conversation_id.is_none();
         let prompt = if is_fresh {
             match organs.seed.seed(&config.instance) {
-                Ok(seed_text) => format_bootstrap_prompt(&seed_text, &batch_text),
+                Ok(seed_text) => format_bootstrap_prompt(&config.instance, &seed_text, &batch_text),
                 Err(err) => {
                     eprintln!("mind-persona-hydrogen: seed failed: {err:#}");
                     sleep_poll(organs.clock, config.poll_s, stop);
@@ -1234,12 +1234,15 @@ fn speaker_of(own_sender: &str, operators: &[String], minds: &[String], delivery
     }
 }
 
-const OPERATIONAL_RULES: &str = "\
+const OPERATIONAL_RULES_HEAD: &str = "\
 Operational rules (tools already configured in your environment):
 - Matrix chat (`mind-chat`, connected over `MIND_CHAT_SOCKET`; Matrix is public):
   - `mind-chat pending` / `mind-chat tail [--room <room>]`
-  - `mind-chat say --room <room> --text \"...\"` (on `Unavailable`, retry with `--resend <request_id>`; on `RoomMoved`, run `mind-chat tail --room <room>` first)
-  - `mind-chat open-direct --user <mxid> --text \"...\"`
+  - `mind-chat say --room <room> --text \"...\" [--pose <label>]` (on `Unavailable`, retry with `--resend <request_id>`; on `RoomMoved`, run `mind-chat tail --room <room>` first)
+  - `mind-chat open-direct --user <mxid> --text \"...\" [--pose <label>]`
+  - Optional `--pose <label>` sets your portrait expression; if omitted, a fast classifier picks from the 6 shared poses (`neutral`, `happy`, `amused`, `thinking`, `annoyed`, `surprised`).";
+
+const OPERATIONAL_RULES_TAIL: &str = "\
   - `mind-chat mark-read --room <room_id> --event <event_id> --at <unix_ms>`
   - `mind-chat status`
 - Surgical persona state deltas (`huginn persona`, pass `--faculty Member --agent mind-persona`):
@@ -1252,11 +1255,31 @@ Operational rules (tools already configured in your environment):
 - Escalate work needing Self: `huginn escalate --campaign <slug> --repo <Org/Repo> --item \"...\" --why-it-can-wait \"...\" [--room <room> | --dm <room_id>] [--heard-from <sender>]`
 Reply only through `mind-chat` when you want to speak in Matrix; your stdout turn text is not posted automatically.";
 
+fn signature_poses_for(instance: &str) -> Option<&'static str> {
+    match instance {
+        "aqua" => Some("charging, concerned, content, delighted, fretful, glare, sigh, smug, weary"),
+        "eureka" => Some("concerned, determined, hood-smug, inspect, probe, report"),
+        "heimdall" => Some("badge, barrier, concerned, determined, protect, revoke"),
+        "kiko" => Some("confetti, debug, shy-smile, sprint, tinker, uneasy"),
+        "libby" => Some("concerned, research, sad, schema, shush, stamp"),
+        "nibu" => Some("console, glitch, pout, resolute, sheepish, triumph"),
+        "void" => Some("deadpan, determined, glare, point, reading, shrug"),
+        "weksa" => Some("argue, concerned, fieldwork, interlingua, map, skeptical"),
+        _ => None,
+    }
+}
+
 const FLUSH_PROMPT: &str = "\
 Host flush before session reset: save any memories, bonds, mood shifts, or intentions worth keeping using `huginn persona` delta verbs (`memory`, `bond`, `mood`, `intention`) and escalate anything needing Self via `huginn escalate`. Reply briefly when done.";
 
-fn format_bootstrap_prompt(seed: &str, batch: &str) -> String {
-    format!("{}\n\n{OPERATIONAL_RULES}\n\n{batch}", seed.trim_end())
+fn format_bootstrap_prompt(instance: &Slug, seed: &str, batch: &str) -> String {
+    let signature_line = signature_poses_for(&instance.0)
+        .map(|csv| format!("\n  - Your signature poses (explicit --pose only): {csv}."))
+        .unwrap_or_default();
+    format!(
+        "{}\n\n{OPERATIONAL_RULES_HEAD}{signature_line}\n{OPERATIONAL_RULES_TAIL}\n\n{batch}",
+        seed.trim_end()
+    )
 }
 
 fn format_waking_batch(deliveries: &[&ChatDelivery]) -> String {

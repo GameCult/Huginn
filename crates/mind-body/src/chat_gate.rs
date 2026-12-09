@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::chat_client::{
     Chat, ChatDelivery, ChatOpenDirectRequest, ChatPending, ChatRead, ChatSendRequest, DirectOutcome, MouthRefused,
-    Reading, Refusal, SendBasis, TailLine, reply_warnings,
+    Reading, Refusal, SendBasis, TailLine, normalize_pose, reply_warnings,
 };
 use crate::heartbeat::{EXCHANGE_MINUTES, FactLine, MIND_RUN_BACKSTOP, line_facts};
 
@@ -50,10 +50,21 @@ pub struct Config {
 pub enum Request {
     Pending { ack: bool },
     Tail { room: Option<String> },
-    Say { room: String, text: Option<String>, resend: Option<String> },
+    Say {
+        room: String,
+        text: Option<String>,
+        resend: Option<String>,
+        #[serde(default)]
+        pose: Option<String>,
+    },
     Ack { through: u64 },
     MarkRead { room: String, event: String, at_unix_ms: u64 },
-    OpenDirect { user: String, text: String },
+    OpenDirect {
+        user: String,
+        text: String,
+        #[serde(default)]
+        pose: Option<String>,
+    },
     Status {},
 }
 
@@ -117,6 +128,8 @@ struct PendingSend {
     text: String,
     basis: Option<SendBasis>,
     started_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pose: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,10 +267,10 @@ impl<C: Chat> Engine<C> {
         match request {
             Request::Pending { ack } => self.pending(ack),
             Request::Tail { room } => self.tail(room),
-            Request::Say { room, text, resend } => self.say(room, text, resend, now_ms),
+            Request::Say { room, text, resend, pose } => self.say(room, text, resend, pose, now_ms),
             Request::Ack { through } => self.ack(through),
             Request::MarkRead { room, event, at_unix_ms } => self.mark_read(room, event, at_unix_ms),
-            Request::OpenDirect { user, text } => self.open_direct(user, text, now_ms),
+            Request::OpenDirect { user, text, pose } => self.open_direct(user, text, pose, now_ms),
             Request::Status {} => Ok(Answer::ok(self.render_status(now_ms))),
         }
     }
@@ -425,7 +438,7 @@ impl<C: Chat> Engine<C> {
         Ok(Answer::ok(lines.join("\n")))
     }
 
-    fn say(&mut self, room_arg: String, text: Option<String>, resend: Option<String>, now_ms: u64) -> Result<Answer> {
+    fn say(&mut self, room_arg: String, text: Option<String>, resend: Option<String>, pose: Option<String>, now_ms: u64) -> Result<Answer> {
         let room_arg = room_arg.trim().to_string();
         if room_arg.is_empty() {
             return Ok(Answer::invalid("InvalidInput: --room must not be blank"));
@@ -433,6 +446,16 @@ impl<C: Chat> Engine<C> {
         if text.is_some() == resend.is_some() {
             return Ok(Answer::invalid("InvalidInput: pass exactly one of --text or --resend"));
         }
+        if resend.is_some() && pose.is_some() {
+            return Ok(Answer::invalid("InvalidInput: --pose cannot be combined with --resend"));
+        }
+        let normalized_pose = match pose {
+            Some(raw) => match normalize_pose(&raw) {
+                Some(slug) => Some(slug),
+                None => return Ok(Answer::invalid("InvalidInput: --pose must be a lowercase pose slug (e.g. happy, thinking, hood-smug)")),
+            },
+            None => None,
+        };
 
         let room_key = self.canonical_room(&room_arg);
         let is_resend = resend.is_some();
@@ -467,6 +490,7 @@ impl<C: Chat> Engine<C> {
                 text: pending.text,
                 basis: pending.basis,
                 resend: true,
+                pose: pending.pose,
             }
         } else {
             let text = text.unwrap_or_default();
@@ -509,6 +533,7 @@ impl<C: Chat> Engine<C> {
                 text: text.clone(),
                 basis: Some(basis.clone()),
                 started_unix_ms: now_ms,
+                pose: normalized_pose.clone(),
             };
             self.state.rooms.entry(room_key.clone()).or_default().pending_send = Some(pending);
             write_state_atomic(&self.state_path, &self.state)?;
@@ -520,6 +545,7 @@ impl<C: Chat> Engine<C> {
                 text,
                 basis: Some(basis),
                 resend: false,
+                pose: normalized_pose,
             }
         };
 
@@ -619,11 +645,18 @@ impl<C: Chat> Engine<C> {
         Ok(Answer::ok(format!("Read {room} {event}")))
     }
 
-    fn open_direct(&mut self, user: String, text: String, now_ms: u64) -> Result<Answer> {
+    fn open_direct(&mut self, user: String, text: String, pose: Option<String>, now_ms: u64) -> Result<Answer> {
         let user = user.trim().to_string();
         if user.is_empty() || text.trim().is_empty() {
             return Ok(Answer::invalid("InvalidInput: --user and --text must not be blank"));
         }
+        let normalized_pose = match pose {
+            Some(raw) => match normalize_pose(&raw) {
+                Some(slug) => Some(slug),
+                None => return Ok(Answer::invalid("InvalidInput: --pose must be a lowercase pose slug (e.g. happy, thinking, hood-smug)")),
+            },
+            None => None,
+        };
         if let Some(refused) = self.check_daily_cap(now_ms) {
             return Ok(refused);
         }
@@ -636,6 +669,7 @@ impl<C: Chat> Engine<C> {
             persona: self.config.instance.0.clone(),
             user_id: user,
             text,
+            pose: normalized_pose,
         };
         let receipt = match self.chat.open_direct(&request) {
             Ok(receipt) => receipt,
@@ -1256,7 +1290,7 @@ mod tests {
         }));
         let moved = engine
             .handle(
-                Request::Say { room: "!#swarm:gamecult.org:gamecult.org".into(), text: Some("reply".into()), resend: None },
+                Request::Say { room: "!#swarm:gamecult.org:gamecult.org".into(), text: Some("reply".into()), resend: None, pose: None },
                 t0 + 2000,
             )
             .unwrap();
@@ -1327,7 +1361,7 @@ mod tests {
         }));
         let no_ans = engine
             .handle(
-                Request::Say { room: "#swarm:gamecult.org".into(), text: Some("first try".into()), resend: None },
+                Request::Say { room: "#swarm:gamecult.org".into(), text: Some("first try".into()), resend: None, pose: None },
                 t0 + 3000,
             )
             .unwrap();
@@ -1346,7 +1380,7 @@ mod tests {
         for dt in [5000_u64, UNSETTLED_WINDOW_MS - 1] {
             let blocked = engine
                 .handle(
-                    Request::Say { room: "#swarm:gamecult.org".into(), text: Some("second".into()), resend: None },
+                    Request::Say { room: "#swarm:gamecult.org".into(), text: Some("second".into()), resend: None, pose: None },
                     t0 + 3000 + dt,
                 )
                 .unwrap();
@@ -1363,7 +1397,7 @@ mod tests {
         }));
         let resent = engine
             .handle(
-                Request::Say { room: "#swarm:gamecult.org".into(), text: None, resend: Some(pending_id.clone()) },
+                Request::Say { room: "#swarm:gamecult.org".into(), text: None, resend: Some(pending_id.clone()), pose: None },
                 t0 + 5000,
             )
             .unwrap();
@@ -1387,7 +1421,7 @@ mod tests {
         assert!(p2.stdout.contains("MIND_RUN_BACKSTOP"), "{}", p2.stdout);
         let backstopped = engine
             .handle(
-                Request::Say { room: "#swarm:gamecult.org".into(), text: Some("5th mind line".into()), resend: None },
+                Request::Say { room: "#swarm:gamecult.org".into(), text: Some("5th mind line".into()), resend: None, pose: None },
                 t0 + 366_000,
             )
             .unwrap();
@@ -1404,7 +1438,7 @@ mod tests {
         }));
         let dm_ok = engine
             .handle(
-                Request::OpenDirect { user: "@meta:gamecult.org".into(), text: "hello".into() },
+                Request::OpenDirect { user: "@meta:gamecult.org".into(), text: "hello".into(), pose: None },
                 t0 + 370_000,
             )
             .unwrap();
@@ -1413,7 +1447,7 @@ mod tests {
 
         let say_capped = engine
             .handle(
-                Request::Say { room: "#other:gamecult.org".into(), text: Some("over cap".into()), resend: None },
+                Request::Say { room: "#other:gamecult.org".into(), text: Some("over cap".into()), resend: None, pose: None },
                 t0 + 371_000,
             )
             .unwrap();
@@ -1422,7 +1456,7 @@ mod tests {
 
         let dm_capped = engine
             .handle(
-                Request::OpenDirect { user: "@meta:gamecult.org".into(), text: "over cap".into() },
+                Request::OpenDirect { user: "@meta:gamecult.org".into(), text: "over cap".into(), pose: None },
                 t0 + 372_000,
             )
             .unwrap();
@@ -1433,8 +1467,8 @@ mod tests {
         for bad_req in [
             Request::MarkRead { room: " ".into(), event: "$ev7".into(), at_unix_ms: 1 },
             Request::MarkRead { room: "#swarm:gamecult.org".into(), event: " ".into(), at_unix_ms: 1 },
-            Request::OpenDirect { user: " ".into(), text: "hi".into() },
-            Request::OpenDirect { user: "@meta:gamecult.org".into(), text: " ".into() },
+            Request::OpenDirect { user: " ".into(), text: "hi".into(), pose: None },
+            Request::OpenDirect { user: "@meta:gamecult.org".into(), text: " ".into(), pose: None },
         ] {
             let bad = engine.handle(bad_req, t0 + 372_050).unwrap();
             assert_eq!(bad.exit, 2, "{}", bad.stderr);
@@ -1475,7 +1509,7 @@ mod tests {
         assert_eq!(reloaded.state.after_seq, 5);
         let after_silence = reloaded
             .handle(
-                Request::Say { room: "#swarm:gamecult.org".into(), text: Some("after silence".into()), resend: None },
+                Request::Say { room: "#swarm:gamecult.org".into(), text: Some("after silence".into()), resend: None, pose: None },
                 t_next_day,
             )
             .unwrap();
@@ -1486,7 +1520,7 @@ mod tests {
         reloaded.chat.send_replies.borrow_mut().push_back(Err(anyhow!("socket timeout")));
         let timed_out = reloaded
             .handle(
-                Request::Say { room: "#exp:gamecult.org".into(), text: Some("lost".into()), resend: None },
+                Request::Say { room: "#exp:gamecult.org".into(), text: Some("lost".into()), resend: None, pose: None },
                 t_next_day + 1000,
             )
             .unwrap();
@@ -1502,7 +1536,7 @@ mod tests {
         let t_expired = t_next_day + 1000 + (UNSETTLED_WINDOW_S as u64) * 1000;
         let late_resend = reloaded
             .handle(
-                Request::Say { room: "#exp:gamecult.org".into(), text: None, resend: Some(exp_id) },
+                Request::Say { room: "#exp:gamecult.org".into(), text: None, resend: Some(exp_id), pose: None },
                 t_expired,
             )
             .unwrap();
@@ -1513,7 +1547,7 @@ mod tests {
         reloaded.chat.send_replies.borrow_mut().push_back(Err(anyhow!("socket timeout")));
         let timed_out_exact = reloaded
             .handle(
-                Request::Say { room: "#exp2:gamecult.org".into(), text: Some("lost2".into()), resend: None },
+                Request::Say { room: "#exp2:gamecult.org".into(), text: Some("lost2".into()), resend: None, pose: None },
                 t_expired + 100,
             )
             .unwrap();
@@ -1526,7 +1560,7 @@ mod tests {
         }));
         let fresh_after_exp = reloaded
             .handle(
-                Request::Say { room: "#exp2:gamecult.org".into(), text: Some("fresh".into()), resend: None },
+                Request::Say { room: "#exp2:gamecult.org".into(), text: Some("fresh".into()), resend: None, pose: None },
                 t_expired + 100 + UNSETTLED_WINDOW_MS,
             )
             .unwrap();
@@ -1697,7 +1731,7 @@ mod tests {
         let big_text = "a".repeat(4096);
         let ans1 = call_socket(
             &sock,
-            &Request::Say { room: "#swarm:gamecult.org".into(), text: Some(big_text), resend: None },
+            &Request::Say { room: "#swarm:gamecult.org".into(), text: Some(big_text), resend: None, pose: None },
         )
         .unwrap();
         assert_eq!(ans1.exit, 0);
@@ -1706,7 +1740,7 @@ mod tests {
         // Second request exercises max_requests = Some(2) boundary (0+1 < 2, 1+1 >= 2).
         let ans2 = call_socket(
             &sock,
-            &Request::Say { room: "#swarm:gamecult.org".into(), text: Some("second".into()), resend: None },
+            &Request::Say { room: "#swarm:gamecult.org".into(), text: Some("second".into()), resend: None, pose: None },
         )
         .unwrap();
         assert_eq!(ans2.exit, 0);
@@ -1764,7 +1798,7 @@ mod tests {
             newer: vec![],
         }));
         let clean_say = engine
-            .handle(Request::Say { room: "#swarm:gamecult.org".into(), text: Some("hi".into()), resend: None }, t0 + 1500)
+            .handle(Request::Say { room: "#swarm:gamecult.org".into(), text: Some("hi".into()), resend: None, pose: None }, t0 + 1500)
             .unwrap();
         assert_eq!(clean_say.exit, 0);
         assert_eq!(
@@ -1806,7 +1840,7 @@ mod tests {
             newer: vec![],
         }));
         let first = engine
-            .handle(Request::Say { room: "#swarm:gamecult.org".into(), text: Some("one".into()), resend: None }, t0 + 1000)
+            .handle(Request::Say { room: "#swarm:gamecult.org".into(), text: Some("one".into()), resend: None, pose: None }, t0 + 1000)
             .unwrap();
         assert_eq!(first.exit, 3);
         let req_id = format!("mc-{}-1", t0 + 1000);
@@ -1819,13 +1853,13 @@ mod tests {
             newer: vec![],
         }));
         let resend_receipt = engine
-            .handle(Request::Say { room: "#swarm:gamecult.org".into(), text: None, resend: Some(req_id.clone()) }, t0 + 2000)
+            .handle(Request::Say { room: "#swarm:gamecult.org".into(), text: None, resend: Some(req_id.clone()), pose: None }, t0 + 2000)
             .unwrap();
         assert_eq!(resend_receipt.exit, 3);
         assert!(resend_receipt.stderr.contains("NotSent") && resend_receipt.stderr.contains(&req_id), "{}", resend_receipt.stderr);
 
         let fresh_blocked = engine
-            .handle(Request::Say { room: "#swarm:gamecult.org".into(), text: Some("dup".into()), resend: None }, t0 + 3000)
+            .handle(Request::Say { room: "#swarm:gamecult.org".into(), text: Some("dup".into()), resend: None, pose: None }, t0 + 3000)
             .unwrap();
         assert_eq!(fresh_blocked.exit, 1, "{}", fresh_blocked.stdout);
         assert!(fresh_blocked.stdout.contains("room_unsettled"), "{}", fresh_blocked.stdout);
@@ -1833,7 +1867,7 @@ mod tests {
 
         engine.chat.send_replies.borrow_mut().push_back(Err(anyhow::Error::from(MouthRefused(Refusal::NotSent))));
         let resend_err = engine
-            .handle(Request::Say { room: "#swarm:gamecult.org".into(), text: None, resend: Some(req_id.clone()) }, t0 + 4000)
+            .handle(Request::Say { room: "#swarm:gamecult.org".into(), text: None, resend: Some(req_id.clone()), pose: None }, t0 + 4000)
             .unwrap();
         assert_eq!(resend_err.exit, 3);
         assert!(resend_err.stderr.contains("NotSent") && resend_err.stderr.contains(&req_id), "{}", resend_err.stderr);
@@ -1841,7 +1875,7 @@ mod tests {
         // Reloading from disk confirms pending_send stayed persisted as unsettled.
         let mut reloaded = Engine::open(cfg(dir.path(), None), MockChat::new(), t0 + 5000).unwrap();
         let still_blocked = reloaded
-            .handle(Request::Say { room: "#swarm:gamecult.org".into(), text: Some("dup2".into()), resend: None }, t0 + 5000)
+            .handle(Request::Say { room: "#swarm:gamecult.org".into(), text: Some("dup2".into()), resend: None, pose: None }, t0 + 5000)
             .unwrap();
         assert_eq!(still_blocked.exit, 1, "{}", still_blocked.stdout);
         assert!(still_blocked.stdout.contains("room_unsettled"), "{}", still_blocked.stdout);
@@ -1854,7 +1888,7 @@ mod tests {
             newer: vec![],
         }));
         let settled = reloaded
-            .handle(Request::Say { room: "#swarm:gamecult.org".into(), text: None, resend: Some(req_id) }, t0 + 6000)
+            .handle(Request::Say { room: "#swarm:gamecult.org".into(), text: None, resend: Some(req_id), pose: None }, t0 + 6000)
             .unwrap();
         assert_eq!(settled.exit, 0);
         assert!(reloaded.state.rooms.get("#swarm:gamecult.org").unwrap().pending_send.is_none());
@@ -1867,7 +1901,7 @@ mod tests {
             newer: vec![],
         }));
         let initial_not_sent = reloaded
-            .handle(Request::Say { room: "#swarm:gamecult.org".into(), text: Some("not sent".into()), resend: None }, t0 + 7000)
+            .handle(Request::Say { room: "#swarm:gamecult.org".into(), text: Some("not sent".into()), resend: None, pose: None }, t0 + 7000)
             .unwrap();
         assert_eq!(initial_not_sent.exit, 1);
         assert_eq!(initial_not_sent.stdout, "Refused NotSent");
@@ -2056,5 +2090,97 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn pose_passes_through_say_and_open_direct_persists_across_resend_and_rejects_bad_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_765_700_000_000_u64;
+        let mut engine = Engine::open(cfg(dir.path(), None), MockChat::new(), t0).unwrap();
+
+        // 1. Invalid --pose on say and open-direct is rejected with zero chat calls.
+        let bad_say = engine
+            .handle(
+                Request::Say { room: "#swarm:gamecult.org".into(), text: Some("hi".into()), resend: None, pose: Some("../bad".into()) },
+                t0 + 1000,
+            )
+            .unwrap();
+        assert_eq!(bad_say.exit, 2);
+        assert!(bad_say.stderr.contains("--pose must be a lowercase pose slug"), "{}", bad_say.stderr);
+
+        let bad_dm = engine
+            .handle(
+                Request::OpenDirect { user: "@meta:gamecult.org".into(), text: "hi".into(), pose: Some("1bad".into()) },
+                t0 + 1100,
+            )
+            .unwrap();
+        assert_eq!(bad_dm.exit, 2);
+        assert!(bad_dm.stderr.contains("--pose must be a lowercase pose slug"), "{}", bad_dm.stderr);
+
+        // 2. --resend + --pose is rejected with zero chat calls.
+        let resend_plus_pose = engine
+            .handle(
+                Request::Say { room: "#swarm:gamecult.org".into(), text: None, resend: Some("mc-1".into()), pose: Some("happy".into()) },
+                t0 + 1200,
+            )
+            .unwrap();
+        assert_eq!(resend_plus_pose.exit, 2);
+        assert!(resend_plus_pose.stderr.contains("--pose cannot be combined with --resend"), "{}", resend_plus_pose.stderr);
+        assert!(engine.chat.sent.borrow().is_empty());
+        assert!(engine.chat.opened.borrow().is_empty());
+
+        // 3. Explicit pose on say normalizes, persists into PendingSend, and survives --resend after reload.
+        engine.chat.send_replies.borrow_mut().push_back(Err(anyhow!("socket timeout")));
+        let first = engine
+            .handle(
+                Request::Say { room: "#swarm:gamecult.org".into(), text: Some("hi".into()), resend: None, pose: Some(" Hood-Smug ".into()) },
+                t0 + 2000,
+            )
+            .unwrap();
+        assert_eq!(first.exit, 3);
+        assert_eq!(engine.chat.sent.borrow().last().unwrap().pose.as_deref(), Some("hood-smug"));
+        let req_id = engine
+            .state
+            .rooms
+            .get("#swarm:gamecult.org")
+            .and_then(|r| r.pending_send.as_ref())
+            .unwrap()
+            .request_id
+            .clone();
+
+        let mock2 = MockChat::new();
+        mock2.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+            request_id: req_id.clone(),
+            event_id: Some("$ev_pose_resend".into()),
+            refusal: None,
+            newer: vec![],
+        }));
+        let mut reloaded = Engine::open(cfg(dir.path(), None), mock2, t0 + 3000).unwrap();
+        let resent = reloaded
+            .handle(
+                Request::Say { room: "#swarm:gamecult.org".into(), text: None, resend: Some(req_id), pose: None },
+                t0 + 3000,
+            )
+            .unwrap();
+        assert_eq!(resent.exit, 0);
+        let resent_req = reloaded.chat.sent.borrow();
+        assert!(resent_req[0].resend);
+        assert_eq!(resent_req[0].pose.as_deref(), Some("hood-smug"));
+
+        // 4. Explicit pose on open_direct normalizes and forwards.
+        reloaded.chat.open_replies.borrow_mut().push_back(Ok(ChatOpenDirectReceipt {
+            request_id: "od".into(),
+            outcome: DirectOutcome::Opened,
+            room_id: Some("!dm:x".into()),
+            event_id: Some("$dm1".into()),
+        }));
+        let dm = reloaded
+            .handle(
+                Request::OpenDirect { user: "@meta:gamecult.org".into(), text: "hello".into(), pose: Some(" Thinking ".into()) },
+                t0 + 4000,
+            )
+            .unwrap();
+        assert_eq!(dm.exit, 0);
+        assert_eq!(reloaded.chat.opened.borrow()[0].pose.as_deref(), Some("thinking"));
     }
 }

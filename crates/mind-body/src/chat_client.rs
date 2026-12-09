@@ -38,8 +38,12 @@ pub const SEND_REQUEST: &str = "gamecult.persona.chat_send_request.v2";
 pub const SEND_RECEIPT: &str = "gamecult.persona.chat_send_receipt.v2";
 /// A send that repeats an earlier one: the v2 tuple plus `resend`, answered with the v2 receipt.
 pub const SEND_REQUEST_V3: &str = "gamecult.persona.chat_send_request.v3";
+/// A send carrying an explicit pose: the 7-slot tuple `[request_id, persona, room_alias, text, basis, resend, pose]`, answered with the v2 receipt.
+pub const SEND_REQUEST_V4: &str = "gamecult.persona.chat_send_request.v4";
 /// Her request that the mouth open a DM with a person, and its answer.
 pub const OPEN_DIRECT_REQUEST: &str = "gamecult.persona.chat_open_direct_request.v1";
+/// Her request that the mouth open a DM with an explicit pose: the 5-slot tuple `[request_id, persona, user_id, text, pose]`, answered with the v1 receipt.
+pub const OPEN_DIRECT_REQUEST_V2: &str = "gamecult.persona.chat_open_direct_request.v2";
 pub const OPEN_DIRECT_RECEIPT: &str = "gamecult.persona.chat_open_direct_receipt.v1";
 /// Her request that the mouth fetch one event's image, verify it and post the receipt as her, and its answer.
 pub const FETCH_REQUEST: &str = "gamecult.persona.chat_fetch_request.v1";
@@ -617,19 +621,47 @@ pub struct SendBasis {
     pub since_unix_ms: u64,
 }
 
+/// Normalizes a pose label: trims surrounding whitespace, ASCII-lowercases, and accepts
+/// `1..=32` ASCII slug bytes starting with `[a-z]` and containing only `[a-z0-9-]`.
+pub fn normalize_pose(raw: &str) -> Option<String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    let bytes = normalized.as_bytes();
+    if !(1..=32).contains(&bytes.len()) || !bytes[0].is_ascii_lowercase() {
+        return None;
+    }
+    if !bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-') {
+        return None;
+    }
+    Some(normalized)
+}
+
 /// A send. `request_id` is the mouth's transaction id, so a repeat of the same
 /// id is the same send. No `basis` is her choice standing: the mouth checks nothing. `resend` says this repeats an earlier send
 /// under the same id: the mouth does not check its basis (the decision was made against the first try's), and the homeserver answers
-/// with the first try's event if it was made. It is on the wire only when true, as the sixth field of the v3 request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// with the first try's event if it was made. `pose` optionally pins her portrait expression (v4, 7-slot tuple).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct ChatSendRequest {
     pub request_id: String,
     pub persona: String,
     pub room_alias: String,
     pub text: String,
     pub basis: Option<SendBasis>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub resend: bool,
+    #[serde(default)]
+    pub pose: Option<String>,
+}
+
+impl Serialize for ChatSendRequest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        if let Some(pose) = &self.pose {
+            (&self.request_id, &self.persona, &self.room_alias, &self.text, &self.basis, self.resend, pose).serialize(serializer)
+        } else if self.resend {
+            (&self.request_id, &self.persona, &self.room_alias, &self.text, &self.basis, true).serialize(serializer)
+        } else {
+            (&self.request_id, &self.persona, &self.room_alias, &self.text, &self.basis).serialize(serializer)
+        }
+    }
 }
 
 /// The mouth's answer to a send: the event it made, or why it did not. `newer` names the events that moved the
@@ -651,6 +683,8 @@ pub struct ChatOpenDirectRequest {
     pub persona: String,
     pub user_id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pose: Option<String>,
 }
 
 /// How the mouth answered an open, as its typed names. It reads consent from Matrix room state; none is kept here.

@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use cultnet_rs::{CultNetMessage, CultNetRawDocumentRecord, CultNetRawPayloadEncoding, CultNetRudpSocketTransportConnection, CultNetRudpSocketTransportOptions};
-use mind_body::chat_client::{self, ReplyLink, ReplyViolation, Basis, Form, ChatRefusal, MouthRefused, Refusal, REFUSAL, ACK, Chat, ChatAck, ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, DirectOutcome, FetchOutcome, FETCH_RECEIPT, FETCH_REQUEST, ReceiptMode, OPEN_DIRECT_RECEIPT, OPEN_DIRECT_REQUEST, ChatPending, ChatPendingRequest, ChatRead, ChatSendReceipt, ChatSendRequest, PENDING, PENDING_REQUEST, PENDING_REQUEST_V1, PENDING_REQUEST_V4, PENDING_V1, PENDING_V2, PENDING_V4, READ, SEND_RECEIPT, SEND_REQUEST, SEND_REQUEST_V3};
+use mind_body::chat_client::{self, ReplyLink, ReplyViolation, Basis, Form, ChatRefusal, MouthRefused, Refusal, REFUSAL, ACK, Chat, ChatAck, ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, DirectOutcome, FetchOutcome, FETCH_RECEIPT, FETCH_REQUEST, ReceiptMode, OPEN_DIRECT_RECEIPT, OPEN_DIRECT_REQUEST, OPEN_DIRECT_REQUEST_V2, ChatPending, ChatPendingRequest, ChatRead, ChatSendReceipt, ChatSendRequest, PENDING, PENDING_REQUEST, PENDING_REQUEST_V1, PENDING_REQUEST_V4, PENDING_V1, PENDING_V2, PENDING_V4, READ, SEND_RECEIPT, SEND_REQUEST, SEND_REQUEST_V3, SEND_REQUEST_V4};
 use mind_body::chat_rudp::{RudpChat, connection_id};
 
 const ACK_BYTES: &[u8] = include_bytes!("fixtures/persona-chat-v1/gamecult.persona.chat_ack.v1.msgpack");
@@ -210,7 +210,7 @@ fn a_request_the_mouth_does_not_answer_ends_in_an_error_not_a_hang() {
     let mouth = mouth(KEY);
     let chat = client(&mouth, KEY, "someone-else", Duration::from_millis(600));
     assert!(chat.pending(0).is_err(), "the mouth answers only its own Persona");
-    let sent = ChatSendRequest { request_id: "r".into(), persona: "someone-else".into(), room_alias: "#a:b".into(), text: "x".into(), basis: None, resend: false };
+    let sent = ChatSendRequest { request_id: "r".into(), persona: "someone-else".into(), room_alias: "#a:b".into(), text: "x".into(), basis: None, resend: false, pose: None };
     assert!(chat.send(&sent).is_err());
 }
 
@@ -233,7 +233,7 @@ fn a_client_recovers_from_a_restarted_mouth_on_its_next_call() {
 fn a_send_that_timed_out_is_not_repeated_by_the_client() {
     let mouth = mouth(KEY);
     let chat = client(&mouth, KEY, "someone-else", Duration::from_millis(600));
-    let sent = ChatSendRequest { request_id: "r-1".into(), persona: "someone-else".into(), room_alias: "#a:b".into(), text: "x".into(), basis: None, resend: false };
+    let sent = ChatSendRequest { request_id: "r-1".into(), persona: "someone-else".into(), room_alias: "#a:b".into(), text: "x".into(), basis: None, resend: false, pose: None };
     assert!(chat.send(&sent).is_err());
     chat.ack(1).unwrap();
     let sends: Vec<_> = mouth.seen.lock().unwrap().iter().filter(|(kind, _)| kind == SEND_REQUEST).map(|(_, payload)| chat_client::decode::<ChatSendRequest>(payload).unwrap().request_id).collect();
@@ -481,4 +481,114 @@ fn a_resend_crosses_real_rudp_as_the_v3_kind_and_the_mouths_resend_unknown_decod
     for refusal in Refusal::ALL {
         assert_eq!(chat_client::decode::<ChatSendReceipt>(&chat_client::encode(&ChatSendReceipt { request_id: "r".into(), event_id: None, refusal: Some(refusal), newer: vec![] }).unwrap()).unwrap().refusal, Some(refusal), "{} decodes", refusal.name());
     }
+}
+
+fn serve_pose_mouth(key: &str, accept_pose: bool, open_v1_unknown_kind: bool) -> Mouth {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+    let address = socket.local_addr().unwrap();
+    let mut server = CultNetRudpSocketTransportConnection::new(CultNetRudpSocketTransportOptions::server("mouth-pose-test", socket, connection_id(key))).unwrap();
+    let (seen, stop) = (Seen::default(), Arc::new(AtomicBool::new(false)));
+    let (log, halt) = (seen.clone(), stop.clone());
+    let thread = std::thread::spawn(move || {
+        while !halt.load(Ordering::SeqCst) {
+            let Ok(Some(CultNetMessage::DocumentPutRaw { document, .. })) = server.receive_schema_message_once() else {
+                let _ = server.poll_resends();
+                continue;
+            };
+            log.lock().unwrap().push((document.schema_id.clone(), document.payload.clone()));
+            let reply = match document.schema_id.as_str() {
+                SEND_REQUEST_V4 => {
+                    let req = chat_client::decode::<ChatSendRequest>(&document.payload).unwrap();
+                    if accept_pose {
+                        Some(answer(SEND_RECEIPT, &document.record_key, &chat_client::encode(&ChatSendReceipt { request_id: req.request_id, event_id: Some("$posed".into()), refusal: None, newer: vec![] }).unwrap()))
+                    } else {
+                        Some(answer(REFUSAL, "eureka", UNKNOWN_KIND_BYTES))
+                    }
+                }
+                SEND_REQUEST => {
+                    let req = chat_client::decode::<ChatSendRequest>(&document.payload).unwrap();
+                    Some(answer(SEND_RECEIPT, &document.record_key, &chat_client::encode(&ChatSendReceipt { request_id: req.request_id, event_id: Some("$legacy-v2".into()), refusal: None, newer: vec![] }).unwrap()))
+                }
+                SEND_REQUEST_V3 => {
+                    let req = chat_client::decode::<ChatSendRequest>(&document.payload).unwrap();
+                    Some(answer(SEND_RECEIPT, &document.record_key, &chat_client::encode(&ChatSendReceipt { request_id: req.request_id, event_id: Some("$legacy-v3".into()), refusal: None, newer: vec![] }).unwrap()))
+                }
+                OPEN_DIRECT_REQUEST_V2 => {
+                    let req = chat_client::decode::<ChatOpenDirectRequest>(&document.payload).unwrap();
+                    if accept_pose {
+                        Some(answer(OPEN_DIRECT_RECEIPT, &document.record_key, &chat_client::encode(&ChatOpenDirectReceipt { request_id: req.request_id, outcome: DirectOutcome::Opened, room_id: Some("!dm:x".into()), event_id: Some("$dm-posed".into()) }).unwrap()))
+                    } else {
+                        Some(answer(REFUSAL, "eureka", UNKNOWN_KIND_BYTES))
+                    }
+                }
+                OPEN_DIRECT_REQUEST => {
+                    if open_v1_unknown_kind {
+                        Some(answer(REFUSAL, "eureka", UNKNOWN_KIND_BYTES))
+                    } else {
+                        let req = chat_client::decode::<ChatOpenDirectRequest>(&document.payload).unwrap();
+                        Some(answer(OPEN_DIRECT_RECEIPT, &document.record_key, &chat_client::encode(&ChatOpenDirectReceipt { request_id: req.request_id, outcome: DirectOutcome::Opened, room_id: Some("!dm:x".into()), event_id: Some("$dm-v1".into()) }).unwrap()))
+                    }
+                }
+                _ => None,
+            };
+            if let Some(reply) = reply {
+                server.send_schema_message(&reply).unwrap();
+            }
+        }
+    });
+    Mouth { address, seen, stop, thread: Some(thread) }
+}
+
+#[test]
+fn pose_send_and_open_direct_succeed_directly_on_pose_mouth_and_step_down_on_legacy_mouth() {
+    // 1. Happy path against a pose-capable mouth.
+    let pose_mouth = serve_pose_mouth(KEY, true, false);
+    let chat = client(&pose_mouth, KEY, "eureka", Duration::from_secs(5));
+    let send_req = ChatSendRequest {
+        request_id: "req-pose-1".into(),
+        persona: "eureka".into(),
+        room_alias: "#swarm:gamecult.org".into(),
+        text: "hi".into(),
+        basis: None,
+        resend: false,
+        pose: Some("happy".into()),
+    };
+    let send_rcpt = chat.send(&send_req).unwrap();
+    assert_eq!(send_rcpt.event_id.as_deref(), Some("$posed"));
+
+    let open_req = ChatOpenDirectRequest {
+        request_id: "od-pose-1".into(),
+        persona: "eureka".into(),
+        user_id: "@meta:gamecult.org".into(),
+        text: "hello".into(),
+        pose: Some("thinking".into()),
+    };
+    let open_rcpt = chat.open_direct(&open_req).unwrap();
+    assert_eq!(open_rcpt.event_id.as_deref(), Some("$dm-posed"));
+    assert_eq!(kinds_seen(&pose_mouth), [SEND_REQUEST_V4, OPEN_DIRECT_REQUEST_V2]);
+
+    // 2. Legacy mouth returning UnknownKind to v4 send / v2 open_direct retries transparently without pose.
+    let legacy = serve_pose_mouth(KEY, false, false);
+    let legacy_chat = client(&legacy, KEY, "eureka", Duration::from_secs(5));
+    assert_eq!(legacy_chat.send(&send_req).unwrap().event_id.as_deref(), Some("$legacy-v2"));
+    let resend_pose = ChatSendRequest { request_id: "req-pose-2".into(), resend: true, ..send_req.clone() };
+    assert_eq!(legacy_chat.send(&resend_pose).unwrap().event_id.as_deref(), Some("$legacy-v3"));
+    assert_eq!(legacy_chat.open_direct(&open_req).unwrap().event_id.as_deref(), Some("$dm-v1"));
+    assert_eq!(
+        kinds_seen(&legacy),
+        [SEND_REQUEST_V4, SEND_REQUEST, SEND_REQUEST_V4, SEND_REQUEST_V3, OPEN_DIRECT_REQUEST_V2, OPEN_DIRECT_REQUEST]
+    );
+    // Verify fallback requests stripped pose (5-slot v2 send, 6-slot v3 resend, 4-slot v1 open).
+    let seen = legacy.seen.lock().unwrap();
+    assert_eq!(chat_client::decode::<ChatSendRequest>(&seen[1].1).unwrap().pose, None);
+    assert_eq!(chat_client::decode::<ChatSendRequest>(&seen[3].1).unwrap().pose, None);
+    assert_eq!(chat_client::decode::<ChatOpenDirectRequest>(&seen[5].1).unwrap().pose, None);
+
+    // 3. When v1 open_direct also returns UnknownKind, Err(MouthRefused(UnknownKind)) is preserved.
+    let no_open = serve_pose_mouth(KEY, false, true);
+    let no_open_chat = client(&no_open, KEY, "eureka", Duration::from_secs(5));
+    let err = no_open_chat.open_direct(&open_req).unwrap_err();
+    assert_eq!(err.downcast_ref::<MouthRefused>(), Some(&MouthRefused(Refusal::UnknownKind)));
+    assert_eq!(kinds_seen(&no_open), [OPEN_DIRECT_REQUEST_V2, OPEN_DIRECT_REQUEST]);
 }

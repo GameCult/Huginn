@@ -65,7 +65,7 @@ impl Mouth<'_> {
 
     /// The one send: the request, and its answer read by `Refusal::reading`.
     pub(crate) fn post(&self, id: &str, room: &str, text: &str, basis: Option<SendBasis>, resend: bool) -> Sent {
-        let request = ChatSendRequest { request_id: id.to_owned(), persona: self.persona.clone(), room_alias: room.to_owned(), text: text.to_owned(), basis, resend };
+        let request = ChatSendRequest { request_id: id.to_owned(), persona: self.persona.clone(), room_alias: room.to_owned(), text: text.to_owned(), basis, resend, pose: None };
         match self.chat.send(&request) {
             Ok(receipt) => match (receipt.event_id, receipt.refusal) {
                 (_, Some(refusal)) => match refusal.reading(resend) {

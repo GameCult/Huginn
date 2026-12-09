@@ -200,7 +200,7 @@ fn a_refusal_is_the_mouths_bytes_and_a_typed_name() {
 
 #[test]
 fn a_send_and_its_receipt_are_the_mouths_bytes() {
-    let request = |basis: Option<SendBasis>| ChatSendRequest { request_id: "req-1".into(), persona: "eureka".into(), room_alias: "#swarm:gamecult.org".into(), text: "hi".into(), basis, resend: false };
+    let request = |basis: Option<SendBasis>| ChatSendRequest { request_id: "req-1".into(), persona: "eureka".into(), room_alias: "#swarm:gamecult.org".into(), text: "hi".into(), basis, resend: false, pose: None };
     golden(NIL_BASIS_BYTES, &request(None));
     golden(SEEN_AND_SINCE_BYTES, &request(Some(SendBasis { seen_event_id: Some("$seen".into()), since_unix_ms: 1_793_698_425_998 })));
     golden(SINCE_ONLY_BYTES, &request(Some(SendBasis { seen_event_id: None, since_unix_ms: 1_793_698_425_998 })));
@@ -210,7 +210,7 @@ fn a_send_and_its_receipt_are_the_mouths_bytes() {
 
 #[test]
 fn open_direct_fixtures_round_trip() {
-    golden(OPEN_REQUEST_BYTES, &ChatOpenDirectRequest { request_id: "req-1".into(), persona: "eureka".into(), user_id: "@meta:gamecult.org".into(), text: "hello Meta".into() });
+    golden(OPEN_REQUEST_BYTES, &ChatOpenDirectRequest { request_id: "req-1".into(), persona: "eureka".into(), user_id: "@meta:gamecult.org".into(), text: "hello Meta".into(), pose: None });
     golden(OPENED_BYTES, &ChatOpenDirectReceipt { request_id: "req-1".into(), outcome: DirectOutcome::Opened, room_id: Some("!dm1:gamecult.org".into()), event_id: Some("$line1".into()) });
     golden(EXISTING_BYTES, &ChatOpenDirectReceipt { request_id: "req-2".into(), outcome: DirectOutcome::Existing, room_id: Some("!dm1:gamecult.org".into()), event_id: Some("$line2".into()) });
     golden(DECLINED_BYTES, &ChatOpenDirectReceipt { request_id: "req-3".into(), outcome: DirectOutcome::Declined, room_id: None, event_id: None });
@@ -672,7 +672,7 @@ fn invisible_cells_that_render_as_nothing_are_stripped_from_the_excerpt() {
 /// The v3 send is the v2 tuple plus `resend` (Bifrost `sendRequestV3Tuple`), and a first try stays the v2 tuple the mouth has always read.
 #[test]
 fn a_resend_is_the_v2_tuple_plus_one_boolean_and_a_first_send_is_the_v2_tuple() {
-    let first = ChatSendRequest { request_id: "req-1".into(), persona: "eureka".into(), room_alias: "#swarm:gamecult.org".into(), text: "hi".into(), basis: None, resend: false };
+    let first = ChatSendRequest { request_id: "req-1".into(), persona: "eureka".into(), room_alias: "#swarm:gamecult.org".into(), text: "hi".into(), basis: None, resend: false, pose: None };
     let again = ChatSendRequest { resend: true, ..first.clone() };
     let fields = |request: &ChatSendRequest| decode::<Vec<serde_json::Value>>(&encode(request).unwrap()).unwrap();
     assert_eq!(fields(&first).len(), 5);
@@ -680,4 +680,62 @@ fn a_resend_is_the_v2_tuple_plus_one_boolean_and_a_first_send_is_the_v2_tuple() 
     assert_eq!((sent.len(), &sent[5]), (6, &serde_json::Value::Bool(true)));
     assert_eq!(decode::<ChatSendRequest>(&encode(&again).unwrap()).unwrap(), again);
     assert_eq!(decode::<ChatSendRequest>(&encode(&first).unwrap()).unwrap(), first, "a v2 tuple reads as a first send");
+}
+
+#[test]
+fn pose_send_and_open_direct_tuples_have_exact_slot_arity() {
+    let base = ChatSendRequest {
+        request_id: "req-1".into(),
+        persona: "eureka".into(),
+        room_alias: "#swarm:gamecult.org".into(),
+        text: "hi".into(),
+        basis: None,
+        resend: false,
+        pose: None,
+    };
+    let fields = |request: &ChatSendRequest| decode::<Vec<serde_json::Value>>(&encode(request).unwrap()).unwrap();
+
+    // v4 fresh send with pose: 7-element tuple with [5] == false and [6] == "happy".
+    let posed = ChatSendRequest { pose: Some("happy".into()), ..base.clone() };
+    let posed_fields = fields(&posed);
+    assert_eq!(posed_fields.len(), 7);
+    assert_eq!(posed_fields[5], serde_json::Value::Bool(false));
+    assert_eq!(posed_fields[6], serde_json::Value::String("happy".into()));
+    assert_eq!(decode::<ChatSendRequest>(&encode(&posed).unwrap()).unwrap(), posed);
+
+    // v4 resend with pose: 7-element tuple with [5] == true and [6] == "hood-smug".
+    let posed_resend = ChatSendRequest { resend: true, pose: Some("hood-smug".into()), ..base.clone() };
+    let posed_resend_fields = fields(&posed_resend);
+    assert_eq!(posed_resend_fields.len(), 7);
+    assert_eq!(posed_resend_fields[5], serde_json::Value::Bool(true));
+    assert_eq!(posed_resend_fields[6], serde_json::Value::String("hood-smug".into()));
+    assert_eq!(decode::<ChatSendRequest>(&encode(&posed_resend).unwrap()).unwrap(), posed_resend);
+
+    // v1 and v2 ChatOpenDirectRequest: 4-element vs 5-element tuple.
+    let open_v1 = ChatOpenDirectRequest {
+        request_id: "od-1".into(),
+        persona: "eureka".into(),
+        user_id: "@meta:gamecult.org".into(),
+        text: "hello".into(),
+        pose: None,
+    };
+    let open_v2 = ChatOpenDirectRequest { pose: Some("happy".into()), ..open_v1.clone() };
+    let open_v1_fields = decode::<Vec<serde_json::Value>>(&encode(&open_v1).unwrap()).unwrap();
+    let open_v2_fields = decode::<Vec<serde_json::Value>>(&encode(&open_v2).unwrap()).unwrap();
+    assert_eq!(open_v1_fields.len(), 4);
+    assert_eq!(open_v2_fields.len(), 5);
+    assert_eq!(open_v2_fields[4], serde_json::Value::String("happy".into()));
+    assert_eq!(decode::<ChatOpenDirectRequest>(&encode(&open_v1).unwrap()).unwrap(), open_v1);
+    assert_eq!(decode::<ChatOpenDirectRequest>(&encode(&open_v2).unwrap()).unwrap(), open_v2);
+}
+
+#[test]
+fn normalize_pose_accepts_slugs_and_rejects_invalid_inputs() {
+    assert_eq!(normalize_pose(" Happy ").as_deref(), Some("happy"));
+    assert_eq!(normalize_pose("hood-smug").as_deref(), Some("hood-smug"));
+    assert_eq!(normalize_pose(&"a".repeat(32)).as_deref(), Some("a".repeat(32).as_str()));
+
+    for bad in ["", "   ", "../bad", "two words", "1bad", "-lead", "a".repeat(33).as_str(), "under_score", "héllo"] {
+        assert_eq!(normalize_pose(bad), None, "should reject {bad:?}");
+    }
 }

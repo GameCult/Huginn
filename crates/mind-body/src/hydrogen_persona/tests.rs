@@ -1185,6 +1185,7 @@ fn hydrogen_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
                         room: "#swarm:gamecult.org".into(),
                         text: Some("hi from sandbox".into()),
                         resend: None,
+                        pose: None,
                     },
                 )?;
                 assert_eq!(ans.exit, 0, "{}", ans.stderr);
@@ -2399,4 +2400,22 @@ fn hydrogen_driver_bwrap_args_derives_socket_name_and_dir_from_socket_path() {
             .any(|w| w == ["--setenv", "MIND_CHAT_SOCKET", SANDBOX_CHAT_SOCKET]),
         "{root_argv:?}"
     );
+}
+
+#[test]
+fn bootstrap_prompt_includes_shared_poses_and_signature_poses_for_known_minds_only() {
+    let nibu_prompt = format_bootstrap_prompt(&Slug("nibu".into()), "seed", "batch");
+    assert!(nibu_prompt.contains("[--pose <label>]"), "{nibu_prompt}");
+    assert!(
+        nibu_prompt.contains("neutral`, `happy`, `amused`, `thinking`, `annoyed`, `surprised`"),
+        "{nibu_prompt}"
+    );
+    assert!(
+        nibu_prompt.contains("  - Your signature poses (explicit --pose only): console, glitch, pout, resolute, sheepish, triumph."),
+        "{nibu_prompt}"
+    );
+
+    let unknown_prompt = format_bootstrap_prompt(&Slug("stranger".into()), "seed", "batch");
+    assert!(unknown_prompt.contains("[--pose <label>]"), "{unknown_prompt}");
+    assert!(!unknown_prompt.contains("Your signature poses"), "{unknown_prompt}");
 }
