@@ -80,7 +80,6 @@ fn split_csv(raw: &str) -> Vec<String> {
 struct ParsedSettings {
     driver: Config,
     gate: GateConfig,
-    socket_path: PathBuf,
     huginn_addr: SocketAddr,
     huginn_bin: PathBuf,
     bwrap_bin: PathBuf,
@@ -257,10 +256,9 @@ fn parse_args_and_env(
                 .join("mind-chat")
                 .join("gate.sock")
         });
-    let socket_dir = socket_path
+    let _socket_dir = socket_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
         .ok_or_else(|| anyhow!("chat gate socket path must have a parent directory"))?;
 
     let minds = minds
@@ -357,7 +355,7 @@ fn parse_args_and_env(
         driver: Config {
             instance: instance.clone(),
             state_dir: state_dir.clone(),
-            socket_dir,
+            socket_path,
             huginn_endpoint,
             huginn_session,
             model,
@@ -379,7 +377,6 @@ fn parse_args_and_env(
             own_sender,
             daily_cap,
         },
-        socket_path,
         huginn_addr,
         huginn_bin,
         bwrap_bin,
@@ -426,7 +423,6 @@ fn run_binary(settings: ParsedSettings) -> Result<Outcome> {
         &settings.driver,
         settings.gate,
         chat,
-        &settings.socket_path,
         Some(&mind),
         &brake,
         &seed,
@@ -496,12 +492,8 @@ mod tests {
         assert_eq!(parsed.driver.poll_s, DEFAULT_POLL_S);
         assert_eq!(parsed.driver.turn_timeout_s, DEFAULT_TURN_TIMEOUT_S);
         assert_eq!(
-            parsed.socket_path,
+            parsed.driver.socket_path,
             PathBuf::from("/run/mind-persona-nibu/mind-chat/gate.sock")
-        );
-        assert_eq!(
-            parsed.driver.socket_dir,
-            PathBuf::from("/run/mind-persona-nibu/mind-chat")
         );
         assert_eq!(parsed.gate.daily_cap, None);
     }
@@ -532,7 +524,7 @@ mod tests {
         assert_eq!(parsed.gate.daily_cap, Some(20));
         assert_eq!(parsed.driver.poll_s, 2);
         assert_eq!(parsed.driver.turn_timeout_s, 120);
-        assert_eq!(parsed.socket_path, PathBuf::from("/tmp/custom/gate.sock"));
+        assert_eq!(parsed.driver.socket_path, PathBuf::from("/tmp/custom/gate.sock"));
 
         // CLI overrides win over env.
         let cli_args = vec![
@@ -573,7 +565,7 @@ mod tests {
         let parsed = parse_args_and_env(&[], &legacy_env).unwrap();
         assert_eq!(parsed.driver.model, DEFAULT_MODEL);
         assert_eq!(
-            parsed.socket_path,
+            parsed.driver.socket_path,
             PathBuf::from("/var/lib/mind-persona-nibu/mind-chat/gate.sock")
         );
         assert_eq!(parsed.driver.max_flush_failures, 5);
@@ -609,7 +601,7 @@ mod tests {
         assert_eq!(over.driver.instance.0, "eureka");
         assert_eq!(over.huginn_addr.port(), 19001);
         assert_eq!(over.driver.state_dir, PathBuf::from("/tmp/st"));
-        assert_eq!(over.socket_path, PathBuf::from("/tmp/sock/g.sock"));
+        assert_eq!(over.driver.socket_path, PathBuf::from("/tmp/sock/g.sock"));
         assert_eq!(over.gate.minds, vec!["@a:gamecult.org", "@b:gamecult.org"]);
         assert_eq!(over.gate.operators, vec!["@op:gamecult.org"]);
         assert_eq!(over.gate.own_sender, "@eureka:gamecult.org");

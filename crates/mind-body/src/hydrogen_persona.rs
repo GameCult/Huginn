@@ -26,7 +26,7 @@ use crate::address::{Addressee, Name, localpart};
 use crate::chat_client::{Chat, ChatDelivery, ReplyLink};
 use crate::chat_gate::{Config as GateConfig, Engine, bind_gate, serve_bound};
 use crate::control::{HeldReason, instance_brake_released};
-use crate::heartbeat::{EXCHANGE_MINUTES, Speaker, own_rooms, pending_facts, stewardships_of, wakes};
+use crate::heartbeat::{EXCHANGE_MINUTES, LineFacts, Speaker, own_rooms, pending_facts, stewardships_of, wakes};
 use crate::queue::MindPort;
 
 /// Default Hydrogen model slug (never falls back to legacy persona model vars).
@@ -68,7 +68,7 @@ const STEWARDSHIP_REFRESH_S: i64 = 3_600;
 pub struct Config {
     pub instance: Slug,
     pub state_dir: PathBuf,
-    pub socket_dir: PathBuf,
+    pub socket_path: PathBuf,
     pub huginn_endpoint: String,
     pub huginn_session: String,
     pub model: String,
@@ -93,7 +93,7 @@ pub struct SandboxSpec {
     pub conversation_id: Option<String>,
     pub agy_home: PathBuf,
     pub work_dir: PathBuf,
-    pub socket_dir: PathBuf,
+    pub socket_path: PathBuf,
     pub agy_program: String,
     pub path_env: String,
 }
@@ -284,14 +284,26 @@ impl fmt::Display for Outcome {
 
 /// Builds the bubblewrap argv for one sandboxed `agy` child.
 ///
-/// Masks `/etc/gamecult` and `/run`, mounts `agy-home`, `work`, and `socket_dir`,
-/// clears host environment variables so `BIFROST_CHAT_KEY_FILE` and
-/// `BIFROST_CHAT_ENDPOINT` never cross into the sandbox, and launches `agy`
-/// with bidirectional `stream-json` (never `-p`).
+/// Masks `/etc/gamecult` and `/run`, mounts `agy-home`, `work`, and
+/// `socket_path`'s parent directory, clears host environment variables so
+/// `BIFROST_CHAT_KEY_FILE` and `BIFROST_CHAT_ENDPOINT` never cross into the
+/// sandbox, and launches `agy` with bidirectional `stream-json` (never `-p`).
 pub fn bwrap_args(spec: &SandboxSpec) -> Vec<String> {
     let agy_home = spec.agy_home.to_string_lossy().into_owned();
     let work_dir = spec.work_dir.to_string_lossy().into_owned();
-    let socket_dir = spec.socket_dir.to_string_lossy().into_owned();
+    let socket_dir = spec
+        .socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_string_lossy()
+        .into_owned();
+    let socket_name = spec
+        .socket_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("gate.sock");
+    let sandbox_socket = format!("/run/mind-chat/{socket_name}");
     let mut args: Vec<String> = vec![
         "--ro-bind".into(), "/usr".into(), "/usr".into(),
         "--ro-bind".into(), "/etc".into(), "/etc".into(),
@@ -320,7 +332,7 @@ pub fn bwrap_args(spec: &SandboxSpec) -> Vec<String> {
         "--setenv".into(), "EUREKA_INSTANCE".into(), spec.instance.0.clone(),
         "--setenv".into(), "HUGINN_ENDPOINT".into(), spec.huginn_endpoint.clone(),
         "--setenv".into(), "HUGINN_SESSION".into(), spec.huginn_session.clone(),
-        "--setenv".into(), "MIND_CHAT_SOCKET".into(), SANDBOX_CHAT_SOCKET.into(),
+        "--setenv".into(), "MIND_CHAT_SOCKET".into(), sandbox_socket,
         "--".into(),
         spec.agy_program.clone(),
         "--model".into(),
@@ -388,7 +400,6 @@ pub fn serve_and_run<C: Chat + Send + 'static>(
     config: &Config,
     gate_config: GateConfig,
     chat: C,
-    socket_path: &Path,
     mind: Option<&dyn MindPort>,
     brake: &dyn BrakeCheck,
     seed: &dyn SeedSource,
@@ -410,7 +421,7 @@ pub fn serve_and_run<C: Chat + Send + 'static>(
         chat,
         unix_ms(clock.now()),
     )?));
-    let listener = bind_gate(socket_path)?;
+    let listener = bind_gate(&config.socket_path)?;
     let gate_engine = Arc::clone(&engine);
     let gate_thread = std::thread::Builder::new()
         .name("mind-chat-gate".into())
@@ -487,28 +498,18 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
             return Ok(outcome);
         }
 
-        // Poll mouth and drain client_shown outside the turn lock.
-        let poll_res = {
-            let mut guard = organs
+        // Poll mouth without draining client_shown; only a successful waking turn marks shown events handled.
+        let pending_res = {
+            let guard = organs
                 .engine
                 .lock()
                 .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-            let shown = guard.take_client_shown();
-            let pending = guard.fetch_pending();
-            (shown, pending)
+            guard.fetch_pending()
         };
 
-        let pending = match poll_res {
-            (shown, Ok(pending)) => {
-                if add_handled_events(&mut session, shown) {
-                    save_session(&session_path, &session)?;
-                }
-                pending
-            }
-            (shown, Err(err)) => {
-                if add_handled_events(&mut session, shown) {
-                    save_session(&session_path, &session)?;
-                }
+        let pending = match pending_res {
+            Ok(pending) => pending,
+            Err(err) => {
                 eprintln!("mind-persona-hydrogen: mouth pending failed: {err:#}");
                 sleep_poll(organs.clock, config.poll_s, stop);
                 continue;
@@ -568,7 +569,8 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
         let facts = pending_facts(&unhandled, &own_sender, &minds, &own);
         let any_waking = unhandled.iter().zip(&facts).any(|(delivery, line_facts)| {
             let speaker = speaker_of(&own_sender, &operators, &minds, delivery);
-            wakes(&addressee, delivery, speaker, *line_facts).is_some()
+            let narrowed = LineFacts { open_floor: false, ..*line_facts };
+            wakes(&addressee, delivery, speaker, narrowed).is_some()
         });
 
         if !any_waking {
@@ -656,12 +658,21 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                         .lock()
                         .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
                     guard.record_deliveries(&owned, true)?;
-                    guard.ack_through(max_seq)?;
                     guard.take_client_shown()
                 };
                 add_handled_events(&mut session, batch_ids);
                 add_handled_events(&mut session, shown);
                 save_session(&session_path, &session)?;
+
+                {
+                    let mut guard = organs
+                        .engine
+                        .lock()
+                        .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+                    if let Err(err) = guard.ack_through(max_seq) {
+                        eprintln!("mind-persona-hydrogen: ack_through({max_seq}) failed: {err:#}");
+                    }
+                }
 
                 // Ceiling flush runs immediately after the turn, even if daily_turn_cap was reached.
                 if let Some(outcome) = maybe_flush(
@@ -688,6 +699,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
             TurnOutcome::Failed { saw_init, reason } => {
                 eprintln!("mind-persona-hydrogen: turn failed ({reason})");
                 stop_child(&mut child, organs.clock);
+                discard_client_shown(organs.engine)?;
                 if resumed_start && !saw_init {
                     resume_failures = resume_failures.saturating_add(1);
                     if resume_failures >= MAX_RESUME_FAILURES_BEFORE_RESET {
@@ -762,14 +774,7 @@ fn maybe_flush<C: Chat>(
         TurnOutcome::Success => {
             stop_child(child, organs.clock);
             clear_session_fields(session);
-            let shown = {
-                let mut guard = organs
-                    .engine
-                    .lock()
-                    .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-                guard.take_client_shown()
-            };
-            add_handled_events(session, shown);
+            discard_client_shown(organs.engine)?;
             save_session(session_path, session)?;
             Ok(None)
         }
@@ -778,6 +783,7 @@ fn maybe_flush<C: Chat>(
         TurnOutcome::Failed { reason, .. } => {
             eprintln!("mind-persona-hydrogen: flush turn failed ({reason})");
             stop_child(child, organs.clock);
+            discard_client_shown(organs.engine)?;
             session.flush_failures = session.flush_failures.saturating_add(1);
             if session.flush_failures >= config.max_flush_failures {
                 clear_session_fields(session);
@@ -1030,6 +1036,14 @@ fn sleep_poll(clock: &dyn Clock, poll_s: u64, stop: &AtomicBool) {
     }
 }
 
+fn discard_client_shown<C: Chat>(engine: &Mutex<Engine<C>>) -> Result<()> {
+    let mut guard = engine
+        .lock()
+        .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+    let _ = guard.take_client_shown();
+    Ok(())
+}
+
 fn sandbox_spec(config: &Config, prepared: &PreparedPaths, conversation_id: Option<String>) -> SandboxSpec {
     SandboxSpec {
         instance: config.instance.clone(),
@@ -1039,7 +1053,7 @@ fn sandbox_spec(config: &Config, prepared: &PreparedPaths, conversation_id: Opti
         conversation_id,
         agy_home: prepared.agy_home.clone(),
         work_dir: prepared.work_dir.clone(),
-        socket_dir: config.socket_dir.clone(),
+        socket_path: config.socket_path.clone(),
         agy_program: config.agy_program.clone(),
         path_env: config.path_env.clone(),
     }

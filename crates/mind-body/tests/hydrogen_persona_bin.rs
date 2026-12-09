@@ -251,7 +251,7 @@ fn fake_agy_script_invokes_real_mind_chat_over_gate_socket() {
     let cfg = Config {
         instance: Slug("nibu".into()),
         state_dir: state_dir.clone(),
-        socket_dir,
+        socket_path: sock_path.clone(),
         huginn_endpoint: "rudp://10.77.0.1:18878".into(),
         huginn_session: "nibu-hydrogen".into(),
         model: DEFAULT_MODEL.into(),
@@ -284,7 +284,6 @@ fn fake_agy_script_invokes_real_mind_chat_over_gate_socket() {
         &cfg,
         gate_cfg,
         chat,
-        &spawner.sock,
         None,
         &OkBrake,
         &FixedSeed,

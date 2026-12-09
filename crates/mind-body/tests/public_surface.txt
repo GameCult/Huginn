@@ -216,7 +216,7 @@ mind_body::hydrogen_persona: const SESSION_FILE : & str
 mind_body::hydrogen_persona: fn bwrap_args (spec : & SandboxSpec) -> Vec < String >
 mind_body::hydrogen_persona: fn prepare_home_and_oauth (state_dir : & Path , oauth_source : Option < & Path >) -> Result < PreparedPaths >
 mind_body::hydrogen_persona: fn run < C : Chat > (config : & Config , organs : & Organs < '_ , C > , stop : & AtomicBool) -> Result < Outcome >
-mind_body::hydrogen_persona: fn serve_and_run < C : Chat + Send + 'static > (config : & Config , gate_config : GateConfig , chat : C , socket_path : & Path , mind : Option < & dyn MindPort > , brake : & dyn BrakeCheck , seed : & dyn SeedSource , spawner : & dyn AgySpawner , clock : & dyn Clock , stop : & 'static AtomicBool ,) -> Result < Outcome >
+mind_body::hydrogen_persona: fn serve_and_run < C : Chat + Send + 'static > (config : & Config , gate_config : GateConfig , chat : C , mind : Option < & dyn MindPort > , brake : & dyn BrakeCheck , seed : & dyn SeedSource , spawner : & dyn AgySpawner , clock : & dyn Clock , stop : & 'static AtomicBool ,) -> Result < Outcome >
 mind_body::hydrogen_persona: impl AgySpawner for BwrapSpawner
 mind_body::hydrogen_persona: impl BrakeCheck for SystemBrakeCheck
 mind_body::hydrogen_persona: impl BwrapSpawner
@@ -232,12 +232,12 @@ mind_body::hydrogen_persona: pub trait BrakeCheck { fn check (& self , instance 
 mind_body::hydrogen_persona: pub trait Clock { fn now (& self) -> DateTime < Utc > ; fn sleep (& self , duration : Duration) ; }
 mind_body::hydrogen_persona: pub trait SeedSource { fn seed (& self , instance : & Slug) -> Result < String > ; }
 mind_body::hydrogen_persona: struct BwrapSpawner  pub-fields[]
-mind_body::hydrogen_persona: struct Config # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[instance: Slug, state_dir: PathBuf, socket_dir: PathBuf, huginn_endpoint: String, huginn_session: String, model: String, oauth_file: Option < PathBuf >, flush_ceiling: u64, idle_flush_s: u64, daily_turn_cap: u32, poll_s: u64, turn_timeout_s: u64, max_flush_failures: u32, agy_program: String, path_env: String]
+mind_body::hydrogen_persona: struct Config # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[instance: Slug, state_dir: PathBuf, socket_path: PathBuf, huginn_endpoint: String, huginn_session: String, model: String, oauth_file: Option < PathBuf >, flush_ceiling: u64, idle_flush_s: u64, daily_turn_cap: u32, poll_s: u64, turn_timeout_s: u64, max_flush_failures: u32, agy_program: String, path_env: String]
 mind_body::hydrogen_persona: struct DailyTurns # [derive (Clone , Debug , Default , PartialEq , Eq , Serialize , Deserialize)] pub-fields[utc_day: String, count: u32]
 mind_body::hydrogen_persona: struct HuginnSeedSource  pub-fields[]
 mind_body::hydrogen_persona: struct Organs< 'a , C : Chat >  pub-fields[engine: & 'a Arc < Mutex < Engine < C > > >, mind: Option < & 'a dyn MindPort >, brake: & 'a dyn BrakeCheck, seed: & 'a dyn SeedSource, spawner: & 'a dyn AgySpawner, clock: & 'a dyn Clock]
 mind_body::hydrogen_persona: struct PreparedPaths # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[agy_home: PathBuf, work_dir: PathBuf]
-mind_body::hydrogen_persona: struct SandboxSpec # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[instance: Slug, huginn_endpoint: String, huginn_session: String, model: String, conversation_id: Option < String >, agy_home: PathBuf, work_dir: PathBuf, socket_dir: PathBuf, agy_program: String, path_env: String]
+mind_body::hydrogen_persona: struct SandboxSpec # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[instance: Slug, huginn_endpoint: String, huginn_session: String, model: String, conversation_id: Option < String >, agy_home: PathBuf, work_dir: PathBuf, socket_path: PathBuf, agy_program: String, path_env: String]
 mind_body::hydrogen_persona: struct SessionState # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[instance: String, conversation_id: Option < String >, context_tokens: u64, last_turn_at_unix_ms: Option < u64 >, needs_flush: bool, flush_failures: u32, daily_turns: DailyTurns, handled_events: Vec < String >]
 mind_body::hydrogen_persona: struct SystemBrakeCheck  pub-fields[]
 mind_body::hydrogen_persona: struct SystemClock  pub-fields[]

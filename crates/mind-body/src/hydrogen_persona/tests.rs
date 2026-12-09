@@ -20,11 +20,14 @@ use crate::testkit::TestMind;
 type EmptyCallback = Box<dyn FnMut(usize) + Send>;
 type SleepCallback = Box<dyn FnMut(usize, &Cell<DateTime<Utc>>)>;
 type WriteCallback = Box<dyn FnMut(&str)>;
+type AckCallback = Box<dyn FnMut(u64) + Send>;
 
 #[derive(Clone, Default)]
 struct MockChatHandle {
     pending_replies: Arc<Mutex<VecDeque<Result<ChatPending>>>>,
     send_replies: Arc<Mutex<VecDeque<Result<ChatSendReceipt>>>>,
+    ack_replies: Arc<Mutex<VecDeque<Result<()>>>>,
+    on_ack: Arc<Mutex<Option<AckCallback>>>,
     acks: Arc<Mutex<Vec<u64>>>,
     empty_polls: Arc<Mutex<usize>>,
     on_empty: Arc<Mutex<Option<EmptyCallback>>>,
@@ -37,6 +40,10 @@ impl MockChatHandle {
 
     fn push_send(&self, receipt: ChatSendReceipt) {
         self.send_replies.lock().unwrap().push_back(Ok(receipt));
+    }
+
+    fn push_ack_result(&self, res: Result<()>) {
+        self.ack_replies.lock().unwrap().push_back(res);
     }
 
     fn acks(&self) -> Vec<u64> {
@@ -105,6 +112,12 @@ impl Chat for MockChat {
     }
 
     fn ack(&self, through_seq: u64) -> Result<()> {
+        if let Some(cb) = self.0.on_ack.lock().unwrap().as_mut() {
+            cb(through_seq);
+        }
+        if let Some(res) = self.0.ack_replies.lock().unwrap().pop_front() {
+            res?;
+        }
         self.0.acks.lock().unwrap().push(through_seq);
         Ok(())
     }
@@ -284,7 +297,7 @@ fn test_config(dir: &Path) -> Config {
     Config {
         instance: Slug("nibu".into()),
         state_dir: dir.join("state"),
-        socket_dir: dir.join("sock"),
+        socket_path: dir.join("sock").join("gate.sock"),
         huginn_endpoint: "rudp://10.77.0.1:18878".into(),
         huginn_session: "nibu-hydrogen".into(),
         model: DEFAULT_MODEL.into(),
@@ -981,6 +994,7 @@ fn hydrogen_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
     assert!(!err.contains("super-secret-oauth-token"));
 
     // 2. bwrap_args verification.
+    let sock_path = socket_dir.join("gate.sock");
     let spec = SandboxSpec {
         instance: Slug("nibu".into()),
         huginn_endpoint: "rudp://10.77.0.1:18878".into(),
@@ -989,7 +1003,7 @@ fn hydrogen_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
         conversation_id: Some("conv-42".into()),
         agy_home: prepared.agy_home.clone(),
         work_dir: prepared.work_dir.clone(),
-        socket_dir: socket_dir.clone(),
+        socket_path: sock_path.clone(),
         agy_program: "agy".into(),
         path_env: SANDBOX_PATH.into(),
     };
@@ -1064,7 +1078,6 @@ fn hydrogen_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
         let engine = Arc::new(Mutex::new(
             Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap(),
         ));
-        let sock_path = socket_dir.join("gate.sock");
         let listener = bind_gate(&sock_path).unwrap();
         assert_eq!(fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777, 0o600);
 
@@ -1754,7 +1767,7 @@ fn bwrap_spawner_writes_stdin_closes_eof_and_signals_process_group() {
         conversation_id: None,
         agy_home: dir.path().join("agy-home"),
         work_dir: dir.path().join("work"),
-        socket_dir: dir.path().join("sock"),
+        socket_path: dir.path().join("sock").join("gate.sock"),
         agy_program: "agy".into(),
         path_env: SANDBOX_PATH.into(),
     };
@@ -1782,4 +1795,503 @@ fn bwrap_spawner_writes_stdin_closes_eof_and_signals_process_group() {
         }
     }
     assert!(saw_exit, "BwrapChild::stop must signal and terminate child process group");
+}
+
+#[test]
+fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let t0_s = 1_766_100_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+
+    let (chat, chat_handle) = MockChat::new();
+    let w1 = delivery(
+        1,
+        "#swarm:gamecult.org",
+        "$wake1",
+        "@meta:gamecult.org",
+        t0_ms + 1_000,
+        "first wake",
+        Some(Basis::Tag),
+    );
+    let w2 = delivery(
+        2,
+        "#swarm:gamecult.org",
+        "$tail_w2",
+        "@meta:gamecult.org",
+        t0_ms + 2_000,
+        "arrived during failed turn",
+        Some(Basis::Tag),
+    );
+    // Poll 1 delivers w1.
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![w1.clone()],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    // During Turn 1, child calls Pending (sees w1) and Tail (sees $tail_w2).
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![w1.clone()],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![],
+        tail: Some(vec![TailLine {
+            room: "#swarm:gamecult.org".into(),
+            event_id: "$tail_w2".into(),
+            at_unix_ms: t0_ms + 2_000,
+            sender: "@meta:gamecult.org".into(),
+            form: Form::Message,
+            basis: Some(Basis::Tag),
+            body: "arrived during failed turn".into(),
+            reply_to: ReplyLink::Absent,
+        }]),
+        tail_gaps: vec![],
+    });
+    // Poll 2 delivers BOTH w1 and w2: Turn 1 failed so neither may be marked handled or acked!
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![w1, w2],
+        tail: None,
+        tail_gaps: vec![],
+    });
+
+    let engine = Arc::new(Mutex::new(
+        Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap(),
+    ));
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED-SHOWN");
+    let clock = FakeClock::at(t0_s);
+    let stop = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
+
+    let spawner = ScriptedSpawner::new();
+    let eng_t1 = Arc::clone(&engine);
+    let acks_seen_before_retry = Arc::new(Mutex::new(None));
+    let acks_check = Arc::clone(&acks_seen_before_retry);
+    let chat_for_t1 = chat_handle.clone();
+    spawner.push_child(ScriptedChild {
+        turns: VecDeque::from([ScriptedTurn {
+            lines: vec![
+                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-s1"}"#.into()),
+                ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into()),
+            ],
+            on_write: Some(Box::new(move |_| {
+                let mut g = eng_t1.lock().unwrap();
+                assert_eq!(g.handle(GateRequest::Pending { ack: false }, t0_ms + 2_100).unwrap().exit, 0);
+                assert_eq!(g.handle(GateRequest::Tail { room: None }, t0_ms + 2_200).unwrap().exit, 0);
+            })),
+        }]),
+        current: VecDeque::new(),
+        writes: Arc::new(Mutex::new(Vec::new())),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+    let writes_t2 = Arc::new(Mutex::new(Vec::new()));
+    let state_path = cfg.state_dir.join(SESSION_FILE);
+    let sp_t2 = state_path.clone();
+    let eng_f1 = Arc::clone(&engine);
+    spawner.push_child(ScriptedChild {
+        turns: VecDeque::from([
+            ScriptedTurn {
+                lines: vec![
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-s1"}"#.into()),
+                    ChildRead::Line(
+                        r#"{"event":"step_update","state":"DONE","step_type":"model","subagent_info":null,"usage":{"input_tokens":155000,"cache_read_tokens":0,"output_tokens":0}}"#
+                            .into(),
+                    ),
+                    ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                ],
+                on_write: Some(Box::new(move |_| {
+                    *acks_check.lock().unwrap() = Some(chat_for_t1.acks());
+                    let st: SessionState = serde_json::from_str(&fs::read_to_string(&sp_t2).unwrap()).unwrap();
+                    assert!(
+                        st.handled_events.is_empty(),
+                        "failed turn client_shown must not persist into handled_events: {:?}",
+                        st.handled_events
+                    );
+                })),
+            },
+            // Flush #1 runs on the live child right after Turn 2, calls Tail ($flush_tail), and FAILS.
+            ScriptedTurn {
+                lines: vec![ChildRead::Line(r#"{"event":"result","status":"ERROR"}"#.into())],
+                on_write: Some(Box::new(move |_| {
+                    let mut g = eng_f1.lock().unwrap();
+                    assert_eq!(g.handle(GateRequest::Tail { room: None }, t0_ms + 3_100).unwrap().exit, 0);
+                })),
+            },
+        ]),
+        current: VecDeque::new(),
+        writes: Arc::clone(&writes_t2),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+
+    // Trigger flush after Turn 2: Flush #1 called Tail ($flush_tail) and FAILED; Flush #2 calls Pending ($flush_pend) and SUCCEEDS.
+    // Neither flush turn may mark $flush_tail or $flush_pend as handled!
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![],
+        tail: Some(vec![TailLine {
+            room: "#swarm:gamecult.org".into(),
+            event_id: "$flush_tail".into(),
+            at_unix_ms: t0_ms + 3_000,
+            sender: "@meta:gamecult.org".into(),
+            form: Form::Message,
+            basis: Some(Basis::Tag),
+            body: "arrived during failed flush".into(),
+            reply_to: ReplyLink::Absent,
+        }]),
+        tail_gaps: vec![],
+    });
+    let w3 = delivery(
+        3,
+        "#swarm:gamecult.org",
+        "$flush_tail",
+        "@meta:gamecult.org",
+        t0_ms + 3_000,
+        "arrived during failed flush",
+        Some(Basis::Tag),
+    );
+    let w4 = delivery(
+        4,
+        "#swarm:gamecult.org",
+        "$flush_pend",
+        "@meta:gamecult.org",
+        t0_ms + 4_000,
+        "arrived during succeeded flush",
+        Some(Basis::Tag),
+    );
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![w4.clone()],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    // Poll 3 after flush clears must still deliver BOTH w3 and w4 to a waking turn!
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![w3, w4],
+        tail: None,
+        tail_gaps: vec![],
+    });
+
+    let eng_f2 = Arc::clone(&engine);
+    spawner.push_child(ScriptedChild {
+        turns: VecDeque::from([ScriptedTurn {
+            lines: vec![ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into())],
+            on_write: Some(Box::new(move |_| {
+                let mut g = eng_f2.lock().unwrap();
+                assert_eq!(g.handle(GateRequest::Pending { ack: false }, t0_ms + 4_100).unwrap().exit, 0);
+            })),
+        }]),
+        current: VecDeque::new(),
+        writes: Arc::new(Mutex::new(Vec::new())),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+    let writes_post_flush = Arc::new(Mutex::new(Vec::new()));
+    spawner.push_child(ScriptedChild {
+        turns: VecDeque::from([ScriptedTurn {
+            lines: vec![
+                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-post"}"#.into()),
+                ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+            ],
+            on_write: None,
+        }]),
+        current: VecDeque::new(),
+        writes: Arc::clone(&writes_post_flush),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+
+    let organs = Organs {
+        engine: &engine,
+        mind: None,
+        brake: &brake,
+        seed: &seed,
+        spawner: &spawner,
+        clock: &clock,
+    };
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    assert_eq!(acks_seen_before_retry.lock().unwrap().as_deref(), Some(&[][..]));
+
+    let t2_prompt = writes_t2.lock().unwrap()[0].clone();
+    assert!(t2_prompt.contains("first wake"), "{t2_prompt}");
+    assert!(t2_prompt.contains("arrived during failed turn"), "{t2_prompt}");
+
+    let post_prompt = writes_post_flush.lock().unwrap()[0].clone();
+    assert!(post_prompt.contains("arrived during failed flush"), "{post_prompt}");
+    assert!(post_prompt.contains("arrived during succeeded flush"), "{post_prompt}");
+    assert_eq!(chat_handle.acks(), vec![2, 4]);
+}
+
+#[test]
+fn hydrogen_driver_open_floor_does_not_wake_on_public_human_chatter_or_other_mind_tag() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let t0_s = 1_766_200_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+    let silence_ms = 45 * 60_000; // > 30m EXCHANGE_MINUTES -> pending_facts sets open_floor=true
+
+    let (chat, chat_handle) = MockChat::new();
+    let mut op_tags_eureka = delivery(
+        1,
+        "#swarm:gamecult.org",
+        "$of1",
+        "@meta:gamecult.org",
+        t0_ms + silence_ms,
+        "@eureka:gamecult.org please check this",
+        None,
+    );
+    op_tags_eureka.mentions.push("@eureka:gamecult.org".into());
+    op_tags_eureka.context.push(crate::chat_client::ContextLine {
+        sender: "@eureka:gamecult.org".into(),
+        text: "earlier mind line".into(),
+        at_unix_ms: t0_ms,
+    });
+
+    let member_chatter = delivery(
+        2,
+        "#swarm:gamecult.org",
+        "$of2",
+        "@alice:gamecult.org",
+        t0_ms + silence_ms + 1_000,
+        "good morning everyone",
+        None,
+    );
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![op_tags_eureka, member_chatter],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    // Stewarded room (#huginn) human line still wakes Nibu without open_floor.
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![delivery(
+            3,
+            "#huginn:gamecult.org",
+            "$own3",
+            "@alice:gamecult.org",
+            t0_ms + silence_ms + 2_000,
+            "any update on huginn?",
+            None,
+        )],
+        tail: None,
+        tail_gaps: vec![],
+    });
+
+    let engine = Arc::new(Mutex::new(
+        Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap(),
+    ));
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED-OPENFLOOR");
+    let clock = FakeClock::at(t0_s + 3_000);
+    let stop = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
+
+    let spawner = ScriptedSpawner::new();
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    spawner.push_child(ScriptedChild {
+        turns: VecDeque::from([ScriptedTurn {
+            lines: vec![
+                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-own"}"#.into()),
+                ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+            ],
+            on_write: None,
+        }]),
+        current: VecDeque::new(),
+        writes: Arc::clone(&writes),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+
+    let mind = TestMind::seeded_as("nibu");
+    let organs = Organs {
+        engine: &engine,
+        mind: Some(&mind),
+        brake: &brake,
+        seed: &seed,
+        spawner: &spawner,
+        clock: &clock,
+    };
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    assert_eq!(seed.calls.get(), 1);
+    assert_eq!(spawner.specs.borrow().len(), 1);
+    let prompt = &writes.lock().unwrap()[0];
+    assert!(prompt.contains("any update on huginn?"), "{prompt}");
+    assert!(!prompt.contains("please check this"), "{prompt}");
+    assert!(!prompt.contains("good morning everyone"), "{prompt}");
+    assert_eq!(chat_handle.acks(), vec![2, 3]);
+}
+
+#[test]
+fn hydrogen_driver_persists_session_before_ack_on_success_at_flush_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let t0_s = 1_766_300_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+
+    let (chat, chat_handle) = MockChat::new();
+    let w1 = delivery(
+        1,
+        "#swarm:gamecult.org",
+        "$ackfail1",
+        "@meta:gamecult.org",
+        t0_ms + 1_000,
+        "turn before ack failure",
+        Some(Basis::Tag),
+    );
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![w1.clone()],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    // Poll 2 still sees w1 because first ack failed transiently!
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![w1],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    chat_handle.push_ack_result(Err(anyhow!("transient RUDP ack timeout")));
+    chat_handle.push_ack_result(Ok(()));
+
+    let session_path = cfg.state_dir.join(SESSION_FILE);
+    let sp_on_ack = session_path.clone();
+    let ack_calls = Arc::new(Mutex::new(0_usize));
+    let ack_calls_cb = Arc::clone(&ack_calls);
+    *chat_handle.on_ack.lock().unwrap() = Some(Box::new(move |seq| {
+        assert_eq!(seq, 1);
+        let mut count = ack_calls_cb.lock().unwrap();
+        *count += 1;
+        if *count == 1 {
+            let saved: SessionState =
+                serde_json::from_str(&fs::read_to_string(&sp_on_ack).unwrap()).unwrap();
+            assert!(saved.needs_flush, "needs_flush must be persisted before ack_through");
+            assert_eq!(saved.daily_turns.count, 1);
+            assert!(saved.last_turn_at_unix_ms.is_some());
+            assert_eq!(saved.handled_events, vec!["$ackfail1"]);
+        }
+    }));
+
+    let engine = Arc::new(Mutex::new(
+        Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap(),
+    ));
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED-ACK");
+    let clock = FakeClock::at(t0_s);
+    let stop = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
+
+    let spawner = ScriptedSpawner::new();
+    spawner.push_child(ScriptedChild {
+        turns: VecDeque::from([
+            ScriptedTurn {
+                lines: vec![
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-ack"}"#.into()),
+                    ChildRead::Line(
+                        r#"{"event":"step_update","state":"DONE","step_type":"model","subagent_info":null,"usage":{"input_tokens":155000,"cache_read_tokens":0,"output_tokens":0}}"#
+                            .into(),
+                    ),
+                    ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                ],
+                on_write: None,
+            },
+            // Ceiling flush runs right after Turn 1 despite transient ack error.
+            ScriptedTurn {
+                lines: vec![ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into())],
+                on_write: None,
+            },
+        ]),
+        current: VecDeque::new(),
+        writes: Arc::new(Mutex::new(Vec::new())),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+
+    let organs = Organs {
+        engine: &engine,
+        mind: None,
+        brake: &brake,
+        seed: &seed,
+        spawner: &spawner,
+        clock: &clock,
+    };
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    assert_eq!(*ack_calls.lock().unwrap(), 2);
+    assert_eq!(chat_handle.acks(), vec![1]);
+    assert_eq!(spawner.specs.borrow().len(), 1, "must not re-run waking batch on retry poll");
+    let final_state: SessionState = serde_json::from_str(&fs::read_to_string(&session_path).unwrap()).unwrap();
+    assert_eq!(final_state.daily_turns.count, 1);
+    assert!(!final_state.needs_flush);
+    assert_eq!(final_state.conversation_id, None);
+    assert_eq!(final_state.handled_events, vec!["$ackfail1"]);
+}
+
+#[test]
+fn hydrogen_driver_bwrap_args_derives_socket_name_and_dir_from_socket_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let custom_spec = SandboxSpec {
+        instance: Slug("nibu".into()),
+        huginn_endpoint: "rudp://10.77.0.1:18878".into(),
+        huginn_session: "nibu-hydrogen".into(),
+        model: DEFAULT_MODEL.into(),
+        conversation_id: None,
+        agy_home: dir.path().join("agy-home"),
+        work_dir: dir.path().join("work"),
+        socket_path: PathBuf::from("/tmp/sock/custom.sock"),
+        agy_program: "agy".into(),
+        path_env: SANDBOX_PATH.into(),
+    };
+    let argv = bwrap_args(&custom_spec);
+    assert!(
+        argv.windows(3).any(|w| w == ["--bind", "/tmp/sock", "/run/mind-chat"]),
+        "{argv:?}"
+    );
+    assert!(
+        argv.windows(3)
+            .any(|w| w == ["--setenv", "MIND_CHAT_SOCKET", "/run/mind-chat/custom.sock"]),
+        "{argv:?}"
+    );
+
+    let bare_spec = SandboxSpec {
+        socket_path: PathBuf::from("bare.sock"),
+        ..custom_spec.clone()
+    };
+    let bare_argv = bwrap_args(&bare_spec);
+    assert!(
+        bare_argv.windows(3).any(|w| w == ["--bind", ".", "/run/mind-chat"]),
+        "{bare_argv:?}"
+    );
+    assert!(
+        bare_argv
+            .windows(3)
+            .any(|w| w == ["--setenv", "MIND_CHAT_SOCKET", "/run/mind-chat/bare.sock"]),
+        "{bare_argv:?}"
+    );
+
+    let root_spec = SandboxSpec {
+        socket_path: PathBuf::from("/"),
+        ..custom_spec
+    };
+    let root_argv = bwrap_args(&root_spec);
+    assert!(
+        root_argv
+            .windows(3)
+            .any(|w| w == ["--setenv", "MIND_CHAT_SOCKET", SANDBOX_CHAT_SOCKET]),
+        "{root_argv:?}"
+    );
 }
