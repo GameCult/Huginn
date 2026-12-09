@@ -2012,31 +2012,25 @@ fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
         stops: Arc::new(Mutex::new(Vec::new())),
         eof_on_close: true,
     });
-    // Child 4 handles unrelated waking turn $other2 (Poll 3).
-    spawner.push_child(ScriptedChild {
-        turns: VecDeque::from([ScriptedTurn {
-            lines: vec![
-                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-post"}"#.into()),
-                ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
-            ],
-            on_write: None,
-        }]),
-        current: VecDeque::new(),
-        writes: Arc::new(Mutex::new(Vec::new())),
-        closed: Arc::new(Mutex::new(false)),
-        stops: Arc::new(Mutex::new(Vec::new())),
-        eof_on_close: true,
-    });
-    // Child 5 handles all three deliveries from Poll 4.
+    // Child 4 handles Poll 3 ($other2) and stays alive to handle Poll 4 (all three deliveries from failed/flush turns).
     let writes_post_flush = Arc::new(Mutex::new(Vec::new()));
     spawner.push_child(ScriptedChild {
-        turns: VecDeque::from([ScriptedTurn {
-            lines: vec![
-                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-post"}"#.into()),
-                ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
-            ],
-            on_write: None,
-        }]),
+        turns: VecDeque::from([
+            ScriptedTurn {
+                lines: vec![
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-post"}"#.into()),
+                    ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                ],
+                on_write: None,
+            },
+            ScriptedTurn {
+                lines: vec![
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-post"}"#.into()),
+                    ChildRead::Line(r#"{"event":"result","status":"SUCCESS"}"#.into()),
+                ],
+                on_write: None,
+            },
+        ]),
         current: VecDeque::new(),
         writes: Arc::clone(&writes_post_flush),
         closed: Arc::new(Mutex::new(false)),
@@ -2058,7 +2052,9 @@ fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
     let t2_prompt = writes_t2.lock().unwrap()[0].clone();
     assert!(t2_prompt.contains("first wake"), "{t2_prompt}");
 
-    let post_prompt = writes_post_flush.lock().unwrap()[0].clone();
+    let post_writes = writes_post_flush.lock().unwrap();
+    assert_eq!(post_writes.len(), 2, "expected both Poll 3 and Poll 4 turns on Child 4");
+    let post_prompt = &post_writes[1];
     assert!(post_prompt.contains("arrived during failed turn"), "{post_prompt}");
     assert!(post_prompt.contains("arrived during failed flush"), "{post_prompt}");
     assert!(post_prompt.contains("arrived during succeeded flush"), "{post_prompt}");
