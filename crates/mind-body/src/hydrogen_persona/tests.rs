@@ -1425,7 +1425,7 @@ fn hydrogen_driver_stop_ladder_stewardship_cache_and_event_cap() {
     let mut gcfg = gate_config(dir.path());
     gcfg.minds = vec!["@eureka:gamecult.org".into()];
     let (chat, chat_handle) = MockChat::new();
-    let mut d_tag = delivery(4, "#swarm:gamecult.org", "$m4", "@eureka:gamecult.org", day1_ms + 4000, "tag", Some(Basis::Tag));
+    let mut d_tag = delivery(5, "#swarm:gamecult.org", "$m5", "@eureka:gamecult.org", day1_ms + 5000, "tag", Some(Basis::Tag));
     d_tag.mentions.push("@nibu:gamecult.org".into());
     chat_handle.push_pending(ChatPending {
         persona: "nibu".into(),
@@ -1433,6 +1433,7 @@ fn hydrogen_driver_stop_ladder_stewardship_cache_and_event_cap() {
             delivery(1, "#swarm:gamecult.org", "$m1", "@nibu:gamecult.org", day1_ms + 1000, "m1", None),
             delivery(2, "#swarm:gamecult.org", "$m2", "@eureka:gamecult.org", day1_ms + 2000, "m2", None),
             delivery(3, "#swarm:gamecult.org", "$m3", "@nibu:gamecult.org", day1_ms + 3000, "m3", None),
+            delivery(4, "#swarm:gamecult.org", "$m4", "@eureka:gamecult.org", day1_ms + 4000, "m4", None),
             d_tag,
         ],
         tail: None,
@@ -1454,5 +1455,5 @@ fn hydrogen_driver_stop_ladder_stewardship_cache_and_event_cap() {
     };
     assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
     assert_eq!(seed.calls.get(), 0);
-    assert_eq!(chat_handle.acks(), vec![4]);
+    assert_eq!(chat_handle.acks(), vec![5]);
 }
