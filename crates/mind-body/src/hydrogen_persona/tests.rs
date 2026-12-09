@@ -1544,8 +1544,9 @@ fn hydrogen_driver_resume_failure_ladder_and_flush_failure_bounds() {
     // Poll 1: w1 succeeds -> cid-live.
     chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![w1], tail: None, tail_gaps: vec![] });
     // Poll 2..8: w2 fails on live child (turn 2, saw_init=false), then 3 resumed fails WITH init,
-    // then 2 resumed fails WITHOUT init (cid-live must still survive!), then 3rd resumed fail WITHOUT init (clears cid-live!).
-    for _ in 0..7 {
+    // then 2 resumed fails WITHOUT init (cid-live must still survive!), then 3rd resumed fail WITHOUT init (clears cid-live!),
+    // and Poll 9 reseeds fresh and triggers ceiling flush!
+    for _ in 0..8 {
         chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![w2.clone()], tail: None, tail_gaps: vec![] });
     }
 
