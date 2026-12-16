@@ -126,6 +126,8 @@ fn parse_gate_args(args: &[String], get_env: &dyn Fn(&str) -> Option<String>) ->
         operators.unwrap_or_else(|| get_env("MIND_PERSONA_OPERATOR").map(|s| split_csv(&s)).unwrap_or_default());
     let own_sender = own_sender
         .or_else(|| get_env("MIND_PERSONA_SELF_SENDER"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("--own-sender is required"))?;
     let daily_cap = match daily_cap {
         Some(cap) => Some(cap),
@@ -134,7 +136,10 @@ fn parse_gate_args(args: &[String], get_env: &dyn Fn(&str) -> Option<String>) ->
             .transpose()?,
     };
     let mod_rooms = mod_rooms.unwrap_or_else(|| get_env("MIND_MOD_ROOMS").map(|s| split_csv(&s)).unwrap_or_default());
-    let mod_audit_room = mod_audit_room.or_else(|| get_env("MIND_MOD_AUDIT_ROOM"));
+    let mod_audit_room = mod_audit_room
+        .or_else(|| get_env("MIND_MOD_AUDIT_ROOM"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let protected_users = protected_users
         .unwrap_or_else(|| get_env("MIND_MOD_PROTECTED_USERS").map(|s| split_csv(&s)).unwrap_or_default());
     let daily_mod_cap = match daily_mod_cap {
@@ -346,12 +351,17 @@ fn run_direct(request: Request) -> std::result::Result<Answer, DirectFailure> {
         let state_dir = PathBuf::from(required_env("STATE_DIRECTORY")?);
         let minds = setting("MIND_PERSONA_MINDS").map(|s| split_csv(&s)).unwrap_or_default();
         let operators = setting("MIND_PERSONA_OPERATOR").map(|s| split_csv(&s)).unwrap_or_default();
-        let own_sender = setting("MIND_PERSONA_SELF_SENDER").unwrap_or_else(|| format!("@{}:gamecult.org", instance.0));
+        let own_sender = setting("MIND_PERSONA_SELF_SENDER")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("@{}:gamecult.org", instance.0));
         let daily_cap = setting("MIND_CHAT_DAILY_CAP")
             .map(|v| v.parse::<u32>().map_err(|_| anyhow!("MIND_CHAT_DAILY_CAP must be an integer")))
             .transpose()?;
         let mod_rooms = setting("MIND_MOD_ROOMS").map(|s| split_csv(&s)).unwrap_or_default();
-        let mod_audit_room = setting("MIND_MOD_AUDIT_ROOM");
+        let mod_audit_room = setting("MIND_MOD_AUDIT_ROOM")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let protected_users = setting("MIND_MOD_PROTECTED_USERS").map(|s| split_csv(&s)).unwrap_or_default();
         let daily_mod_cap = setting("MIND_MOD_DAILY_CAP")
             .map(|v| v.parse::<u32>().map_err(|_| anyhow!("MIND_MOD_DAILY_CAP must be an integer")))

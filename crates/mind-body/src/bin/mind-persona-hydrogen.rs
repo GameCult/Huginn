@@ -18,9 +18,9 @@ use mind_body::chat_rudp::{RudpChat, connection_id};
 use mind_body::hydrogen_persona::{
     BrakeCheck, BwrapSpawner, Config, DEFAULT_DAILY_TURN_CAP, DEFAULT_FLUSH_CEILING,
     DEFAULT_IDLE_FLUSH_S, DEFAULT_MAX_FLUSH_FAILURES, DEFAULT_MOD_BATCH_SIZE,
-    DEFAULT_MOD_BATCH_WINDOW_S, DEFAULT_MOD_DAILY_CAP, DEFAULT_MODEL, DEFAULT_POLL_S,
-    DEFAULT_TURN_TIMEOUT_S, FileSeedSource, HuginnSeedSource, Mode, Outcome, SANDBOX_MOD_PATH,
-    SANDBOX_PATH, SystemBrakeCheck, SystemClock, serve_and_run,
+    DEFAULT_MOD_BATCH_WINDOW_S, DEFAULT_MOD_DAILY_CAP, DEFAULT_MOD_DAILY_TURN_CAP,
+    DEFAULT_MODEL, DEFAULT_POLL_S, DEFAULT_TURN_TIMEOUT_S, FileSeedSource, HuginnSeedSource, Mode,
+    Outcome, SANDBOX_MOD_PATH, SANDBOX_PATH, SystemBrakeCheck, SystemClock, serve_and_run,
 };
 use mind_body::queue::HuginnMind;
 
@@ -361,6 +361,8 @@ fn parse_args_and_env(
         .unwrap_or_default();
     let own_sender = own_sender
         .or_else(|| lookup("MIND_PERSONA_SELF_SENDER"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("@{}:gamecult.org", instance.0));
 
     let model = model
@@ -382,12 +384,16 @@ fn parse_args_and_env(
             .transpose()?
             .unwrap_or(DEFAULT_IDLE_FLUSH_S),
     };
+    let default_daily_turns = match mode {
+        Mode::Persona => DEFAULT_DAILY_TURN_CAP,
+        Mode::Mod => DEFAULT_MOD_DAILY_TURN_CAP,
+    };
     let daily_turn_cap = match daily_turns {
         Some(v) => v,
         None => lookup("MIND_HYDROGEN_DAILY_TURNS")
             .map(|v| parse_u32_flag("MIND_HYDROGEN_DAILY_TURNS", &v))
             .transpose()?
-            .unwrap_or(DEFAULT_DAILY_TURN_CAP),
+            .unwrap_or(default_daily_turns),
     };
     let daily_cap = match daily_cap {
         Some(v) => Some(v),
@@ -424,7 +430,10 @@ fn parse_args_and_env(
     let mod_rooms = mod_rooms
         .or_else(|| lookup("MIND_MOD_ROOMS").map(|s| split_csv(&s)))
         .unwrap_or_default();
-    let mod_audit_room = mod_audit_room.or_else(|| lookup("MIND_MOD_AUDIT_ROOM"));
+    let mod_audit_room = mod_audit_room
+        .or_else(|| lookup("MIND_MOD_AUDIT_ROOM"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let protected_users = mod_protected_users
         .or_else(|| lookup("MIND_MOD_PROTECTED_USERS").map(|s| split_csv(&s)))
         .unwrap_or_default();
@@ -465,8 +474,16 @@ fn parse_args_and_env(
         if mod_prompt_file.is_none() {
             bail!("--mod-prompt-file or MIND_MOD_PROMPT_FILE is required in mod mode");
         }
+        if mod_batch_window_s == 0 {
+            bail!("--mod-batch-window-s must be greater than 0");
+        }
         if mod_batch_size == 0 {
             bail!("--mod-batch-size must be greater than 0");
+        }
+        if let Some(ref audit) = mod_audit_room
+            && mod_rooms.iter().any(|r| r == audit)
+        {
+            bail!("mod audit room {audit} must not overlap --mod-rooms / MIND_MOD_ROOMS");
         }
     }
 
@@ -486,13 +503,12 @@ fn parse_args_and_env(
     let agy_program = agy_bin
         .or_else(|| lookup("MIND_HYDROGEN_AGY_BIN"))
         .unwrap_or_else(|| "agy".to_string());
-    let base_sandbox_path = match mode {
-        Mode::Persona => SANDBOX_PATH,
-        Mode::Mod => SANDBOX_MOD_PATH,
+    let path_env = match mode {
+        Mode::Persona => lookup("PATH")
+            .map(|host| format!("{SANDBOX_PATH}:{host}"))
+            .unwrap_or_else(|| SANDBOX_PATH.to_string()),
+        Mode::Mod => SANDBOX_MOD_PATH.to_string(),
     };
-    let path_env = lookup("PATH")
-        .map(|host| format!("{base_sandbox_path}:{host}"))
-        .unwrap_or_else(|| base_sandbox_path.to_string());
 
     Ok(ParsedSettings {
         driver: Config {
@@ -855,12 +871,14 @@ mod tests {
             "EUREKA_INSTANCE" => Some("void".into()),
             "MIND_HYDROGEN_MODE" => Some("mod".into()),
             "MIND_MOD_ROOMS" => Some("#public:gamecult.org, #lounge:gamecult.org".into()),
-            "MIND_MOD_AUDIT_ROOM" => Some("#operator:gamecult.org".into()),
+            "MIND_MOD_AUDIT_ROOM" => Some(" #operator:gamecult.org ".into()),
             "MIND_MOD_PROTECTED_USERS" => Some("@trusted:gamecult.org".into()),
             "MIND_MOD_PROMPT_FILE" => Some("/etc/gamecult/void-mod.md".into()),
-            // Even if HUGINN_ENDPOINT / HUGINN_SESSION are present in env, Mode::Mod must clear them.
+            "MIND_PERSONA_SELF_SENDER" => Some(" @void:gamecult.org ".into()),
+            // Even if HUGINN_ENDPOINT / HUGINN_SESSION / host PATH are present in env, Mode::Mod must isolate them.
             "HUGINN_ENDPOINT" => Some("rudp://10.77.0.1:18878".into()),
             "HUGINN_SESSION" => Some("should-be-cleared".into()),
+            "PATH" => Some("/opt/gamecult/huginn/current:/usr/bin".into()),
             "STATE_DIRECTORY" => Some("/var/lib/void-mod".into()),
             "BIFROST_CHAT_ENDPOINT" => Some("rudp://127.0.0.1:17884".into()),
             "BIFROST_CHAT_KEY_FILE" => Some("/run/credentials/chat-key".into()),
@@ -874,16 +892,19 @@ mod tests {
         assert_eq!(parsed.driver.mod_rooms, vec!["#public:gamecult.org", "#lounge:gamecult.org"]);
         assert_eq!(parsed.gate.mod_rooms, vec!["#public:gamecult.org", "#lounge:gamecult.org"]);
         assert_eq!(parsed.gate.mod_audit_room.as_deref(), Some("#operator:gamecult.org"));
+        assert_eq!(parsed.gate.own_sender, "@void:gamecult.org");
         assert_eq!(parsed.gate.protected_users, vec!["@trusted:gamecult.org"]);
         assert_eq!(parsed.driver.mod_prompt_file, Some(PathBuf::from("/etc/gamecult/void-mod.md")));
         assert_eq!(parsed.driver.mod_batch_window_s, DEFAULT_MOD_BATCH_WINDOW_S);
         assert_eq!(parsed.driver.mod_batch_size, DEFAULT_MOD_BATCH_SIZE);
+        assert_eq!(parsed.driver.daily_turn_cap, DEFAULT_MOD_DAILY_TURN_CAP);
+        assert_eq!(parsed.driver.daily_turn_cap, 500);
         assert_eq!(parsed.gate.daily_mod_cap, Some(DEFAULT_MOD_DAILY_CAP));
         assert_eq!(
             parsed.driver.mind_chat_bin,
             Some(PathBuf::from(DEFAULT_MIND_CHAT_BIN))
         );
-        assert!(parsed.driver.path_env.starts_with(SANDBOX_MOD_PATH));
+        assert_eq!(parsed.driver.path_env, SANDBOX_MOD_PATH);
 
         // CLI overrides in mod mode.
         let cli_over = parse_args_and_env(
@@ -905,7 +926,8 @@ mod tests {
         assert_eq!(cli_over.gate.daily_mod_cap, Some(30));
         assert_eq!(cli_over.driver.mind_chat_bin, Some(PathBuf::from("/tmp/bin/mind-chat")));
 
-        // Fail fast: empty mod_rooms, missing mod_prompt_file, mod_batch_size == 0, unknown mode.
+        // Fail fast: empty mod_rooms, missing mod_prompt_file, mod_batch_window_s == 0,
+        // mod_batch_size == 0, mod_audit_room overlapping mod_rooms, unknown mode.
         let no_rooms = |k: &str| if k == "MIND_MOD_ROOMS" { Some(" , ".into()) } else { mod_env(k) };
         assert!(parse_args_and_env(&[], &no_rooms).is_err());
 
@@ -913,8 +935,13 @@ mod tests {
         assert!(parse_args_and_env(&[], &no_prompt).is_err());
 
         assert!(
+            parse_args_and_env(&["--mod-batch-window-s".into(), "0".into()], &mod_env).is_err()
+        );
+        assert!(
             parse_args_and_env(&["--mod-batch-size".into(), "0".into()], &mod_env).is_err()
         );
+        let overlap = |k: &str| if k == "MIND_MOD_AUDIT_ROOM" { Some("#public:gamecult.org".into()) } else { mod_env(k) };
+        assert!(parse_args_and_env(&[], &overlap).is_err());
         assert!(parse_args_and_env(&["--mode".into(), "bogus".into()], &mod_env).is_err());
     }
 }

@@ -233,6 +233,7 @@ mind_body::hydrogen_persona: const DEFAULT_MAX_FLUSH_FAILURES : u32
 mind_body::hydrogen_persona: const DEFAULT_MOD_BATCH_SIZE : usize
 mind_body::hydrogen_persona: const DEFAULT_MOD_BATCH_WINDOW_S : u64
 mind_body::hydrogen_persona: const DEFAULT_MOD_DAILY_CAP : u32
+mind_body::hydrogen_persona: const DEFAULT_MOD_DAILY_TURN_CAP : u32
 mind_body::hydrogen_persona: const DEFAULT_MODEL : & str
 mind_body::hydrogen_persona: const DEFAULT_POLL_S : u64
 mind_body::hydrogen_persona: const DEFAULT_TURN_TIMEOUT_S : u64

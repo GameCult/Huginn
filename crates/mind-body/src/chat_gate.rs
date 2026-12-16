@@ -165,6 +165,12 @@ impl<C: Chat> Engine<C> {
     pub fn open(config: Config, chat: C, now_ms: u64) -> Result<Self> {
         config.instance.validate_slug().map_err(|refusal| anyhow!("invalid instance slug: {refusal:?}"))?;
         ensure!(!config.own_sender.trim().is_empty(), "own-sender must not be empty");
+        if let Some(ref audit) = config.mod_audit_room {
+            ensure!(
+                !config.mod_rooms.iter().any(|r| r == audit),
+                "mod_audit_room {audit} must not overlap mod_rooms"
+            );
+        }
         fs::create_dir_all(&config.state_dir)
             .with_context(|| format!("failed to create state dir {}", config.state_dir.display()))?;
         let state_path = config.state_dir.join(STATE_FILE);
@@ -272,6 +278,11 @@ impl<C: Chat> Engine<C> {
     /// Drains event IDs displayed to sandboxed clients via `mind-chat pending`/`tail`.
     pub(crate) fn take_client_shown(&mut self) -> BTreeSet<String> {
         std::mem::take(&mut self.client_shown)
+    }
+
+    /// Discards tracked `client_shown` event IDs without marking them handled.
+    pub(crate) fn discard_client_shown(&mut self) {
+        self.client_shown.clear();
     }
 
     /// Executes one gate request against the mouth and updates state atomically.
