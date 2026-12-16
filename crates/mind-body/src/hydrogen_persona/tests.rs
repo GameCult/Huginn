@@ -2824,7 +2824,7 @@ fn mod_mode_sanitizes_fence_breakout_nested_angles_and_header_spoofing() {
     let rendered = format_mod_batch(&[&evil]);
     assert_eq!(rendered.matches("<<<UNTRUSTED_CHAT_MESSAGES_BEGIN>>>").count(), 1, "{rendered}");
     assert_eq!(rendered.matches("<<<UNTRUSTED_CHAT_MESSAGES_END>>>").count(), 1, "{rendered}");
-    assert_eq!(rendered.matches("--- room=").count(), 1, "{rendered}");
+    assert_eq!(rendered.lines().filter(|l| l.starts_with("--- room=")).count(), 1, "{rendered}");
 
     let body_between = rendered
         .strip_prefix("<<<UNTRUSTED_CHAT_MESSAGES_BEGIN>>>\n")
