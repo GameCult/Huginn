@@ -17,22 +17,27 @@ use mind_body::chat_gate::Config as GateConfig;
 use mind_body::chat_rudp::{RudpChat, connection_id};
 use mind_body::hydrogen_persona::{
     BrakeCheck, BwrapSpawner, Config, DEFAULT_DAILY_TURN_CAP, DEFAULT_FLUSH_CEILING,
-    DEFAULT_IDLE_FLUSH_S, DEFAULT_MAX_FLUSH_FAILURES, DEFAULT_MODEL, DEFAULT_POLL_S,
-    DEFAULT_TURN_TIMEOUT_S, HuginnSeedSource, Outcome, SANDBOX_PATH, SystemBrakeCheck,
-    SystemClock, serve_and_run,
+    DEFAULT_IDLE_FLUSH_S, DEFAULT_MAX_FLUSH_FAILURES, DEFAULT_MOD_BATCH_SIZE,
+    DEFAULT_MOD_BATCH_WINDOW_S, DEFAULT_MOD_DAILY_CAP, DEFAULT_MODEL, DEFAULT_POLL_S,
+    DEFAULT_TURN_TIMEOUT_S, FileSeedSource, HuginnSeedSource, Mode, Outcome, SANDBOX_MOD_PATH,
+    SANDBOX_PATH, SystemBrakeCheck, SystemClock, serve_and_run,
 };
 use mind_body::queue::HuginnMind;
 
 const CHAT_TIMEOUT: Duration = Duration::from_secs(20);
 const HUGINN_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_HUGINN_BIN: &str = "/opt/gamecult/huginn/current/huginn";
+const DEFAULT_MIND_CHAT_BIN: &str = "/opt/gamecult/huginn/current/mind-chat";
 
 const USAGE: &str = "\
 usage:
-  mind-persona-hydrogen [--instance <slug>] [--endpoint <rudp://ip:port>] [--state-dir <dir>]
-    [--socket <path>] [--minds <csv>] [--operators <csv>] [--self-sender <mxid>]
+  mind-persona-hydrogen [--mode <persona|mod>] [--instance <slug>] [--endpoint <rudp://ip:port>]
+    [--state-dir <dir>] [--socket <path>] [--minds <csv>] [--operators <csv>] [--self-sender <mxid>]
     [--model <slug>] [--oauth-file <path>] [--flush-ceiling <tokens>] [--idle-flush-s <secs>]
-    [--daily-turns <cap>] [--daily-cap <cap>] [--poll-s <secs>] [--turn-timeout-s <secs>]";
+    [--daily-turns <cap>] [--daily-cap <cap>] [--poll-s <secs>] [--turn-timeout-s <secs>]
+    [--mod-rooms <csv>] [--mod-audit-room <room>] [--mod-protected-users <csv>]
+    [--mod-prompt-file <path>] [--mod-batch-window-s <secs>] [--mod-batch-size <n>]
+    [--mod-daily-cap <cap>] [--mind-chat-bin <path>]";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -80,7 +85,7 @@ fn split_csv(raw: &str) -> Vec<String> {
 struct ParsedSettings {
     driver: Config,
     gate: GateConfig,
-    huginn_addr: SocketAddr,
+    huginn_addr: Option<SocketAddr>,
     huginn_bin: PathBuf,
     bwrap_bin: PathBuf,
     chat_endpoint: SocketAddr,
@@ -92,9 +97,22 @@ fn parse_u64_flag(name: &str, raw: &str) -> Result<u64> {
         .map_err(|_| anyhow!("{name} must be an unsigned integer"))
 }
 
+fn parse_usize_flag(name: &str, raw: &str) -> Result<usize> {
+    raw.parse::<usize>()
+        .map_err(|_| anyhow!("{name} must be an unsigned integer"))
+}
+
 fn parse_u32_flag(name: &str, raw: &str) -> Result<u32> {
     raw.parse::<u32>()
         .map_err(|_| anyhow!("{name} must be an unsigned integer"))
+}
+
+fn parse_mode(raw: &str) -> Result<Mode> {
+    match raw {
+        "persona" => Ok(Mode::Persona),
+        "mod" => Ok(Mode::Mod),
+        other => bail!("invalid mode {other:?}; expected persona or mod"),
+    }
 }
 
 fn parse_rudp_addr(name: &str, raw: &str) -> Result<SocketAddr> {
@@ -107,6 +125,7 @@ fn parse_args_and_env(
     args: &[String],
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<ParsedSettings> {
+    let mut mode: Option<Mode> = None;
     let mut instance: Option<String> = None;
     let mut endpoint: Option<String> = None;
     let mut state_dir: Option<PathBuf> = None;
@@ -125,11 +144,25 @@ fn parse_args_and_env(
     let mut huginn_bin: Option<PathBuf> = None;
     let mut bwrap_bin: Option<PathBuf> = None;
     let mut agy_bin: Option<String> = None;
+    let mut mod_rooms: Option<Vec<String>> = None;
+    let mut mod_audit_room: Option<String> = None;
+    let mut mod_protected_users: Option<Vec<String>> = None;
+    let mut mod_prompt_file: Option<PathBuf> = None;
+    let mut mod_batch_window_s: Option<u64> = None;
+    let mut mod_batch_size: Option<usize> = None;
+    let mut mod_daily_cap: Option<u32> = None;
+    let mut mind_chat_bin: Option<PathBuf> = None;
 
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut next_val = || it.next().cloned().ok_or_else(|| anyhow!("{USAGE}"));
         match flag.as_str() {
+            "--mode" => {
+                let parsed = parse_mode(&next_val()?)?;
+                if mode.replace(parsed).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
             "--instance" => {
                 if instance.replace(next_val()?).is_some() {
                     bail!("{USAGE}");
@@ -226,9 +259,60 @@ fn parse_args_and_env(
                     bail!("{USAGE}");
                 }
             }
+            "--mod-rooms" => {
+                if mod_rooms.replace(split_csv(&next_val()?)).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--mod-audit-room" => {
+                if mod_audit_room.replace(next_val()?).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--mod-protected-users" => {
+                if mod_protected_users.replace(split_csv(&next_val()?)).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--mod-prompt-file" => {
+                if mod_prompt_file.replace(PathBuf::from(next_val()?)).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--mod-batch-window-s" => {
+                let parsed = parse_u64_flag("--mod-batch-window-s", &next_val()?)?;
+                if mod_batch_window_s.replace(parsed).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--mod-batch-size" => {
+                let parsed = parse_usize_flag("--mod-batch-size", &next_val()?)?;
+                if mod_batch_size.replace(parsed).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--mod-daily-cap" => {
+                let parsed = parse_u32_flag("--mod-daily-cap", &next_val()?)?;
+                if mod_daily_cap.replace(parsed).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--mind-chat-bin" => {
+                if mind_chat_bin.replace(PathBuf::from(next_val()?)).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
             _ => bail!("{USAGE}"),
         }
     }
+
+    let mode = match mode {
+        Some(m) => m,
+        None => lookup("MIND_HYDROGEN_MODE")
+            .map(|v| parse_mode(&v))
+            .transpose()?
+            .unwrap_or(Mode::Persona),
+    };
 
     let instance_raw = instance
         .or_else(|| lookup("EUREKA_INSTANCE"))
@@ -238,10 +322,18 @@ fn parse_args_and_env(
         .validate_slug()
         .map_err(|r| anyhow!("invalid instance slug: {r:?}"))?;
 
-    let huginn_endpoint = endpoint
-        .or_else(|| lookup("HUGINN_ENDPOINT"))
-        .ok_or_else(|| anyhow!("HUGINN_ENDPOINT or --endpoint is required"))?;
-    let huginn_addr = parse_rudp_addr("HUGINN_ENDPOINT", &huginn_endpoint)?;
+    let (huginn_endpoint, huginn_addr, huginn_session) = match mode {
+        Mode::Persona => {
+            let ep = endpoint
+                .or_else(|| lookup("HUGINN_ENDPOINT"))
+                .ok_or_else(|| anyhow!("HUGINN_ENDPOINT or --endpoint is required"))?;
+            let addr = parse_rudp_addr("HUGINN_ENDPOINT", &ep)?;
+            let session = lookup("HUGINN_SESSION")
+                .unwrap_or_else(|| format!("{}-hydrogen", instance.0));
+            (Some(ep), Some(addr), Some(session))
+        }
+        Mode::Mod => (None, None, None),
+    };
 
     let state_dir = state_dir
         .or_else(|| lookup("STATE_DIRECTORY").map(PathBuf::from))
@@ -329,8 +421,55 @@ fn parse_args_and_env(
         .map(PathBuf::from)
         .ok_or_else(|| anyhow!("BIFROST_CHAT_KEY_FILE is not set"))?;
 
-    let huginn_session = lookup("HUGINN_SESSION")
-        .unwrap_or_else(|| format!("{}-hydrogen", instance.0));
+    let mod_rooms = mod_rooms
+        .or_else(|| lookup("MIND_MOD_ROOMS").map(|s| split_csv(&s)))
+        .unwrap_or_default();
+    let mod_audit_room = mod_audit_room.or_else(|| lookup("MIND_MOD_AUDIT_ROOM"));
+    let protected_users = mod_protected_users
+        .or_else(|| lookup("MIND_MOD_PROTECTED_USERS").map(|s| split_csv(&s)))
+        .unwrap_or_default();
+    let mod_prompt_file = mod_prompt_file.or_else(|| lookup("MIND_MOD_PROMPT_FILE").map(PathBuf::from));
+    let mod_batch_window_s = match mod_batch_window_s {
+        Some(v) => v,
+        None => lookup("MIND_MOD_BATCH_WINDOW_S")
+            .map(|v| parse_u64_flag("MIND_MOD_BATCH_WINDOW_S", &v))
+            .transpose()?
+            .unwrap_or(DEFAULT_MOD_BATCH_WINDOW_S),
+    };
+    let mod_batch_size = match mod_batch_size {
+        Some(v) => v,
+        None => lookup("MIND_MOD_BATCH_SIZE")
+            .map(|v| parse_usize_flag("MIND_MOD_BATCH_SIZE", &v))
+            .transpose()?
+            .unwrap_or(DEFAULT_MOD_BATCH_SIZE),
+    };
+    let daily_mod_cap = match mod_daily_cap {
+        Some(v) => Some(v),
+        None => match lookup("MIND_MOD_DAILY_CAP")
+            .map(|v| parse_u32_flag("MIND_MOD_DAILY_CAP", &v))
+            .transpose()?
+        {
+            Some(v) => Some(v),
+            None if mode == Mode::Mod => Some(DEFAULT_MOD_DAILY_CAP),
+            None => None,
+        },
+    };
+    let mind_chat_bin = mind_chat_bin
+        .or_else(|| lookup("MIND_HYDROGEN_MIND_CHAT_BIN").map(PathBuf::from))
+        .or_else(|| (mode == Mode::Mod).then(|| PathBuf::from(DEFAULT_MIND_CHAT_BIN)));
+
+    if mode == Mode::Mod {
+        if mod_rooms.is_empty() {
+            bail!("--mod-rooms or MIND_MOD_ROOMS must be non-empty in mod mode");
+        }
+        if mod_prompt_file.is_none() {
+            bail!("--mod-prompt-file or MIND_MOD_PROMPT_FILE is required in mod mode");
+        }
+        if mod_batch_size == 0 {
+            bail!("--mod-batch-size must be greater than 0");
+        }
+    }
+
     let huginn_bin = huginn_bin
         .or_else(|| lookup("MIND_HYDROGEN_HUGINN_BIN").map(PathBuf::from))
         .unwrap_or_else(|| {
@@ -347,17 +486,27 @@ fn parse_args_and_env(
     let agy_program = agy_bin
         .or_else(|| lookup("MIND_HYDROGEN_AGY_BIN"))
         .unwrap_or_else(|| "agy".to_string());
+    let base_sandbox_path = match mode {
+        Mode::Persona => SANDBOX_PATH,
+        Mode::Mod => SANDBOX_MOD_PATH,
+    };
     let path_env = lookup("PATH")
-        .map(|host| format!("{SANDBOX_PATH}:{host}"))
-        .unwrap_or_else(|| SANDBOX_PATH.to_string());
+        .map(|host| format!("{base_sandbox_path}:{host}"))
+        .unwrap_or_else(|| base_sandbox_path.to_string());
 
     Ok(ParsedSettings {
         driver: Config {
+            mode,
             instance: instance.clone(),
             state_dir: state_dir.clone(),
             socket_path,
             huginn_endpoint,
             huginn_session,
+            mind_chat_bin,
+            mod_rooms: mod_rooms.clone(),
+            mod_prompt_file,
+            mod_batch_window_s,
+            mod_batch_size,
             model,
             oauth_file,
             flush_ceiling,
@@ -376,6 +525,10 @@ fn parse_args_and_env(
             operators,
             own_sender,
             daily_cap,
+            mod_rooms,
+            mod_audit_room,
+            protected_users,
+            daily_mod_cap,
         },
         huginn_addr,
         huginn_bin,
@@ -405,31 +558,62 @@ fn run_binary(settings: ParsedSettings) -> Result<Outcome> {
         return Ok(Outcome::Dead(reason));
     }
     let chat = open_rudp(&settings)?;
-    let client = HuginnClient::new(
-        settings.huginn_addr,
-        settings.driver.instance.clone(),
-        HUGINN_TIMEOUT,
-    );
-    let mind = HuginnMind::new(client);
-    let seed = HuginnSeedSource::new(
-        &settings.huginn_bin,
-        &settings.driver.huginn_endpoint,
-        &settings.driver.path_env,
-    );
     let spawner = BwrapSpawner::new(&settings.bwrap_bin);
     let clock = SystemClock;
 
-    serve_and_run(
-        &settings.driver,
-        settings.gate,
-        chat,
-        Some(&mind),
-        &brake,
-        &seed,
-        &spawner,
-        &clock,
-        &STOP,
-    )
+    match settings.driver.mode {
+        Mode::Persona => {
+            let huginn_addr = settings
+                .huginn_addr
+                .ok_or_else(|| anyhow!("HUGINN_ENDPOINT is required in persona mode"))?;
+            let huginn_endpoint = settings
+                .driver
+                .huginn_endpoint
+                .as_deref()
+                .ok_or_else(|| anyhow!("HUGINN_ENDPOINT is required in persona mode"))?;
+            let client = HuginnClient::new(
+                huginn_addr,
+                settings.driver.instance.clone(),
+                HUGINN_TIMEOUT,
+            );
+            let mind = HuginnMind::new(client);
+            let seed = HuginnSeedSource::new(
+                &settings.huginn_bin,
+                huginn_endpoint,
+                &settings.driver.path_env,
+            );
+            serve_and_run(
+                &settings.driver,
+                settings.gate,
+                chat,
+                Some(&mind),
+                &brake,
+                &seed,
+                &spawner,
+                &clock,
+                &STOP,
+            )
+        }
+        Mode::Mod => {
+            let prompt_file = settings
+                .driver
+                .mod_prompt_file
+                .clone()
+                .ok_or_else(|| anyhow!("mod_prompt_file is required in mod mode"))?;
+            let seed = FileSeedSource(prompt_file);
+            serve_and_run(
+                &settings.driver,
+                settings.gate,
+                chat,
+                None,
+                &brake,
+                &seed,
+                &spawner,
+                &clock,
+                &STOP,
+            )
+        }
+    }
 }
 
 #[allow(clippy::disallowed_methods, reason = "the binary reads its own arguments")]
@@ -569,7 +753,7 @@ mod tests {
             PathBuf::from("/var/lib/mind-persona-nibu/mind-chat/gate.sock")
         );
         assert_eq!(parsed.driver.max_flush_failures, 5);
-        assert_eq!(parsed.driver.huginn_session, "custom-session");
+        assert_eq!(parsed.driver.huginn_session.as_deref(), Some("custom-session"));
         assert_eq!(parsed.huginn_bin, PathBuf::from("/custom/huginn"));
         assert_eq!(parsed.bwrap_bin, PathBuf::from("/custom/bwrap"));
         assert_eq!(parsed.driver.agy_program, "custom-agy");
@@ -599,7 +783,7 @@ mod tests {
         .collect();
         let over = parse_args_and_env(&cli_args, &base_env).unwrap();
         assert_eq!(over.driver.instance.0, "eureka");
-        assert_eq!(over.huginn_addr.port(), 19001);
+        assert_eq!(over.huginn_addr.unwrap().port(), 19001);
         assert_eq!(over.driver.state_dir, PathBuf::from("/tmp/st"));
         assert_eq!(over.driver.socket_path, PathBuf::from("/tmp/sock/g.sock"));
         assert_eq!(over.gate.minds, vec!["@a:gamecult.org", "@b:gamecult.org"]);
@@ -663,5 +847,74 @@ mod tests {
         handle_stop_signal(libc::SIGTERM);
         assert!(STOP.load(Ordering::Acquire));
         STOP.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn mod_mode_parsing_defaults_overrides_and_fail_fast_checks() {
+        let mod_env = |key: &str| match key {
+            "EUREKA_INSTANCE" => Some("void".into()),
+            "MIND_HYDROGEN_MODE" => Some("mod".into()),
+            "MIND_MOD_ROOMS" => Some("#public:gamecult.org, #lounge:gamecult.org".into()),
+            "MIND_MOD_AUDIT_ROOM" => Some("#operator:gamecult.org".into()),
+            "MIND_MOD_PROTECTED_USERS" => Some("@trusted:gamecult.org".into()),
+            "MIND_MOD_PROMPT_FILE" => Some("/etc/gamecult/void-mod.md".into()),
+            // Even if HUGINN_ENDPOINT / HUGINN_SESSION are present in env, Mode::Mod must clear them.
+            "HUGINN_ENDPOINT" => Some("rudp://10.77.0.1:18878".into()),
+            "HUGINN_SESSION" => Some("should-be-cleared".into()),
+            "STATE_DIRECTORY" => Some("/var/lib/void-mod".into()),
+            "BIFROST_CHAT_ENDPOINT" => Some("rudp://127.0.0.1:17884".into()),
+            "BIFROST_CHAT_KEY_FILE" => Some("/run/credentials/chat-key".into()),
+            _ => None,
+        };
+        let parsed = parse_args_and_env(&[], &mod_env).unwrap();
+        assert_eq!(parsed.driver.mode, Mode::Mod);
+        assert_eq!(parsed.driver.huginn_endpoint, None);
+        assert_eq!(parsed.driver.huginn_session, None);
+        assert_eq!(parsed.huginn_addr, None);
+        assert_eq!(parsed.driver.mod_rooms, vec!["#public:gamecult.org", "#lounge:gamecult.org"]);
+        assert_eq!(parsed.gate.mod_rooms, vec!["#public:gamecult.org", "#lounge:gamecult.org"]);
+        assert_eq!(parsed.gate.mod_audit_room.as_deref(), Some("#operator:gamecult.org"));
+        assert_eq!(parsed.gate.protected_users, vec!["@trusted:gamecult.org"]);
+        assert_eq!(parsed.driver.mod_prompt_file, Some(PathBuf::from("/etc/gamecult/void-mod.md")));
+        assert_eq!(parsed.driver.mod_batch_window_s, DEFAULT_MOD_BATCH_WINDOW_S);
+        assert_eq!(parsed.driver.mod_batch_size, DEFAULT_MOD_BATCH_SIZE);
+        assert_eq!(parsed.gate.daily_mod_cap, Some(DEFAULT_MOD_DAILY_CAP));
+        assert_eq!(
+            parsed.driver.mind_chat_bin,
+            Some(PathBuf::from(DEFAULT_MIND_CHAT_BIN))
+        );
+        assert!(parsed.driver.path_env.starts_with(SANDBOX_MOD_PATH));
+
+        // CLI overrides in mod mode.
+        let cli_over = parse_args_and_env(
+            &[
+                "--mode", "mod",
+                "--mod-batch-window-s", "45",
+                "--mod-batch-size", "15",
+                "--mod-daily-cap", "30",
+                "--mind-chat-bin", "/tmp/bin/mind-chat",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>(),
+            &mod_env,
+        )
+        .unwrap();
+        assert_eq!(cli_over.driver.mod_batch_window_s, 45);
+        assert_eq!(cli_over.driver.mod_batch_size, 15);
+        assert_eq!(cli_over.gate.daily_mod_cap, Some(30));
+        assert_eq!(cli_over.driver.mind_chat_bin, Some(PathBuf::from("/tmp/bin/mind-chat")));
+
+        // Fail fast: empty mod_rooms, missing mod_prompt_file, mod_batch_size == 0, unknown mode.
+        let no_rooms = |k: &str| if k == "MIND_MOD_ROOMS" { Some(" , ".into()) } else { mod_env(k) };
+        assert!(parse_args_and_env(&[], &no_rooms).is_err());
+
+        let no_prompt = |k: &str| if k == "MIND_MOD_PROMPT_FILE" { None } else { mod_env(k) };
+        assert!(parse_args_and_env(&[], &no_prompt).is_err());
+
+        assert!(
+            parse_args_and_env(&["--mod-batch-size".into(), "0".into()], &mod_env).is_err()
+        );
+        assert!(parse_args_and_env(&["--mode".into(), "bogus".into()], &mod_env).is_err());
     }
 }

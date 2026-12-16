@@ -111,6 +111,12 @@ impl Chat for Rc<FakeMouth> {
     fn fetch(&self, _: &ChatFetchRequest) -> Result<ChatFetchReceipt> {
         bail!("a drain fetches nothing")
     }
+    fn redact(&self, _: &crate::chat_client::ChatRedactRequest) -> Result<crate::chat_client::ChatRedactReceipt> {
+        bail!("a drain redacts nothing")
+    }
+    fn kick(&self, _: &crate::chat_client::ChatKickRequest) -> Result<crate::chat_client::ChatKickReceipt> {
+        bail!("a drain kicks nothing")
+    }
     fn ack(&self, through_seq: u64) -> Result<()> {
         if self.ack_fails.get() {
             bail!("the mouth is unreachable");

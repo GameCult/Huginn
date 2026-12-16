@@ -739,3 +739,126 @@ fn normalize_pose_accepts_slugs_and_rejects_invalid_inputs() {
         assert_eq!(normalize_pose(bad), None, "should reject {bad:?}");
     }
 }
+
+#[test]
+fn redact_and_kick_tuples_round_trip_and_enforce_nullability_invariants() {
+    let redact_req = ChatRedactRequest {
+        request_id: "rd-1".into(),
+        persona: "void".into(),
+        room: "#public:gamecult.org".into(),
+        event_id: "$bad1".into(),
+        reason: "spam".into(),
+    };
+    let redact_bytes = encode(&redact_req).unwrap();
+    assert_eq!(redact_bytes[0] & 0xf0, 0x90, "positional tuple");
+    assert_eq!(decode::<Vec<serde_json::Value>>(&redact_bytes).unwrap().len(), 5);
+    assert_eq!(decode::<ChatRedactRequest>(&redact_bytes).unwrap(), redact_req);
+
+    let kick_req = ChatKickRequest {
+        request_id: "kk-1".into(),
+        persona: "void".into(),
+        room: "#public:gamecult.org".into(),
+        user_id: "@spammer:example.org".into(),
+        reason: "flooding".into(),
+    };
+    let kick_bytes = encode(&kick_req).unwrap();
+    assert_eq!(kick_bytes[0] & 0xf0, 0x90, "positional tuple");
+    assert_eq!(decode::<Vec<serde_json::Value>>(&kick_bytes).unwrap().len(), 5);
+    assert_eq!(decode::<ChatKickRequest>(&kick_bytes).unwrap(), kick_req);
+
+    let redact_words = [
+        "Redacted",
+        "AlreadyRedacted",
+        "Brake",
+        "PersonaMismatch",
+        "UnknownPersona",
+        "EmptyReason",
+        "RoomNotAllowed",
+        "ProtectedUser",
+        "ProtectedEvent",
+        "EventNotFound",
+        "DailyLimit",
+        "Forbidden",
+        "RedactFailed",
+    ];
+    assert_eq!(RedactOutcome::ALL.map(RedactOutcome::name), redact_words);
+    for outcome in RedactOutcome::ALL {
+        let landed = matches!(outcome, RedactOutcome::Redacted | RedactOutcome::AlreadyRedacted);
+        let ok = ChatRedactReceipt {
+            request_id: "rd-1".into(),
+            outcome,
+            room_id: landed.then(|| "!r:x".into()),
+            event_id: landed.then(|| "$e".into()),
+            audit_event_id: (outcome == RedactOutcome::Redacted).then(|| "$a".into()),
+        };
+        let encoded = encode(&ok).unwrap();
+        assert_eq!(encoded[0] & 0xf0, 0x90);
+        assert_eq!(decode::<Vec<serde_json::Value>>(&encoded).unwrap().len(), 5);
+        assert_eq!(decode::<ChatRedactReceipt>(&encoded).unwrap(), ok);
+    }
+
+    // Valid Redacted without audit_event_id (e.g. no audit room configured).
+    let no_audit = rmp_serde::to_vec(&("rd-1", "Redacted", Some("!r:x"), Some("$e"), None::<&str>)).unwrap();
+    assert!(decode::<ChatRedactReceipt>(&no_audit).is_ok());
+
+    // Redact nullability violations fail to decode.
+    for bad in [
+        rmp_serde::to_vec(&("rd-1", "Redacted", None::<&str>, Some("$e"), Some("$a"))).unwrap(),
+        rmp_serde::to_vec(&("rd-1", "Redacted", Some("!r:x"), None::<&str>, Some("$a"))).unwrap(),
+        rmp_serde::to_vec(&("rd-1", "AlreadyRedacted", Some("!r:x"), Some("$e"), Some("$a"))).unwrap(),
+        rmp_serde::to_vec(&("rd-1", "AlreadyRedacted", None::<&str>, None::<&str>, None::<&str>)).unwrap(),
+        rmp_serde::to_vec(&("rd-1", "ProtectedUser", Some("!r:x"), Some("$e"), None::<&str>)).unwrap(),
+        rmp_serde::to_vec(&("rd-1", "ProtectedUser", None::<&str>, Some("$e"), None::<&str>)).unwrap(),
+        rmp_serde::to_vec(&("rd-1", "Forbidden", None::<&str>, None::<&str>, Some("$a"))).unwrap(),
+    ] {
+        assert!(decode::<ChatRedactReceipt>(&bad).is_err());
+    }
+
+    let kick_words = [
+        "Kicked",
+        "Brake",
+        "PersonaMismatch",
+        "UnknownPersona",
+        "EmptyReason",
+        "RoomNotAllowed",
+        "ProtectedUser",
+        "NotInRoom",
+        "DailyLimit",
+        "Forbidden",
+        "KickFailed",
+    ];
+    assert_eq!(KickOutcome::ALL.map(KickOutcome::name), kick_words);
+    for outcome in KickOutcome::ALL {
+        let landed = outcome == KickOutcome::Kicked;
+        let ok = ChatKickReceipt {
+            request_id: "kk-1".into(),
+            outcome,
+            room_id: landed.then(|| "!r:x".into()),
+            audit_event_id: landed.then(|| "$a".into()),
+        };
+        let encoded = encode(&ok).unwrap();
+        assert_eq!(encoded[0] & 0xf0, 0x90);
+        assert_eq!(decode::<Vec<serde_json::Value>>(&encoded).unwrap().len(), 4);
+        assert_eq!(decode::<ChatKickReceipt>(&encoded).unwrap(), ok);
+    }
+
+    let kick_no_audit = rmp_serde::to_vec(&("kk-1", "Kicked", Some("!r:x"), None::<&str>)).unwrap();
+    assert!(decode::<ChatKickReceipt>(&kick_no_audit).is_ok());
+
+    for bad in [
+        rmp_serde::to_vec(&("kk-1", "Kicked", None::<&str>, Some("$a"))).unwrap(),
+        rmp_serde::to_vec(&("kk-1", "NotInRoom", Some("!r:x"), None::<&str>)).unwrap(),
+        rmp_serde::to_vec(&("kk-1", "Forbidden", None::<&str>, Some("$a"))).unwrap(),
+    ] {
+        assert!(decode::<ChatKickReceipt>(&bad).is_err());
+    }
+
+    // Receipt errors never echo wire canary strings.
+    let canary = "CANARY-mod-7b2c";
+    let bad_redact = rmp_serde::to_vec(&(canary, "ProtectedUser", Some(canary), Some(canary), Some(canary))).unwrap();
+    let bad_kick = rmp_serde::to_vec(&(canary, "Forbidden", Some(canary), Some(canary))).unwrap();
+    for bytes in [bad_redact, bad_kick] {
+        let error = format!("{:#}", decode::<ChatRedactReceipt>(&bytes).err().or_else(|| decode::<ChatKickReceipt>(&bytes).err()).unwrap());
+        assert!(!error.contains(canary), "{error}");
+    }
+}

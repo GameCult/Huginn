@@ -67,15 +67,16 @@ fn fake_agy_script_invokes_real_mind_chat_over_gate_socket() {
     use chrono::{DateTime, Utc};
     use eureka_pipeline::Slug;
     use mind_body::chat_client::{
-        Basis, Chat, ChatDelivery, ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt,
-        ChatOpenDirectRequest, ChatPending, ChatRead, ChatSendReceipt, ChatSendRequest, Form,
-        ReplyLink,
+        Basis, Chat, ChatDelivery, ChatFetchReceipt, ChatFetchRequest, ChatKickReceipt,
+        ChatKickRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, ChatPending, ChatRead,
+        ChatRedactReceipt, ChatRedactRequest, ChatSendReceipt, ChatSendRequest, Form, ReplyLink,
     };
     use mind_body::chat_gate::Config as GateConfig;
     use mind_body::control::HeldReason;
     use mind_body::hydrogen_persona::{
-        AgyChild, AgySpawner, BrakeCheck, ChildRead, ChildStop, Clock, Config, DEFAULT_MODEL,
-        Outcome, SANDBOX_PATH, SandboxSpec, SeedSource, SessionState, SESSION_FILE, serve_and_run,
+        AgyChild, AgySpawner, BrakeCheck, ChildRead, ChildStop, Clock, Config,
+        DEFAULT_MOD_BATCH_SIZE, DEFAULT_MOD_BATCH_WINDOW_S, DEFAULT_MODEL, Mode, Outcome,
+        SANDBOX_PATH, SandboxSpec, SeedSource, SessionState, SESSION_FILE, serve_and_run,
     };
 
     struct TestChat {
@@ -113,6 +114,12 @@ fn fake_agy_script_invokes_real_mind_chat_over_gate_socket() {
             bail!("unused")
         }
         fn fetch(&self, _: &ChatFetchRequest) -> Result<ChatFetchReceipt> {
+            bail!("unused")
+        }
+        fn redact(&self, _: &ChatRedactRequest) -> Result<ChatRedactReceipt> {
+            bail!("unused")
+        }
+        fn kick(&self, _: &ChatKickRequest) -> Result<ChatKickReceipt> {
             bail!("unused")
         }
         fn ack(&self, through: u64) -> Result<()> {
@@ -249,11 +256,17 @@ fn fake_agy_script_invokes_real_mind_chat_over_gate_socket() {
     };
 
     let cfg = Config {
+        mode: Mode::Persona,
         instance: Slug("nibu".into()),
         state_dir: state_dir.clone(),
         socket_path: sock_path.clone(),
-        huginn_endpoint: "rudp://10.77.0.1:18878".into(),
-        huginn_session: "nibu-hydrogen".into(),
+        huginn_endpoint: Some("rudp://10.77.0.1:18878".into()),
+        huginn_session: Some("nibu-hydrogen".into()),
+        mind_chat_bin: None,
+        mod_rooms: Vec::new(),
+        mod_prompt_file: None,
+        mod_batch_window_s: DEFAULT_MOD_BATCH_WINDOW_S,
+        mod_batch_size: DEFAULT_MOD_BATCH_SIZE,
         model: DEFAULT_MODEL.into(),
         oauth_file: None,
         flush_ceiling: 155_000,
@@ -272,6 +285,10 @@ fn fake_agy_script_invokes_real_mind_chat_over_gate_socket() {
         operators: vec!["@meta:gamecult.org".into()],
         own_sender: "@nibu:gamecult.org".into(),
         daily_cap: Some(50),
+        mod_rooms: Vec::new(),
+        mod_audit_room: None,
+        protected_users: Vec::new(),
+        daily_mod_cap: None,
     };
     let spawner = ScriptSpawner {
         script,

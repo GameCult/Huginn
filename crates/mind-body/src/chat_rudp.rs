@@ -30,8 +30,14 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 
 use crate::chat_client::{
-    ACK, Chat, ChatAck, ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, ChatPending, ChatPendingRequest, ChatRead, ChatRefusal, MouthRefused, Refusal, reply_warnings, ChatSendReceipt, ChatSendRequest, PENDING, PENDING_REQUEST, PENDING_REQUEST_V1, PENDING_REQUEST_V4, PENDING_V2, PENDING_V4, OPEN_DIRECT_RECEIPT, OPEN_DIRECT_REQUEST, OPEN_DIRECT_REQUEST_V2, FETCH_RECEIPT, FETCH_REQUEST, PENDING_V1, READ, REFUSAL, SEND_RECEIPT,
-    SEND_REQUEST, SEND_REQUEST_V3, SEND_REQUEST_V4, decode, encode,
+    ACK, Chat, ChatAck, ChatFetchReceipt, ChatFetchRequest, ChatKickReceipt, ChatKickRequest,
+    ChatOpenDirectReceipt, ChatOpenDirectRequest, ChatPending, ChatPendingRequest, ChatRead,
+    ChatRedactReceipt, ChatRedactRequest, ChatRefusal, ChatSendReceipt, ChatSendRequest,
+    FETCH_RECEIPT, FETCH_REQUEST, KICK_RECEIPT, KICK_REQUEST, MouthRefused,
+    OPEN_DIRECT_RECEIPT, OPEN_DIRECT_REQUEST, OPEN_DIRECT_REQUEST_V2, PENDING, PENDING_REQUEST,
+    PENDING_REQUEST_V1, PENDING_REQUEST_V4, PENDING_V1, PENDING_V2, PENDING_V4, READ,
+    REDACT_RECEIPT, REDACT_REQUEST, REFUSAL, Refusal, SEND_RECEIPT, SEND_REQUEST, SEND_REQUEST_V3,
+    SEND_REQUEST_V4, decode, encode, reply_warnings,
 };
 
 /// The tag every chat document carries; the mouth refuses any other.
@@ -172,6 +178,29 @@ impl RudpChat {
         decode(&payload)
     }
 
+    fn call_with_refusal<Q: Serialize, A: DeserializeOwned>(
+        &self,
+        op: &str,
+        req_kind: &str,
+        receipt_kind: &str,
+        request_id: &str,
+        request: &Q,
+    ) -> Result<A> {
+        let p = self.persona.as_str();
+        let answers = [(receipt_kind, request_id), (REFUSAL, p)];
+        let (kind, payload) = self
+            .exchange(req_kind, request_id, request, Some(&answers))?
+            .ok_or_else(|| anyhow!("no answer payload"))?;
+        if kind == REFUSAL {
+            let refusal: ChatRefusal = decode(&payload)?;
+            if refusal.persona != self.persona || refusal.refusal != Refusal::UnknownKind {
+                bail!("the mouth refused the {op}: {}", refusal.refusal.name());
+            }
+            return Err(MouthRefused(refusal.refusal).into());
+        }
+        decode(&payload)
+    }
+
     fn send_without_pose(&self, request: &ChatSendRequest) -> Result<ChatSendReceipt> {
         if request.resend {
             // A mouth that does not serve v3 answers `UnknownKind` keyed by the persona: heard here, the resend is known not made.
@@ -278,19 +307,25 @@ impl Chat for RudpChat {
 
     fn fetch(&self, request: &ChatFetchRequest) -> Result<ChatFetchReceipt> {
         // As an open: a mouth that does not serve the kind answers a refusal keyed by the persona, and the fetch is known not sent.
-        let p = self.persona.as_str();
-        let answers = [(FETCH_RECEIPT, request.request_id.as_str()), (REFUSAL, p)];
-        let (kind, payload) = self.exchange(FETCH_REQUEST, &request.request_id, request, Some(&answers))?.ok_or_else(|| anyhow!("no answer payload"))?;
-        if kind == REFUSAL {
-            let refusal: ChatRefusal = decode(&payload)?;
-            if refusal.persona != self.persona || refusal.refusal != Refusal::UnknownKind {
-                bail!("the mouth refused the fetch: {}", refusal.refusal.name());
-            }
-            return Err(MouthRefused(refusal.refusal).into());
-        }
-        let receipt: ChatFetchReceipt = decode(&payload)?;
+        let receipt: ChatFetchReceipt = self.call_with_refusal("fetch", FETCH_REQUEST, FETCH_RECEIPT, &request.request_id, request)?;
         if receipt.request_id != request.request_id {
             bail!("the mouth answered another fetch");
+        }
+        Ok(receipt)
+    }
+
+    fn redact(&self, request: &ChatRedactRequest) -> Result<ChatRedactReceipt> {
+        let receipt: ChatRedactReceipt = self.call_with_refusal("redact", REDACT_REQUEST, REDACT_RECEIPT, &request.request_id, request)?;
+        if receipt.request_id != request.request_id {
+            bail!("the mouth answered another redact");
+        }
+        Ok(receipt)
+    }
+
+    fn kick(&self, request: &ChatKickRequest) -> Result<ChatKickReceipt> {
+        let receipt: ChatKickReceipt = self.call_with_refusal("kick", KICK_REQUEST, KICK_RECEIPT, &request.request_id, request)?;
+        if receipt.request_id != request.request_id {
+            bail!("the mouth answered another kick");
         }
         Ok(receipt)
     }

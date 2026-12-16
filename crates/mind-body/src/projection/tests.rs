@@ -1061,6 +1061,12 @@ impl Chat for ReadOnlyMouth {
     fn fetch(&self, _: &ChatFetchRequest) -> Result<ChatFetchReceipt> {
         panic!("project fetched an attachment")
     }
+    fn redact(&self, _: &crate::chat_client::ChatRedactRequest) -> Result<crate::chat_client::ChatRedactReceipt> {
+        panic!("project redacted an event")
+    }
+    fn kick(&self, _: &crate::chat_client::ChatKickRequest) -> Result<crate::chat_client::ChatKickReceipt> {
+        panic!("project kicked a user")
+    }
     fn ack(&self, _: u64) -> Result<()> {
         panic!("project acked chat")
     }

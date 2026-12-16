@@ -103,6 +103,14 @@ impl Chat for FakeChat {
         panic!("the heartbeat fetches nothing")
     }
 
+    fn redact(&self, _: &crate::chat_client::ChatRedactRequest) -> Result<crate::chat_client::ChatRedactReceipt> {
+        panic!("the heartbeat redacts nothing")
+    }
+
+    fn kick(&self, _: &crate::chat_client::ChatKickRequest) -> Result<crate::chat_client::ChatKickReceipt> {
+        panic!("the heartbeat kicks nothing")
+    }
+
     fn ack(&self, _: u64) -> Result<()> {
         panic!("the heartbeat never acks a delivery")
     }

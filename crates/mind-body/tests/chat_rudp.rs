@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use cultnet_rs::{CultNetMessage, CultNetRawDocumentRecord, CultNetRawPayloadEncoding, CultNetRudpSocketTransportConnection, CultNetRudpSocketTransportOptions};
-use mind_body::chat_client::{self, ReplyLink, ReplyViolation, Basis, Form, ChatRefusal, MouthRefused, Refusal, REFUSAL, ACK, Chat, ChatAck, ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, DirectOutcome, FetchOutcome, FETCH_RECEIPT, FETCH_REQUEST, ReceiptMode, OPEN_DIRECT_RECEIPT, OPEN_DIRECT_REQUEST, OPEN_DIRECT_REQUEST_V2, ChatPending, ChatPendingRequest, ChatRead, ChatSendReceipt, ChatSendRequest, PENDING, PENDING_REQUEST, PENDING_REQUEST_V1, PENDING_REQUEST_V4, PENDING_V1, PENDING_V2, PENDING_V4, READ, SEND_RECEIPT, SEND_REQUEST, SEND_REQUEST_V3, SEND_REQUEST_V4};
+use mind_body::chat_client::{self, ReplyLink, ReplyViolation, Basis, Form, ChatRefusal, MouthRefused, Refusal, REFUSAL, ACK, Chat, ChatAck, ChatFetchReceipt, ChatFetchRequest, ChatKickReceipt, ChatKickRequest, ChatOpenDirectReceipt, ChatOpenDirectRequest, ChatRedactReceipt, ChatRedactRequest, DirectOutcome, FetchOutcome, FETCH_RECEIPT, FETCH_REQUEST, KICK_RECEIPT, KICK_REQUEST, KickOutcome, ReceiptMode, REDACT_RECEIPT, REDACT_REQUEST, RedactOutcome, OPEN_DIRECT_RECEIPT, OPEN_DIRECT_REQUEST, OPEN_DIRECT_REQUEST_V2, ChatPending, ChatPendingRequest, ChatRead, ChatSendReceipt, ChatSendRequest, PENDING, PENDING_REQUEST, PENDING_REQUEST_V1, PENDING_REQUEST_V4, PENDING_V1, PENDING_V2, PENDING_V4, READ, SEND_RECEIPT, SEND_REQUEST, SEND_REQUEST_V3, SEND_REQUEST_V4};
 use mind_body::chat_rudp::{RudpChat, connection_id};
 
 const ACK_BYTES: &[u8] = include_bytes!("fixtures/persona-chat-v1/gamecult.persona.chat_ack.v1.msgpack");
@@ -591,4 +591,98 @@ fn pose_send_and_open_direct_succeed_directly_on_pose_mouth_and_step_down_on_leg
     let err = no_open_chat.open_direct(&open_req).unwrap_err();
     assert_eq!(err.downcast_ref::<MouthRefused>(), Some(&MouthRefused(Refusal::UnknownKind)));
     assert_eq!(kinds_seen(&no_open), [OPEN_DIRECT_REQUEST_V2, OPEN_DIRECT_REQUEST]);
+}
+
+fn serve_mod_mouth(key: &str, accept_mod: bool, mismatch_id: bool) -> Mouth {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+    let address = socket.local_addr().unwrap();
+    let mut server = CultNetRudpSocketTransportConnection::new(CultNetRudpSocketTransportOptions::server("mod-mouth", socket, connection_id(key))).unwrap();
+    let (seen, stop) = (Seen::default(), Arc::new(AtomicBool::new(false)));
+    let (log, halt) = (seen.clone(), stop.clone());
+    let thread = std::thread::spawn(move || {
+        while !halt.load(Ordering::SeqCst) {
+            let Ok(Some(CultNetMessage::DocumentPutRaw { document, .. })) = server.receive_schema_message_once() else {
+                let _ = server.poll_resends();
+                continue;
+            };
+            log.lock().unwrap().push((document.schema_id.clone(), document.payload.clone()));
+            let reply = match document.schema_id.as_str() {
+                REDACT_REQUEST => {
+                    let req = chat_client::decode::<ChatRedactRequest>(&document.payload).unwrap();
+                    if !accept_mod {
+                        Some(answer(REFUSAL, "eureka", UNKNOWN_KIND_BYTES))
+                    } else {
+                        let receipt_id = if mismatch_id { "wrong-id".into() } else { req.request_id.clone() };
+                        let rcpt = ChatRedactReceipt {
+                            request_id: receipt_id,
+                            outcome: RedactOutcome::Redacted,
+                            room_id: Some("!pub:gamecult.org".into()),
+                            event_id: Some(req.event_id),
+                            audit_event_id: Some("$audit1".into()),
+                        };
+                        Some(answer(REDACT_RECEIPT, &req.request_id, &chat_client::encode(&rcpt).unwrap()))
+                    }
+                }
+                KICK_REQUEST => {
+                    let req = chat_client::decode::<ChatKickRequest>(&document.payload).unwrap();
+                    if !accept_mod {
+                        Some(answer(REFUSAL, "eureka", UNKNOWN_KIND_BYTES))
+                    } else {
+                        let receipt_id = if mismatch_id { "wrong-id".into() } else { req.request_id.clone() };
+                        let rcpt = ChatKickReceipt {
+                            request_id: receipt_id,
+                            outcome: KickOutcome::Kicked,
+                            room_id: Some("!pub:gamecult.org".into()),
+                            audit_event_id: Some("$audit2".into()),
+                        };
+                        Some(answer(KICK_RECEIPT, &req.request_id, &chat_client::encode(&rcpt).unwrap()))
+                    }
+                }
+                _ => None,
+            };
+            if let Some(reply) = reply {
+                server.send_schema_message(&reply).unwrap();
+            }
+        }
+    });
+    Mouth { address, seen, stop, thread: Some(thread) }
+}
+
+#[test]
+fn redact_and_kick_round_trip_and_handle_unknown_kind_and_mismatch() {
+    let mod_mouth = serve_mod_mouth(KEY, true, false);
+    let chat = client(&mod_mouth, KEY, "eureka", Duration::from_secs(5));
+    let redact_req = ChatRedactRequest {
+        request_id: "rd-1".into(),
+        persona: "eureka".into(),
+        room: "#public:gamecult.org".into(),
+        event_id: "$spam1".into(),
+        reason: "spam".into(),
+    };
+    let redact_rcpt = chat.redact(&redact_req).unwrap();
+    assert_eq!(redact_rcpt.outcome, RedactOutcome::Redacted);
+    assert_eq!(redact_rcpt.audit_event_id.as_deref(), Some("$audit1"));
+
+    let kick_req = ChatKickRequest {
+        request_id: "kk-1".into(),
+        persona: "eureka".into(),
+        room: "#public:gamecult.org".into(),
+        user_id: "@spammer:example.org".into(),
+        reason: "flood".into(),
+    };
+    let kick_rcpt = chat.kick(&kick_req).unwrap();
+    assert_eq!(kick_rcpt.outcome, KickOutcome::Kicked);
+    assert_eq!(kick_rcpt.audit_event_id.as_deref(), Some("$audit2"));
+    assert_eq!(kinds_seen(&mod_mouth), [REDACT_REQUEST, KICK_REQUEST]);
+
+    let old_mouth = serve_mod_mouth(KEY, false, false);
+    let old_chat = client(&old_mouth, KEY, "eureka", Duration::from_secs(5));
+    assert_eq!(old_chat.redact(&redact_req).unwrap_err().downcast_ref::<MouthRefused>(), Some(&MouthRefused(Refusal::UnknownKind)));
+    assert_eq!(old_chat.kick(&kick_req).unwrap_err().downcast_ref::<MouthRefused>(), Some(&MouthRefused(Refusal::UnknownKind)));
+
+    let bad_mouth = serve_mod_mouth(KEY, true, true);
+    let bad_chat = client(&bad_mouth, KEY, "eureka", Duration::from_secs(5));
+    assert!(bad_chat.redact(&redact_req).unwrap_err().to_string().contains("another redact"));
+    assert!(bad_chat.kick(&kick_req).unwrap_err().to_string().contains("another kick"));
 }

@@ -21,7 +21,9 @@ mind_body::chat_client: # [derive (Clone , Copy , Debug , Default , PartialEq , 
 mind_body::chat_client: # [derive (Clone , Copy , Debug , PartialEq , Eq)] pub enum Basis { Direct , Tag , Reply , FollowUp , Room , }
 mind_body::chat_client: # [derive (Clone , Copy , Debug , PartialEq , Eq)] pub enum DirectOutcome { Opened , Existing , Brake , PersonaMismatch , UnknownPersona , EmptyText , ForeignUser , NotAPerson , NoSuchUser , InvitePending , Declined , DailyLimit , SendFailed , }
 mind_body::chat_client: # [derive (Clone , Copy , Debug , PartialEq , Eq)] pub enum FetchOutcome { Stored , StoredUnverified , NotAMember , BridgedRoom , TooLarge , TypeRefused , NoAttachment , HashMismatch , RateLimited , Brake , PersonaMismatch , UnknownPersona , FetchFailed , StoreFailed , }
+mind_body::chat_client: # [derive (Clone , Copy , Debug , PartialEq , Eq)] pub enum KickOutcome { Kicked , Brake , PersonaMismatch , UnknownPersona , EmptyReason , RoomNotAllowed , ProtectedUser , NotInRoom , DailyLimit , Forbidden , KickFailed , }
 mind_body::chat_client: # [derive (Clone , Copy , Debug , PartialEq , Eq)] pub enum ReceiptMode { Posted , Existing , }
+mind_body::chat_client: # [derive (Clone , Copy , Debug , PartialEq , Eq)] pub enum RedactOutcome { Redacted , AlreadyRedacted , Brake , PersonaMismatch , UnknownPersona , EmptyReason , RoomNotAllowed , ProtectedUser , ProtectedEvent , EventNotFound , DailyLimit , Forbidden , RedactFailed , }
 mind_body::chat_client: # [derive (Clone , Copy , Debug , PartialEq , Eq)] pub enum Refusal { Brake , PersonaMismatch , UnknownRoom , EmptyText , SendFailed , NotSent , UnknownPersona , RoomMoved , ResendUnknown , UnknownKind , }
 mind_body::chat_client: # [derive (Clone , Copy , Debug , PartialEq , Eq)] pub enum ReplyViolation { NotATriple , BadEventId , BadSenderId , ExcerptNotText , ExcerptTooLong , }
 mind_body::chat_client: # [derive (Clone , Debug , Default , PartialEq , Eq)] pub enum ReplyLink { # [default] Absent , Quote (ReplyTo) , Dropped (ReplyViolation) , }
@@ -29,6 +31,8 @@ mind_body::chat_client: const ACK : & str
 mind_body::chat_client: const FETCH_RECEIPT : & str
 mind_body::chat_client: const FETCH_REQUEST : & str
 mind_body::chat_client: const FOLLOW_UP_BASIS : & str
+mind_body::chat_client: const KICK_RECEIPT : & str
+mind_body::chat_client: const KICK_REQUEST : & str
 mind_body::chat_client: const OPEN_DIRECT_RECEIPT : & str
 mind_body::chat_client: const OPEN_DIRECT_REQUEST : & str
 mind_body::chat_client: const OPEN_DIRECT_REQUEST_V2 : & str
@@ -40,6 +44,8 @@ mind_body::chat_client: const PENDING_V1 : & str
 mind_body::chat_client: const PENDING_V2 : & str
 mind_body::chat_client: const PENDING_V4 : & str
 mind_body::chat_client: const READ : & str
+mind_body::chat_client: const REDACT_RECEIPT : & str
+mind_body::chat_client: const REDACT_REQUEST : & str
 mind_body::chat_client: const REFUSAL : & str
 mind_body::chat_client: const REPLY_EXCERPT_CHARS : usize
 mind_body::chat_client: const SEND_RECEIPT : & str
@@ -59,8 +65,12 @@ mind_body::chat_client: impl FetchOutcome: fn name (self) -> & 'static str
 mind_body::chat_client: impl FetchOutcome: fn stored (self) -> bool
 mind_body::chat_client: impl Form
 mind_body::chat_client: impl Form: fn name (self) -> & 'static str
+mind_body::chat_client: impl KickOutcome
+mind_body::chat_client: impl KickOutcome: fn name (self) -> & 'static str
 mind_body::chat_client: impl ReceiptMode
 mind_body::chat_client: impl ReceiptMode: fn name (self) -> & 'static str
+mind_body::chat_client: impl RedactOutcome
+mind_body::chat_client: impl RedactOutcome: fn name (self) -> & 'static str
 mind_body::chat_client: impl Refusal
 mind_body::chat_client: impl Refusal: const ALL : [Self ; 10]
 mind_body::chat_client: impl Refusal: fn name (self) -> & 'static str
@@ -73,31 +83,41 @@ mind_body::chat_client: impl Serialize for ChatSendRequest
 mind_body::chat_client: impl Serialize for DirectOutcome
 mind_body::chat_client: impl Serialize for FetchOutcome
 mind_body::chat_client: impl Serialize for Form
+mind_body::chat_client: impl Serialize for KickOutcome
 mind_body::chat_client: impl Serialize for ReceiptMode
+mind_body::chat_client: impl Serialize for RedactOutcome
 mind_body::chat_client: impl Serialize for Refusal
 mind_body::chat_client: impl Serialize for ReplyLink
 mind_body::chat_client: impl TryFrom < RawFetchReceipt > for ChatFetchReceipt
+mind_body::chat_client: impl TryFrom < RawKickReceipt > for ChatKickReceipt
 mind_body::chat_client: impl TryFrom < RawOpenReceipt > for ChatOpenDirectReceipt
+mind_body::chat_client: impl TryFrom < RawRedactReceipt > for ChatRedactReceipt
 mind_body::chat_client: impl std :: error :: Error for MouthRefused
 mind_body::chat_client: impl std :: fmt :: Display for MouthRefused
 mind_body::chat_client: impl< 'de > Deserialize < 'de > for Basis
 mind_body::chat_client: impl< 'de > Deserialize < 'de > for DirectOutcome
 mind_body::chat_client: impl< 'de > Deserialize < 'de > for FetchOutcome
 mind_body::chat_client: impl< 'de > Deserialize < 'de > for Form
+mind_body::chat_client: impl< 'de > Deserialize < 'de > for KickOutcome
 mind_body::chat_client: impl< 'de > Deserialize < 'de > for ReceiptMode
+mind_body::chat_client: impl< 'de > Deserialize < 'de > for RedactOutcome
 mind_body::chat_client: impl< 'de > Deserialize < 'de > for Refusal
 mind_body::chat_client: impl< 'de > Deserialize < 'de > for ReplyLink
-mind_body::chat_client: pub trait Chat { fn pending (& self , after_seq : u64) -> Result < ChatPending > ; fn send (& self , request : & ChatSendRequest) -> Result < ChatSendReceipt > ; fn open_direct (& self , request : & ChatOpenDirectRequest) -> Result < ChatOpenDirectReceipt > ; fn fetch (& self , request : & ChatFetchRequest) -> Result < ChatFetchReceipt > ; fn ack (& self , through_seq : u64) -> Result < () > ; fn read (& self , read : & ChatRead) -> Result < () > ; }
+mind_body::chat_client: pub trait Chat { fn pending (& self , after_seq : u64) -> Result < ChatPending > ; fn send (& self , request : & ChatSendRequest) -> Result < ChatSendReceipt > ; fn open_direct (& self , request : & ChatOpenDirectRequest) -> Result < ChatOpenDirectReceipt > ; fn fetch (& self , request : & ChatFetchRequest) -> Result < ChatFetchReceipt > ; fn redact (& self , request : & ChatRedactRequest) -> Result < ChatRedactReceipt > ; fn kick (& self , request : & ChatKickRequest) -> Result < ChatKickReceipt > ; fn ack (& self , through_seq : u64) -> Result < () > ; fn read (& self , read : & ChatRead) -> Result < () > ; }
 mind_body::chat_client: struct ChatAck # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[persona: String, through_seq: u64]
 mind_body::chat_client: struct ChatDelivery # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[seq: u64, room_alias: String, room_id: String, event_id: String, sender: String, sender_display: String, text: String, at_unix_ms: u64, context: Vec < ContextLine >, mentions: Vec < String >, is_direct: bool, image: Option < ChatImage >, basis: Option < Basis >, form: Form, reply_to: ReplyLink]
 mind_body::chat_client: struct ChatFetchReceipt # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[request_id: String, outcome: FetchOutcome, room_id: Option < String >, image: Option < ChatImage >, receipt: Option < ReceiptMode >]
 mind_body::chat_client: struct ChatFetchRequest # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[request_id: String, persona: String, room: String, event_id: String]
 mind_body::chat_client: struct ChatImage # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[path: String, mime: String, size: u64, sha256: String]
+mind_body::chat_client: struct ChatKickReceipt # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[request_id: String, outcome: KickOutcome, room_id: Option < String >, audit_event_id: Option < String >]
+mind_body::chat_client: struct ChatKickRequest # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[request_id: String, persona: String, room: String, user_id: String, reason: String]
 mind_body::chat_client: struct ChatOpenDirectReceipt # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[request_id: String, outcome: DirectOutcome, room_id: Option < String >, event_id: Option < String >]
 mind_body::chat_client: struct ChatOpenDirectRequest # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[request_id: String, persona: String, user_id: String, text: String, pose: Option < String >]
 mind_body::chat_client: struct ChatPending # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[persona: String, deliveries: Vec < ChatDelivery >, tail: Option < Vec < TailLine > >, tail_gaps: Vec < String >]
 mind_body::chat_client: struct ChatPendingRequest # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[persona: String, after_seq: u64]
 mind_body::chat_client: struct ChatRead # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[persona: String, room: String, event_id: String, at_unix_ms: u64]
+mind_body::chat_client: struct ChatRedactReceipt # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[request_id: String, outcome: RedactOutcome, room_id: Option < String >, event_id: Option < String >, audit_event_id: Option < String >]
+mind_body::chat_client: struct ChatRedactRequest # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[request_id: String, persona: String, room: String, event_id: String, reason: String]
 mind_body::chat_client: struct ChatRefusal # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[persona: String, refusal: Refusal]
 mind_body::chat_client: struct ChatSendReceipt # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[request_id: String, event_id: Option < String >, refusal: Option < Refusal >, newer: Vec < String >]
 mind_body::chat_client: struct ChatSendRequest # [derive (Clone , Debug , PartialEq , Eq , Deserialize)] pub-fields[request_id: String, persona: String, room_alias: String, text: String, basis: Option < SendBasis >, resend: bool, pose: Option < String >]
@@ -106,7 +126,7 @@ mind_body::chat_client: struct MouthRefused # [derive (Clone , Copy , Debug , Pa
 mind_body::chat_client: struct ReplyTo # [derive (Clone , Debug , PartialEq , Eq , Serialize)] pub-fields[event_id: String, sender: String, excerpt: Option < String >, at_cap: bool]
 mind_body::chat_client: struct SendBasis # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[seen_event_id: Option < String >, since_unix_ms: u64]
 mind_body::chat_client: struct TailLine # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[room: String, event_id: String, at_unix_ms: u64, sender: String, form: Form, basis: Option < Basis >, body: String, reply_to: ReplyLink]
-mind_body::chat_gate: # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] # [serde (tag = "op" , rename_all = "snake_case" , deny_unknown_fields)] pub enum Request { Pending { ack : bool } , Tail { room : Option < String > } , Say { room : String , text : Option < String > , resend : Option < String > , # [serde (default , skip_serializing_if = "Option::is_none")] pose : Option < String > , } , Ack { through : u64 } , MarkRead { room : String , event : String , at_unix_ms : u64 } , OpenDirect { user : String , text : String , # [serde (default , skip_serializing_if = "Option::is_none")] pose : Option < String > , } , Status { } , }
+mind_body::chat_gate: # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] # [serde (tag = "op" , rename_all = "snake_case" , deny_unknown_fields)] pub enum Request { Pending { ack : bool } , Tail { room : Option < String > } , Say { room : String , text : Option < String > , resend : Option < String > , # [serde (default , skip_serializing_if = "Option::is_none")] pose : Option < String > , } , Ack { through : u64 } , MarkRead { room : String , event : String , at_unix_ms : u64 } , OpenDirect { user : String , text : String , # [serde (default , skip_serializing_if = "Option::is_none")] pose : Option < String > , } , Redact { room : String , event : String , reason : String } , Kick { room : String , user : String , reason : String } , Status { } , }
 mind_body::chat_gate: const STATE_FILE : & str
 mind_body::chat_gate: const UNSETTLED_WINDOW_S : i64
 mind_body::chat_gate: fn call_socket (socket : & Path , request : & Request) -> Result < Answer >
@@ -116,7 +136,7 @@ mind_body::chat_gate: impl Engine < C >: fn handle (& mut self , request : Reque
 mind_body::chat_gate: impl Engine < C >: fn open (config : Config , chat : C , now_ms : u64) -> Result < Self >
 mind_body::chat_gate: impl< C : Chat > Engine < C >
 mind_body::chat_gate: struct Answer # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[exit: u8, stdout: String, stderr: String]
-mind_body::chat_gate: struct Config # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[instance: Slug, state_dir: PathBuf, minds: Vec < String >, operators: Vec < String >, own_sender: String, daily_cap: Option < u32 >]
+mind_body::chat_gate: struct Config # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[instance: Slug, state_dir: PathBuf, minds: Vec < String >, operators: Vec < String >, own_sender: String, daily_cap: Option < u32 >, mod_rooms: Vec < String >, mod_audit_room: Option < String >, protected_users: Vec < String >, daily_mod_cap: Option < u32 >]
 mind_body::chat_gate: struct Engine< C : Chat >  pub-fields[]
 mind_body::chat_image: impl Skip
 mind_body::chat_rudp: fn connection_id (key_file_text : & str) -> u32
@@ -202,6 +222,7 @@ mind_body::heartbeat: struct Organs< 'a >  pub-fields[seats: & 'a [Seat < 'a >],
 mind_body::heartbeat: struct PersonaId # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[slug: Slug, public_name: String, handle: String, matrix_id: String, huginn: SocketAddr]
 mind_body::heartbeat: struct PollTrace # [derive (Clone , Debug , PartialEq , Eq , DatabaseEntry)] pub-fields[at: DateTime < Utc >, tempo_s: u32, instances: Vec < InstanceTrace >, launches: Vec < String >]
 mind_body::heartbeat: struct Seat< 'a >  pub-fields[who: PersonaId, mind: & 'a dyn MindPort, chat: & 'a dyn Chat, trace: & 'a dyn TraceView]
+mind_body::hydrogen_persona: # [derive (Clone , Copy , Debug , Default , PartialEq , Eq)] pub enum Mode { # [default] Persona , Mod , }
 mind_body::hydrogen_persona: # [derive (Clone , Copy , Debug , PartialEq , Eq)] pub enum ChildStop { Interrupt , Terminate , Kill , }
 mind_body::hydrogen_persona: # [derive (Clone , Copy , Debug , PartialEq , Eq)] pub enum Outcome { Dead (HeldReason) , Stopped , }
 mind_body::hydrogen_persona: # [derive (Clone , Debug , PartialEq , Eq)] pub enum ChildRead { Line (String) , Timeout , Eof , Exited (Option < i32 >) , }
@@ -209,11 +230,15 @@ mind_body::hydrogen_persona: const DEFAULT_DAILY_TURN_CAP : u32
 mind_body::hydrogen_persona: const DEFAULT_FLUSH_CEILING : u64
 mind_body::hydrogen_persona: const DEFAULT_IDLE_FLUSH_S : u64
 mind_body::hydrogen_persona: const DEFAULT_MAX_FLUSH_FAILURES : u32
+mind_body::hydrogen_persona: const DEFAULT_MOD_BATCH_SIZE : usize
+mind_body::hydrogen_persona: const DEFAULT_MOD_BATCH_WINDOW_S : u64
+mind_body::hydrogen_persona: const DEFAULT_MOD_DAILY_CAP : u32
 mind_body::hydrogen_persona: const DEFAULT_MODEL : & str
 mind_body::hydrogen_persona: const DEFAULT_POLL_S : u64
 mind_body::hydrogen_persona: const DEFAULT_TURN_TIMEOUT_S : u64
 mind_body::hydrogen_persona: const SANDBOX_CHAT_SOCKET : & str
 mind_body::hydrogen_persona: const SANDBOX_HOME : & str
+mind_body::hydrogen_persona: const SANDBOX_MOD_PATH : & str
 mind_body::hydrogen_persona: const SANDBOX_PATH : & str
 mind_body::hydrogen_persona: const SANDBOX_WORK : & str
 mind_body::hydrogen_persona: const SESSION_FILE : & str
@@ -228,6 +253,7 @@ mind_body::hydrogen_persona: impl BwrapSpawner: fn new (bwrap_bin : impl Into < 
 mind_body::hydrogen_persona: impl Clock for SystemClock
 mind_body::hydrogen_persona: impl HuginnSeedSource
 mind_body::hydrogen_persona: impl HuginnSeedSource: fn new (huginn_bin : impl Into < PathBuf > , endpoint : impl Into < String > , path_env : impl Into < String > ,) -> Self
+mind_body::hydrogen_persona: impl SeedSource for FileSeedSource
 mind_body::hydrogen_persona: impl SeedSource for HuginnSeedSource
 mind_body::hydrogen_persona: impl fmt :: Display for Outcome
 mind_body::hydrogen_persona: pub trait AgyChild { fn write_line (& mut self , line : & str) -> Result < () > ; fn close_input (& mut self) ; fn next (& mut self , timeout : Duration) -> ChildRead ; fn stop (& mut self , how : ChildStop) -> bool ; }
@@ -236,12 +262,13 @@ mind_body::hydrogen_persona: pub trait BrakeCheck { fn check (& self , instance 
 mind_body::hydrogen_persona: pub trait Clock { fn now (& self) -> DateTime < Utc > ; fn sleep (& self , duration : Duration) ; }
 mind_body::hydrogen_persona: pub trait SeedSource { fn seed (& self , instance : & Slug) -> Result < String > ; }
 mind_body::hydrogen_persona: struct BwrapSpawner  pub-fields[]
-mind_body::hydrogen_persona: struct Config # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[instance: Slug, state_dir: PathBuf, socket_path: PathBuf, huginn_endpoint: String, huginn_session: String, model: String, oauth_file: Option < PathBuf >, flush_ceiling: u64, idle_flush_s: u64, daily_turn_cap: u32, poll_s: u64, turn_timeout_s: u64, max_flush_failures: u32, agy_program: String, path_env: String]
+mind_body::hydrogen_persona: struct Config # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[mode: Mode, instance: Slug, state_dir: PathBuf, socket_path: PathBuf, huginn_endpoint: Option < String >, huginn_session: Option < String >, mind_chat_bin: Option < PathBuf >, mod_rooms: Vec < String >, mod_prompt_file: Option < PathBuf >, mod_batch_window_s: u64, mod_batch_size: usize, model: String, oauth_file: Option < PathBuf >, flush_ceiling: u64, idle_flush_s: u64, daily_turn_cap: u32, poll_s: u64, turn_timeout_s: u64, max_flush_failures: u32, agy_program: String, path_env: String]
 mind_body::hydrogen_persona: struct DailyTurns # [derive (Clone , Debug , Default , PartialEq , Eq , Serialize , Deserialize)] pub-fields[utc_day: String, count: u32]
+mind_body::hydrogen_persona: struct FileSeedSource  pub-fields[0: PathBuf]
 mind_body::hydrogen_persona: struct HuginnSeedSource  pub-fields[]
 mind_body::hydrogen_persona: struct Organs< 'a , C : Chat >  pub-fields[engine: & 'a Arc < Mutex < Engine < C > > >, mind: Option < & 'a dyn MindPort >, brake: & 'a dyn BrakeCheck, seed: & 'a dyn SeedSource, spawner: & 'a dyn AgySpawner, clock: & 'a dyn Clock]
 mind_body::hydrogen_persona: struct PreparedPaths # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[agy_home: PathBuf, work_dir: PathBuf]
-mind_body::hydrogen_persona: struct SandboxSpec # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[instance: Slug, huginn_endpoint: String, huginn_session: String, model: String, conversation_id: Option < String >, agy_home: PathBuf, work_dir: PathBuf, socket_path: PathBuf, agy_program: String, path_env: String]
+mind_body::hydrogen_persona: struct SandboxSpec # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[mode: Mode, instance: Slug, huginn_endpoint: Option < String >, huginn_session: Option < String >, mind_chat_bin: Option < PathBuf >, model: String, conversation_id: Option < String >, agy_home: PathBuf, work_dir: PathBuf, socket_path: PathBuf, agy_program: String, path_env: String]
 mind_body::hydrogen_persona: struct SessionState # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[instance: String, conversation_id: Option < String >, context_tokens: u64, last_turn_at_unix_ms: Option < u64 >, needs_flush: bool, flush_failures: u32, daily_turns: DailyTurns, handled_events: Vec < String >]
 mind_body::hydrogen_persona: struct SystemBrakeCheck  pub-fields[]
 mind_body::hydrogen_persona: struct SystemClock  pub-fields[]

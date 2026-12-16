@@ -48,6 +48,12 @@ pub const OPEN_DIRECT_RECEIPT: &str = "gamecult.persona.chat_open_direct_receipt
 /// Her request that the mouth fetch one event's image, verify it and post the receipt as her, and its answer.
 pub const FETCH_REQUEST: &str = "gamecult.persona.chat_fetch_request.v1";
 pub const FETCH_RECEIPT: &str = "gamecult.persona.chat_fetch_receipt.v1";
+/// Moderator request that the mouth redact one event, and its answer.
+pub const REDACT_REQUEST: &str = "gamecult.persona.chat_redact_request.v1";
+pub const REDACT_RECEIPT: &str = "gamecult.persona.chat_redact_receipt.v1";
+/// Moderator request that the mouth kick one user from a room, and its answer.
+pub const KICK_REQUEST: &str = "gamecult.persona.chat_kick_request.v1";
+pub const KICK_RECEIPT: &str = "gamecult.persona.chat_kick_receipt.v1";
 pub const REFUSAL: &str = "gamecult.persona.chat_refusal.v1";
 
 /// One earlier line of a room, delivered with a message for its context.
@@ -139,7 +145,7 @@ impl ReplyViolation {
 /// Whether `text` has the shape of a Matrix user id: `@localpart:server`, at most 255 bytes. A shape check, no directory lookup. The
 /// localpart is any ASCII graphic byte (historical and appservice ids such as `@_discord_123:host` are legal); the server name is a
 /// hostname, IPv4 or `[IPv6]` with an optional port.
-fn matrix_user_id(text: &str) -> bool {
+pub(crate) fn matrix_user_id(text: &str) -> bool {
     let Some((localpart, server)) = text.strip_prefix('@').and_then(|rest| rest.split_once(':')) else { return false };
     text.len() <= 255
         && !localpart.is_empty()
@@ -940,6 +946,241 @@ impl TryFrom<RawFetchReceipt> for ChatFetchReceipt {
     }
 }
 
+/// A moderator request that the mouth redact `event_id` in `room` with `reason`: 5-tuple `[request_id, persona, room, event_id, reason]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRedactRequest {
+    pub request_id: String,
+    pub persona: String,
+    pub room: String,
+    pub event_id: String,
+    pub reason: String,
+}
+
+/// How the mouth answered a redact request, as its thirteen typed names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedactOutcome {
+    Redacted,
+    AlreadyRedacted,
+    Brake,
+    PersonaMismatch,
+    UnknownPersona,
+    EmptyReason,
+    RoomNotAllowed,
+    ProtectedUser,
+    ProtectedEvent,
+    EventNotFound,
+    DailyLimit,
+    Forbidden,
+    RedactFailed,
+}
+
+impl RedactOutcome {
+    const ALL: [Self; 13] = [
+        Self::Redacted,
+        Self::AlreadyRedacted,
+        Self::Brake,
+        Self::PersonaMismatch,
+        Self::UnknownPersona,
+        Self::EmptyReason,
+        Self::RoomNotAllowed,
+        Self::ProtectedUser,
+        Self::ProtectedEvent,
+        Self::EventNotFound,
+        Self::DailyLimit,
+        Self::Forbidden,
+        Self::RedactFailed,
+    ];
+
+    /// The mouth's spelling: a MessagePack string.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Redacted => "Redacted",
+            Self::AlreadyRedacted => "AlreadyRedacted",
+            Self::Brake => "Brake",
+            Self::PersonaMismatch => "PersonaMismatch",
+            Self::UnknownPersona => "UnknownPersona",
+            Self::EmptyReason => "EmptyReason",
+            Self::RoomNotAllowed => "RoomNotAllowed",
+            Self::ProtectedUser => "ProtectedUser",
+            Self::ProtectedEvent => "ProtectedEvent",
+            Self::EventNotFound => "EventNotFound",
+            Self::DailyLimit => "DailyLimit",
+            Self::Forbidden => "Forbidden",
+            Self::RedactFailed => "RedactFailed",
+        }
+    }
+}
+
+impl Serialize for RedactOutcome {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for RedactOutcome {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Self::ALL.into_iter().find(|outcome| outcome.name() == name).ok_or_else(|| serde::de::Error::custom("the mouth named a redact outcome this side does not know"))
+    }
+}
+
+/// The mouth's answer to a redact: `[request_id, outcome, room_id, event_id, audit_event_id]`.
+/// `room_id` and `event_id` are present exactly for `Redacted` and `AlreadyRedacted`;
+/// `audit_event_id` is present only for `Redacted`. A receipt that says otherwise does not decode.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawRedactReceipt")]
+pub struct ChatRedactReceipt {
+    pub request_id: String,
+    pub outcome: RedactOutcome,
+    pub room_id: Option<String>,
+    pub event_id: Option<String>,
+    pub audit_event_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawRedactReceipt {
+    request_id: String,
+    outcome: RedactOutcome,
+    room_id: Option<String>,
+    event_id: Option<String>,
+    audit_event_id: Option<String>,
+}
+
+impl TryFrom<RawRedactReceipt> for ChatRedactReceipt {
+    type Error = &'static str;
+
+    fn try_from(raw: RawRedactReceipt) -> Result<Self, Self::Error> {
+        let landed = matches!(raw.outcome, RedactOutcome::Redacted | RedactOutcome::AlreadyRedacted);
+        if landed != (raw.room_id.is_some() && raw.event_id.is_some())
+            || (!landed && (raw.room_id.is_some() || raw.event_id.is_some()))
+        {
+            return Err("the redact receipt's ids do not match its outcome");
+        }
+        if raw.audit_event_id.is_some() && raw.outcome != RedactOutcome::Redacted {
+            return Err("the redact receipt carries an audit event for an outcome that is not Redacted");
+        }
+        Ok(Self {
+            request_id: raw.request_id,
+            outcome: raw.outcome,
+            room_id: raw.room_id,
+            event_id: raw.event_id,
+            audit_event_id: raw.audit_event_id,
+        })
+    }
+}
+
+/// A moderator request that the mouth kick `user_id` from `room` with `reason`: 5-tuple `[request_id, persona, room, user_id, reason]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatKickRequest {
+    pub request_id: String,
+    pub persona: String,
+    pub room: String,
+    pub user_id: String,
+    pub reason: String,
+}
+
+/// How the mouth answered a kick request, as its eleven typed names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KickOutcome {
+    Kicked,
+    Brake,
+    PersonaMismatch,
+    UnknownPersona,
+    EmptyReason,
+    RoomNotAllowed,
+    ProtectedUser,
+    NotInRoom,
+    DailyLimit,
+    Forbidden,
+    KickFailed,
+}
+
+impl KickOutcome {
+    const ALL: [Self; 11] = [
+        Self::Kicked,
+        Self::Brake,
+        Self::PersonaMismatch,
+        Self::UnknownPersona,
+        Self::EmptyReason,
+        Self::RoomNotAllowed,
+        Self::ProtectedUser,
+        Self::NotInRoom,
+        Self::DailyLimit,
+        Self::Forbidden,
+        Self::KickFailed,
+    ];
+
+    /// The mouth's spelling: a MessagePack string.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Kicked => "Kicked",
+            Self::Brake => "Brake",
+            Self::PersonaMismatch => "PersonaMismatch",
+            Self::UnknownPersona => "UnknownPersona",
+            Self::EmptyReason => "EmptyReason",
+            Self::RoomNotAllowed => "RoomNotAllowed",
+            Self::ProtectedUser => "ProtectedUser",
+            Self::NotInRoom => "NotInRoom",
+            Self::DailyLimit => "DailyLimit",
+            Self::Forbidden => "Forbidden",
+            Self::KickFailed => "KickFailed",
+        }
+    }
+}
+
+impl Serialize for KickOutcome {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for KickOutcome {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Self::ALL.into_iter().find(|outcome| outcome.name() == name).ok_or_else(|| serde::de::Error::custom("the mouth named a kick outcome this side does not know"))
+    }
+}
+
+/// The mouth's answer to a kick: `[request_id, outcome, room_id, audit_event_id]`.
+/// `room_id` is present exactly for `Kicked`; `audit_event_id` is present only for `Kicked`.
+/// A receipt that says otherwise does not decode.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawKickReceipt")]
+pub struct ChatKickReceipt {
+    pub request_id: String,
+    pub outcome: KickOutcome,
+    pub room_id: Option<String>,
+    pub audit_event_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawKickReceipt {
+    request_id: String,
+    outcome: KickOutcome,
+    room_id: Option<String>,
+    audit_event_id: Option<String>,
+}
+
+impl TryFrom<RawKickReceipt> for ChatKickReceipt {
+    type Error = &'static str;
+
+    fn try_from(raw: RawKickReceipt) -> Result<Self, Self::Error> {
+        let landed = raw.outcome == KickOutcome::Kicked;
+        if landed != raw.room_id.is_some() {
+            return Err("the kick receipt's room does not match its outcome");
+        }
+        if raw.audit_event_id.is_some() && !landed {
+            return Err("the kick receipt carries an audit event for an outcome that is not Kicked");
+        }
+        Ok(Self {
+            request_id: raw.request_id,
+            outcome: raw.outcome,
+            room_id: raw.room_id,
+            audit_event_id: raw.audit_event_id,
+        })
+    }
+}
+
 /// A document as the mouth reads it: a positional tuple.
 pub fn encode<T: Serialize>(document: &T) -> Result<Vec<u8>> {
     rmp_serde::to_vec(document).context("the chat document does not encode")
@@ -961,6 +1202,10 @@ pub trait Chat {
     /// Ask the mouth to fetch, verify and receipt one event's image. A refusal is a receipt; only a transport fault or a mouth
     /// that does not serve the kind is an error.
     fn fetch(&self, request: &ChatFetchRequest) -> Result<ChatFetchReceipt>;
+    /// Ask the mouth to redact one event. A refusal is a receipt; only a transport fault or a mouth that does not serve the kind is an error.
+    fn redact(&self, request: &ChatRedactRequest) -> Result<ChatRedactReceipt>;
+    /// Ask the mouth to kick one user from a room. A refusal is a receipt; only a transport fault or a mouth that does not serve the kind is an error.
+    fn kick(&self, request: &ChatKickRequest) -> Result<ChatKickReceipt>;
     /// Every delivery up to and including `through_seq` is answered; the mouth
     /// advances its sync position only now, so a start that dies first has its
     /// deliveries again.

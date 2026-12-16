@@ -72,6 +72,12 @@ impl Chat for Mouthpiece {
     fn fetch(&self, _: &ChatFetchRequest) -> Result<ChatFetchReceipt> {
         bail!("say fetches nothing")
     }
+    fn redact(&self, _: &crate::chat_client::ChatRedactRequest) -> Result<crate::chat_client::ChatRedactReceipt> {
+        bail!("say redacts nothing")
+    }
+    fn kick(&self, _: &crate::chat_client::ChatKickRequest) -> Result<crate::chat_client::ChatKickReceipt> {
+        bail!("say kicks nothing")
+    }
     fn ack(&self, _: u64) -> Result<()> {
         bail!("say acks nothing")
     }

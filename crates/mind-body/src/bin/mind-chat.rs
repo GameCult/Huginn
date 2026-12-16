@@ -1,7 +1,7 @@
 //! `mind-chat`: dual-mode Matrix mouth gate and sandbox/host client CLI.
 //!
 //! Host gate mode (outside `bwrap`):
-//!   `mind-chat gate --instance <slug> --socket <path> --state-dir <dir> --minds <csv> --operators <csv> --own-sender <mxid> [--daily-cap <n>]`
+//!   `mind-chat gate --instance <slug> --socket <path> --state-dir <dir> --minds <csv> --operators <csv> --own-sender <mxid> [--daily-cap <n>] [--mod-rooms <csv>] [--mod-audit-room <room>] [--protected-users <csv>] [--daily-mod-cap <n>]`
 //!
 //! Client modes (sandboxed via `MIND_CHAT_SOCKET`, or direct host RUDP when unset):
 //!   `mind-chat pending [--ack]`
@@ -10,6 +10,8 @@
 //!   `mind-chat ack --through <seq>`
 //!   `mind-chat mark-read --room <room_id> --event <event_id> --at <unix_ms>`
 //!   `mind-chat open-direct --user <mxid> --text <text> [--pose <label>]`
+//!   `mind-chat redact --room <room> --event <event_id> --reason <reason>`
+//!   `mind-chat kick --room <room> --user <mxid> --reason <reason>`
 //!   `mind-chat status`
 
 use std::net::SocketAddr;
@@ -26,13 +28,15 @@ const CHAT_TIMEOUT: Duration = Duration::from_secs(20);
 
 const USAGE: &str = "\
 usage:
-  mind-chat gate --instance <slug> --socket <path> --state-dir <dir> --minds <csv> --operators <csv> --own-sender <mxid> [--daily-cap <n>]
+  mind-chat gate --instance <slug> --socket <path> --state-dir <dir> --minds <csv> --operators <csv> --own-sender <mxid> [--daily-cap <n>] [--mod-rooms <csv>] [--mod-audit-room <room>] [--protected-users <csv>] [--daily-mod-cap <n>]
   mind-chat pending [--ack]
   mind-chat tail [--room <room>]
   mind-chat say --room <room> (--text <text> | --resend <request_id>) [--pose <label>]
   mind-chat ack --through <seq>
   mind-chat mark-read --room <room_id> --event <event_id> --at <unix_ms>
   mind-chat open-direct --user <mxid> --text <text> [--pose <label>]
+  mind-chat redact --room <room> --event <event_id> --reason <reason>
+  mind-chat kick --room <room> --user <mxid> --reason <reason>
   mind-chat status";
 
 #[cfg(unix)]
@@ -77,8 +81,19 @@ fn open_rudp(instance: &str) -> Result<RudpChat> {
 }
 
 fn parse_gate_args(args: &[String], get_env: &dyn Fn(&str) -> Option<String>) -> Result<(Config, PathBuf)> {
-    let (mut instance, mut socket, mut state_dir, mut minds, mut operators, mut own_sender, mut daily_cap) =
-        (None, None, None, None, None, None, None);
+    let (
+        mut instance,
+        mut socket,
+        mut state_dir,
+        mut minds,
+        mut operators,
+        mut own_sender,
+        mut daily_cap,
+        mut mod_rooms,
+        mut mod_audit_room,
+        mut protected_users,
+        mut daily_mod_cap,
+    ) = (None, None, None, None, None, None, None, None, None, None, None);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut val = || it.next().cloned().ok_or_else(|| anyhow!("{USAGE}"));
@@ -92,6 +107,13 @@ fn parse_gate_args(args: &[String], get_env: &dyn Fn(&str) -> Option<String>) ->
             "--daily-cap" => {
                 let parsed: u32 = val()?.parse().map_err(|_| anyhow!("--daily-cap must be an integer"))?;
                 daily_cap = Some(parsed);
+            }
+            "--mod-rooms" => mod_rooms = Some(split_csv(&val()?)),
+            "--mod-audit-room" => mod_audit_room = Some(val()?),
+            "--protected-users" => protected_users = Some(split_csv(&val()?)),
+            "--daily-mod-cap" => {
+                let parsed: u32 = val()?.parse().map_err(|_| anyhow!("--daily-mod-cap must be an integer"))?;
+                daily_mod_cap = Some(parsed);
             }
             _ => bail!("{USAGE}"),
         }
@@ -111,7 +133,31 @@ fn parse_gate_args(args: &[String], get_env: &dyn Fn(&str) -> Option<String>) ->
             .map(|v| v.parse::<u32>().map_err(|_| anyhow!("MIND_CHAT_DAILY_CAP must be an integer")))
             .transpose()?,
     };
-    Ok((Config { instance, state_dir, minds, operators, own_sender, daily_cap }, socket))
+    let mod_rooms = mod_rooms.unwrap_or_else(|| get_env("MIND_MOD_ROOMS").map(|s| split_csv(&s)).unwrap_or_default());
+    let mod_audit_room = mod_audit_room.or_else(|| get_env("MIND_MOD_AUDIT_ROOM"));
+    let protected_users = protected_users
+        .unwrap_or_else(|| get_env("MIND_MOD_PROTECTED_USERS").map(|s| split_csv(&s)).unwrap_or_default());
+    let daily_mod_cap = match daily_mod_cap {
+        Some(cap) => Some(cap),
+        None => get_env("MIND_MOD_DAILY_CAP")
+            .map(|v| v.parse::<u32>().map_err(|_| anyhow!("MIND_MOD_DAILY_CAP must be an integer")))
+            .transpose()?,
+    };
+    Ok((
+        Config {
+            instance,
+            state_dir,
+            minds,
+            operators,
+            own_sender,
+            daily_cap,
+            mod_rooms,
+            mod_audit_room,
+            protected_users,
+            daily_mod_cap,
+        },
+        socket,
+    ))
 }
 
 fn run_gate(args: &[String]) -> Result<()> {
@@ -238,6 +284,46 @@ fn parse_client_request(cmd: &str, args: &[String]) -> Result<Request> {
                 pose,
             })
         }
+        "redact" => {
+            let (mut room, mut event, mut reason) = (None, None, None);
+            while let Some(flag) = it.next() {
+                let val = it.next().cloned().ok_or_else(|| anyhow!("{USAGE}"))?;
+                let slot = match flag.as_str() {
+                    "--room" => &mut room,
+                    "--event" => &mut event,
+                    "--reason" => &mut reason,
+                    _ => bail!("{USAGE}"),
+                };
+                if slot.replace(val).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            Ok(Request::Redact {
+                room: room.ok_or_else(|| anyhow!("{USAGE}"))?,
+                event: event.ok_or_else(|| anyhow!("{USAGE}"))?,
+                reason: reason.ok_or_else(|| anyhow!("{USAGE}"))?,
+            })
+        }
+        "kick" => {
+            let (mut room, mut user, mut reason) = (None, None, None);
+            while let Some(flag) = it.next() {
+                let val = it.next().cloned().ok_or_else(|| anyhow!("{USAGE}"))?;
+                let slot = match flag.as_str() {
+                    "--room" => &mut room,
+                    "--user" => &mut user,
+                    "--reason" => &mut reason,
+                    _ => bail!("{USAGE}"),
+                };
+                if slot.replace(val).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            Ok(Request::Kick {
+                room: room.ok_or_else(|| anyhow!("{USAGE}"))?,
+                user: user.ok_or_else(|| anyhow!("{USAGE}"))?,
+                reason: reason.ok_or_else(|| anyhow!("{USAGE}"))?,
+            })
+        }
         "status" => {
             if !args.is_empty() {
                 bail!("{USAGE}");
@@ -264,8 +350,28 @@ fn run_direct(request: Request) -> std::result::Result<Answer, DirectFailure> {
         let daily_cap = setting("MIND_CHAT_DAILY_CAP")
             .map(|v| v.parse::<u32>().map_err(|_| anyhow!("MIND_CHAT_DAILY_CAP must be an integer")))
             .transpose()?;
+        let mod_rooms = setting("MIND_MOD_ROOMS").map(|s| split_csv(&s)).unwrap_or_default();
+        let mod_audit_room = setting("MIND_MOD_AUDIT_ROOM");
+        let protected_users = setting("MIND_MOD_PROTECTED_USERS").map(|s| split_csv(&s)).unwrap_or_default();
+        let daily_mod_cap = setting("MIND_MOD_DAILY_CAP")
+            .map(|v| v.parse::<u32>().map_err(|_| anyhow!("MIND_MOD_DAILY_CAP must be an integer")))
+            .transpose()?;
         let chat = open_rudp(&instance.0)?;
-        Ok((Config { instance, state_dir, minds, operators, own_sender, daily_cap }, chat))
+        Ok((
+            Config {
+                instance,
+                state_dir,
+                minds,
+                operators,
+                own_sender,
+                daily_cap,
+                mod_rooms,
+                mod_audit_room,
+                protected_users,
+                daily_mod_cap,
+            },
+            chat,
+        ))
     };
     let (config, chat) = load_config().map_err(DirectFailure::Misconfigured)?;
     let mut engine = Engine::open(config, chat, now_ms()).map_err(DirectFailure::Unavailable)?;
@@ -387,6 +493,20 @@ mod tests {
         assert!(parse_client_request("open-direct", &s(&["--user", "@u:x"])).is_err());
         assert!(parse_client_request("open-direct", &s(&["--user", "@u:x", "--text", "hello", "--pose", "a", "--pose", "b"])).is_err());
 
+        assert_eq!(
+            parse_client_request("redact", &s(&["--room", "#pub:x", "--event", "$e1", "--reason", "spam"])).unwrap(),
+            Request::Redact { room: "#pub:x".into(), event: "$e1".into(), reason: "spam".into() }
+        );
+        assert!(parse_client_request("redact", &s(&["--room", "#pub:x", "--event", "$e1"])).is_err());
+        assert!(parse_client_request("redact", &s(&["--room", "#pub:x", "--room", "#b:x", "--event", "$e1", "--reason", "spam"])).is_err());
+
+        assert_eq!(
+            parse_client_request("kick", &s(&["--room", "#pub:x", "--user", "@u:x", "--reason", "flood"])).unwrap(),
+            Request::Kick { room: "#pub:x".into(), user: "@u:x".into(), reason: "flood".into() }
+        );
+        assert!(parse_client_request("kick", &s(&["--room", "#pub:x", "--user", "@u:x"])).is_err());
+        assert!(parse_client_request("ban", &s(&["--room", "#pub:x", "--user", "@u:x", "--reason", "x"])).is_err());
+
         assert_eq!(parse_client_request("status", &[]).unwrap(), Request::Status {});
         assert!(parse_client_request("status", &s(&["extra"])).is_err());
         assert!(parse_client_request("unknown", &[]).is_err());
@@ -440,6 +560,10 @@ mod tests {
             "MIND_PERSONA_OPERATOR" => Some("@op:x".into()),
             "MIND_PERSONA_SELF_SENDER" => Some("@a:x".into()),
             "MIND_CHAT_DAILY_CAP" => Some("5".into()),
+            "MIND_MOD_ROOMS" => Some("#pub:x, #pub2:x".into()),
+            "MIND_MOD_AUDIT_ROOM" => Some("#operator:x".into()),
+            "MIND_MOD_PROTECTED_USERS" => Some("@prot:x".into()),
+            "MIND_MOD_DAILY_CAP" => Some("20".into()),
             _ => None,
         };
         let (env_cfg, _) = parse_gate_args(
@@ -451,6 +575,10 @@ mod tests {
         assert_eq!(env_cfg.operators, s(&["@op:x"]));
         assert_eq!(env_cfg.own_sender, "@a:x");
         assert_eq!(env_cfg.daily_cap, Some(5));
+        assert_eq!(env_cfg.mod_rooms, s(&["#pub:x", "#pub2:x"]));
+        assert_eq!(env_cfg.mod_audit_room.as_deref(), Some("#operator:x"));
+        assert_eq!(env_cfg.protected_users, s(&["@prot:x"]));
+        assert_eq!(env_cfg.daily_mod_cap, Some(20));
 
         assert!(parse_gate_args(&s(&["--instance", "nibu", "--socket", "/s", "--state-dir", "/d", "--own-sender", "@a", "--daily-cap", "bad"]), &no_env).is_err());
         assert!(parse_gate_args(&s(&["--socket", "/s", "--state-dir", "/d", "--own-sender", "@a"]), &no_env).is_err());

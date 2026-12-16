@@ -19,8 +19,10 @@ use eureka_pipeline::Slug;
 use serde::{Deserialize, Serialize};
 
 use crate::chat_client::{
-    Chat, ChatDelivery, ChatOpenDirectRequest, ChatPending, ChatRead, ChatSendRequest, DirectOutcome, MouthRefused,
-    Reading, Refusal, SendBasis, TailLine, normalize_pose, reply_warnings,
+    Chat, ChatDelivery, ChatKickReceipt, ChatKickRequest, ChatOpenDirectRequest, ChatPending,
+    ChatRead, ChatRedactReceipt, ChatRedactRequest, ChatSendRequest, DirectOutcome, KickOutcome,
+    MouthRefused, Reading, RedactOutcome, Refusal, SendBasis, TailLine, event_id_shape,
+    matrix_user_id, normalize_pose, reply_warnings,
 };
 use crate::heartbeat::{EXCHANGE_MINUTES, FactLine, MIND_RUN_BACKSTOP, line_facts};
 
@@ -31,6 +33,7 @@ pub const UNSETTLED_WINDOW_S: i64 = 1800;
 
 const UNSETTLED_WINDOW_MS: u64 = (UNSETTLED_WINDOW_S as u64) * 1000;
 const ROOM_LINES_CAP: usize = 32;
+const MAX_MOD_REASON_BYTES: usize = 500;
 
 /// Host gate / engine configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +44,10 @@ pub struct Config {
     pub operators: Vec<String>,
     pub own_sender: String,
     pub daily_cap: Option<u32>,
+    pub mod_rooms: Vec<String>,
+    pub mod_audit_room: Option<String>,
+    pub protected_users: Vec<String>,
+    pub daily_mod_cap: Option<u32>,
 }
 
 /// One client operation sent to `Engine` (either directly or over the Unix gate socket).
@@ -65,6 +72,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pose: Option<String>,
     },
+    Redact { room: String, event: String, reason: String },
+    Kick { room: String, user: String, reason: String },
     Status {},
 }
 
@@ -101,6 +110,8 @@ struct GateState {
     since_unix_ms: u64,
     next_send_seq: u64,
     daily_says: DailySays,
+    #[serde(default)]
+    daily_mod_actions: DailySays,
     #[serde(default)]
     aliases: BTreeMap<String, String>,
     #[serde(default)]
@@ -176,6 +187,7 @@ impl<C: Chat> Engine<C> {
                 since_unix_ms: now_ms,
                 next_send_seq: 1,
                 daily_says: DailySays { utc_day: utc_day(now_ms), count: 0 },
+                daily_mod_actions: DailySays { utc_day: utc_day(now_ms), count: 0 },
                 aliases: BTreeMap::new(),
                 rooms: BTreeMap::new(),
             };
@@ -271,6 +283,8 @@ impl<C: Chat> Engine<C> {
             Request::Ack { through } => self.ack(through),
             Request::MarkRead { room, event, at_unix_ms } => self.mark_read(room, event, at_unix_ms),
             Request::OpenDirect { user, text, pose } => self.open_direct(user, text, pose, now_ms),
+            Request::Redact { room, event, reason } => self.redact(room, event, reason, now_ms),
+            Request::Kick { room, user, reason } => self.kick(room, user, reason, now_ms),
             Request::Status {} => Ok(Answer::ok(self.render_status(now_ms))),
         }
     }
@@ -514,24 +528,31 @@ impl<C: Chat> Engine<C> {
                 return Ok(refused);
             }
 
-            let minds = self.all_minds();
-            if let Some(room) = self.state.rooms.get(&room_key) {
-                let run = trailing_mind_run(room, &room_key, &self.config.own_sender, &minds, now_ms);
-                if run >= MIND_RUN_BACKSTOP {
-                    return Ok(Answer::refused(format!(
-                        "Refused mind_run_backstop: {run} consecutive Mind lines in {room_arg} within {EXCHANGE_MINUTES}m"
-                    )));
+            let is_mod_audit = self.config.mod_audit_room.as_deref() == Some(room_key.as_str());
+            if !is_mod_audit {
+                let minds = self.all_minds();
+                if let Some(room) = self.state.rooms.get(&room_key) {
+                    let run = trailing_mind_run(room, &room_key, &self.config.own_sender, &minds, now_ms);
+                    if run >= MIND_RUN_BACKSTOP {
+                        return Ok(Answer::refused(format!(
+                            "Refused mind_run_backstop: {run} consecutive Mind lines in {room_arg} within {EXCHANGE_MINUTES}m"
+                        )));
+                    }
                 }
             }
 
             let request_id = format!("mc-{now_ms}-{}", self.state.next_send_seq);
             self.state.next_send_seq += 1;
-            let seen_event_id = self.state.rooms.get(&room_key).and_then(|r| r.seen_event_id.clone());
-            let basis = SendBasis { seen_event_id, since_unix_ms: self.state.since_unix_ms };
+            let basis = if is_mod_audit {
+                None
+            } else {
+                let seen_event_id = self.state.rooms.get(&room_key).and_then(|r| r.seen_event_id.clone());
+                Some(SendBasis { seen_event_id, since_unix_ms: self.state.since_unix_ms })
+            };
             let pending = PendingSend {
                 request_id: request_id.clone(),
                 text: text.clone(),
-                basis: Some(basis.clone()),
+                basis: basis.clone(),
                 started_unix_ms: now_ms,
                 pose: normalized_pose.clone(),
             };
@@ -543,7 +564,7 @@ impl<C: Chat> Engine<C> {
                 persona: self.config.instance.0.clone(),
                 room_alias: room_arg.clone(),
                 text,
-                basis: Some(basis),
+                basis,
                 resend: false,
                 pose: normalized_pose,
             }
@@ -695,6 +716,136 @@ impl<C: Chat> Engine<C> {
         }
     }
 
+    fn is_allowed_mod_room(&self, room_key: &str) -> bool {
+        self.config.mod_rooms.iter().any(|r| r == room_key)
+    }
+
+    fn is_protected_user(&self, user: &str) -> bool {
+        user == self.config.own_sender
+            || self.config.protected_users.iter().any(|u| u == user)
+            || self.config.operators.iter().any(|u| u == user)
+            || self.config.minds.iter().any(|u| u == user)
+    }
+
+    fn redact(&mut self, room: String, event: String, reason: String, now_ms: u64) -> Result<Answer> {
+        let room = room.trim().to_string();
+        let event = event.trim().to_string();
+        if room.is_empty() {
+            return Ok(Answer::invalid("InvalidInput: --room must not be blank"));
+        }
+        if !event_id_shape(&event) {
+            return Ok(Answer::invalid("InvalidInput: --event must be a valid Matrix event id ($...)"));
+        }
+        let reason = match validate_mod_reason(reason) {
+            Ok(reason) => reason,
+            Err(invalid) => return Ok(invalid),
+        };
+
+        let room_key = self.canonical_room(&room);
+        if !self.is_allowed_mod_room(&room_key) {
+            return Ok(Answer::refused("Refused RoomNotAllowed"));
+        }
+        if self.state.rooms.get(&room_key).is_some_and(|r| {
+            r.lines.iter().any(|line| line.event_id == event && self.is_protected_user(&line.sender))
+        }) {
+            return Ok(Answer::refused("Refused ProtectedUser"));
+        }
+        if let Some(refused) = self.check_daily_mod_cap(now_ms) {
+            return Ok(refused);
+        }
+
+        let request_id = format!("rd-{now_ms}-{}", self.state.next_send_seq);
+        self.state.next_send_seq += 1;
+        write_state_atomic(&self.state_path, &self.state)?;
+
+        let request = ChatRedactRequest {
+            request_id,
+            persona: self.config.instance.0.clone(),
+            room: room_key,
+            event_id: event,
+            reason,
+        };
+        let receipt = match self.chat.redact(&request) {
+            Ok(receipt) => receipt,
+            Err(err) => return Ok(mouth_error_answer(&err)),
+        };
+        match receipt.outcome {
+            RedactOutcome::Redacted => {
+                self.increment_daily_mod_actions(now_ms);
+                write_state_atomic(&self.state_path, &self.state)?;
+                Ok(Answer::ok(format!(
+                    "Redacted room={} event={} audit={}",
+                    receipt.room_id.as_deref().unwrap_or("-"),
+                    receipt.event_id.as_deref().unwrap_or("-"),
+                    receipt.audit_event_id.as_deref().unwrap_or("-"),
+                )))
+            }
+            RedactOutcome::AlreadyRedacted => Ok(Answer::ok(format!(
+                "AlreadyRedacted room={} event={}",
+                receipt.room_id.as_deref().unwrap_or("-"),
+                receipt.event_id.as_deref().unwrap_or("-"),
+            ))),
+            RedactOutcome::RedactFailed => Ok(Answer::unavailable("Unavailable: RedactFailed")),
+            other => Ok(Answer::refused(format!("Refused {}", other.name()))),
+        }
+    }
+
+    fn kick(&mut self, room: String, user: String, reason: String, now_ms: u64) -> Result<Answer> {
+        let room = room.trim().to_string();
+        let user = user.trim().to_string();
+        if room.is_empty() {
+            return Ok(Answer::invalid("InvalidInput: --room must not be blank"));
+        }
+        if !matrix_user_id(&user) {
+            return Ok(Answer::invalid("InvalidInput: --user must be a valid Matrix user id (@localpart:server)"));
+        }
+        let reason = match validate_mod_reason(reason) {
+            Ok(reason) => reason,
+            Err(invalid) => return Ok(invalid),
+        };
+
+        let room_key = self.canonical_room(&room);
+        if !self.is_allowed_mod_room(&room_key) {
+            return Ok(Answer::refused("Refused RoomNotAllowed"));
+        }
+        if self.is_protected_user(&user) {
+            return Ok(Answer::refused("Refused ProtectedUser"));
+        }
+        if let Some(refused) = self.check_daily_mod_cap(now_ms) {
+            return Ok(refused);
+        }
+
+        let request_id = format!("kk-{now_ms}-{}", self.state.next_send_seq);
+        self.state.next_send_seq += 1;
+        write_state_atomic(&self.state_path, &self.state)?;
+
+        let request = ChatKickRequest {
+            request_id,
+            persona: self.config.instance.0.clone(),
+            room: room_key,
+            user_id: user.clone(),
+            reason,
+        };
+        let receipt = match self.chat.kick(&request) {
+            Ok(receipt) => receipt,
+            Err(err) => return Ok(mouth_error_answer(&err)),
+        };
+        match receipt.outcome {
+            KickOutcome::Kicked => {
+                self.increment_daily_mod_actions(now_ms);
+                write_state_atomic(&self.state_path, &self.state)?;
+                Ok(Answer::ok(format!(
+                    "Kicked room={} user={} audit={}",
+                    receipt.room_id.as_deref().unwrap_or("-"),
+                    user,
+                    receipt.audit_event_id.as_deref().unwrap_or("-"),
+                )))
+            }
+            KickOutcome::KickFailed => Ok(Answer::unavailable("Unavailable: KickFailed")),
+            other => Ok(Answer::refused(format!("Refused {}", other.name()))),
+        }
+    }
+
     fn check_daily_cap(&self, now_ms: u64) -> Option<Answer> {
         let cap = self.config.daily_cap?;
         let today = utc_day(now_ms);
@@ -711,6 +862,26 @@ impl<C: Chat> Engine<C> {
         }
     }
 
+    fn check_daily_mod_cap(&self, now_ms: u64) -> Option<Answer> {
+        let cap = self.config.daily_mod_cap?;
+        let today = utc_day(now_ms);
+        let used = if self.state.daily_mod_actions.utc_day == today {
+            self.state.daily_mod_actions.count
+        } else {
+            0
+        };
+        (used >= cap).then(|| Answer::refused("Refused DailyLimit"))
+    }
+
+    fn increment_daily_mod_actions(&mut self, now_ms: u64) {
+        let today = utc_day(now_ms);
+        if self.state.daily_mod_actions.utc_day == today {
+            self.state.daily_mod_actions.count += 1;
+        } else {
+            self.state.daily_mod_actions = DailySays { utc_day: today, count: 1 };
+        }
+    }
+
     fn render_status(&self, now_ms: u64) -> String {
         let today = utc_day(now_ms);
         let used = if self.state.daily_says.utc_day == today { self.state.daily_says.count } else { 0 };
@@ -719,6 +890,18 @@ impl<C: Chat> Engine<C> {
             "instance {}\nafter_seq {}\nsince_unix_ms {}\ndaily_says {}/{}\n",
             self.state.instance, self.state.after_seq, self.state.since_unix_ms, used, cap
         );
+        if self.config.daily_mod_cap.is_some() || !self.config.mod_rooms.is_empty() {
+            let mod_used = if self.state.daily_mod_actions.utc_day == today {
+                self.state.daily_mod_actions.count
+            } else {
+                0
+            };
+            let mod_cap = self
+                .config
+                .daily_mod_cap
+                .map_or_else(|| "none".to_string(), |c| c.to_string());
+            out.push_str(&format!("daily_mod_actions {mod_used}/{mod_cap}\n"));
+        }
         let minds = self.all_minds();
         for (room_key, room) in &self.state.rooms {
             let seen = room.seen_event_id.as_deref().unwrap_or("-");
@@ -975,6 +1158,19 @@ mod socket {
     }
 }
 
+fn validate_mod_reason(reason: String) -> std::result::Result<String, Answer> {
+    let trimmed = reason.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(Answer::invalid("InvalidInput: --reason must not be blank"));
+    }
+    if trimmed.len() > MAX_MOD_REASON_BYTES {
+        return Err(Answer::invalid(format!(
+            "InvalidInput: --reason must be at most {MAX_MOD_REASON_BYTES} bytes"
+        )));
+    }
+    Ok(trimmed)
+}
+
 fn mouth_error_answer(err: &anyhow::Error) -> Answer {
     if let Some(MouthRefused(refusal)) = err.downcast_ref::<MouthRefused>() {
         Answer::refused(format!("Refused {}", refusal.name()))
@@ -1151,11 +1347,15 @@ mod tests {
         pending_replies: RefCell<VecDeque<Result<ChatPending>>>,
         send_replies: RefCell<VecDeque<Result<ChatSendReceipt>>>,
         open_replies: RefCell<VecDeque<Result<ChatOpenDirectReceipt>>>,
+        redact_replies: RefCell<VecDeque<Result<ChatRedactReceipt>>>,
+        kick_replies: RefCell<VecDeque<Result<ChatKickReceipt>>>,
         ack_replies: RefCell<VecDeque<Result<()>>>,
         acks: RefCell<Vec<u64>>,
         reads: RefCell<Vec<ChatRead>>,
         sent: RefCell<Vec<ChatSendRequest>>,
         opened: RefCell<Vec<ChatOpenDirectRequest>>,
+        redacted: RefCell<Vec<ChatRedactRequest>>,
+        kicked: RefCell<Vec<ChatKickRequest>>,
     }
 
     impl MockChat {
@@ -1164,11 +1364,15 @@ mod tests {
                 pending_replies: RefCell::new(VecDeque::new()),
                 send_replies: RefCell::new(VecDeque::new()),
                 open_replies: RefCell::new(VecDeque::new()),
+                redact_replies: RefCell::new(VecDeque::new()),
+                kick_replies: RefCell::new(VecDeque::new()),
                 ack_replies: RefCell::new(VecDeque::new()),
                 acks: RefCell::new(Vec::new()),
                 reads: RefCell::new(Vec::new()),
                 sent: RefCell::new(Vec::new()),
                 opened: RefCell::new(Vec::new()),
+                redacted: RefCell::new(Vec::new()),
+                kicked: RefCell::new(Vec::new()),
             }
         }
     }
@@ -1187,6 +1391,14 @@ mod tests {
         }
         fn fetch(&self, _request: &ChatFetchRequest) -> Result<ChatFetchReceipt> {
             anyhow::bail!("unused in chat_gate tests")
+        }
+        fn redact(&self, request: &ChatRedactRequest) -> Result<ChatRedactReceipt> {
+            self.redacted.borrow_mut().push(request.clone());
+            self.redact_replies.borrow_mut().pop_front().expect("queued redact reply")
+        }
+        fn kick(&self, request: &ChatKickRequest) -> Result<ChatKickReceipt> {
+            self.kicked.borrow_mut().push(request.clone());
+            self.kick_replies.borrow_mut().pop_front().expect("queued kick reply")
         }
         fn ack(&self, through_seq: u64) -> Result<()> {
             self.acks.borrow_mut().push(through_seq);
@@ -1209,6 +1421,10 @@ mod tests {
             operators: vec!["@meta:gamecult.org".into()],
             own_sender: "@nibu:gamecult.org".into(),
             daily_cap,
+            mod_rooms: Vec::new(),
+            mod_audit_room: None,
+            protected_users: Vec::new(),
+            daily_mod_cap: None,
         }
     }
 
@@ -1707,6 +1923,8 @@ mod tests {
             }
             fn open_direct(&self, r: &ChatOpenDirectRequest) -> Result<ChatOpenDirectReceipt> { self.0.open_direct(r) }
             fn fetch(&self, r: &ChatFetchRequest) -> Result<ChatFetchReceipt> { self.0.fetch(r) }
+            fn redact(&self, r: &ChatRedactRequest) -> Result<ChatRedactReceipt> { self.0.redact(r) }
+            fn kick(&self, r: &ChatKickRequest) -> Result<ChatKickReceipt> { self.0.kick(r) }
             fn ack(&self, t: u64) -> Result<()> { self.0.ack(t) }
             fn read(&self, r: &ChatRead) -> Result<()> { self.0.read(r) }
         }
@@ -2207,5 +2425,277 @@ mod tests {
         let dm_some_json = serde_json::to_string(&dm_some).unwrap();
         assert!(dm_some_json.contains("\"pose\":\"thinking\""), "{dm_some_json}");
         assert_eq!(serde_json::from_str::<Request>(&dm_some_json).unwrap(), dm_some);
+    }
+
+    #[test]
+    fn mod_redact_kick_enforces_rooms_protected_users_daily_limit_and_audit_room_say() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_765_800_000_000_u64;
+        let mod_cfg = |state_dir: &Path| Config {
+            instance: Slug("void".into()),
+            state_dir: state_dir.to_path_buf(),
+            minds: vec!["@eureka:gamecult.org".into(), "@void:gamecult.org".into()],
+            operators: vec!["@meta:gamecult.org".into()],
+            own_sender: "@void:gamecult.org".into(),
+            daily_cap: Some(10),
+            mod_rooms: vec!["#public:gamecult.org".into()],
+            mod_audit_room: Some("#operator:gamecult.org".into()),
+            protected_users: vec!["@trusted:gamecult.org".into()],
+            daily_mod_cap: Some(2),
+        };
+
+        let mut engine = Engine::open(mod_cfg(dir.path()), MockChat::new(), t0).unwrap();
+
+        // 1. Input validation (exit 2, zero chat calls).
+        for bad in [
+            Request::Redact { room: " ".into(), event: "$e1".into(), reason: "spam".into() },
+            Request::Redact { room: "#public:gamecult.org".into(), event: "not-event".into(), reason: "spam".into() },
+            Request::Redact { room: "#public:gamecult.org".into(), event: "$e1".into(), reason: "   ".into() },
+            Request::Redact { room: "#public:gamecult.org".into(), event: "$e1".into(), reason: "a".repeat(501) },
+            Request::Kick { room: " ".into(), user: "@spam:x".into(), reason: "spam".into() },
+            Request::Kick { room: "#public:gamecult.org".into(), user: "baduser".into(), reason: "spam".into() },
+            Request::Kick { room: "#public:gamecult.org".into(), user: "@spam:x".into(), reason: "".into() },
+            Request::Kick { room: "#public:gamecult.org".into(), user: "@spam:x".into(), reason: "a".repeat(501) },
+        ] {
+            let ans = engine.handle(bad, t0 + 100).unwrap();
+            assert_eq!(ans.exit, 2, "{ans:?}");
+        }
+
+        // 2. RoomNotAllowed (exit 1, zero chat calls).
+        let wrong_room_r = engine
+            .handle(
+                Request::Redact { room: "#private:gamecult.org".into(), event: "$e1".into(), reason: "spam".into() },
+                t0 + 200,
+            )
+            .unwrap();
+        assert_eq!(wrong_room_r.exit, 1);
+        assert_eq!(wrong_room_r.stdout, "Refused RoomNotAllowed");
+
+        let wrong_room_k = engine
+            .handle(
+                Request::Kick { room: "#operator:gamecult.org".into(), user: "@spam:x".into(), reason: "spam".into() },
+                t0 + 250,
+            )
+            .unwrap();
+        assert_eq!(wrong_room_k.exit, 1);
+        assert_eq!(wrong_room_k.stdout, "Refused RoomNotAllowed");
+
+        // 3. ProtectedUser on kick (protected_users, operators, minds, own_sender).
+        for protected in ["@trusted:gamecult.org", "@meta:gamecult.org", "@eureka:gamecult.org", "@void:gamecult.org"] {
+            let ans = engine
+                .handle(
+                    Request::Kick { room: "#public:gamecult.org".into(), user: protected.into(), reason: "test".into() },
+                    t0 + 300,
+                )
+                .unwrap();
+            assert_eq!(ans.exit, 1, "{protected}: {ans:?}");
+            assert_eq!(ans.stdout, "Refused ProtectedUser");
+        }
+
+        // 4. Cached room.lines sender enforces ProtectedUser on redact without hitting the mouth;
+        //    also records alias mapping !pub -> #public so room IDs resolve cleanly.
+        engine
+            .record_deliveries(
+                &[
+                    ChatDelivery {
+                        seq: 1,
+                        room_alias: "#public:gamecult.org".into(),
+                        room_id: "!pub:gamecult.org".into(),
+                        event_id: "$prot_ev".into(),
+                        sender: "@eureka:gamecult.org".into(),
+                        sender_display: "Eureka".into(),
+                        text: "hi".into(),
+                        at_unix_ms: t0 + 400,
+                        context: vec![],
+                        mentions: vec![],
+                        is_direct: false,
+                        image: None,
+                        basis: None,
+                        form: Form::Message,
+                        reply_to: ReplyLink::Absent,
+                    },
+                    ChatDelivery {
+                        seq: 2,
+                        room_alias: "#public:gamecult.org".into(),
+                        room_id: "!pub:gamecult.org".into(),
+                        event_id: "$spam_ev".into(),
+                        sender: "@spammer:example.org".into(),
+                        sender_display: "Spam".into(),
+                        text: "buy stuff".into(),
+                        at_unix_ms: t0 + 500,
+                        context: vec![],
+                        mentions: vec![],
+                        is_direct: false,
+                        image: None,
+                        basis: None,
+                        form: Form::Message,
+                        reply_to: ReplyLink::Absent,
+                    },
+                ],
+                false,
+            )
+            .unwrap();
+
+        let prot_redact = engine
+            .handle(
+                Request::Redact { room: "!pub:gamecult.org".into(), event: "$prot_ev".into(), reason: "oops".into() },
+                t0 + 600,
+            )
+            .unwrap();
+        assert_eq!(prot_redact.exit, 1);
+        assert_eq!(prot_redact.stdout, "Refused ProtectedUser");
+        assert!(engine.chat.redacted.borrow().is_empty());
+        assert!(engine.chat.kicked.borrow().is_empty());
+
+        // 5. AlreadyRedacted succeeds (exit 0) and does NOT consume daily_mod_actions.
+        engine.chat.redact_replies.borrow_mut().push_back(Ok(ChatRedactReceipt {
+            request_id: "x".into(),
+            outcome: RedactOutcome::AlreadyRedacted,
+            room_id: Some("!pub:gamecult.org".into()),
+            event_id: Some("$spam_ev".into()),
+            audit_event_id: None,
+        }));
+        let already = engine
+            .handle(
+                Request::Redact { room: "!pub:gamecult.org".into(), event: "$spam_ev".into(), reason: " spam ".into() },
+                t0 + 700,
+            )
+            .unwrap();
+        assert_eq!(already.exit, 0);
+        assert!(already.stdout.contains("AlreadyRedacted"), "{}", already.stdout);
+        assert_eq!(engine.chat.redacted.borrow().last().unwrap().reason, "spam");
+        assert_eq!(engine.chat.redacted.borrow().last().unwrap().room, "#public:gamecult.org");
+
+        // 6. RedactFailed / KickFailed map to exit 3 (Unavailable); other mouth refusals map to exit 1.
+        engine.chat.redact_replies.borrow_mut().push_back(Ok(ChatRedactReceipt {
+            request_id: "x".into(),
+            outcome: RedactOutcome::RedactFailed,
+            room_id: None,
+            event_id: None,
+            audit_event_id: None,
+        }));
+        let r_fail = engine
+            .handle(
+                Request::Redact { room: "#public:gamecult.org".into(), event: "$spam_ev".into(), reason: "spam".into() },
+                t0 + 800,
+            )
+            .unwrap();
+        assert_eq!(r_fail.exit, 3);
+        assert!(r_fail.stderr.contains("RedactFailed"), "{}", r_fail.stderr);
+
+        engine.chat.kick_replies.borrow_mut().push_back(Ok(ChatKickReceipt {
+            request_id: "x".into(),
+            outcome: KickOutcome::KickFailed,
+            room_id: None,
+            audit_event_id: None,
+        }));
+        let k_fail = engine
+            .handle(
+                Request::Kick { room: "#public:gamecult.org".into(), user: "@spammer:example.org".into(), reason: "spam".into() },
+                t0 + 850,
+            )
+            .unwrap();
+        assert_eq!(k_fail.exit, 3);
+        assert!(k_fail.stderr.contains("KickFailed"), "{}", k_fail.stderr);
+
+        engine.chat.redact_replies.borrow_mut().push_back(Ok(ChatRedactReceipt {
+            request_id: "x".into(),
+            outcome: RedactOutcome::EventNotFound,
+            room_id: None,
+            event_id: None,
+            audit_event_id: None,
+        }));
+        let r_not_found = engine
+            .handle(
+                Request::Redact { room: "#public:gamecult.org".into(), event: "$missing".into(), reason: "spam".into() },
+                t0 + 900,
+            )
+            .unwrap();
+        assert_eq!(r_not_found.exit, 1);
+        assert_eq!(r_not_found.stdout, "Refused EventNotFound");
+
+        // 7. Successful redact (1/2) + kick (2/2) hit daily_mod_cap and persist across reload.
+        engine.chat.redact_replies.borrow_mut().push_back(Ok(ChatRedactReceipt {
+            request_id: "x".into(),
+            outcome: RedactOutcome::Redacted,
+            room_id: Some("!pub:gamecult.org".into()),
+            event_id: Some("$spam_ev".into()),
+            audit_event_id: Some("$audit1".into()),
+        }));
+        let r_ok = engine
+            .handle(
+                Request::Redact { room: "#public:gamecult.org".into(), event: "$spam_ev".into(), reason: "spam".into() },
+                t0 + 1000,
+            )
+            .unwrap();
+        assert_eq!(r_ok.exit, 0);
+        assert!(r_ok.stdout.contains("Redacted") && r_ok.stdout.contains("$audit1"), "{}", r_ok.stdout);
+
+        engine.chat.kick_replies.borrow_mut().push_back(Ok(ChatKickReceipt {
+            request_id: "x".into(),
+            outcome: KickOutcome::Kicked,
+            room_id: Some("!pub:gamecult.org".into()),
+            audit_event_id: Some("$audit2".into()),
+        }));
+        let k_ok = engine
+            .handle(
+                Request::Kick { room: "#public:gamecult.org".into(), user: "@spammer:example.org".into(), reason: "flooding".into() },
+                t0 + 1100,
+            )
+            .unwrap();
+        assert_eq!(k_ok.exit, 0);
+        assert!(k_ok.stdout.contains("Kicked") && k_ok.stdout.contains("$audit2"), "{}", k_ok.stdout);
+
+        let st = engine.handle(Request::Status {}, t0 + 1200).unwrap();
+        assert!(st.stdout.contains("daily_mod_actions 2/2"), "{}", st.stdout);
+
+        let mut reloaded = Engine::open(mod_cfg(dir.path()), MockChat::new(), t0 + 1300).unwrap();
+        let capped_r = reloaded
+            .handle(
+                Request::Redact { room: "#public:gamecult.org".into(), event: "$spam_ev".into(), reason: "spam".into() },
+                t0 + 1300,
+            )
+            .unwrap();
+        assert_eq!(capped_r.exit, 1);
+        assert_eq!(capped_r.stdout, "Refused DailyLimit");
+
+        let capped_k = reloaded
+            .handle(
+                Request::Kick { room: "#public:gamecult.org".into(), user: "@spammer:example.org".into(), reason: "spam".into() },
+                t0 + 1350,
+            )
+            .unwrap();
+        assert_eq!(capped_k.exit, 1);
+        assert_eq!(capped_k.stdout, "Refused DailyLimit");
+
+        // 8. Say to mod_audit_room (#operator:gamecult.org) bypasses MIND_RUN_BACKSTOP and sends basis: None.
+        let room = reloaded.state.rooms.entry("#operator:gamecult.org".into()).or_default();
+        for i in 0..MIND_RUN_BACKSTOP {
+            room.lines.push(RecordedLine {
+                event_id: format!("$op{i}"),
+                sender: "@void:gamecult.org".into(),
+                at_unix_ms: t0 + 1400 + (i as u64) * 1000,
+            });
+        }
+        room.seen_event_id = Some("$op0".into());
+        reloaded.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+            request_id: "x".into(),
+            event_id: Some("$esc1".into()),
+            refusal: None,
+            newer: vec![],
+        }));
+        let audit_say = reloaded
+            .handle(
+                Request::Say {
+                    room: "#operator:gamecult.org".into(),
+                    text: Some("Recommend banning @spammer:example.org".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 10_000,
+            )
+            .unwrap();
+        assert_eq!(audit_say.exit, 0, "{audit_say:?}");
+        assert_eq!(reloaded.chat.sent.borrow().last().unwrap().basis, None);
     }
 }

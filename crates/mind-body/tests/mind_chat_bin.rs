@@ -26,10 +26,14 @@ fn mind_chat_binary_modes_env_handling_and_usage() {
         assert!(text(&out.stdout).contains("usage:"), "{}", text(&out.stdout));
     }
 
-    // 2. Client usage errors exit 2.
+    // 2. Client usage errors exit 2, and `mind-chat ban` does not exist.
     let bad_client = run(&[], &["say", "--room", "#r:x"]);
     assert_eq!(bad_client.status.code(), Some(2), "{}", text(&bad_client.stderr));
     assert!(text(&bad_client.stderr).starts_with("InvalidInput:"), "{}", text(&bad_client.stderr));
+
+    let ban_cmd = run(&[], &["ban", "--room", "#r:x", "--user", "@u:x", "--reason", "spam"]);
+    assert_eq!(ban_cmd.status.code(), Some(2), "{}", text(&ban_cmd.stderr));
+    assert!(text(&ban_cmd.stderr).starts_with("InvalidInput:"), "{}", text(&ban_cmd.stderr));
 
     // 3. `gate` dispatches cleanly and validates required settings (no ok(()) bypass).
     let bad_gate = run(&[], &["gate", "--unknown"]);
