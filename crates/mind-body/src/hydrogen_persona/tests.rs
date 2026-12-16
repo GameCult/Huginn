@@ -2692,7 +2692,6 @@ fn mod_mode_10_msgs_immediate_12_msgs_split_failure_no_ack_and_no_llm_flush() {
     let spawner = ScriptedSpawner::new();
     let w_fail = Arc::new(Mutex::new(Vec::new()));
     let w_10 = Arc::new(Mutex::new(Vec::new()));
-    let w_2 = Arc::new(Mutex::new(Vec::new()));
     // Turn 1 fails (no ack); Turn 2 succeeds on 10 msgs (seq 1..=10); Turn 3 succeeds on remaining 2 msgs (seq 11..=12) and triggers ceiling clear (no flush turn!).
     spawner.push_child(mod_child("cid-fail", 0, false, Arc::clone(&w_fail)));
     spawner.push_child(mod_child("cid-ok", 200, true, Arc::clone(&w_10)));
@@ -2708,7 +2707,6 @@ fn mod_mode_10_msgs_immediate_12_msgs_split_failure_no_ack_and_no_llm_flush() {
             on_write: None,
         });
     }
-    let _ = w_2;
 
     let seed = FileSeedSource(prompt_file);
     let brake = FakeBrake::released();

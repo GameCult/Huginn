@@ -19,10 +19,10 @@ use eureka_pipeline::Slug;
 use serde::{Deserialize, Serialize};
 
 use crate::chat_client::{
-    Chat, ChatDelivery, ChatKickReceipt, ChatKickRequest, ChatOpenDirectRequest, ChatPending,
-    ChatRead, ChatRedactReceipt, ChatRedactRequest, ChatSendRequest, DirectOutcome, KickOutcome,
-    MouthRefused, Reading, RedactOutcome, Refusal, SendBasis, TailLine, event_id_shape,
-    matrix_user_id, normalize_pose, reply_warnings,
+    Chat, ChatDelivery, ChatKickRequest, ChatOpenDirectRequest, ChatPending, ChatRead,
+    ChatRedactRequest, ChatSendRequest, DirectOutcome, KickOutcome, MouthRefused, Reading,
+    RedactOutcome, Refusal, SendBasis, TailLine, event_id_shape, matrix_user_id, normalize_pose,
+    reply_warnings,
 };
 use crate::heartbeat::{EXCHANGE_MINUTES, FactLine, MIND_RUN_BACKSTOP, line_facts};
 
@@ -1339,8 +1339,8 @@ mod tests {
 
     use super::*;
     use crate::chat_client::{
-        Basis, ChatFetchReceipt, ChatFetchRequest, ChatOpenDirectReceipt, ChatPending, ChatSendReceipt, Form,
-        ReplyLink,
+        Basis, ChatFetchReceipt, ChatFetchRequest, ChatKickReceipt, ChatOpenDirectReceipt,
+        ChatPending, ChatRedactReceipt, ChatSendReceipt, Form, ReplyLink,
     };
 
     struct MockChat {
