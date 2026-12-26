@@ -4358,3 +4358,160 @@ fn huginn_escalate_and_activity_cli_round_trip() {
     };
     assert_eq!(auto_repos.len(), ACTIVITY_REPOS_MAX);
 }
+
+#[test]
+fn huginn_notify_face_and_face_notices_cli_round_trip() {
+    let (root, daemon) = mind(vec![vec![campaign(), stewardship()]]);
+    let (server, persona_addr) = serve_with_persona(root, daemon);
+
+    // Empty pending list prints `none` on both doors.
+    for addr in [server.addr, persona_addr] {
+        let empty = at(addr, &["face-notices"], None);
+        assert_eq!((empty.code, empty.out.as_str(), empty.err.as_str()), (0, "none\n", ""));
+    }
+
+    // Escalate a DM follow-up via Door::Persona so Self can answer it.
+    let dm_escalated = at(
+        persona_addr,
+        &[
+            "escalate",
+            "--campaign",
+            CAMPAIGN,
+            "--repo",
+            REPO,
+            "--label",
+            "esc-dm-1",
+            "--item",
+            "Check private issue.",
+            "--why-it-can-wait",
+            "Next Self run.",
+            "--dm",
+            "!dm-private:gamecult.org",
+            "--heard-from",
+            "@meta:gamecult.org",
+            "--session",
+            "p-session-1",
+        ],
+        None,
+    );
+    assert_eq!(dm_escalated.code, 0, "{} {}", dm_escalated.out, dm_escalated.err);
+
+    // notify-face is refused NotThisDoor on Door::Persona.
+    let refused_door = at(
+        persona_addr,
+        &[
+            "notify-face",
+            "--room",
+            "#swarm:gamecult.org",
+            "--text",
+            "Should not pass persona door.",
+            "--session",
+            "s-1",
+        ],
+        None,
+    );
+    assert_eq!(refused_door.code, 1, "{} {}", refused_door.out, refused_door.err);
+    assert!(refused_door.out.contains("NotThisDoor"), "{}", refused_door.out);
+
+    // Proactive notify-face succeeds on Door::Full.
+    let proactive = at(
+        server.addr,
+        &[
+            "notify-face",
+            "--id",
+            "fn-proactive-1",
+            "--room",
+            "#swarm:gamecult.org",
+            "--text",
+            "Deployed the fix to staging.",
+            "--session",
+            "self-run-1",
+        ],
+        None,
+    );
+    assert_eq!(proactive.code, 0, "{} {}", proactive.out, proactive.err);
+    assert!(proactive.out.starts_with("Queued fn-proactive-1 room=#swarm:gamecult.org receipt="), "{}", proactive.out);
+
+    // Exact replay reports AlreadyQueued.
+    let replay = at(
+        server.addr,
+        &[
+            "notify-face",
+            "--id",
+            "fn-proactive-1",
+            "--room",
+            "#swarm:gamecult.org",
+            "--text",
+            "Deployed the fix to staging.",
+            "--session",
+            "self-run-2",
+        ],
+        None,
+    );
+    assert_eq!(replay.code, 0, "{} {}", replay.out, replay.err);
+    assert!(replay.out.starts_with("AlreadyQueued fn-proactive-1 #swarm:gamecult.org Pending"), "{}", replay.out);
+
+    // Answering the DM escalation resolves to DM target without needing --room.
+    let dm_fu_id = format!("{CAMPAIGN}:follow_up:esc-dm-1");
+    let answer_dm = at(
+        server.addr,
+        &[
+            "notify-face",
+            "--id",
+            "fn-dm-reply-1",
+            "--answers",
+            &dm_fu_id,
+            "--text",
+            "Checked the private issue; all clear.",
+            "--session",
+            "self-run-1",
+        ],
+        None,
+    );
+    assert_eq!(answer_dm.code, 0, "{} {}", answer_dm.out, answer_dm.err);
+    assert!(answer_dm.out.starts_with("Queued fn-dm-reply-1 dm=!dm-private:gamecult.org receipt="), "{}", answer_dm.out);
+
+    // Passing a disagreeing --room against a DM follow-up is refused (prevents DM leaks).
+    let leak_attempt = at(
+        server.addr,
+        &[
+            "notify-face",
+            "--id",
+            "fn-dm-leak",
+            "--answers",
+            &dm_fu_id,
+            "--room",
+            "#swarm:gamecult.org",
+            "--text",
+            "Leaked reply.",
+            "--session",
+            "self-run-1",
+        ],
+        None,
+    );
+    assert_eq!(leak_attempt.code, 1, "{} {}", leak_attempt.out, leak_attempt.err);
+    assert!(leak_attempt.out.contains("SelectionInvalid"), "{}", leak_attempt.out);
+
+    // face-notices lists both pending notices on Door::Persona.
+    let listed = at(persona_addr, &["face-notices"], None);
+    assert_eq!(listed.code, 0, "{} {}", listed.out, listed.err);
+    assert!(listed.out.contains("fn-proactive-1 room=#swarm:gamecult.org"), "{}", listed.out);
+    assert!(listed.out.contains("Deployed the fix to staging."), "{}", listed.out);
+    assert!(listed.out.contains("fn-dm-reply-1 dm=!dm-private:gamecult.org"), "{}", listed.out);
+    assert!(listed.out.contains(&format!("answers={dm_fu_id}")), "{}", listed.out);
+
+    // Client-side validation rejects bad inputs with exit 2.
+    let oversized = "x".repeat(huginn_mind::FACE_NOTICE_TEXT_MAX + 1);
+    for bad in [
+        vec!["notify-face", "--room", "#swarm:gamecult.org", "--text", "   ", "--session", "s"],
+        vec!["notify-face", "--room", "#swarm:gamecult.org", "--text", &oversized, "--session", "s"],
+        vec!["notify-face", "--text", "No target.", "--session", "s"],
+        vec!["notify-face", "--answers", &format!("{CAMPAIGN}:ruling:R1"), "--text", "Wrong kind.", "--session", "s"],
+        vec!["notify-face", "--answers", "not-a-pipeline-id", "--text", "Bad ref.", "--session", "s"],
+        vec!["notify-face", "--id", "bad id!", "--room", "#swarm:gamecult.org", "--text", "Bad id.", "--session", "s"],
+    ] {
+        let ran = at(server.addr, &bad, None);
+        assert_eq!(ran.code, 2, "{bad:?}: {} {}", ran.out, ran.err);
+        assert!(ran.err.starts_with("InvalidInput: "), "{bad:?}: {}", ran.err);
+    }
+}

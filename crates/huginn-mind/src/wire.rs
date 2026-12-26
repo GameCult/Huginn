@@ -6,12 +6,13 @@
 
 use cultcache_rs::DatabaseEntry;
 use cultnet_rs::{CultMeshCdnArtifactManifest, Selection};
-use eureka_pipeline::{Label, Line, MemoryOrigin, OrgRepo, PIPELINE_SCHEMA_EPOCH, PipelineKind, PipelineRef, Short, Slug};
+use eureka_pipeline::{Label, Line, MemoryOrigin, OrgRepo, PIPELINE_SCHEMA_EPOCH, Para, PipelineKind, PipelineRef, Short, Slug};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::admission::{PipelineAdmissionBatch, PipelineAdmissionOutcome};
+use crate::face_notice::{AckFaceNoticesOutcome, FaceNotice, NotifyFaceOutcome};
 use crate::mind::Mind;
 use crate::persona::{PersonaPutOutcome, PersonaStateView};
 use crate::query::{PipelineDocumentView, PipelineSelectionPage, RootTouched, SemanticQuery};
@@ -118,6 +119,25 @@ pub enum HuginnMindRequest {
         item: Line,
         why_it_can_wait: Line,
         origin: Option<MemoryOrigin>,
+    },
+    /// Queues a Self -> Face notice on the full door.
+    NotifyFace {
+        instance: Slug,
+        provenance: PipelineProvenance,
+        id: Label,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<Short>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        answers: Vec<PipelineRef>,
+        text: Para,
+    },
+    /// Lists pending Self -> Face notices (usable over the persona door).
+    PendingFaceNotices { instance: Slug },
+    /// Marks pending Self -> Face notices acknowledged (usable over the persona door).
+    AckFaceNotices {
+        instance: Slug,
+        provenance: PipelineProvenance,
+        ids: Vec<Label>,
     },
 }
 
@@ -439,6 +459,9 @@ impl HuginnMindRequest {
             Self::StewardedActivity { .. } => "stewarded_activity",
             Self::RootsTouched { .. } => "roots_touched",
             Self::EscalateGoal { .. } => "escalate_goal",
+            Self::NotifyFace { .. } => "notify_face",
+            Self::PendingFaceNotices { .. } => "pending_face_notices",
+            Self::AckFaceNotices { .. } => "ack_face_notices",
         }
     }
 
@@ -460,8 +483,10 @@ impl HuginnMindRequest {
             | Self::ChatWindow { .. }
             | Self::StewardedActivity { .. }
             | Self::RootsTouched { .. }
-            | Self::EscalateGoal { .. } => true,
-            Self::Admit(_) => false,
+            | Self::EscalateGoal { .. }
+            | Self::PendingFaceNotices { .. }
+            | Self::AckFaceNotices { .. } => true,
+            Self::Admit(_) | Self::NotifyFace { .. } => false,
         }
     }
 
@@ -479,7 +504,10 @@ impl HuginnMindRequest {
             | Self::ChatWindow { instance, .. }
             | Self::StewardedActivity { instance, .. }
             | Self::RootsTouched { instance }
-            | Self::EscalateGoal { instance, .. } => Some(instance),
+            | Self::EscalateGoal { instance, .. }
+            | Self::NotifyFace { instance, .. }
+            | Self::PendingFaceNotices { instance }
+            | Self::AckFaceNotices { instance, .. } => Some(instance),
         }
     }
 }
@@ -501,6 +529,9 @@ pub enum HuginnMindResponse {
     ChatWindow(ChatWindow),
     Activity(RepoActivity),
     RootsTouched(Vec<RootTouched>),
+    NotifyFace(NotifyFaceOutcome),
+    FaceNotices(Vec<FaceNotice>),
+    AckFaceNotices(AckFaceNoticesOutcome),
     /// The answer did not fit one send and is being held for the client to
     /// fetch. Nothing in a mind produces this: the daemon's serve module does,
     /// in place of an answer, and the answer it stands for is the named
@@ -529,7 +560,9 @@ impl HuginnMindResponse {
         match self {
             Self::Refused(_)
             | Self::Admit(PipelineAdmissionOutcome::Refused(_))
-            | Self::PersonaPut(PersonaPutOutcome::Refused(_)) => "rejected",
+            | Self::PersonaPut(PersonaPutOutcome::Refused(_))
+            | Self::NotifyFace(NotifyFaceOutcome::Refused(_))
+            | Self::AckFaceNotices(AckFaceNoticesOutcome::Refused(_)) => "rejected",
             _ => "accepted",
         }
     }
@@ -653,6 +686,20 @@ mod tests {
                     heard_from: vec![Short("@alice:gamecult.org".into())],
                 }),
             },
+            HuginnMindRequest::NotifyFace {
+                instance: slug(INSTANCE),
+                provenance: provenance(Faculty::SelfFaculty),
+                id: Label("fn-1".into()),
+                room: Some(Short("#swarm:gamecult.org".into())),
+                answers: vec![r(PipelineKind::FollowUp, &format!("{CAMPAIGN}:follow_up:esc-1"))],
+                text: Para("Fixed the lock stall.".into()),
+            },
+            HuginnMindRequest::PendingFaceNotices { instance: slug(INSTANCE) },
+            HuginnMindRequest::AckFaceNotices {
+                instance: slug(INSTANCE),
+                provenance: provenance(Faculty::Member),
+                ids: vec![Label("fn-1".into())],
+            },
         ]
     }
 
@@ -726,6 +773,44 @@ mod tests {
                 more_after: true,
             }),
             HuginnMindResponse::RootsTouched(seeded().roots_touched().unwrap()),
+            HuginnMindResponse::NotifyFace(NotifyFaceOutcome::Queued {
+                id: Label("fn-1".into()),
+                target: crate::face_notice::FaceNoticeTarget::Room {
+                    room: Short("#swarm:gamecult.org".into()),
+                    heard_from: vec![],
+                },
+                receipt_id: "mind-commit-3".into(),
+            }),
+            HuginnMindResponse::NotifyFace(NotifyFaceOutcome::AlreadyQueued {
+                id: Label("fn-1".into()),
+                target: crate::face_notice::FaceNoticeTarget::Room {
+                    room: Short("#swarm:gamecult.org".into()),
+                    heard_from: vec![],
+                },
+                status: crate::face_notice::FaceNoticeStatus::Pending,
+            }),
+            HuginnMindResponse::NotifyFace(NotifyFaceOutcome::Refused(MindRefusal::MissingIdentity)),
+            HuginnMindResponse::FaceNotices(vec![FaceNotice {
+                id: Label("fn-1".into()),
+                target: crate::face_notice::FaceNoticeTarget::Direct {
+                    room: Short("!dm:gamecult.org".into()),
+                    with: vec![Short("@alice:gamecult.org".into())],
+                },
+                answers: vec![],
+                text: Para("Done.".into()),
+                status: crate::face_notice::FaceNoticeStatus::Pending,
+                created_at: "2026-10-10T10:00:00Z".into(),
+                created_at_ms: 1_791_626_400_000,
+                sender_agent: Short("self".into()),
+                sender_session: Short("s1".into()),
+                acked_at: None,
+            }]),
+            HuginnMindResponse::AckFaceNotices(AckFaceNoticesOutcome::Acked {
+                acked: 1,
+                already_acked: 0,
+                receipt_id: Some("mind-commit-4".into()),
+            }),
+            HuginnMindResponse::AckFaceNotices(AckFaceNoticesOutcome::Refused(MindRefusal::MissingIdentity)),
             HuginnMindResponse::Deferred(DeferredAnswer {
                 manifest: cultnet_rs::pack_content("huginn.mind_response", "package", "", "", "", b"body", 4)
                     .unwrap()
@@ -755,10 +840,17 @@ mod tests {
                 "chat_window",
                 "roots_touched",
                 "escalate_goal",
+                "notify_face",
+                "pending_face_notices",
+                "ack_face_notices",
             ]
         );
         for request in requests() {
-            assert_eq!(request.reaches_persona_door(), !matches!(request, HuginnMindRequest::Admit(_)), "{request:?}");
+            assert_eq!(
+                request.reaches_persona_door(),
+                !matches!(request, HuginnMindRequest::Admit(_) | HuginnMindRequest::NotifyFace { .. }),
+                "{request:?}"
+            );
             let declared = request.instance().is_none();
             assert_eq!(declared, matches!(request, HuginnMindRequest::Whoami), "{request:?}");
             let bytes = rmp_serde::to_vec_named(&request).unwrap();
@@ -788,6 +880,8 @@ mod tests {
                 HuginnMindResponse::Refused(_)
                     | HuginnMindResponse::Admit(PipelineAdmissionOutcome::Refused(_))
                     | HuginnMindResponse::PersonaPut(PersonaPutOutcome::Refused(_))
+                    | HuginnMindResponse::NotifyFace(NotifyFaceOutcome::Refused(_))
+                    | HuginnMindResponse::AckFaceNotices(AckFaceNoticesOutcome::Refused(_))
             );
             assert_eq!(response.status(), if rejected { "rejected" } else { "accepted" }, "{response:?}");
             let bytes = rmp_serde::to_vec_named(&response).unwrap();

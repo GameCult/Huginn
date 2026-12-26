@@ -158,6 +158,7 @@ pub struct Engine<C: Chat> {
     state: GateState,
     warned_replies: BTreeSet<String>,
     client_shown: BTreeSet<String>,
+    gapped_notice_rooms: BTreeSet<String>,
 }
 
 impl<C: Chat> Engine<C> {
@@ -207,6 +208,7 @@ impl<C: Chat> Engine<C> {
             state,
             warned_replies: BTreeSet::new(),
             client_shown: BTreeSet::new(),
+            gapped_notice_rooms: BTreeSet::new(),
         })
     }
 
@@ -283,6 +285,43 @@ impl<C: Chat> Engine<C> {
     /// Discards tracked `client_shown` event IDs without marking them handled.
     pub(crate) fn discard_client_shown(&mut self) {
         self.client_shown.clear();
+    }
+
+    /// Host-only: records tail lines into room history and advances `seen_event_id`
+    /// so a proactive notice turn can speak without a spurious `RoomMoved`.
+    pub(crate) fn record_tail_lines(&mut self, lines: &[&TailLine]) -> Result<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        for entry in lines {
+            let room_key = self.canonical_room(&entry.room);
+            let room = self.state.rooms.entry(room_key).or_default();
+            record_line(
+                room,
+                RecordedLine {
+                    event_id: entry.event_id.clone(),
+                    sender: entry.sender.clone(),
+                    at_unix_ms: entry.at_unix_ms,
+                },
+                false,
+            );
+            advance_seen(room, &entry.event_id, entry.at_unix_ms);
+        }
+        write_state_atomic(&self.state_path, &self.state)
+    }
+
+    /// Host-only: authorizes `say` to omit `SendBasis` for target rooms that had
+    /// a `tail_gap` with zero tail lines during the current notice turn.
+    pub(crate) fn set_gapped_notice_rooms(&mut self, rooms: BTreeSet<String>) {
+        self.gapped_notice_rooms = rooms
+            .into_iter()
+            .map(|room| self.canonical_room(&room))
+            .collect();
+    }
+
+    /// Host-only: clears temporary gapped notice room authorization after a turn.
+    pub(crate) fn clear_gapped_notice_rooms(&mut self) {
+        self.gapped_notice_rooms.clear();
     }
 
     /// Executes one gate request against the mouth and updates state atomically.
@@ -554,7 +593,7 @@ impl<C: Chat> Engine<C> {
 
             let request_id = format!("mc-{now_ms}-{}", self.state.next_send_seq);
             self.state.next_send_seq += 1;
-            let basis = if is_mod_audit {
+            let basis = if is_mod_audit || self.gapped_notice_rooms.contains(&room_key) {
                 None
             } else {
                 let seen_event_id = self.state.rooms.get(&room_key).and_then(|r| r.seen_event_id.clone());
@@ -2708,5 +2747,107 @@ mod tests {
             .unwrap();
         assert_eq!(audit_say.exit, 0, "{audit_say:?}");
         assert_eq!(reloaded.chat.sent.borrow().last().unwrap().basis, None);
+    }
+
+    #[test]
+    fn host_notice_tail_and_gapped_room_helpers_prevent_spurious_room_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_766_500_000_000_u64;
+        let cfg = Config {
+            instance: Slug("nibu".into()),
+            state_dir: dir.path().to_path_buf(),
+            minds: vec!["@nibu:gamecult.org".into()],
+            operators: vec!["@meta:gamecult.org".into()],
+            own_sender: "@nibu:gamecult.org".into(),
+            daily_cap: Some(10),
+            mod_rooms: vec![],
+            mod_audit_room: None,
+            protected_users: vec![],
+            daily_mod_cap: None,
+        };
+        let mut engine = Engine::open(cfg, MockChat::new(), t0).unwrap();
+
+        // 1. record_tail_lines advances seen_event_id without populating client_shown.
+        let tail = TailLine {
+            room: "#swarm:gamecult.org".into(),
+            event_id: "$tail42".into(),
+            at_unix_ms: t0 + 1000,
+            sender: "@meta:gamecult.org".into(),
+            form: Form::Message,
+            basis: None,
+            body: "latest message".into(),
+            reply_to: ReplyLink::Absent,
+        };
+        engine.record_tail_lines(&[&tail]).unwrap();
+        assert!(engine.take_client_shown().is_empty());
+
+        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+            request_id: "x".into(),
+            event_id: Some("$sent1".into()),
+            refusal: None,
+            newer: vec![],
+        }));
+        let ok = engine
+            .handle(
+                Request::Say {
+                    room: "#swarm:gamecult.org".into(),
+                    text: Some("Proactive update.".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 2000,
+            )
+            .unwrap();
+        assert_eq!(ok.exit, 0, "{ok:?}");
+        assert_eq!(
+            engine.chat.sent.borrow().last().unwrap().basis,
+            Some(SendBasis {
+                seen_event_id: Some("$tail42".into()),
+                since_unix_ms: t0,
+            })
+        );
+
+        // 2. set_gapped_notice_rooms omits basis only for the named room, and clear restores it.
+        engine.set_gapped_notice_rooms(BTreeSet::from(["!dm-gap:gamecult.org".to_string()]));
+        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+            request_id: "x".into(),
+            event_id: Some("$sent2".into()),
+            refusal: None,
+            newer: vec![],
+        }));
+        let gapped_say = engine
+            .handle(
+                Request::Say {
+                    room: "!dm-gap:gamecult.org".into(),
+                    text: Some("DM reply despite tail gap.".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 3000,
+            )
+            .unwrap();
+        assert_eq!(gapped_say.exit, 0, "{gapped_say:?}");
+        assert_eq!(engine.chat.sent.borrow().last().unwrap().basis, None);
+
+        engine.clear_gapped_notice_rooms();
+        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+            request_id: "x".into(),
+            event_id: Some("$sent3".into()),
+            refusal: None,
+            newer: vec![],
+        }));
+        let after_clear = engine
+            .handle(
+                Request::Say {
+                    room: "!dm-gap:gamecult.org".into(),
+                    text: Some("Follow-up.".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 4000,
+            )
+            .unwrap();
+        assert_eq!(after_clear.exit, 0, "{after_clear:?}");
+        assert!(engine.chat.sent.borrow().last().unwrap().basis.is_some());
     }
 }

@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::desk::counted_answer;
 use crate::docs::{CitationRole, Docs, kind_of_type};
+use crate::face_notice::HuginnFaceNoticeEntry;
 use crate::image::{Image, status_of};
 use crate::mind::{Mind, schema_cache};
 use crate::persona::HuginnPersonaEntry;
@@ -413,7 +414,10 @@ impl AdmissionIndex {
         }
         let mut identities = HashSet::new();
         for receipt in receipts {
-            for write in receipt.writes.iter().filter(|write| write.document_type != HuginnPersonaEntry::TYPE) {
+            for write in receipt.writes.iter().filter(|write| {
+                write.document_type != HuginnPersonaEntry::TYPE
+                    && write.document_type != HuginnFaceNoticeEntry::TYPE
+            }) {
                 if !identities.insert((write.document_type.clone(), write.document_key.clone())) {
                     return Err(integrity(&write.document_type, &write.document_key, "is written by two receipts"));
                 }

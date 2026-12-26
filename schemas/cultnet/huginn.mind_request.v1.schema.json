@@ -319,6 +319,108 @@
       "required": [
         "EscalateGoal"
       ]
+    },
+    {
+      "description": "Queues a Self -> Face notice on the full door.",
+      "type": "object",
+      "properties": {
+        "NotifyFace": {
+          "type": "object",
+          "properties": {
+            "answers": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/PipelineRef"
+              }
+            },
+            "id": {
+              "$ref": "#/$defs/Label"
+            },
+            "instance": {
+              "$ref": "#/$defs/Slug"
+            },
+            "provenance": {
+              "$ref": "#/$defs/PipelineProvenance"
+            },
+            "room": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Short"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "text": {
+              "$ref": "#/$defs/Para"
+            }
+          },
+          "required": [
+            "instance",
+            "provenance",
+            "id",
+            "text"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "NotifyFace"
+      ]
+    },
+    {
+      "description": "Lists pending Self -> Face notices (usable over the persona door).",
+      "type": "object",
+      "properties": {
+        "PendingFaceNotices": {
+          "type": "object",
+          "properties": {
+            "instance": {
+              "$ref": "#/$defs/Slug"
+            }
+          },
+          "required": [
+            "instance"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "PendingFaceNotices"
+      ]
+    },
+    {
+      "description": "Marks pending Self -> Face notices acknowledged (usable over the persona door).",
+      "type": "object",
+      "properties": {
+        "AckFaceNotices": {
+          "type": "object",
+          "properties": {
+            "ids": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Label"
+              }
+            },
+            "instance": {
+              "$ref": "#/$defs/Slug"
+            },
+            "provenance": {
+              "$ref": "#/$defs/PipelineProvenance"
+            }
+          },
+          "required": [
+            "instance",
+            "provenance",
+            "ids"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "AckFaceNotices"
+      ]
     }
   ],
   "$defs": {

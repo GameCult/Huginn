@@ -16,6 +16,7 @@ use cultcache_rs::{CultCache, CultCacheEnvelope, DatabaseEntry, OwnedRedbMessage
 use cultnet_rs::CursorKey;
 use eureka_pipeline::{PIPELINE_SCHEMA_EPOCH, PipelineDocument, PipelineKind, Slug, register_pipeline_document_types};
 
+use crate::face_notice::HuginnFaceNoticeEntry;
 use crate::image::Image;
 use crate::persona::{HuginnPersonaEntry, persona_receipt_of};
 use crate::query::AdmissionFacts;
@@ -84,6 +85,7 @@ pub(crate) fn schema_cache() -> Result<CultCache, MindRefusal> {
     cache.register_entry_type::<HuginnMindEpoch>().map_err(unavailable)?;
     cache.register_entry_type::<HuginnCommitReceipt>().map_err(unavailable)?;
     cache.register_entry_type::<HuginnPersonaEntry>().map_err(unavailable)?;
+    cache.register_entry_type::<HuginnFaceNoticeEntry>().map_err(unavailable)?;
     Ok(cache)
 }
 
@@ -91,6 +93,7 @@ fn is_known_type(type_id: &str) -> bool {
     type_id == HuginnMindEpoch::TYPE
         || type_id == HuginnCommitReceipt::TYPE
         || type_id == HuginnPersonaEntry::TYPE
+        || type_id == HuginnFaceNoticeEntry::TYPE
         || PipelineKind::ALL.iter().any(|kind| kind.type_id() == type_id)
 }
 

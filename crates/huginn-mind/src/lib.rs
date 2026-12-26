@@ -32,6 +32,7 @@ pub mod desk_wire;
 mod docs;
 mod image;
 pub mod envelope;
+pub mod face_notice;
 pub mod import;
 pub mod index;
 pub mod mind;
@@ -58,6 +59,10 @@ mod move_tests;
 pub use desk::{DeskAnswerOutcome, DeskAnswerRequest, DeskBody, options_hash};
 pub use desk_wire::{DeskRequest, DeskResponse, ForkAnswer, ForkAnswerCode, ForkAnswerRequest, ForkDeskAnswer, ForkRefusal, ForkRefusalCode};
 pub use docs::CitationRole;
+pub use face_notice::{
+    AckFaceNoticesOutcome, FACE_NOTICE_ANSWERS_MAX, FACE_NOTICE_BATCH_MAX, FACE_NOTICE_TEXT_MAX,
+    FaceNotice, FaceNoticeStatus, FaceNoticeTarget, HuginnFaceNoticeEntry, NotifyFaceOutcome,
+};
 pub use index::{INDEX_TEXT_MAX_BYTES, INDEX_TEXT_VERSION, IndexEntry, index_text};
 pub use admission::{BATCH_MAX, PipelineAdmissionBatch, PipelineAdmissionOutcome};
 pub use import::{ImportBatch, ImportFault, ImportPlan, inert_in_window, plan};

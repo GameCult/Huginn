@@ -254,6 +254,17 @@ impl<S: MindStore, I: IndexSink<S>> Daemon<S, I> {
                     now,
                 )
             }
+            HuginnMindRequest::NotifyFace { instance, provenance, id, room, answers, text } => {
+                HuginnMindResponse::NotifyFace(self.mind.notify_face(&instance, provenance, id, room, answers, text, now))
+            }
+            HuginnMindRequest::PendingFaceNotices { .. } => match self.mind.pending_face_notices() {
+                Ok(notices) => HuginnMindResponse::FaceNotices(notices),
+                Err(refusal) => HuginnMindResponse::Refused(refusal),
+            },
+            HuginnMindRequest::AckFaceNotices { instance, mut provenance, ids } => {
+                provenance.agent = Short("mind-persona".into());
+                HuginnMindResponse::AckFaceNotices(self.mind.ack_face_notices(&instance, provenance, ids, now))
+            }
             HuginnMindRequest::View { id, .. } => match self.mind.view(&id) {
                 Ok(view) => HuginnMindResponse::View(view.map(Box::new)),
                 Err(refusal) => HuginnMindResponse::Refused(refusal),
@@ -1561,5 +1572,86 @@ pub(crate) mod tests {
         let started = std::time::Instant::now();
         assert!(matches!(daemon.handle(HuginnMindRequest::Whoami, now()).answered(), HuginnMindResponse::Whoami(_)));
         assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn face_notice_door_isolation_and_ack_agent_pinning() {
+        use huginn_mind::eureka_pipeline::{Label, Para};
+        use huginn_mind::{AckFaceNoticesOutcome, NotifyFaceOutcome};
+
+        let (_root, mut daemon) = seeded_wide();
+
+        // NotifyFace & Admit are refused NotThisDoor on Door::Persona.
+        let notify = HuginnMindRequest::NotifyFace {
+            instance: slug(INSTANCE),
+            provenance: provenance(),
+            id: Label("fn-door-1".into()),
+            room: Some(Short("#swarm:gamecult.org".into())),
+            answers: vec![],
+            text: Para("Hello from Self.".into()),
+        };
+        assert_eq!(
+            daemon.handle_at(Door::Persona, notify.clone(), now()).answered(),
+            HuginnMindResponse::Refused(MindRefusal::NotThisDoor)
+        );
+        assert_eq!(
+            daemon.handle_at(Door::Persona, HuginnMindRequest::Admit(batch(INSTANCE, vec![identity(INSTANCE)])), now()).answered(),
+            HuginnMindResponse::Refused(MindRefusal::NotThisDoor)
+        );
+
+        // NotifyFace commits on Door::Full.
+        let queued = daemon.handle_at(Door::Full, notify, now()).answered();
+        assert!(matches!(queued, HuginnMindResponse::NotifyFace(NotifyFaceOutcome::Queued { .. })), "{queued:?}");
+
+        // PendingFaceNotices succeeds on Door::Persona.
+        let HuginnMindResponse::FaceNotices(pending) = daemon
+            .handle_at(Door::Persona, HuginnMindRequest::PendingFaceNotices { instance: slug(INSTANCE) }, now())
+            .answered()
+        else {
+            panic!("PendingFaceNotices must answer on Door::Persona");
+        };
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id.0, "fn-door-1");
+
+        // AckFaceNotices succeeds on Door::Persona and pins provenance.agent = "mind-persona".
+        let mut forged = provenance();
+        forged.agent = Short("forged-agent".into());
+        let acked = daemon
+            .handle_at(
+                Door::Persona,
+                HuginnMindRequest::AckFaceNotices {
+                    instance: slug(INSTANCE),
+                    provenance: forged,
+                    ids: vec![Label("fn-door-1".into())],
+                },
+                now(),
+            )
+            .answered();
+        let HuginnMindResponse::AckFaceNotices(AckFaceNoticesOutcome::Acked {
+            acked: 1,
+            already_acked: 0,
+            receipt_id: Some(receipt_id),
+        }) = acked
+        else {
+            panic!("AckFaceNotices must commit on Door::Persona: {acked:?}");
+        };
+
+        // Verify the ack receipt recorded `mind-persona` as the agent.
+        let receipt_env = daemon
+            .mind()
+            .envelopes()
+            .find(|env| env.r#type == huginn_mind::RECEIPT_SCHEMA_VERSION && env.key == receipt_id)
+            .expect("ack commit receipt stored");
+        let receipt: huginn_mind::HuginnCommitReceipt = rmp_serde::from_slice(&receipt_env.payload).unwrap();
+        assert_eq!(receipt.provenance.agent.0, "mind-persona");
+
+        // PendingFaceNotices is now empty.
+        let HuginnMindResponse::FaceNotices(after) = daemon
+            .handle_at(Door::Persona, HuginnMindRequest::PendingFaceNotices { instance: slug(INSTANCE) }, now())
+            .answered()
+        else {
+            panic!("PendingFaceNotices must answer on Door::Persona");
+        };
+        assert!(after.is_empty());
     }
 }

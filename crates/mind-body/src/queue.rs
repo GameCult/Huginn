@@ -8,11 +8,11 @@
 
 use anyhow::{Result, anyhow, bail};
 use cultnet_rs::Selection;
-use eureka_pipeline::{Line, OrgRepo, PipelineDocument, PipelineRef, Slug};
+use eureka_pipeline::{Label, Line, OrgRepo, PipelineDocument, PipelineRef, Slug};
 use eureka_state::hold::{self, Hold};
 use eureka_state::{ClientError, HuginnClient};
 use huginn_mind::{
-    Faculty, HuginnMindRequest, HuginnMindResponse, PipelineAdmissionBatch,
+    AckFaceNoticesOutcome, FaceNotice, Faculty, HuginnMindRequest, HuginnMindResponse, PipelineAdmissionBatch,
     PipelineAdmissionOutcome, PipelineDocumentSummary, PipelineProvenance,
     PipelineSelectionPage, RepoActivity, RootTouched, SemanticQuery,
 };
@@ -41,6 +41,14 @@ pub trait MindPort {
     /// read a mind refuses.
     fn roots_touched(&self) -> Result<Vec<RootTouched>> {
         bail!("this mind port has no roots to read")
+    }
+    /// Pending Self -> Face notices waiting for delivery. A port that does not read a mind refuses.
+    fn pending_face_notices(&self) -> Result<Vec<FaceNotice>> {
+        bail!("this mind port has no face notices to read")
+    }
+    /// Marks Self -> Face notices acknowledged. A port that cannot ack refuses.
+    fn ack_face_notices(&self, _ids: &[Label], _session: &str) -> Result<AckFaceNoticesOutcome> {
+        bail!("this mind port cannot ack face notices")
     }
     /// Admits `documents` as one batch, attributed to `agent` in `session`.
     fn admit(&self, agent: &str, session: &str, documents: Vec<PipelineDocument>) -> Result<PipelineAdmissionOutcome>;
@@ -106,6 +114,34 @@ impl MindPort for HuginnMind<'_> {
             HuginnMindResponse::RootsTouched(roots) => Ok(roots),
             HuginnMindResponse::Refused(_) => bail!("the mind refused the roots read"),
             _ => bail!("the mind answered a roots read with something else"),
+        }
+    }
+
+    fn pending_face_notices(&self) -> Result<Vec<FaceNotice>> {
+        let request = HuginnMindRequest::PendingFaceNotices { instance: self.instance().clone() };
+        match (self.call)(request).map_err(|error| anyhow!("the mind could not be asked: {}", client_error_code(&error)))? {
+            HuginnMindResponse::FaceNotices(notices) => Ok(notices),
+            HuginnMindResponse::Refused(_) => bail!("the mind refused the face notices read"),
+            _ => bail!("the mind answered a face notices read with something else"),
+        }
+    }
+
+    fn ack_face_notices(&self, ids: &[Label], session: &str) -> Result<AckFaceNoticesOutcome> {
+        let request = HuginnMindRequest::AckFaceNotices {
+            instance: self.instance().clone(),
+            provenance: PipelineProvenance {
+                faculty: Faculty::Member,
+                agent: "mind-persona".into(),
+                session: session.into(),
+                tool: "mind-body".into(),
+                imported_from: None,
+            },
+            ids: ids.to_vec(),
+        };
+        match (self.call)(request).map_err(|error| anyhow!("the mind could not be asked: {}", client_error_code(&error)))? {
+            HuginnMindResponse::AckFaceNotices(outcome) => Ok(outcome),
+            HuginnMindResponse::Refused(_) => bail!("the mind refused ack_face_notices"),
+            _ => bail!("the mind answered ack_face_notices with something else"),
         }
     }
 

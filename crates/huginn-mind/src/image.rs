@@ -19,6 +19,7 @@ use cultnet_rs::Selection;
 use eureka_pipeline::{PipelineDocument, PipelineKind, PipelineRef, PipelineResolution, ResolutionOutcome, Short};
 
 use crate::docs::{Docs, citations, kind_of_id, kind_of_type};
+use crate::face_notice::HuginnFaceNoticeEntry;
 use crate::mind::Envelopes;
 use crate::persona::HuginnPersonaEntry;
 use crate::query::{AdmissionFacts, AdmissionIndex, PipelineDocumentView, PipelineStatus};
@@ -113,7 +114,10 @@ impl Image {
         let mut image = Self::empty();
         for receipt in ordered {
             let mut documents = Vec::new();
-            for write in receipt.writes.iter().filter(|write| write.document_type != HuginnPersonaEntry::TYPE) {
+            for write in receipt.writes.iter().filter(|write| {
+                write.document_type != HuginnPersonaEntry::TYPE
+                    && write.document_type != HuginnFaceNoticeEntry::TYPE
+            }) {
                 let Some(kind) = kind_of_type(&write.document_type) else { continue };
                 // A receipted document the store no longer holds gets no row; read_back names it.
                 if let Some(document) = decoded.remove(&(write.document_type.as_str(), write.document_key.as_str())) {

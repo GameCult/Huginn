@@ -165,6 +165,45 @@
       ]
     },
     {
+      "type": "object",
+      "properties": {
+        "NotifyFace": {
+          "$ref": "#/$defs/NotifyFaceOutcome"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "NotifyFace"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "FaceNotices": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FaceNotice"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "FaceNotices"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "AckFaceNotices": {
+          "$ref": "#/$defs/AckFaceNoticesOutcome"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "AckFaceNotices"
+      ]
+    },
+    {
       "description": "The answer did not fit one send and is being held for the client to\nfetch. Nothing in a mind produces this: the daemon's serve module does,\nin place of an answer, and the answer it stands for is the named\nMessagePack of the `HuginnMindResponse` the mind gave.",
       "type": "object",
       "properties": {
@@ -184,6 +223,57 @@
       "type": "string",
       "maxLength": 36,
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "AckFaceNoticesOutcome": {
+      "description": "How `AckFaceNotices` ended.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "Acked": {
+              "type": "object",
+              "properties": {
+                "acked": {
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0
+                },
+                "already_acked": {
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0
+                },
+                "receipt_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "acked",
+                "already_acked"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Acked"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "Refused": {
+              "$ref": "#/$defs/MindRefusal"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Refused"
+          ]
+        }
+      ]
     },
     "AdmissionFacts": {
       "description": "What admission recorded about a document when it landed: the receipt that\nwrote it, the `now` that receipt was taken at, who asked, and the\nreceipt's ordinal, which is the read side's order and its snapshot\nposition.",
@@ -747,6 +837,125 @@
         "Probe",
         "SourceRead",
         "Capture"
+      ]
+    },
+    "FaceNotice": {
+      "description": "One Self -> Face handoff stored in the mind.",
+      "type": "object",
+      "properties": {
+        "acked_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "answers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PipelineRef"
+          }
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "created_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "id": {
+          "$ref": "#/$defs/Label"
+        },
+        "sender_agent": {
+          "$ref": "#/$defs/Short"
+        },
+        "sender_session": {
+          "$ref": "#/$defs/Short"
+        },
+        "status": {
+          "$ref": "#/$defs/FaceNoticeStatus"
+        },
+        "target": {
+          "$ref": "#/$defs/FaceNoticeTarget"
+        },
+        "text": {
+          "$ref": "#/$defs/Para"
+        }
+      },
+      "required": [
+        "id",
+        "target",
+        "text",
+        "status",
+        "created_at",
+        "created_at_ms",
+        "sender_agent",
+        "sender_session"
+      ]
+    },
+    "FaceNoticeStatus": {
+      "description": "Lifecycle state of one Self -> Face notice.",
+      "type": "string",
+      "enum": [
+        "Pending",
+        "Acked"
+      ]
+    },
+    "FaceNoticeTarget": {
+      "description": "Resolved Matrix destination for a Self -> Face notice.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "Room": {
+              "type": "object",
+              "properties": {
+                "heard_from": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Short"
+                  }
+                },
+                "room": {
+                  "$ref": "#/$defs/Short"
+                }
+              },
+              "required": [
+                "room"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Room"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "Direct": {
+              "type": "object",
+              "properties": {
+                "room": {
+                  "$ref": "#/$defs/Short"
+                },
+                "with": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Short"
+                  }
+                }
+              },
+              "required": [
+                "room"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Direct"
+          ]
+        }
       ]
     },
     "Faculty": {
@@ -2397,6 +2606,79 @@
       "required": [
         "pattern",
         "scope"
+      ]
+    },
+    "NotifyFaceOutcome": {
+      "description": "How `NotifyFace` ended.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "Queued": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "$ref": "#/$defs/Label"
+                },
+                "receipt_id": {
+                  "type": "string"
+                },
+                "target": {
+                  "$ref": "#/$defs/FaceNoticeTarget"
+                }
+              },
+              "required": [
+                "id",
+                "target",
+                "receipt_id"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Queued"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "AlreadyQueued": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "$ref": "#/$defs/Label"
+                },
+                "status": {
+                  "$ref": "#/$defs/FaceNoticeStatus"
+                },
+                "target": {
+                  "$ref": "#/$defs/FaceNoticeTarget"
+                }
+              },
+              "required": [
+                "id",
+                "target",
+                "status"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "AlreadyQueued"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "Refused": {
+              "$ref": "#/$defs/MindRefusal"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Refused"
+          ]
+        }
       ]
     },
     "OpenPr": {

@@ -318,7 +318,7 @@ const SHORT_MAX: usize = 200;
 /// `Short`'s bound. The leaf keeps that rule private, so
 /// `provenance_text_is_the_leafs_title_rule` pins this to it. Refused as the
 /// leaf's own refusals, since the fields are the leaf's own type.
-fn refuse_provenance(provenance: &PipelineProvenance) -> Result<(), MindRefusal> {
+pub(crate) fn refuse_provenance(provenance: &PipelineProvenance) -> Result<(), MindRefusal> {
     let bidi = |c: char| {
         matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
     };

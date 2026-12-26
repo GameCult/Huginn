@@ -13,12 +13,13 @@ use model_connector::PlanQuota;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use cultnet_rs::Selection;
 use eureka_pipeline::{
-    CutVerification, Date, DocRef, PipelineCampaign, PipelineCutSpec, PipelineDocument, PipelineFollowUp,
+    CutVerification, Date, DocRef, Label, Para, PipelineCampaign, PipelineCutSpec, PipelineDocument, PipelineFollowUp,
     PipelineInstance, PipelineKind, PipelineQuestion, PipelineRef, PipelineResolution, PipelineRuling, PipelineRun, PipelineStewardship,
-    PipelineTarget, QuestionOption, ResolutionOutcome, RulingAuthority, RunOperator, RunTurn, Sha, Slug, StructuralDelta, TargetInvariant,
+    PipelineTarget, QuestionOption, ResolutionOutcome, RulingAuthority, RunOperator, RunTurn, Sha, Short, Slug, StructuralDelta, TargetInvariant,
 };
 use huginn_mind::{
-    Faculty, HuginnMindRequest, HuginnMindResponse, Mind, OwnedRedbMessagePackBackingStore, PipelineAdmissionBatch, PipelineAdmissionOutcome,
+    AckFaceNoticesOutcome, FaceNotice, Faculty, HuginnMindRequest, HuginnMindResponse, Mind, NotifyFaceOutcome,
+    OwnedRedbMessagePackBackingStore, PipelineAdmissionBatch, PipelineAdmissionOutcome,
     PipelineDocumentView, PipelineProvenance, PipelineSelectionPage,
 };
 use tempfile::TempDir;
@@ -158,8 +159,47 @@ impl TestMind {
                 Ok(roots) => HuginnMindResponse::RootsTouched(roots),
                 Err(refusal) => HuginnMindResponse::Refused(refusal),
             },
+            HuginnMindRequest::NotifyFace { instance, provenance, id, room, answers, text } => {
+                HuginnMindResponse::NotifyFace(
+                    self.mind.borrow_mut().notify_face(&instance, provenance, id, room, answers, text, self.now.get()),
+                )
+            }
+            HuginnMindRequest::PendingFaceNotices { .. } => match self.mind.borrow().pending_face_notices() {
+                Ok(notices) => HuginnMindResponse::FaceNotices(notices),
+                Err(refusal) => HuginnMindResponse::Refused(refusal),
+            },
+            HuginnMindRequest::AckFaceNotices { instance, provenance, ids } => {
+                HuginnMindResponse::AckFaceNotices(
+                    self.mind.borrow_mut().ack_face_notices(&instance, provenance, ids, self.now.get()),
+                )
+            }
             other => panic!("the tests ask nothing else: {other:?}"),
         }
+    }
+
+    pub(crate) fn queue_face_notice(
+        &self,
+        id: &str,
+        room: Option<&str>,
+        answers: Vec<PipelineRef>,
+        text: &str,
+    ) -> NotifyFaceOutcome {
+        self.now.set(self.now.get() + Duration::seconds(1));
+        self.mind.borrow_mut().notify_face(
+            &self.instance,
+            PipelineProvenance {
+                faculty: Faculty::SelfFaculty,
+                agent: "self".into(),
+                session: "test-self".into(),
+                tool: "test".into(),
+                imported_from: None,
+            },
+            Label(id.into()),
+            room.map(|r| Short(r.into())),
+            answers,
+            Para(text.into()),
+            self.now.get(),
+        )
     }
 
     pub(crate) fn view(&self, kind: PipelineKind, id: &str) -> Option<PipelineDocumentView> {
@@ -211,6 +251,26 @@ impl MindPort for TestMind {
     /// The roots of this mind as it holds them: the daemon's answer from the same mind, never a stub.
     fn roots_touched(&self) -> Result<Vec<huginn_mind::RootTouched>> {
         self.mind.borrow().roots_touched().map_err(|_| anyhow!("refused"))
+    }
+
+    fn pending_face_notices(&self) -> Result<Vec<FaceNotice>> {
+        self.mind.borrow().pending_face_notices().map_err(|_| anyhow!("refused"))
+    }
+
+    fn ack_face_notices(&self, ids: &[Label], session: &str) -> Result<AckFaceNoticesOutcome> {
+        self.now.set(self.now.get() + Duration::seconds(1));
+        Ok(self.mind.borrow_mut().ack_face_notices(
+            &self.instance,
+            PipelineProvenance {
+                faculty: Faculty::Member,
+                agent: "mind-persona".into(),
+                session: session.into(),
+                tool: "mind-body".into(),
+                imported_from: None,
+            },
+            ids.to_vec(),
+            self.now.get(),
+        ))
     }
 
     fn admit(&self, agent: &str, session: &str, documents: Vec<PipelineDocument>) -> Result<PipelineAdmissionOutcome> {

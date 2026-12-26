@@ -39,13 +39,14 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use cultnet_rs::{PROJECTION_DOCUMENT, Selection};
 use eureka_state::hold;
 use huginn_mind::eureka_pipeline::{
-    Label, Line, MemoryOrigin, OrgRepo, PipelineDocument, PipelineFollowUp, PipelineKind, PipelineRef, Short, Slug,
+    Label, Line, MemoryOrigin, OrgRepo, Para, PipelineDocument, PipelineFollowUp, PipelineKind, PipelineRef, Short, Slug,
     pipeline_key,
 };
 use huginn_mind::{
-    ACTIVITY_REPOS_MAX, BATCH_MAX, ChatQuery, ChatWindowQuery, Faculty, HuginnMindRequest, HuginnMindResponse,
-    MindRefusal, PipelineAdmissionBatch, PipelineAdmissionOutcome, PipelineFacts, PipelinePageItems,
-    PipelineProvenance, PipelineSelectionPage, SemanticQuery, SourceQuery,
+    ACTIVITY_REPOS_MAX, BATCH_MAX, ChatQuery, ChatWindowQuery, FACE_NOTICE_ANSWERS_MAX, FACE_NOTICE_TEXT_MAX,
+    FaceNoticeTarget, Faculty, HuginnMindRequest, HuginnMindResponse, MindRefusal, NotifyFaceOutcome,
+    PipelineAdmissionBatch, PipelineAdmissionOutcome, PipelineFacts, PipelinePageItems, PipelineProvenance,
+    PipelineSelectionPage, SemanticQuery, SourceQuery,
 };
 use serde_json::Value;
 
@@ -70,7 +71,7 @@ After Committed or AlreadyAdmitted the batch is read back and compared with what
 const IMPORT_HELP: &str = "Reads the giver's mind (it sends Query alone) and admits its receipts for the campaign into this one, one batch per source receipt, in order, each naming the giver's receipt in imported_from. It refuses unless the campaign is moved to this mind (exit 1), and when this mind already holds records under the campaign that it did not import from the giver, except follow-ups and ideas it admitted after the import began, which stay in place and are named (exit 1). A rerun after any stop resumes at the first batch this mind does not hold; it prints `imported <campaign> from <instance>: ... verified` only after comparing every document it holds with the giver's (exit 5 if one differs). Until it prints imported, this mind writes nothing else under the campaign; a write that collides stops the import with the refusal (exit 1). Exit 3 Unavailable (rerun), 4 the history cannot be replayed whole (a receipt over 64 documents, too many external referents, a receipt held in part). Only a Self run can run it: a Persona's traffic to a peer's huginn port is fenced.";
 
 #[derive(Parser, Debug)]
-#[command(name = "huginn", about = "Huginn's mind: whoami, view, query, recipes, persona, activity, escalate, admit, import, recall, schema", arg_required_else_help = true)]
+#[command(name = "huginn", about = "Huginn's mind: whoami, view, query, recipes, persona, activity, escalate, notify-face, face-notices, admit, import, recall, schema", arg_required_else_help = true)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -267,6 +268,31 @@ enum Command {
         #[arg(long)]
         session: Option<String>,
     },
+    /// Queue a Self -> Face announcement or escalation reply (full door only).
+    NotifyFace {
+        /// Matrix room alias (`#room:server`) or DM room id (`!id:server`).
+        #[arg(long)]
+        room: Option<String>,
+        /// Follow-up id(s) this notice answers (repeatable).
+        #[arg(long = "answers")]
+        answers: Vec<String>,
+        /// What Face should tell the room or DM (in her own voice).
+        #[arg(long)]
+        text: String,
+        /// Stable notice id; generated from the timestamp if omitted.
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, value_parser = faculty, default_value = "SelfFaculty")]
+        faculty: Faculty,
+        /// The sending agent's name.
+        #[arg(long, default_value = "self")]
+        agent: String,
+        /// The sending session; else HUGINN_SESSION.
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// List pending Self -> Face notices.
+    FaceNotices,
 }
 
 #[derive(Subcommand, Debug)]
@@ -448,6 +474,16 @@ fn run(settings: &Settings, command: Command) -> Result<u8, Trouble> {
             agent,
             session,
         ),
+        Command::NotifyFace {
+            room,
+            answers,
+            text,
+            id,
+            faculty,
+            agent,
+            session,
+        } => notify_face(settings, room, answers, text, id, faculty, agent, session),
+        Command::FaceNotices => face_notices(settings),
         Command::Recall { command: RecallCommand::Dispatch { top_k, max_anchors, budget, deadline_ms } } => Ok(recall::dispatch(
             settings,
             &recall::Flags { top_k: top_k as usize, max_anchors: max_anchors as usize, budget: budget as usize, deadline_ms },
@@ -913,6 +949,131 @@ fn escalate(
     handle_admit_outcome(settings, response, &[expected])
 }
 
+#[allow(clippy::too_many_arguments)]
+fn notify_face(
+    settings: &Settings,
+    room: Option<String>,
+    answers: Vec<String>,
+    text: String,
+    id: Option<String>,
+    faculty: Faculty,
+    agent: String,
+    session: Option<String>,
+) -> Result<u8, Trouble> {
+    let session = settings.session(session)?;
+    if text.trim().is_empty() {
+        return Err(Trouble::invalid("--text must not be blank"));
+    }
+    if text.len() > FACE_NOTICE_TEXT_MAX {
+        return Err(Trouble::invalid(format!(
+            "--text exceeds {FACE_NOTICE_TEXT_MAX} bytes"
+        )));
+    }
+    if room.is_none() && answers.is_empty() {
+        return Err(Trouble::invalid("pass --room or at least one --answers follow-up id"));
+    }
+    if let Some(ref r) = room
+        && r.trim().is_empty()
+    {
+        return Err(Trouble::invalid("--room must not be blank"));
+    }
+    if answers.len() > FACE_NOTICE_ANSWERS_MAX {
+        return Err(Trouble::invalid(format!(
+            "at most {FACE_NOTICE_ANSWERS_MAX} --answers may be given"
+        )));
+    }
+    let mut parsed_answers = Vec::with_capacity(answers.len());
+    for raw in answers {
+        let kind = door::kind_of(&raw)?;
+        if kind != PipelineKind::FollowUp {
+            return Err(Trouble::invalid(format!(
+                "--answers must name a follow_up id, not {}",
+                kind.name()
+            )));
+        }
+        let pref = PipelineRef { kind, id: Short(raw) };
+        pref.validate_ref()
+            .map_err(|refusal| Trouble::invalid(format!("invalid --answers id: {refusal:?}")))?;
+        parsed_answers.push(pref);
+    }
+    let id = Label(id.unwrap_or_else(|| {
+        format!("fn-{}-{}", chrono::Utc::now().timestamp_millis(), std::process::id())
+    }));
+    id.validate_label()
+        .map_err(|refusal| Trouble::invalid(format!("invalid --id: {refusal:?}")))?;
+    let provenance = PipelineProvenance {
+        faculty,
+        agent: Short(agent),
+        session: Short(session),
+        tool: Short(TOOL.to_string()),
+        imported_from: None,
+    };
+    let room = room.map(Short);
+    let text = Para(text);
+    match settings.ask(|instance| HuginnMindRequest::NotifyFace {
+        instance: instance.clone(),
+        provenance,
+        id,
+        room,
+        answers: parsed_answers,
+        text,
+    })? {
+        HuginnMindResponse::NotifyFace(NotifyFaceOutcome::Queued { id, target, receipt_id }) => {
+            let kind = match target {
+                FaceNoticeTarget::Room { .. } => "room",
+                FaceNoticeTarget::Direct { .. } => "dm",
+            };
+            say(format_args!("Queued {} {kind}={} receipt={receipt_id}", id.0, target.room()));
+            Ok(0)
+        }
+        HuginnMindResponse::NotifyFace(NotifyFaceOutcome::AlreadyQueued { id, target, status }) => {
+            say(format_args!("AlreadyQueued {} {} {status:?}", id.0, target.room()));
+            Ok(0)
+        }
+        HuginnMindResponse::NotifyFace(NotifyFaceOutcome::Refused(refusal))
+        | HuginnMindResponse::Refused(refusal) => Ok(refused(&refusal)),
+        other => Err(unexpected(&other)),
+    }
+}
+
+fn face_notices(settings: &Settings) -> Result<u8, Trouble> {
+    match settings.ask(|instance| HuginnMindRequest::PendingFaceNotices {
+        instance: instance.clone(),
+    })? {
+        HuginnMindResponse::FaceNotices(notices) => {
+            if notices.is_empty() {
+                say("none");
+                return Ok(0);
+            }
+            for notice in notices {
+                let kind = match &notice.target {
+                    FaceNoticeTarget::Room { .. } => "room",
+                    FaceNoticeTarget::Direct { .. } => "dm",
+                };
+                let mut header = format!(
+                    "{} {kind}={} at={} from={}/{}",
+                    notice.id.0,
+                    notice.target.room(),
+                    notice.created_at,
+                    notice.sender_agent.0,
+                    notice.sender_session.0
+                );
+                if !notice.answers.is_empty() {
+                    let refs: Vec<&str> = notice.answers.iter().map(|r| r.id.0.as_str()).collect();
+                    header.push_str(&format!(" answers={}", refs.join(",")));
+                }
+                say(header);
+                for line in notice.text.0.lines() {
+                    say(format_args!("  {line}"));
+                }
+            }
+            Ok(0)
+        }
+        HuginnMindResponse::Refused(refusal) => Ok(refused(&refusal)),
+        other => Err(unexpected(&other)),
+    }
+}
+
 /// The end-to-end check that the mind kept what was sent: one `keys` query,
 /// each stored document compared with the one sent. A difference is exit 5,
 /// not silence, whatever dropped it (an older leaf, a serde default, skew).
@@ -1006,6 +1167,9 @@ pub(crate) fn unexpected(answer: &HuginnMindResponse) -> Trouble {
         HuginnMindResponse::ChatWindow(_) => "a chat window",
         HuginnMindResponse::Activity(_) => "repo activity",
         HuginnMindResponse::RootsTouched(_) => "roots touched",
+        HuginnMindResponse::NotifyFace(_) => "notify face",
+        HuginnMindResponse::FaceNotices(_) => "face notices",
+        HuginnMindResponse::AckFaceNotices(_) => "ack face notices",
         HuginnMindResponse::Refused(_) => "a refusal",
         HuginnMindResponse::Deferred(_) => "a deferral",
     };

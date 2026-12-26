@@ -18,12 +18,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
-use eureka_pipeline::{OrgRepo, Slug};
+use eureka_pipeline::{Label, OrgRepo, Slug};
+use huginn_mind::{AckFaceNoticesOutcome, FaceNotice, FaceNoticeTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::address::{Addressee, Name, localpart};
-use crate::chat_client::{Chat, ChatDelivery, Form, ReplyLink};
+use crate::chat_client::{Chat, ChatDelivery, Form, ReplyLink, TailLine};
 use crate::chat_gate::{Config as GateConfig, Engine, bind_gate, serve_bound};
 use crate::control::{HeldReason, instance_brake_released};
 use crate::heartbeat::{EXCHANGE_MINUTES, LineFacts, Speaker, own_rooms, pending_facts, stewardships_of, wakes};
@@ -76,6 +77,7 @@ pub const SANDBOX_MOD_PATH: &str = "/opt/gamecult/agy/bin:/opt/gamecult/agy:/run
 const DEFAULT_MOD_MIND_CHAT_BIN: &str = "/opt/gamecult/huginn/current/mind-chat";
 
 const HANDLED_EVENTS_CAP: usize = 512;
+const HANDLED_NOTICES_CAP: usize = 512;
 const CHILD_READ_SLICE: Duration = Duration::from_millis(100);
 const FLUSH_GRACE_MS: i64 = 2_000;
 const SIGNAL_STEP_MS: i64 = 2_000;
@@ -152,6 +154,8 @@ pub struct SessionState {
     pub daily_turns: DailyTurns,
     #[serde(default)]
     pub handled_events: Vec<String>,
+    #[serde(default)]
+    pub handled_notices: Vec<String>,
 }
 
 /// One read event from an `agy` child process.
@@ -543,6 +547,22 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
     let mut stewardship_cache: Option<(DateTime<Utc>, Vec<Name>, Vec<OrgRepo>)> = None;
     let mut resume_failures: u32 = 0;
     let mut batch_window_started: Option<DateTime<Utc>> = None;
+    let mut notice_cap_logged_day: Option<String> = None;
+
+    enum WakeBatch {
+        Matrix {
+            batch_deliveries: Vec<ChatDelivery>,
+            ignored_deliveries: Vec<ChatDelivery>,
+            batch_max_seq: u64,
+            batch_text: String,
+        },
+        Notices {
+            notice_ids: Vec<Label>,
+            matched_tail: Vec<TailLine>,
+            gapped_rooms: BTreeSet<String>,
+            batch_text: String,
+        },
+    }
 
     loop {
         if stop.load(Ordering::Acquire) {
@@ -603,6 +623,8 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
             .filter(|d| !handled_set.contains(d.event_id.as_str()))
             .collect();
 
+        let mut wake_batch: Option<WakeBatch> = None;
+
         if unhandled.is_empty() {
             batch_window_started = None;
             if max_seq > 0 {
@@ -614,155 +636,250 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                     eprintln!("mind-persona-hydrogen: ack_through({max_seq}) failed: {err:#}");
                 }
             }
-            sleep_poll(organs.clock, config.poll_s, stop);
-            continue;
-        }
-
-        let (batch_deliveries, ignored_deliveries, batch_max_seq, batch_text) = match config.mode {
-            Mode::Mod => {
-                let own_sender = {
-                    let guard = organs
-                        .engine
-                        .lock()
-                        .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-                    guard.config().own_sender.clone()
-                };
-                let (watched, ignored): (Vec<&ChatDelivery>, Vec<&ChatDelivery>) = unhandled
-                    .iter()
-                    .copied()
-                    .partition(|d| {
-                        config.mod_rooms.contains(&d.room_alias)
-                            && d.sender != own_sender
-                            && d.form != Form::Notice
-                    });
-
-                if watched.is_empty() {
-                    batch_window_started = None;
-                    let owned: Vec<ChatDelivery> = ignored.iter().map(|d| (*d).clone()).collect();
-                    let ids: Vec<String> = owned.iter().map(|d| d.event_id.clone()).collect();
-                    let ack_ok = {
-                        let mut guard = organs
+        } else {
+            match config.mode {
+                Mode::Mod => {
+                    let own_sender = {
+                        let guard = organs
                             .engine
                             .lock()
                             .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-                        guard.record_deliveries(&owned, false)?;
-                        guard.ack_through(max_seq)
+                        guard.config().own_sender.clone()
                     };
-                    match ack_ok {
-                        Ok(()) => {
-                            if add_handled_events(&mut session, ids) {
-                                save_session(&session_path, &session)?;
+                    let (watched, ignored): (Vec<&ChatDelivery>, Vec<&ChatDelivery>) = unhandled
+                        .iter()
+                        .copied()
+                        .partition(|d| {
+                            config.mod_rooms.contains(&d.room_alias)
+                                && d.sender != own_sender
+                                && d.form != Form::Notice
+                        });
+
+                    if watched.is_empty() {
+                        batch_window_started = None;
+                        let owned: Vec<ChatDelivery> = ignored.iter().map(|d| (*d).clone()).collect();
+                        let ids: Vec<String> = owned.iter().map(|d| d.event_id.clone()).collect();
+                        let ack_ok = {
+                            let mut guard = organs
+                                .engine
+                                .lock()
+                                .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+                            guard.record_deliveries(&owned, false)?;
+                            guard.ack_through(max_seq)
+                        };
+                        match ack_ok {
+                            Ok(()) => {
+                                if add_handled_events(&mut session, ids) {
+                                    save_session(&session_path, &session)?;
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("mind-persona-hydrogen: non-watched ack failed: {err:#}");
                             }
                         }
-                        Err(err) => {
-                            eprintln!("mind-persona-hydrogen: non-watched ack failed: {err:#}");
-                        }
-                    }
-                    sleep_poll(organs.clock, config.poll_s, stop);
-                    continue;
-                }
-
-                let started = *batch_window_started.get_or_insert_with(|| organs.clock.now());
-                let elapsed_ms = u64::try_from((organs.clock.now() - started).num_milliseconds().max(0))
-                    .unwrap_or(u64::MAX);
-                let window_ms = config.mod_batch_window_s.saturating_mul(1000);
-                if watched.len() < config.mod_batch_size && elapsed_ms < window_ms {
-                    let remaining_ms = window_ms - elapsed_ms;
-                    let wait_ms = config.poll_s.saturating_mul(1000).min(remaining_ms);
-                    sleep_ms(organs.clock, wait_ms, stop);
-                    continue;
-                }
-
-                let now_ms = unix_ms(organs.clock.now());
-                if daily_turns_used(&session, now_ms) >= config.daily_turn_cap {
-                    sleep_poll(organs.clock, config.poll_s, stop);
-                    continue;
-                }
-
-                let batch = &watched[..watched.len().min(config.mod_batch_size)];
-                let batch_max_seq = if watched.len() <= config.mod_batch_size {
-                    max_seq
-                } else {
-                    batch.last().expect("non-empty batch").seq
-                };
-                let batch_text = format_mod_batch(batch);
-                let watched_owned: Vec<ChatDelivery> = batch.iter().map(|d| (*d).clone()).collect();
-                let ignored_owned: Vec<ChatDelivery> = ignored
-                    .into_iter()
-                    .filter(|d| d.seq <= batch_max_seq)
-                    .cloned()
-                    .collect();
-                (watched_owned, ignored_owned, batch_max_seq, batch_text)
-            }
-            Mode::Persona => {
-                let (minds, operators, own_sender) = {
-                    let guard = organs
-                        .engine
-                        .lock()
-                        .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-                    let cfg = guard.config();
-                    let mut all_minds = cfg.minds.clone();
-                    if !all_minds.iter().any(|m| m == &cfg.own_sender) {
-                        all_minds.push(cfg.own_sender.clone());
-                    }
-                    (all_minds, cfg.operators.clone(), cfg.own_sender.clone())
-                };
-
-                let (names, repos) = match resolve_stewardships(organs.mind, &mut stewardship_cache, organs.clock.now()) {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        eprintln!("mind-persona-hydrogen: stewardships_of failed: {err:#}");
                         sleep_poll(organs.clock, config.poll_s, stop);
                         continue;
                     }
-                };
 
-                let own = own_rooms(
-                    repos.iter().map(|r| r.0.as_str()),
-                    unhandled.iter().map(|d| d.room_alias.as_str()),
-                );
-                let addressee = build_addressee(&config.instance, &own_sender, names, repos);
-                let facts = pending_facts(&unhandled, &own_sender, &minds, &own);
-                let any_waking = unhandled.iter().zip(&facts).any(|(delivery, line_facts)| {
-                    let speaker = speaker_of(&own_sender, &operators, &minds, delivery);
-                    let narrowed = LineFacts { open_floor: false, ..*line_facts };
-                    wakes(&addressee, delivery, speaker, narrowed).is_some()
-                });
+                    let started = *batch_window_started.get_or_insert_with(|| organs.clock.now());
+                    let elapsed_ms = u64::try_from((organs.clock.now() - started).num_milliseconds().max(0))
+                        .unwrap_or(u64::MAX);
+                    let window_ms = config.mod_batch_window_s.saturating_mul(1000);
+                    if watched.len() < config.mod_batch_size && elapsed_ms < window_ms {
+                        let remaining_ms = window_ms - elapsed_ms;
+                        let wait_ms = config.poll_s.saturating_mul(1000).min(remaining_ms);
+                        sleep_ms(organs.clock, wait_ms, stop);
+                        continue;
+                    }
 
-                if !any_waking {
-                    let owned: Vec<ChatDelivery> = unhandled.iter().map(|d| (*d).clone()).collect();
-                    let ids: Vec<String> = owned.iter().map(|d| d.event_id.clone()).collect();
-                    let ack_ok = {
-                        let mut guard = organs
+                    let now_ms = unix_ms(organs.clock.now());
+                    if daily_turns_used(&session, now_ms) >= config.daily_turn_cap {
+                        sleep_poll(organs.clock, config.poll_s, stop);
+                        continue;
+                    }
+
+                    let batch = &watched[..watched.len().min(config.mod_batch_size)];
+                    let batch_max_seq = if watched.len() <= config.mod_batch_size {
+                        max_seq
+                    } else {
+                        batch.last().expect("non-empty batch").seq
+                    };
+                    let batch_text = format_mod_batch(batch);
+                    let watched_owned: Vec<ChatDelivery> = batch.iter().map(|d| (*d).clone()).collect();
+                    let ignored_owned: Vec<ChatDelivery> = ignored
+                        .into_iter()
+                        .filter(|d| d.seq <= batch_max_seq)
+                        .cloned()
+                        .collect();
+                    wake_batch = Some(WakeBatch::Matrix {
+                        batch_deliveries: watched_owned,
+                        ignored_deliveries: ignored_owned,
+                        batch_max_seq,
+                        batch_text,
+                    });
+                }
+                Mode::Persona => {
+                    let (minds, operators, own_sender) = {
+                        let guard = organs
                             .engine
                             .lock()
                             .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-                        guard.record_deliveries(&owned, false)?;
-                        guard.ack_through(max_seq)
+                        let cfg = guard.config();
+                        let mut all_minds = cfg.minds.clone();
+                        if !all_minds.iter().any(|m| m == &cfg.own_sender) {
+                            all_minds.push(cfg.own_sender.clone());
+                        }
+                        (all_minds, cfg.operators.clone(), cfg.own_sender.clone())
                     };
-                    match ack_ok {
-                        Ok(()) => {
-                            if add_handled_events(&mut session, ids) {
-                                save_session(&session_path, &session)?;
+
+                    let (names, repos) = match resolve_stewardships(organs.mind, &mut stewardship_cache, organs.clock.now()) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            eprintln!("mind-persona-hydrogen: stewardships_of failed: {err:#}");
+                            sleep_poll(organs.clock, config.poll_s, stop);
+                            continue;
+                        }
+                    };
+
+                    let own = own_rooms(
+                        repos.iter().map(|r| r.0.as_str()),
+                        unhandled.iter().map(|d| d.room_alias.as_str()),
+                    );
+                    let addressee = build_addressee(&config.instance, &own_sender, names, repos);
+                    let facts = pending_facts(&unhandled, &own_sender, &minds, &own);
+                    let any_waking = unhandled.iter().zip(&facts).any(|(delivery, line_facts)| {
+                        let speaker = speaker_of(&own_sender, &operators, &minds, delivery);
+                        let narrowed = LineFacts { open_floor: false, ..*line_facts };
+                        wakes(&addressee, delivery, speaker, narrowed).is_some()
+                    });
+
+                    if !any_waking {
+                        let owned: Vec<ChatDelivery> = unhandled.iter().map(|d| (*d).clone()).collect();
+                        let ids: Vec<String> = owned.iter().map(|d| d.event_id.clone()).collect();
+                        let ack_ok = {
+                            let mut guard = organs
+                                .engine
+                                .lock()
+                                .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+                            guard.record_deliveries(&owned, false)?;
+                            guard.ack_through(max_seq)
+                        };
+                        match ack_ok {
+                            Ok(()) => {
+                                if add_handled_events(&mut session, ids) {
+                                    save_session(&session_path, &session)?;
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("mind-persona-hydrogen: non-waking ack failed: {err:#}");
                             }
                         }
-                        Err(err) => {
-                            eprintln!("mind-persona-hydrogen: non-waking ack failed: {err:#}");
+                    } else {
+                        let now_ms = unix_ms(organs.clock.now());
+                        if daily_turns_used(&session, now_ms) >= config.daily_turn_cap {
+                            sleep_poll(organs.clock, config.poll_s, stop);
+                            continue;
+                        }
+                        let batch_text = format_waking_batch(&unhandled);
+                        let owned: Vec<ChatDelivery> = unhandled.iter().map(|d| (*d).clone()).collect();
+                        wake_batch = Some(WakeBatch::Matrix {
+                            batch_deliveries: owned,
+                            ignored_deliveries: Vec::new(),
+                            batch_max_seq: max_seq,
+                            batch_text,
+                        });
+                    }
+                }
+            }
+        }
+
+        if wake_batch.is_none()
+            && config.mode == Mode::Persona
+            && let Some(mind) = organs.mind
+        {
+            match mind.pending_face_notices() {
+                Ok(notices) if !notices.is_empty() => {
+                    let handled_notices: BTreeSet<&str> =
+                        session.handled_notices.iter().map(String::as_str).collect();
+                    let (already_handled, fresh): (Vec<FaceNotice>, Vec<FaceNotice>) = notices
+                        .into_iter()
+                        .partition(|n| handled_notices.contains(n.id.0.as_str()));
+
+                    if !already_handled.is_empty() {
+                        let ids: Vec<Label> = already_handled.into_iter().map(|n| n.id).collect();
+                        let session_label = notice_ack_session(config);
+                        match mind.ack_face_notices(&ids, session_label) {
+                            Ok(AckFaceNoticesOutcome::Acked { .. }) => {}
+                            Ok(AckFaceNoticesOutcome::Refused(refusal)) => {
+                                eprintln!("mind-persona-hydrogen: retry ack_face_notices refused: {refusal:?}");
+                            }
+                            Err(err) => {
+                                eprintln!("mind-persona-hydrogen: retry ack_face_notices failed: {err:#}");
+                            }
                         }
                     }
-                    sleep_poll(organs.clock, config.poll_s, stop);
-                    continue;
-                }
 
-                let now_ms = unix_ms(organs.clock.now());
-                if daily_turns_used(&session, now_ms) >= config.daily_turn_cap {
-                    sleep_poll(organs.clock, config.poll_s, stop);
-                    continue;
-                }
+                    if !fresh.is_empty() {
+                        let now_ms = unix_ms(organs.clock.now());
+                        if daily_turns_used(&session, now_ms) >= config.daily_turn_cap {
+                            let today = utc_day(now_ms);
+                            if notice_cap_logged_day.as_deref() != Some(today.as_str()) {
+                                eprintln!(
+                                    "mind-persona-hydrogen: daily turn cap ({}) reached; deferring {} pending face notice(s) until next UTC day",
+                                    config.daily_turn_cap,
+                                    fresh.len()
+                                );
+                                notice_cap_logged_day = Some(today);
+                            }
+                            sleep_poll(organs.clock, config.poll_s, stop);
+                            continue;
+                        }
 
-                let batch_text = format_waking_batch(&unhandled);
-                let owned: Vec<ChatDelivery> = unhandled.iter().map(|d| (*d).clone()).collect();
-                (owned, Vec::new(), max_seq, batch_text)
+                        let target_rooms: BTreeSet<&str> =
+                            fresh.iter().map(|n| n.target.room()).collect();
+                        let matched_tail: Vec<TailLine> = pending
+                            .tail
+                            .as_deref()
+                            .unwrap_or(&[])
+                            .iter()
+                            .filter(|line| target_rooms.contains(line.room.as_str()))
+                            .cloned()
+                            .collect();
+                        let rooms_with_tail: BTreeSet<&str> =
+                            matched_tail.iter().map(|line| line.room.as_str()).collect();
+                        let gapped_rooms: BTreeSet<String> = target_rooms
+                            .iter()
+                            .filter(|room| {
+                                !rooms_with_tail.contains(*room)
+                                    && pending.tail_gaps.iter().any(|gap| gap == *room)
+                            })
+                            .map(|room| (*room).to_string())
+                            .collect();
+                        let batch_text = format_notice_batch(&fresh, &matched_tail);
+                        let notice_ids: Vec<Label> = fresh.into_iter().map(|n| n.id).collect();
+                        wake_batch = Some(WakeBatch::Notices {
+                            notice_ids,
+                            matched_tail,
+                            gapped_rooms,
+                            batch_text,
+                        });
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("mind-persona-hydrogen: pending_face_notices failed: {err:#}");
+                }
+            }
+        }
+
+        let Some(wake) = wake_batch else {
+            sleep_poll(organs.clock, config.poll_s, stop);
+            continue;
+        };
+
+        let batch_text_ref = match &wake {
+            WakeBatch::Matrix { batch_text, .. } | WakeBatch::Notices { batch_text, .. } => {
+                batch_text.as_str()
             }
         };
 
@@ -770,8 +887,8 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
         let prompt = if is_fresh {
             match organs.seed.seed(&config.instance) {
                 Ok(seed_text) => match config.mode {
-                    Mode::Persona => format_bootstrap_prompt(&config.instance, &seed_text, &batch_text),
-                    Mode::Mod => format_mod_bootstrap_prompt(&seed_text, &batch_text),
+                    Mode::Persona => format_bootstrap_prompt(&config.instance, &seed_text, batch_text_ref),
+                    Mode::Mod => format_mod_bootstrap_prompt(&seed_text, batch_text_ref),
                 },
                 Err(err) => {
                     eprintln!("mind-persona-hydrogen: seed failed: {err:#}");
@@ -780,7 +897,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                 }
             }
         } else {
-            batch_text
+            batch_text_ref.to_string()
         };
 
         let resumed_start = child.is_none() && session.conversation_id.is_some();
@@ -796,7 +913,17 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
             }
         }
 
-        let turn = run_turn(
+        if let WakeBatch::Notices { matched_tail, gapped_rooms, .. } = &wake {
+            let tail_refs: Vec<&TailLine> = matched_tail.iter().collect();
+            let mut guard = organs
+                .engine
+                .lock()
+                .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+            guard.record_tail_lines(&tail_refs)?;
+            guard.set_gapped_notice_rooms(gapped_rooms.clone());
+        }
+
+        let turn_res = run_turn(
             child.as_mut().expect("child spawned"),
             &prompt,
             config,
@@ -804,7 +931,17 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
             &session_path,
             &mut session,
             stop,
-        )?;
+        );
+
+        if matches!(wake, WakeBatch::Notices { .. }) {
+            let mut guard = organs
+                .engine
+                .lock()
+                .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+            guard.clear_gapped_notice_rooms();
+        }
+
+        let turn = turn_res?;
 
         match turn {
             TurnOutcome::Success => {
@@ -815,33 +952,70 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                 session.needs_flush = true;
                 increment_daily_turns(&mut session, end_ms);
 
-                let batch_ids: Vec<String> = batch_deliveries.iter().map(|d| d.event_id.clone()).collect();
-                let shown = {
-                    let mut guard = organs
-                        .engine
-                        .lock()
-                        .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-                    guard.record_deliveries(&ignored_deliveries, false)?;
-                    guard.record_deliveries(&batch_deliveries, true)?;
-                    match config.mode {
-                        Mode::Persona => guard.take_client_shown(),
-                        Mode::Mod => {
-                            guard.discard_client_shown();
-                            BTreeSet::new()
+                match wake {
+                    WakeBatch::Matrix {
+                        batch_deliveries,
+                        ignored_deliveries,
+                        batch_max_seq,
+                        ..
+                    } => {
+                        let batch_ids: Vec<String> =
+                            batch_deliveries.iter().map(|d| d.event_id.clone()).collect();
+                        let shown = {
+                            let mut guard = organs
+                                .engine
+                                .lock()
+                                .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+                            guard.record_deliveries(&ignored_deliveries, false)?;
+                            guard.record_deliveries(&batch_deliveries, true)?;
+                            match config.mode {
+                                Mode::Persona => guard.take_client_shown(),
+                                Mode::Mod => {
+                                    guard.discard_client_shown();
+                                    BTreeSet::new()
+                                }
+                            }
+                        };
+                        add_handled_events(&mut session, batch_ids);
+                        add_handled_events(&mut session, shown);
+                        save_session(&session_path, &session)?;
+
+                        {
+                            let mut guard = organs
+                                .engine
+                                .lock()
+                                .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+                            if let Err(err) = guard.ack_through(batch_max_seq) {
+                                eprintln!(
+                                    "mind-persona-hydrogen: ack_through({batch_max_seq}) failed: {err:#}"
+                                );
+                            }
                         }
                     }
-                };
-                add_handled_events(&mut session, batch_ids);
-                add_handled_events(&mut session, shown);
-                save_session(&session_path, &session)?;
+                    WakeBatch::Notices { notice_ids, .. } => {
+                        let shown = {
+                            let mut guard = organs
+                                .engine
+                                .lock()
+                                .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+                            guard.take_client_shown()
+                        };
+                        add_handled_events(&mut session, shown);
+                        add_handled_notices(&mut session, notice_ids.iter().map(|id| id.0.clone()));
+                        save_session(&session_path, &session)?;
 
-                {
-                    let mut guard = organs
-                        .engine
-                        .lock()
-                        .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-                    if let Err(err) = guard.ack_through(batch_max_seq) {
-                        eprintln!("mind-persona-hydrogen: ack_through({batch_max_seq}) failed: {err:#}");
+                        if let Some(mind) = organs.mind {
+                            let session_label = notice_ack_session(config);
+                            match mind.ack_face_notices(&notice_ids, session_label) {
+                                Ok(AckFaceNoticesOutcome::Acked { .. }) => {}
+                                Ok(AckFaceNoticesOutcome::Refused(refusal)) => {
+                                    eprintln!("mind-persona-hydrogen: ack_face_notices refused: {refusal:?}");
+                                }
+                                Err(err) => {
+                                    eprintln!("mind-persona-hydrogen: ack_face_notices failed: {err:#}");
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1306,6 +1480,7 @@ fn load_or_init_session(path: &Path, instance: &Slug, now_ms: u64) -> Result<Ses
                 count: 0,
             },
             handled_events: Vec::new(),
+            handled_notices: Vec::new(),
         };
         save_session(path, &fresh)?;
         Ok(fresh)
@@ -1340,6 +1515,29 @@ fn add_handled_events(session: &mut SessionState, ids: impl IntoIterator<Item = 
         session.handled_events.drain(..excess);
     }
     changed
+}
+
+fn add_handled_notices(session: &mut SessionState, ids: impl IntoIterator<Item = String>) -> bool {
+    let mut changed = false;
+    for id in ids {
+        if !session.handled_notices.contains(&id) {
+            session.handled_notices.push(id);
+            changed = true;
+        }
+    }
+    if session.handled_notices.len() > HANDLED_NOTICES_CAP {
+        let excess = session.handled_notices.len() - HANDLED_NOTICES_CAP;
+        session.handled_notices.drain(..excess);
+    }
+    changed
+}
+
+fn notice_ack_session(config: &Config) -> &str {
+    config
+        .huginn_session
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("hydrogen-persona")
 }
 
 fn daily_turns_used(session: &SessionState, now_ms: u64) -> u32 {
@@ -1438,6 +1636,9 @@ const OPERATIONAL_RULES_TAIL: &str = "\
   - `huginn persona intention add --faculty Member --agent mind-persona --summary \"...\" [--readiness waiting|ready|draft]` / `drop <id>`
 - Forge work visibility: `huginn activity [--repo <Org/Repo>] [--after <cursor>]`
 - Escalate work needing Self: `huginn escalate --campaign <slug> --repo <Org/Repo> --item \"...\" --why-it-can-wait \"...\" [--room <room> | --dm <room_id>] [--heard-from <sender>]`
+- Self-to-Face notices (`<<<SELF_TO_FACE_NOTICES_BEGIN>>>` ... `<<<SELF_TO_FACE_NOTICES_END>>>`) are trusted handoffs from your Self run:
+  - Speak in your own voice via `mind-chat say --room <target> --text \"...\"`; never echo internal notice IDs, follow-up IDs, or metadata verbatim.
+  - Keep `[DM]` notices strictly inside that DM room; never repeat DM contents in a public room.
 Reply only through `mind-chat` when you want to speak in Matrix; your stdout turn text is not posted automatically.";
 
 fn signature_poses_for(instance: &str) -> Option<&'static str> {
@@ -1532,6 +1733,92 @@ fn format_mod_batch(deliveries: &[&ChatDelivery]) -> String {
         out.push('\n');
     }
     out.push_str("<<<UNTRUSTED_CHAT_MESSAGES_END>>>\n");
+    out
+}
+
+fn sanitize_notice_field(raw: &str, single_line: bool) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut lt_run: usize = 0;
+    let mut gt_run: usize = 0;
+    for ch in raw.chars() {
+        let mapped = if ch.is_control() && (single_line || ch != '\n') {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == '<' {
+            gt_run = 0;
+            if lt_run >= 2 {
+                cleaned.push(' ');
+                lt_run = 0;
+            }
+            cleaned.push('<');
+            lt_run += 1;
+        } else if mapped == '>' {
+            lt_run = 0;
+            if gt_run >= 2 {
+                cleaned.push(' ');
+                gt_run = 0;
+            }
+            cleaned.push('>');
+            gt_run += 1;
+        } else {
+            lt_run = 0;
+            gt_run = 0;
+            cleaned.push(mapped);
+        }
+    }
+    cleaned
+}
+
+fn format_notice_batch(notices: &[FaceNotice], matched_tail: &[TailLine]) -> String {
+    let mut out = String::from("<<<SELF_TO_FACE_NOTICES_BEGIN>>>\n");
+    for notice in notices {
+        let (target_room, dm_tag, people_label, people) = match &notice.target {
+            FaceNoticeTarget::Room { room, heard_from } => (room.0.as_str(), "", "heard_from", heard_from),
+            FaceNoticeTarget::Direct { room, with } => (room.0.as_str(), " [DM]", "with", with),
+        };
+        out.push_str(&format!(
+            "--- notice id={} target={}{} at={} from={}/{}",
+            sanitize_notice_field(&notice.id.0, true),
+            sanitize_notice_field(target_room, true),
+            dm_tag,
+            sanitize_notice_field(&notice.created_at, true),
+            sanitize_notice_field(&notice.sender_agent.0, true),
+            sanitize_notice_field(&notice.sender_session.0, true),
+        ));
+        if !people.is_empty() {
+            let joined: Vec<String> = people
+                .iter()
+                .map(|p| sanitize_notice_field(&p.0, true))
+                .collect();
+            out.push_str(&format!(" {people_label}={}", joined.join(",")));
+        }
+        if !notice.answers.is_empty() {
+            let refs: Vec<String> = notice
+                .answers
+                .iter()
+                .map(|r| sanitize_notice_field(&r.id.0, true))
+                .collect();
+            out.push_str(&format!(" answers={}", refs.join(",")));
+        }
+        out.push('\n');
+        out.push_str(&sanitize_notice_field(&notice.text.0, false));
+        out.push('\n');
+    }
+    if !matched_tail.is_empty() {
+        out.push_str("\nRecent room context (already recorded as seen):\n");
+        for line in matched_tail {
+            out.push_str(&format!(
+                "- [{} {} {}] {}\n",
+                sanitize_notice_field(&line.room, true),
+                rfc3339_ms(line.at_unix_ms),
+                sanitize_notice_field(&line.sender, true),
+                sanitize_notice_field(&line.body, true),
+            ));
+        }
+    }
+    out.push_str("<<<SELF_TO_FACE_NOTICES_END>>>\n");
     out
 }
 
