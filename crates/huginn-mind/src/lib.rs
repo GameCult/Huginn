@@ -44,6 +44,7 @@ pub mod query;
 pub mod receipt;
 pub mod redact;
 pub mod refusal;
+pub mod self_session;
 pub mod store;
 pub mod wire;
 
@@ -74,6 +75,10 @@ pub use query::{
 };
 pub use receipt::{DocumentVersion, Faculty, HuginnCommitReceipt, IMPORT_EXTERNAL_MAX, ImportSource, PipelineProvenance, RECEIPT_SCHEMA_VERSION};
 pub use refusal::{MindRefusal, RunId};
+pub use self_session::{
+    HuginnSelfSessionEntry, RegisterSelfOutcome, SELF_SESSION_CONV_ID_MAX, SELF_SESSION_REPOS_MAX,
+    SELF_SESSION_ROOMS_MAX, SelfSession, UnregisterSelfOutcome,
+};
 pub use store::{MindStore, OwnedRedbMessagePackBackingStore};
 pub use wire::{
     DeferredAnswer, HuginnMindRequest, HuginnMindResponse, IndexStatus, MAX_DEFERRED_BODY_BYTES, MIND_REQUEST_SCHEMA, MIND_REQUEST_SCHEMA_JSON,

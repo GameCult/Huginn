@@ -46,8 +46,12 @@ use huginn_mind::{
     ACTIVITY_REPOS_MAX, BATCH_MAX, ChatQuery, ChatWindowQuery, FACE_NOTICE_ANSWERS_MAX, FACE_NOTICE_TEXT_MAX,
     FaceNoticeTarget, Faculty, HuginnMindRequest, HuginnMindResponse, MindRefusal, NotifyFaceOutcome,
     PipelineAdmissionBatch, PipelineAdmissionOutcome, PipelineFacts, PipelinePageItems, PipelineProvenance,
-    PipelineSelectionPage, SemanticQuery, SourceQuery,
+    PipelineSelectionPage, PipelineStatus, RegisterSelfOutcome, SELF_SESSION_REPOS_MAX, SELF_SESSION_ROOMS_MAX,
+    SemanticQuery, SourceQuery, UnregisterSelfOutcome,
+    face_notice::validate_room_target,
+    self_session::validate_conversation_id,
 };
+use serde::Serialize;
 use serde_json::Value;
 
 use config::{Settings, TOOL};
@@ -71,7 +75,7 @@ After Committed or AlreadyAdmitted the batch is read back and compared with what
 const IMPORT_HELP: &str = "Reads the giver's mind (it sends Query alone) and admits its receipts for the campaign into this one, one batch per source receipt, in order, each naming the giver's receipt in imported_from. It refuses unless the campaign is moved to this mind (exit 1), and when this mind already holds records under the campaign that it did not import from the giver, except follow-ups and ideas it admitted after the import began, which stay in place and are named (exit 1). A rerun after any stop resumes at the first batch this mind does not hold; it prints `imported <campaign> from <instance>: ... verified` only after comparing every document it holds with the giver's (exit 5 if one differs). Until it prints imported, this mind writes nothing else under the campaign; a write that collides stops the import with the refusal (exit 1). Exit 3 Unavailable (rerun), 4 the history cannot be replayed whole (a receipt over 64 documents, too many external referents, a receipt held in part). Only a Self run can run it: a Persona's traffic to a peer's huginn port is fenced.";
 
 #[derive(Parser, Debug)]
-#[command(name = "huginn", about = "Huginn's mind: whoami, view, query, recipes, persona, activity, escalate, notify-face, face-notices, admit, import, recall, schema", arg_required_else_help = true)]
+#[command(name = "huginn", about = "Huginn's mind: whoami, view, query, recipes, persona, activity, escalate, notify-face, face-notices, face-inbox, register-self, unregister-self, self-sessions, admit, import, recall, schema", arg_required_else_help = true)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -292,7 +296,63 @@ enum Command {
         session: Option<String>,
     },
     /// List pending Self -> Face notices.
-    FaceNotices,
+    FaceNotices {
+        /// Print the pending notices as a JSON array.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List open escalated briefs from Face (`owner == "self-run"`, admitted by `mind-persona`).
+    FaceInbox {
+        /// Print the open inbox briefs as a JSON array.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Register or update an active Self session (full door only).
+    RegisterSelf {
+        /// Stable session label (e.g. `huginn-dev`).
+        #[arg(long)]
+        label: String,
+        /// Antigravity conversation id; defaults to ANTIGRAVITY_CONVERSATION_ID.
+        #[arg(long = "conversation-id")]
+        conversation_id: Option<String>,
+        /// Matrix room alias (`#room:server`) or DM room id (`!id:server`). Repeat for several.
+        #[arg(long = "room")]
+        rooms: Vec<String>,
+        /// Repository as `Org/Repo`. Repeat for several.
+        #[arg(long = "repo")]
+        repos: Vec<String>,
+        /// Mark this session as the default Self session (atomically clears any previous default).
+        #[arg(long = "default")]
+        is_default: bool,
+        #[arg(long, value_parser = faculty, default_value = "SelfFaculty")]
+        faculty: Faculty,
+        /// The registering agent's name.
+        #[arg(long, default_value = "self")]
+        agent: String,
+        /// The registering session; else HUGINN_SESSION.
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Mark a registered Self session inactive (full door only).
+    UnregisterSelf {
+        /// Session label to unregister.
+        #[arg(long)]
+        label: String,
+        #[arg(long, value_parser = faculty, default_value = "SelfFaculty")]
+        faculty: Faculty,
+        /// The unregistering agent's name.
+        #[arg(long, default_value = "self")]
+        agent: String,
+        /// The unregistering session; else HUGINN_SESSION.
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// List active registered Self sessions (full door only).
+    SelfSessions {
+        /// Print the active sessions as a JSON array.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -483,7 +543,25 @@ fn run(settings: &Settings, command: Command) -> Result<u8, Trouble> {
             agent,
             session,
         } => notify_face(settings, room, answers, text, id, faculty, agent, session),
-        Command::FaceNotices => face_notices(settings),
+        Command::FaceNotices { json } => face_notices(settings, json),
+        Command::FaceInbox { json } => face_inbox(settings, json),
+        Command::RegisterSelf {
+            label,
+            conversation_id,
+            rooms,
+            repos,
+            is_default,
+            faculty,
+            agent,
+            session,
+        } => register_self(settings, label, conversation_id, rooms, repos, is_default, faculty, agent, session),
+        Command::UnregisterSelf {
+            label,
+            faculty,
+            agent,
+            session,
+        } => unregister_self(settings, label, faculty, agent, session),
+        Command::SelfSessions { json } => self_sessions(settings, json),
         Command::Recall { command: RecallCommand::Dispatch { top_k, max_anchors, budget, deadline_ms } } => Ok(recall::dispatch(
             settings,
             &recall::Flags { top_k: top_k as usize, max_anchors: max_anchors as usize, budget: budget as usize, deadline_ms },
@@ -1036,11 +1114,15 @@ fn notify_face(
     }
 }
 
-fn face_notices(settings: &Settings) -> Result<u8, Trouble> {
+fn face_notices(settings: &Settings, json: bool) -> Result<u8, Trouble> {
     match settings.ask(|instance| HuginnMindRequest::PendingFaceNotices {
         instance: instance.clone(),
     })? {
         HuginnMindResponse::FaceNotices(notices) => {
+            if json {
+                say(serde_json::to_string_pretty(&notices).map_err(|error| Trouble::Internal(error.to_string()))?);
+                return Ok(0);
+            }
             if notices.is_empty() {
                 say("none");
                 return Ok(0);
@@ -1066,6 +1148,270 @@ fn face_notices(settings: &Settings) -> Result<u8, Trouble> {
                 for line in notice.text.0.lines() {
                     say(format_args!("  {line}"));
                 }
+            }
+            Ok(0)
+        }
+        HuginnMindResponse::Refused(refusal) => Ok(refused(&refusal)),
+        other => Err(unexpected(&other)),
+    }
+}
+
+#[derive(Serialize)]
+struct FaceInboxItem {
+    id: String,
+    campaign: String,
+    label: String,
+    repo: String,
+    item: String,
+    why_it_can_wait: String,
+    origin: Option<MemoryOrigin>,
+    admitted_at: String,
+    ordinal: u64,
+    receipt_id: String,
+}
+
+fn face_inbox(settings: &Settings, json: bool) -> Result<u8, Trouble> {
+    let mut selection = door::selection_value(&serde_json::json!({
+        "schemas": [PipelineKind::FollowUp.type_id()],
+        "fields": [{ "index": "in_force", "op": "any_of", "values": ["true"] }],
+        "projection": PROJECTION_DOCUMENT,
+        "limit": DEFAULT_LIMIT,
+    }))?;
+    let mut entries: Vec<FaceInboxItem> = Vec::new();
+    loop {
+        let page = match settings.ask(|instance| HuginnMindRequest::Query {
+            instance: instance.clone(),
+            selection: selection.clone(),
+            semantic: None,
+        })? {
+            HuginnMindResponse::Query(page) => page,
+            HuginnMindResponse::Refused(refusal) => return Ok(refused(&refusal)),
+            other => return Err(unexpected(&other)),
+        };
+        let PipelinePageItems::Documents(views) = page.items else {
+            return Err(Trouble::Internal("face-inbox query answered headers, not documents".into()));
+        };
+        for view in views {
+            if !matches!(view.status, PipelineStatus::InForce) {
+                continue;
+            }
+            let PipelineDocument::FollowUp(fu) = view.document else {
+                continue;
+            };
+            if fu.owner.0 != "self-run" || view.admission.provenance.agent.0 != "mind-persona" {
+                continue;
+            }
+            entries.push(FaceInboxItem {
+                id: view.id.id.0,
+                campaign: fu.campaign.0,
+                label: fu.label.0,
+                repo: fu.repo.0,
+                item: fu.item.0,
+                why_it_can_wait: fu.why_it_can_wait.0,
+                origin: fu.origin,
+                admitted_at: view.admission.admitted_at,
+                ordinal: view.admission.ordinal,
+                receipt_id: view.admission.receipt_id,
+            });
+        }
+        let Some(next) = page.next else {
+            break;
+        };
+        selection.cursor = Some(next);
+    }
+    entries.sort_by_key(|entry| entry.ordinal);
+    if json {
+        say(serde_json::to_string_pretty(&entries).map_err(|error| Trouble::Internal(error.to_string()))?);
+        return Ok(0);
+    }
+    if entries.is_empty() {
+        say("none");
+        return Ok(0);
+    }
+    for entry in entries {
+        let origin = match &entry.origin {
+            Some(MemoryOrigin::Room { rooms, .. }) => format!(" room={}", rooms.0),
+            Some(MemoryOrigin::Direct { room, .. }) => format!(" dm={}", room.0),
+            Some(MemoryOrigin::Wake) => " origin=wake".into(),
+            Some(MemoryOrigin::SelfRun { run }) => format!(" origin=self_run({})", run.0),
+            Some(MemoryOrigin::Sleep { run }) => format!(" origin=sleep({})", run.0),
+            None => String::new(),
+        };
+        say(format_args!(
+            "{} repo={} at={} ordinal={}{origin}",
+            entry.id, entry.repo, entry.admitted_at, entry.ordinal
+        ));
+        say(format_args!("  {}", entry.item));
+        say(format_args!("  why: {}", entry.why_it_can_wait));
+    }
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_self(
+    settings: &Settings,
+    label: String,
+    conversation_id: Option<String>,
+    rooms: Vec<String>,
+    repos: Vec<String>,
+    is_default: bool,
+    faculty: Faculty,
+    agent: String,
+    session: Option<String>,
+) -> Result<u8, Trouble> {
+    let session = settings.session(session)?;
+    let label = Label(label);
+    label
+        .validate_label()
+        .map_err(|refusal| Trouble::invalid(format!("invalid --label: {refusal:?}")))?;
+    let conversation_id = match conversation_id {
+        Some(value) => value,
+        None => match std::env::var("ANTIGRAVITY_CONVERSATION_ID") {
+            Ok(value) if !value.trim().is_empty() => value,
+            Ok(_) | Err(std::env::VarError::NotPresent) => {
+                return Err(Trouble::invalid(
+                    "--conversation-id is required (or set ANTIGRAVITY_CONVERSATION_ID)",
+                ));
+            }
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(Trouble::invalid("ANTIGRAVITY_CONVERSATION_ID is not valid UTF-8"));
+            }
+        },
+    };
+    validate_conversation_id(&conversation_id)
+        .map_err(|refusal| Trouble::invalid(format!("invalid --conversation-id: {refusal:?}")))?;
+    if rooms.len() > SELF_SESSION_ROOMS_MAX {
+        return Err(Trouble::invalid(format!(
+            "at most {SELF_SESSION_ROOMS_MAX} --room values may be given"
+        )));
+    }
+    let mut parsed_rooms = Vec::with_capacity(rooms.len());
+    for raw in rooms {
+        validate_room_target(&raw)
+            .map_err(|refusal| Trouble::invalid(format!("invalid --room: {refusal:?}")))?;
+        let room = Short(raw);
+        if !parsed_rooms.contains(&room) {
+            parsed_rooms.push(room);
+        }
+    }
+    if repos.len() > SELF_SESSION_REPOS_MAX {
+        return Err(Trouble::invalid(format!(
+            "at most {SELF_SESSION_REPOS_MAX} --repo values may be given"
+        )));
+    }
+    let mut parsed_repos = Vec::with_capacity(repos.len());
+    for raw in repos {
+        let repo = OrgRepo(raw);
+        repo.validate_org_repo()
+            .map_err(|refusal| Trouble::invalid(format!("--repo is not Org/Repo: {refusal:?}")))?;
+        if !parsed_repos.contains(&repo) {
+            parsed_repos.push(repo);
+        }
+    }
+    let provenance = PipelineProvenance {
+        faculty,
+        agent: Short(agent),
+        session: Short(session),
+        tool: Short(TOOL.to_string()),
+        imported_from: None,
+    };
+    match settings.ask(|instance| HuginnMindRequest::RegisterSelf {
+        instance: instance.clone(),
+        provenance,
+        label,
+        conversation_id: Short(conversation_id),
+        rooms: parsed_rooms,
+        repos: parsed_repos,
+        is_default,
+    })? {
+        HuginnMindResponse::RegisterSelf(RegisterSelfOutcome::Registered {
+            session,
+            cleared_default,
+            receipt_id,
+        }) => {
+            let default_str = if session.is_default { "yes" } else { "no" };
+            let cleared = cleared_default
+                .as_ref()
+                .map(|old| format!(" cleared_default={}", old.0))
+                .unwrap_or_default();
+            say(format_args!(
+                "Registered {} conversation={} default={default_str}{cleared} receipt={receipt_id}",
+                session.label.0, session.conversation_id.0
+            ));
+            Ok(0)
+        }
+        HuginnMindResponse::RegisterSelf(RegisterSelfOutcome::Refused(refusal))
+        | HuginnMindResponse::Refused(refusal) => Ok(refused(&refusal)),
+        other => Err(unexpected(&other)),
+    }
+}
+
+fn unregister_self(
+    settings: &Settings,
+    label: String,
+    faculty: Faculty,
+    agent: String,
+    session: Option<String>,
+) -> Result<u8, Trouble> {
+    let session = settings.session(session)?;
+    let label = Label(label);
+    label
+        .validate_label()
+        .map_err(|refusal| Trouble::invalid(format!("invalid --label: {refusal:?}")))?;
+    let provenance = PipelineProvenance {
+        faculty,
+        agent: Short(agent),
+        session: Short(session),
+        tool: Short(TOOL.to_string()),
+        imported_from: None,
+    };
+    match settings.ask(|instance| HuginnMindRequest::UnregisterSelf {
+        instance: instance.clone(),
+        provenance,
+        label,
+    })? {
+        HuginnMindResponse::UnregisterSelf(UnregisterSelfOutcome::Unregistered { label, receipt_id }) => {
+            say(format_args!("Unregistered {} receipt={receipt_id}", label.0));
+            Ok(0)
+        }
+        HuginnMindResponse::UnregisterSelf(UnregisterSelfOutcome::AlreadyInactive { label }) => {
+            say(format_args!("AlreadyInactive {}", label.0));
+            Ok(0)
+        }
+        HuginnMindResponse::UnregisterSelf(UnregisterSelfOutcome::Refused(refusal))
+        | HuginnMindResponse::Refused(refusal) => Ok(refused(&refusal)),
+        other => Err(unexpected(&other)),
+    }
+}
+
+fn self_sessions(settings: &Settings, json: bool) -> Result<u8, Trouble> {
+    match settings.ask(|instance| HuginnMindRequest::ListSelfSessions {
+        instance: instance.clone(),
+    })? {
+        HuginnMindResponse::SelfSessions(sessions) => {
+            if json {
+                say(serde_json::to_string_pretty(&sessions).map_err(|error| Trouble::Internal(error.to_string()))?);
+                return Ok(0);
+            }
+            if sessions.is_empty() {
+                say("none");
+                return Ok(0);
+            }
+            for s in sessions {
+                let default_str = if s.is_default { "yes" } else { "no" };
+                let mut line = format!(
+                    "{} conversation={} default={default_str} updated={}",
+                    s.label.0, s.conversation_id.0, s.updated_at
+                );
+                if !s.rooms.is_empty() {
+                    let rooms: Vec<&str> = s.rooms.iter().map(|r| r.0.as_str()).collect();
+                    line.push_str(&format!(" rooms={}", rooms.join(",")));
+                }
+                if !s.repos.is_empty() {
+                    let repos: Vec<&str> = s.repos.iter().map(|r| r.0.as_str()).collect();
+                    line.push_str(&format!(" repos={}", repos.join(",")));
+                }
+                say(line);
             }
             Ok(0)
         }
@@ -1170,6 +1516,9 @@ pub(crate) fn unexpected(answer: &HuginnMindResponse) -> Trouble {
         HuginnMindResponse::NotifyFace(_) => "notify face",
         HuginnMindResponse::FaceNotices(_) => "face notices",
         HuginnMindResponse::AckFaceNotices(_) => "ack face notices",
+        HuginnMindResponse::RegisterSelf(_) => "register self",
+        HuginnMindResponse::UnregisterSelf(_) => "unregister self",
+        HuginnMindResponse::SelfSessions(_) => "self sessions",
         HuginnMindResponse::Refused(_) => "a refusal",
         HuginnMindResponse::Deferred(_) => "a deferral",
     };

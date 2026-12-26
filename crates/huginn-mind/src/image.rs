@@ -26,6 +26,7 @@ use crate::query::{AdmissionFacts, AdmissionIndex, PipelineDocumentView, Pipelin
 use crate::receipt::HuginnCommitReceipt;
 use crate::refusal::MindRefusal;
 use crate::rows::{Alias, STATUS_ALIASES, SelectionRow, root_and_local};
+use crate::self_session::HuginnSelfSessionEntry;
 
 type Postings = BTreeMap<PipelineKind, BTreeMap<&'static str, HashMap<String, BTreeSet<u32>>>>;
 
@@ -117,6 +118,7 @@ impl Image {
             for write in receipt.writes.iter().filter(|write| {
                 write.document_type != HuginnPersonaEntry::TYPE
                     && write.document_type != HuginnFaceNoticeEntry::TYPE
+                    && write.document_type != HuginnSelfSessionEntry::TYPE
             }) {
                 let Some(kind) = kind_of_type(&write.document_type) else { continue };
                 // A receipted document the store no longer holds gets no row; read_back names it.

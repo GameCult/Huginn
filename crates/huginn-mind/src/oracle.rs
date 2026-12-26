@@ -26,6 +26,7 @@ use crate::query::{AdmissionFacts, PipelineDocumentView, PipelineSelectionPage, 
 use crate::receipt::{self, Faculty, HuginnCommitReceipt, PipelineProvenance};
 use crate::refusal::MindRefusal;
 use crate::rows::{SelectionRow, Vocabulary, refuse_values};
+use crate::self_session::HuginnSelfSessionEntry;
 use crate::store::MindStore;
 
 struct Doc {
@@ -71,6 +72,7 @@ impl Fresh {
             for write in receipt.writes.iter().filter(|write| {
                 write.document_type != HuginnPersonaEntry::TYPE
                     && write.document_type != HuginnFaceNoticeEntry::TYPE
+                    && write.document_type != HuginnSelfSessionEntry::TYPE
             }) {
                 let landed = AdmissionFacts {
                     receipt_id: receipt.receipt_id.clone(),

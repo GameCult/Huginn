@@ -538,6 +538,11 @@ fn hydrogen_driver_bootstrap_resume_and_waking_batch() {
     assert!(c1.contains("huginn persona memory add"), "{c1}");
     assert!(c1.contains("huginn activity"), "{c1}");
     assert!(c1.contains("huginn escalate"), "{c1}");
+    assert!(c1.contains("one unified Mind"), "{c1}");
+    assert!(!c1.contains("Escalate work needing Self"), "{c1}");
+    assert!(!c1.contains("handoffs from your Self run"), "{c1}");
+    assert!(FLUSH_PROMPT.contains("note any deeper work you want to pick up via `huginn escalate`"));
+    assert!(!FLUSH_PROMPT.contains("needing Self"));
     assert!(c1.contains("status?"), "{c1}");
 
     let w2: Value = serde_json::from_str(&writes2.lock().unwrap()[0]).unwrap();

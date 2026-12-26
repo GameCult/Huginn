@@ -18,6 +18,7 @@ use crate::persona::{PersonaPutOutcome, PersonaStateView};
 use crate::query::{PipelineDocumentView, PipelineSelectionPage, RootTouched, SemanticQuery};
 use crate::receipt::{HuginnCommitReceipt, PipelineProvenance};
 use crate::refusal::MindRefusal;
+use crate::self_session::{RegisterSelfOutcome, SelfSession, UnregisterSelfOutcome};
 use crate::store::MindStore;
 
 /// The envelope's `service_id`: one service, one mind, whichever mind the
@@ -139,6 +140,27 @@ pub enum HuginnMindRequest {
         provenance: PipelineProvenance,
         ids: Vec<Label>,
     },
+    /// Registers or updates an active Self session (full door only).
+    RegisterSelf {
+        instance: Slug,
+        provenance: PipelineProvenance,
+        label: Label,
+        conversation_id: Short,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rooms: Vec<Short>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        repos: Vec<OrgRepo>,
+        #[serde(default)]
+        is_default: bool,
+    },
+    /// Marks a registered Self session inactive (full door only).
+    UnregisterSelf {
+        instance: Slug,
+        provenance: PipelineProvenance,
+        label: Label,
+    },
+    /// Lists active registered Self sessions (full door only).
+    ListSelfSessions { instance: Slug },
 }
 
 /// The most repos one activity read names.
@@ -462,6 +484,9 @@ impl HuginnMindRequest {
             Self::NotifyFace { .. } => "notify_face",
             Self::PendingFaceNotices { .. } => "pending_face_notices",
             Self::AckFaceNotices { .. } => "ack_face_notices",
+            Self::RegisterSelf { .. } => "register_self",
+            Self::UnregisterSelf { .. } => "unregister_self",
+            Self::ListSelfSessions { .. } => "list_self_sessions",
         }
     }
 
@@ -486,7 +511,11 @@ impl HuginnMindRequest {
             | Self::EscalateGoal { .. }
             | Self::PendingFaceNotices { .. }
             | Self::AckFaceNotices { .. } => true,
-            Self::Admit(_) | Self::NotifyFace { .. } => false,
+            Self::Admit(_)
+            | Self::NotifyFace { .. }
+            | Self::RegisterSelf { .. }
+            | Self::UnregisterSelf { .. }
+            | Self::ListSelfSessions { .. } => false,
         }
     }
 
@@ -507,7 +536,10 @@ impl HuginnMindRequest {
             | Self::EscalateGoal { instance, .. }
             | Self::NotifyFace { instance, .. }
             | Self::PendingFaceNotices { instance }
-            | Self::AckFaceNotices { instance, .. } => Some(instance),
+            | Self::AckFaceNotices { instance, .. }
+            | Self::RegisterSelf { instance, .. }
+            | Self::UnregisterSelf { instance, .. }
+            | Self::ListSelfSessions { instance } => Some(instance),
         }
     }
 }
@@ -532,6 +564,9 @@ pub enum HuginnMindResponse {
     NotifyFace(NotifyFaceOutcome),
     FaceNotices(Vec<FaceNotice>),
     AckFaceNotices(AckFaceNoticesOutcome),
+    RegisterSelf(RegisterSelfOutcome),
+    UnregisterSelf(UnregisterSelfOutcome),
+    SelfSessions(Vec<SelfSession>),
     /// The answer did not fit one send and is being held for the client to
     /// fetch. Nothing in a mind produces this: the daemon's serve module does,
     /// in place of an answer, and the answer it stands for is the named
@@ -562,7 +597,9 @@ impl HuginnMindResponse {
             | Self::Admit(PipelineAdmissionOutcome::Refused(_))
             | Self::PersonaPut(PersonaPutOutcome::Refused(_))
             | Self::NotifyFace(NotifyFaceOutcome::Refused(_))
-            | Self::AckFaceNotices(AckFaceNoticesOutcome::Refused(_)) => "rejected",
+            | Self::AckFaceNotices(AckFaceNoticesOutcome::Refused(_))
+            | Self::RegisterSelf(RegisterSelfOutcome::Refused(_))
+            | Self::UnregisterSelf(UnregisterSelfOutcome::Refused(_)) => "rejected",
             _ => "accepted",
         }
     }
@@ -700,6 +737,21 @@ mod tests {
                 provenance: provenance(Faculty::Member),
                 ids: vec![Label("fn-1".into())],
             },
+            HuginnMindRequest::RegisterSelf {
+                instance: slug(INSTANCE),
+                provenance: provenance(Faculty::SelfFaculty),
+                label: Label("self-dev".into()),
+                conversation_id: Short("conv-123".into()),
+                rooms: vec![Short("#swarm:gamecult.org".into())],
+                repos: vec![OrgRepo("GameCult/Huginn".into())],
+                is_default: true,
+            },
+            HuginnMindRequest::UnregisterSelf {
+                instance: slug(INSTANCE),
+                provenance: provenance(Faculty::SelfFaculty),
+                label: Label("self-dev".into()),
+            },
+            HuginnMindRequest::ListSelfSessions { instance: slug(INSTANCE) },
         ]
     }
 
@@ -811,6 +863,43 @@ mod tests {
                 receipt_id: Some("mind-commit-4".into()),
             }),
             HuginnMindResponse::AckFaceNotices(AckFaceNoticesOutcome::Refused(MindRefusal::MissingIdentity)),
+            HuginnMindResponse::RegisterSelf(RegisterSelfOutcome::Registered {
+                session: SelfSession {
+                    label: Label("self-dev".into()),
+                    conversation_id: Short("conv-123".into()),
+                    rooms: vec![Short("#swarm:gamecult.org".into())],
+                    repos: vec![OrgRepo("GameCult/Huginn".into())],
+                    is_default: true,
+                    active: true,
+                    updated_at: "2026-10-10T10:00:00Z".into(),
+                    updated_at_ms: 1_791_626_400_000,
+                    updated_by_agent: Short("self".into()),
+                    updated_by_session: Short("s1".into()),
+                },
+                cleared_default: Some(Label("old-default".into())),
+                receipt_id: "mind-commit-5".into(),
+            }),
+            HuginnMindResponse::RegisterSelf(RegisterSelfOutcome::Refused(MindRefusal::MissingIdentity)),
+            HuginnMindResponse::UnregisterSelf(UnregisterSelfOutcome::Unregistered {
+                label: Label("self-dev".into()),
+                receipt_id: "mind-commit-6".into(),
+            }),
+            HuginnMindResponse::UnregisterSelf(UnregisterSelfOutcome::AlreadyInactive {
+                label: Label("self-dev".into()),
+            }),
+            HuginnMindResponse::UnregisterSelf(UnregisterSelfOutcome::Refused(MindRefusal::MissingIdentity)),
+            HuginnMindResponse::SelfSessions(vec![SelfSession {
+                label: Label("self-dev".into()),
+                conversation_id: Short("conv-123".into()),
+                rooms: vec![],
+                repos: vec![],
+                is_default: false,
+                active: true,
+                updated_at: "2026-10-10T10:00:00Z".into(),
+                updated_at_ms: 1_791_626_400_000,
+                updated_by_agent: Short("self".into()),
+                updated_by_session: Short("s1".into()),
+            }]),
             HuginnMindResponse::Deferred(DeferredAnswer {
                 manifest: cultnet_rs::pack_content("huginn.mind_response", "package", "", "", "", b"body", 4)
                     .unwrap()
@@ -843,12 +932,22 @@ mod tests {
                 "notify_face",
                 "pending_face_notices",
                 "ack_face_notices",
+                "register_self",
+                "unregister_self",
+                "list_self_sessions",
             ]
         );
         for request in requests() {
             assert_eq!(
                 request.reaches_persona_door(),
-                !matches!(request, HuginnMindRequest::Admit(_) | HuginnMindRequest::NotifyFace { .. }),
+                !matches!(
+                    request,
+                    HuginnMindRequest::Admit(_)
+                        | HuginnMindRequest::NotifyFace { .. }
+                        | HuginnMindRequest::RegisterSelf { .. }
+                        | HuginnMindRequest::UnregisterSelf { .. }
+                        | HuginnMindRequest::ListSelfSessions { .. }
+                ),
                 "{request:?}"
             );
             let declared = request.instance().is_none();
@@ -882,6 +981,8 @@ mod tests {
                     | HuginnMindResponse::PersonaPut(PersonaPutOutcome::Refused(_))
                     | HuginnMindResponse::NotifyFace(NotifyFaceOutcome::Refused(_))
                     | HuginnMindResponse::AckFaceNotices(AckFaceNoticesOutcome::Refused(_))
+                    | HuginnMindResponse::RegisterSelf(RegisterSelfOutcome::Refused(_))
+                    | HuginnMindResponse::UnregisterSelf(UnregisterSelfOutcome::Refused(_))
             );
             assert_eq!(response.status(), if rejected { "rejected" } else { "accepted" }, "{response:?}");
             let bytes = rmp_serde::to_vec_named(&response).unwrap();

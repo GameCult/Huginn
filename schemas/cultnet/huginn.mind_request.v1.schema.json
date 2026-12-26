@@ -421,6 +421,105 @@
       "required": [
         "AckFaceNotices"
       ]
+    },
+    {
+      "description": "Registers or updates an active Self session (full door only).",
+      "type": "object",
+      "properties": {
+        "RegisterSelf": {
+          "type": "object",
+          "properties": {
+            "conversation_id": {
+              "$ref": "#/$defs/Short"
+            },
+            "instance": {
+              "$ref": "#/$defs/Slug"
+            },
+            "is_default": {
+              "type": "boolean",
+              "default": false
+            },
+            "label": {
+              "$ref": "#/$defs/Label"
+            },
+            "provenance": {
+              "$ref": "#/$defs/PipelineProvenance"
+            },
+            "repos": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/OrgRepo"
+              }
+            },
+            "rooms": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Short"
+              }
+            }
+          },
+          "required": [
+            "instance",
+            "provenance",
+            "label",
+            "conversation_id"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "RegisterSelf"
+      ]
+    },
+    {
+      "description": "Marks a registered Self session inactive (full door only).",
+      "type": "object",
+      "properties": {
+        "UnregisterSelf": {
+          "type": "object",
+          "properties": {
+            "instance": {
+              "$ref": "#/$defs/Slug"
+            },
+            "label": {
+              "$ref": "#/$defs/Label"
+            },
+            "provenance": {
+              "$ref": "#/$defs/PipelineProvenance"
+            }
+          },
+          "required": [
+            "instance",
+            "provenance",
+            "label"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "UnregisterSelf"
+      ]
+    },
+    {
+      "description": "Lists active registered Self sessions (full door only).",
+      "type": "object",
+      "properties": {
+        "ListSelfSessions": {
+          "type": "object",
+          "properties": {
+            "instance": {
+              "$ref": "#/$defs/Slug"
+            }
+          },
+          "required": [
+            "instance"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ListSelfSessions"
+      ]
     }
   ],
   "$defs": {

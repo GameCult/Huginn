@@ -204,6 +204,45 @@
       ]
     },
     {
+      "type": "object",
+      "properties": {
+        "RegisterSelf": {
+          "$ref": "#/$defs/RegisterSelfOutcome"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "RegisterSelf"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "UnregisterSelf": {
+          "$ref": "#/$defs/UnregisterSelfOutcome"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "UnregisterSelf"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "SelfSessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SelfSession"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "SelfSessions"
+      ]
+    },
+    {
       "description": "The answer did not fit one send and is being held for the client to\nfetch. Nothing in a mind produces this: the daemon's serve module does,\nin place of an answer, and the answer it stands for is the named\nMessagePack of the `HuginnMindResponse` the mind gave.",
       "type": "object",
       "properties": {
@@ -5909,6 +5948,57 @@
         "why"
       ]
     },
+    "RegisterSelfOutcome": {
+      "description": "How `RegisterSelf` ended.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "Registered": {
+              "type": "object",
+              "properties": {
+                "cleared_default": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Label"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "receipt_id": {
+                  "type": "string"
+                },
+                "session": {
+                  "$ref": "#/$defs/SelfSession"
+                }
+              },
+              "required": [
+                "session",
+                "receipt_id"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Registered"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "Refused": {
+              "$ref": "#/$defs/MindRefusal"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Refused"
+          ]
+        }
+      ]
+    },
     "RepoActivity": {
       "description": "The answer to an activity read. `events` are other people's changes only,\nthe asker's own login already dropped, and on a read with no `after` only\nthose of the last 72 hours: the reader filters nothing again. `head` is the\nnewest feed id the read saw in those repos, whether or not any event\nsurvived the filter, an entry older than the window too: the cursor to ask\n`after` next. `capped` names the repos whose feed the read stopped reading at its page limit: their older entries were not read.\n`open_prs` comes only on a read with no `after`; `unseen` and `moved` come on every read, because a repo can go dark in the middle of a session.",
       "type": "object",
@@ -6482,6 +6572,60 @@
         "Sleep"
       ]
     },
+    "SelfSession": {
+      "description": "One registered Self session stored in the mind.",
+      "type": "object",
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "conversation_id": {
+          "$ref": "#/$defs/Short"
+        },
+        "is_default": {
+          "type": "boolean"
+        },
+        "label": {
+          "$ref": "#/$defs/Label"
+        },
+        "repos": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OrgRepo"
+          }
+        },
+        "rooms": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Short"
+          }
+        },
+        "updated_at": {
+          "type": "string"
+        },
+        "updated_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "updated_by_agent": {
+          "$ref": "#/$defs/Short"
+        },
+        "updated_by_session": {
+          "$ref": "#/$defs/Short"
+        }
+      },
+      "required": [
+        "label",
+        "conversation_id",
+        "is_default",
+        "active",
+        "updated_at",
+        "updated_at_ms",
+        "updated_by_agent",
+        "updated_by_session"
+      ]
+    },
     "Sha": {
       "description": "A git commit id: 7-40 lowercase hex characters.",
       "type": "string",
@@ -6672,6 +6816,67 @@
       "type": "string",
       "maxLength": 200,
       "minLength": 1
+    },
+    "UnregisterSelfOutcome": {
+      "description": "How `UnregisterSelf` ended.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "Unregistered": {
+              "type": "object",
+              "properties": {
+                "label": {
+                  "$ref": "#/$defs/Label"
+                },
+                "receipt_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "label",
+                "receipt_id"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Unregistered"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "AlreadyInactive": {
+              "type": "object",
+              "properties": {
+                "label": {
+                  "$ref": "#/$defs/Label"
+                }
+              },
+              "required": [
+                "label"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "AlreadyInactive"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "Refused": {
+              "$ref": "#/$defs/MindRefusal"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Refused"
+          ]
+        }
+      ]
     },
     "VerdictClaim": {
       "description": "The promise this claim measured, and the report's mutations it ran. An\n`Unproven` claim with a promise is one Soul could not reach.",

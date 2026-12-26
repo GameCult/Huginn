@@ -51,6 +51,7 @@ fn run(env: &[(&str, &str)], args: &[&str], stdin: Option<&str>) -> Run {
         .env_remove("EUREKA_INSTANCE")
         .env_remove("HUGINN_ENDPOINT")
         .env_remove("HUGINN_SESSION")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
         .envs(env.iter().copied())
         .args(args)
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -4364,10 +4365,14 @@ fn huginn_notify_face_and_face_notices_cli_round_trip() {
     let (root, daemon) = mind(vec![vec![campaign(), stewardship()]]);
     let (server, persona_addr) = serve_with_persona(root, daemon);
 
-    // Empty pending list prints `none` on both doors.
+    // Empty pending list prints `none` (and `[]` with --json) on both doors.
     for addr in [server.addr, persona_addr] {
         let empty = at(addr, &["face-notices"], None);
         assert_eq!((empty.code, empty.out.as_str(), empty.err.as_str()), (0, "none\n", ""));
+        let empty_json = at(addr, &["face-notices", "--json"], None);
+        assert_eq!((empty_json.code, empty_json.err.as_str()), (0, ""));
+        let parsed: Value = serde_json::from_str(&empty_json.out).expect("valid JSON array");
+        assert_eq!(parsed, json!([]));
     }
 
     // Escalate a DM follow-up via Door::Persona so Self can answer it.
@@ -4492,13 +4497,21 @@ fn huginn_notify_face_and_face_notices_cli_round_trip() {
     assert_eq!(leak_attempt.code, 1, "{} {}", leak_attempt.out, leak_attempt.err);
     assert!(leak_attempt.out.contains("SelectionInvalid"), "{}", leak_attempt.out);
 
-    // face-notices lists both pending notices on Door::Persona.
+    // face-notices lists both pending notices on Door::Persona (human and --json).
     let listed = at(persona_addr, &["face-notices"], None);
     assert_eq!(listed.code, 0, "{} {}", listed.out, listed.err);
     assert!(listed.out.contains("fn-proactive-1 room=#swarm:gamecult.org"), "{}", listed.out);
     assert!(listed.out.contains("Deployed the fix to staging."), "{}", listed.out);
     assert!(listed.out.contains("fn-dm-reply-1 dm=!dm-private:gamecult.org"), "{}", listed.out);
     assert!(listed.out.contains(&format!("answers={dm_fu_id}")), "{}", listed.out);
+
+    let listed_json = at(persona_addr, &["face-notices", "--json"], None);
+    assert_eq!(listed_json.code, 0, "{} {}", listed_json.out, listed_json.err);
+    let notices: Vec<huginn_mind::FaceNotice> =
+        serde_json::from_str(&listed_json.out).expect("face-notices --json parses as Vec<FaceNotice>");
+    assert_eq!(notices.len(), 2);
+    assert_eq!(notices[0].id.0, "fn-proactive-1");
+    assert_eq!(notices[1].id.0, "fn-dm-reply-1");
 
     // Client-side validation rejects bad inputs with exit 2.
     let oversized = "x".repeat(huginn_mind::FACE_NOTICE_TEXT_MAX + 1);
@@ -4514,4 +4527,258 @@ fn huginn_notify_face_and_face_notices_cli_round_trip() {
         assert_eq!(ran.code, 2, "{bad:?}: {} {}", ran.out, ran.err);
         assert!(ran.err.starts_with("InvalidInput: "), "{bad:?}: {}", ran.err);
     }
+}
+
+#[test]
+fn huginn_self_session_cli_round_trip() {
+    let (root, daemon) = mind(vec![vec![campaign(), stewardship()]]);
+    let (server, persona_addr) = serve_with_persona(root, daemon);
+    let endpoint = format!("rudp://{}", server.addr);
+
+    // Empty listing on Door::Full prints `none` and `[]` with --json.
+    let empty = at(server.addr, &["self-sessions"], None);
+    assert_eq!((empty.code, empty.out.as_str(), empty.err.as_str()), (0, "none\n", ""));
+    let empty_json = at(server.addr, &["self-sessions", "--json"], None);
+    assert_eq!((empty_json.code, empty_json.err.as_str()), (0, ""));
+    assert_eq!(serde_json::from_str::<Value>(&empty_json.out).unwrap(), json!([]));
+
+    // All three verbs are refused NotThisDoor on Door::Persona.
+    for args in [
+        vec![
+            "register-self",
+            "--label",
+            "self-a",
+            "--conversation-id",
+            "conv-a",
+            "--session",
+            "s-1",
+        ],
+        vec!["unregister-self", "--label", "self-a", "--session", "s-1"],
+        vec!["self-sessions"],
+    ] {
+        let refused = at(persona_addr, &args, None);
+        assert_eq!(refused.code, 1, "{args:?}: {} {}", refused.out, refused.err);
+        assert!(refused.out.contains("NotThisDoor"), "{args:?}: {}", refused.out);
+    }
+
+    // Missing both --conversation-id and ANTIGRAVITY_CONVERSATION_ID fails loud (exit 2).
+    let missing_cid = at(server.addr, &["register-self", "--label", "self-a", "--session", "s-1"], None);
+    assert_eq!(missing_cid.code, 2, "{} {}", missing_cid.out, missing_cid.err);
+    assert!(missing_cid.err.contains("ANTIGRAVITY_CONVERSATION_ID"), "{}", missing_cid.err);
+
+    // Register first default session via ANTIGRAVITY_CONVERSATION_ID env fallback.
+    let reg_a = run(
+        &[
+            ("EUREKA_INSTANCE", INSTANCE),
+            ("HUGINN_ENDPOINT", &endpoint),
+            ("ANTIGRAVITY_CONVERSATION_ID", "conv-env-a"),
+        ],
+        &[
+            "register-self",
+            "--label",
+            "self-beta",
+            "--room",
+            "#swarm:gamecult.org",
+            "--repo",
+            REPO,
+            "--default",
+            "--session",
+            "s-1",
+        ],
+        None,
+    );
+    assert_eq!(reg_a.code, 0, "{} {}", reg_a.out, reg_a.err);
+    assert!(
+        reg_a.out.starts_with("Registered self-beta conversation=conv-env-a default=yes receipt="),
+        "{}",
+        reg_a.out
+    );
+
+    // Register second default session with explicit --conversation-id: atomically clears self-beta's default.
+    let reg_b = at(
+        server.addr,
+        &[
+            "register-self",
+            "--label",
+            "self-alpha",
+            "--conversation-id",
+            "conv-explicit-b",
+            "--room",
+            "!dm1:gamecult.org",
+            "--repo",
+            "GameCult/Huginn",
+            "--default",
+            "--session",
+            "s-2",
+        ],
+        None,
+    );
+    assert_eq!(reg_b.code, 0, "{} {}", reg_b.out, reg_b.err);
+    assert!(
+        reg_b
+            .out
+            .starts_with("Registered self-alpha conversation=conv-explicit-b default=yes cleared_default=self-beta receipt="),
+        "{}",
+        reg_b.out
+    );
+
+    // self-sessions --json returns both sorted ascending by label, with only self-alpha default.
+    let listed_json = at(server.addr, &["self-sessions", "--json"], None);
+    assert_eq!(listed_json.code, 0, "{} {}", listed_json.out, listed_json.err);
+    let sessions: Vec<huginn_mind::SelfSession> =
+        serde_json::from_str(&listed_json.out).expect("self-sessions --json parses as Vec<SelfSession>");
+    assert_eq!(sessions.len(), 2);
+    assert_eq!((sessions[0].label.0.as_str(), sessions[0].conversation_id.0.as_str(), sessions[0].is_default), ("self-alpha", "conv-explicit-b", true));
+    assert_eq!((sessions[1].label.0.as_str(), sessions[1].conversation_id.0.as_str(), sessions[1].is_default), ("self-beta", "conv-env-a", false));
+
+    let listed_human = at(server.addr, &["self-sessions"], None);
+    assert_eq!(listed_human.code, 0, "{} {}", listed_human.out, listed_human.err);
+    assert!(listed_human.out.contains("self-alpha conversation=conv-explicit-b default=yes"), "{}", listed_human.out);
+    assert!(listed_human.out.contains("self-beta conversation=conv-env-a default=no"), "{}", listed_human.out);
+
+    // Unregister self-alpha, then confirm AlreadyInactive on second call.
+    let unreg1 = at(server.addr, &["unregister-self", "--label", "self-alpha", "--session", "s-3"], None);
+    assert_eq!(unreg1.code, 0, "{} {}", unreg1.out, unreg1.err);
+    assert!(unreg1.out.starts_with("Unregistered self-alpha receipt="), "{}", unreg1.out);
+
+    let unreg2 = at(server.addr, &["unregister-self", "--label", "self-alpha", "--session", "s-3"], None);
+    assert_eq!((unreg2.code, unreg2.out.as_str()), (0, "AlreadyInactive self-alpha\n"));
+
+    // Only self-beta remains active.
+    let after_json = at(server.addr, &["self-sessions", "--json"], None);
+    let after: Vec<huginn_mind::SelfSession> = serde_json::from_str(&after_json.out).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].label.0, "self-beta");
+
+    // Client-side validation rejects invalid rooms, repos, labels, and conversation ids with exit 2.
+    for bad in [
+        vec!["register-self", "--label", "bad label!", "--conversation-id", "c1", "--session", "s"],
+        vec!["register-self", "--label", "ok", "--conversation-id", "has space", "--session", "s"],
+        vec!["register-self", "--label", "ok", "--conversation-id", "c1", "--room", "not-a-room", "--session", "s"],
+        vec!["register-self", "--label", "ok", "--conversation-id", "c1", "--repo", "not-org-repo", "--session", "s"],
+    ] {
+        let ran = at(server.addr, &bad, None);
+        assert_eq!(ran.code, 2, "{bad:?}: {} {}", ran.out, ran.err);
+        assert!(ran.err.starts_with("InvalidInput: "), "{bad:?}: {}", ran.err);
+    }
+}
+
+#[test]
+fn huginn_face_inbox_cli_filters_and_json() {
+    let (root, daemon) = mind(vec![vec![campaign(), stewardship()]]);
+    let (server, persona_addr) = serve_with_persona(root, daemon);
+
+    // Empty inbox prints `none` and `[]` with --json.
+    let empty = at(server.addr, &["face-inbox"], None);
+    assert_eq!((empty.code, empty.out.as_str(), empty.err.as_str()), (0, "none\n", ""));
+    let empty_json = at(server.addr, &["face-inbox", "--json"], None);
+    assert_eq!((empty_json.code, empty_json.err.as_str()), (0, ""));
+    assert_eq!(serde_json::from_str::<Value>(&empty_json.out).unwrap(), json!([]));
+
+    // 1. Escalate two follow-ups from Face (mind-persona + owner=self-run).
+    for (label, item, why, room_flag, room_val) in [
+        ("esc-open-1", "First open brief.", "Can wait for Self.", "--room", "#swarm:gamecult.org"),
+        ("esc-closed-2", "Will be resolved.", "Done shortly.", "--dm", "!dm-2:gamecult.org"),
+        ("esc-open-3", "Second open brief.", "Also waits.", "--dm", "!dm-3:gamecult.org"),
+    ] {
+        let mut args = vec![
+            "escalate",
+            "--campaign",
+            CAMPAIGN,
+            "--repo",
+            REPO,
+            "--label",
+            label,
+            "--item",
+            item,
+            "--why-it-can-wait",
+            why,
+            room_flag,
+            room_val,
+            "--session",
+            "p-1",
+        ];
+        if room_flag == "--dm" {
+            args.extend(["--heard-from", "@meta:gamecult.org"]);
+        }
+        let ran = at(persona_addr, &args, None);
+        assert_eq!(ran.code, 0, "{label}: {} {}", ran.out, ran.err);
+    }
+
+    // 2. Admit a non-persona follow-up with owner=self-run (agent=self) AND a hands-owned follow-up, plus resolve esc-closed-2.
+    let dir = tempfile::tempdir().unwrap();
+    let batch_file = write(
+        &dir,
+        "extra.json",
+        &json!([
+            {
+                "kind": "follow_up",
+                "value": {
+                    "campaign": CAMPAIGN,
+                    "label": "self-authored",
+                    "source": { "kind": "Campaign", "id": format!("{CAMPAIGN}:campaign:self") },
+                    "repo": REPO,
+                    "locations": [],
+                    "item": "Self filed this for itself.",
+                    "why_it_can_wait": "Later.",
+                    "owner": "self-run"
+                }
+            },
+            {
+                "kind": "follow_up",
+                "value": {
+                    "campaign": CAMPAIGN,
+                    "label": "hands-owned",
+                    "source": { "kind": "Campaign", "id": format!("{CAMPAIGN}:campaign:self") },
+                    "repo": REPO,
+                    "locations": [],
+                    "item": "Owned by hands.",
+                    "why_it_can_wait": "Later.",
+                    "owner": "hands"
+                }
+            },
+            {
+                "kind": "resolution",
+                "value": {
+                    "subject": { "kind": "FollowUp", "id": format!("{CAMPAIGN}:follow_up:esc-closed-2") },
+                    "sequence": 1,
+                    "outcome": { "Recorded": { "reason": "Handled." } },
+                    "rationale": "Resolved in test.",
+                    "resolved_on": "2026-10-10"
+                }
+            }
+        ]),
+    );
+    let admitted = at(
+        server.addr,
+        &["admit", "--faculty", "SelfFaculty", "--agent", "self", "--session", "s-1", &batch_file],
+        None,
+    );
+    assert_eq!(admitted.code, 0, "{} {}", admitted.out, admitted.err);
+
+    // 3. face-inbox --json must include ONLY esc-open-1 and esc-open-3, in ascending ordinal order, with all 10 fields.
+    let inbox_json = at(server.addr, &["face-inbox", "--json"], None);
+    assert_eq!(inbox_json.code, 0, "{} {}", inbox_json.out, inbox_json.err);
+    let items: Vec<Value> = serde_json::from_str(&inbox_json.out).expect("valid JSON array");
+    assert_eq!(items.len(), 2, "only open mind-persona self-run follow-ups: {items:?}");
+    assert_eq!(items[0]["id"], format!("{CAMPAIGN}:follow_up:esc-open-1"));
+    assert_eq!(items[0]["campaign"], CAMPAIGN);
+    assert_eq!(items[0]["label"], "esc-open-1");
+    assert_eq!(items[0]["repo"], REPO);
+    assert_eq!(items[0]["item"], "First open brief.");
+    assert_eq!(items[0]["why_it_can_wait"], "Can wait for Self.");
+    assert!(items[0]["origin"].is_object());
+    assert!(items[0]["admitted_at"].is_string());
+    assert!(items[0]["receipt_id"].is_string());
+
+    assert_eq!(items[1]["id"], format!("{CAMPAIGN}:follow_up:esc-open-3"));
+    assert_eq!(items[1]["label"], "esc-open-3");
+    assert!(items[0]["ordinal"].as_u64().unwrap() < items[1]["ordinal"].as_u64().unwrap());
+
+    // Human output lists both open briefs and excludes resolved/self-authored/hands-owned ones.
+    let inbox_human = at(server.addr, &["face-inbox"], None);
+    assert_eq!(inbox_human.code, 0, "{} {}", inbox_human.out, inbox_human.err);
+    assert!(inbox_human.out.contains("esc-open-1") && inbox_human.out.contains("First open brief."), "{}", inbox_human.out);
+    assert!(inbox_human.out.contains("esc-open-3") && inbox_human.out.contains("Second open brief."), "{}", inbox_human.out);
+    assert!(!inbox_human.out.contains("esc-closed-2") && !inbox_human.out.contains("self-authored") && !inbox_human.out.contains("hands-owned"), "{}", inbox_human.out);
 }

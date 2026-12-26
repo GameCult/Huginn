@@ -265,6 +265,31 @@ impl<S: MindStore, I: IndexSink<S>> Daemon<S, I> {
                 provenance.agent = Short("mind-persona".into());
                 HuginnMindResponse::AckFaceNotices(self.mind.ack_face_notices(&instance, provenance, ids, now))
             }
+            HuginnMindRequest::RegisterSelf {
+                instance,
+                provenance,
+                label,
+                conversation_id,
+                rooms,
+                repos,
+                is_default,
+            } => HuginnMindResponse::RegisterSelf(self.mind.register_self(
+                &instance,
+                provenance,
+                label,
+                conversation_id,
+                rooms,
+                repos,
+                is_default,
+                now,
+            )),
+            HuginnMindRequest::UnregisterSelf { instance, provenance, label } => {
+                HuginnMindResponse::UnregisterSelf(self.mind.unregister_self(&instance, provenance, label, now))
+            }
+            HuginnMindRequest::ListSelfSessions { .. } => match self.mind.list_self_sessions() {
+                Ok(sessions) => HuginnMindResponse::SelfSessions(sessions),
+                Err(refusal) => HuginnMindResponse::Refused(refusal),
+            },
             HuginnMindRequest::View { id, .. } => match self.mind.view(&id) {
                 Ok(view) => HuginnMindResponse::View(view.map(Box::new)),
                 Err(refusal) => HuginnMindResponse::Refused(refusal),
@@ -1653,5 +1678,86 @@ pub(crate) mod tests {
             panic!("PendingFaceNotices must answer on Door::Persona");
         };
         assert!(after.is_empty());
+    }
+
+    #[test]
+    fn self_session_door_isolation_and_round_trip() {
+        use huginn_mind::eureka_pipeline::Label;
+        use huginn_mind::{RegisterSelfOutcome, UnregisterSelfOutcome};
+
+        let (_root, mut daemon) = seeded_wide();
+
+        let reg_a = HuginnMindRequest::RegisterSelf {
+            instance: slug(INSTANCE),
+            provenance: provenance(),
+            label: Label("self-a".into()),
+            conversation_id: Short("conv-a".into()),
+            rooms: vec![Short("#swarm:gamecult.org".into())],
+            repos: vec![OrgRepo("GameCult/Huginn".into())],
+            is_default: true,
+        };
+        let unreg_a = HuginnMindRequest::UnregisterSelf {
+            instance: slug(INSTANCE),
+            provenance: provenance(),
+            label: Label("self-a".into()),
+        };
+        let list = HuginnMindRequest::ListSelfSessions { instance: slug(INSTANCE) };
+
+        // All three SelfSession requests are refused NotThisDoor on Door::Persona.
+        for req in [reg_a.clone(), unreg_a.clone(), list.clone()] {
+            assert_eq!(
+                daemon.handle_at(Door::Persona, req, now()).answered(),
+                HuginnMindResponse::Refused(MindRefusal::NotThisDoor)
+            );
+        }
+
+        // Register on Door::Full succeeds.
+        let r1 = daemon.handle_at(Door::Full, reg_a, now()).answered();
+        assert!(matches!(
+            r1,
+            HuginnMindResponse::RegisterSelf(RegisterSelfOutcome::Registered { cleared_default: None, .. })
+        ), "{r1:?}");
+
+        // Second default clears the first atomically on Door::Full.
+        let reg_b = HuginnMindRequest::RegisterSelf {
+            instance: slug(INSTANCE),
+            provenance: provenance(),
+            label: Label("self-b".into()),
+            conversation_id: Short("conv-b".into()),
+            rooms: vec![],
+            repos: vec![],
+            is_default: true,
+        };
+        let r2 = daemon.handle_at(Door::Full, reg_b, now()).answered();
+        assert!(matches!(
+            r2,
+            HuginnMindResponse::RegisterSelf(RegisterSelfOutcome::Registered {
+                cleared_default: Some(ref cleared),
+                ..
+            }) if cleared.0 == "self-a"
+        ), "{r2:?}");
+
+        // List on Door::Full returns both sorted by label with only self-b default.
+        let HuginnMindResponse::SelfSessions(sessions) = daemon.handle_at(Door::Full, list.clone(), now()).answered() else {
+            panic!("ListSelfSessions must answer on Door::Full");
+        };
+        assert_eq!(sessions.len(), 2);
+        assert_eq!((sessions[0].label.0.as_str(), sessions[0].is_default), ("self-a", false));
+        assert_eq!((sessions[1].label.0.as_str(), sessions[1].is_default), ("self-b", true));
+
+        // Unregister on Door::Full marks inactive; second unregister returns AlreadyInactive.
+        let u1 = daemon.handle_at(Door::Full, unreg_a.clone(), now()).answered();
+        assert!(matches!(u1, HuginnMindResponse::UnregisterSelf(UnregisterSelfOutcome::Unregistered { .. })), "{u1:?}");
+        let u2 = daemon.handle_at(Door::Full, unreg_a, now()).answered();
+        assert_eq!(
+            u2,
+            HuginnMindResponse::UnregisterSelf(UnregisterSelfOutcome::AlreadyInactive { label: Label("self-a".into()) })
+        );
+
+        let HuginnMindResponse::SelfSessions(after) = daemon.handle_at(Door::Full, list, now()).answered() else {
+            panic!("ListSelfSessions must answer on Door::Full");
+        };
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].label.0, "self-b");
     }
 }

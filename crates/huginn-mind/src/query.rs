@@ -47,6 +47,7 @@ use crate::persona::HuginnPersonaEntry;
 use crate::receipt::{HuginnCommitReceipt, PipelineProvenance};
 use crate::refusal::MindRefusal;
 use crate::rows::{SelectionRow, Vocabulary, refuse_values};
+use crate::self_session::HuginnSelfSessionEntry;
 use crate::store::MindStore;
 
 /// What admission recorded about a document when it landed: the receipt that
@@ -417,6 +418,7 @@ impl AdmissionIndex {
             for write in receipt.writes.iter().filter(|write| {
                 write.document_type != HuginnPersonaEntry::TYPE
                     && write.document_type != HuginnFaceNoticeEntry::TYPE
+                    && write.document_type != HuginnSelfSessionEntry::TYPE
             }) {
                 if !identities.insert((write.document_type.clone(), write.document_key.clone())) {
                     return Err(integrity(&write.document_type, &write.document_key, "is written by two receipts"));

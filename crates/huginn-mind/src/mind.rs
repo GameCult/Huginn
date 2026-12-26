@@ -22,6 +22,7 @@ use crate::persona::{HuginnPersonaEntry, persona_receipt_of};
 use crate::query::AdmissionFacts;
 use crate::receipt::HuginnCommitReceipt;
 use crate::refusal::MindRefusal;
+use crate::self_session::HuginnSelfSessionEntry;
 use crate::store::MindStore;
 
 /// The store's record of the schema epoch it was written at, keyed by the
@@ -86,6 +87,7 @@ pub(crate) fn schema_cache() -> Result<CultCache, MindRefusal> {
     cache.register_entry_type::<HuginnCommitReceipt>().map_err(unavailable)?;
     cache.register_entry_type::<HuginnPersonaEntry>().map_err(unavailable)?;
     cache.register_entry_type::<HuginnFaceNoticeEntry>().map_err(unavailable)?;
+    cache.register_entry_type::<HuginnSelfSessionEntry>().map_err(unavailable)?;
     Ok(cache)
 }
 
@@ -94,6 +96,7 @@ fn is_known_type(type_id: &str) -> bool {
         || type_id == HuginnCommitReceipt::TYPE
         || type_id == HuginnPersonaEntry::TYPE
         || type_id == HuginnFaceNoticeEntry::TYPE
+        || type_id == HuginnSelfSessionEntry::TYPE
         || PipelineKind::ALL.iter().any(|kind| kind.type_id() == type_id)
 }
 
