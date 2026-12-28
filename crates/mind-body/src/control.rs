@@ -243,7 +243,7 @@ pub fn read_effective(instance: &Slug) -> Effective {
 }
 
 /// Checks only `<CONTROL_ROOT>/<instance>/control.cc` without consulting `swarm.cc`.
-/// Used by the 1-Mind Hydrogen prototype so Nibu can run while `swarm.cc` holds legacy units.
+/// Used by the 1-Mind Face driver so Nibu can run while `swarm.cc` holds legacy units.
 pub(crate) fn instance_brake_released(instance: &Slug) -> std::result::Result<(), HeldReason> {
     let root = control_root();
     let Ok(path) = control_path(&root, instance) else {

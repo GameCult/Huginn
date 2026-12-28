@@ -1,4 +1,4 @@
-//! `mind-persona-hydrogen`: persistent, sandboxed Hydrogen (`agy`) Persona host driver.
+//! `mind-face`: persistent, sandboxed Face (`agy`) Persona host driver.
 //!
 //! Runs outside `bwrap`, holding `BIFROST_CHAT_KEY_FILE` and `BIFROST_CHAT_ENDPOINT`
 //! on the host, binding a `0600` Unix `mind-chat` gate socket for the sandbox,
@@ -7,7 +7,10 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(unix))]
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -15,7 +18,7 @@ use eureka_pipeline::Slug;
 use eureka_state::HuginnClient;
 use mind_body::chat_gate::Config as GateConfig;
 use mind_body::chat_rudp::{RudpChat, connection_id};
-use mind_body::hydrogen_persona::{
+use mind_body::face_session::{
     BrakeCheck, BwrapSpawner, Config, DEFAULT_DAILY_TURN_CAP, DEFAULT_FLUSH_CEILING,
     DEFAULT_IDLE_FLUSH_S, DEFAULT_MAX_FLUSH_FAILURES, DEFAULT_MOD_BATCH_SIZE,
     DEFAULT_MOD_BATCH_WINDOW_S, DEFAULT_MOD_DAILY_CAP, DEFAULT_MOD_DAILY_TURN_CAP,
@@ -31,7 +34,7 @@ const DEFAULT_MIND_CHAT_BIN: &str = "/opt/gamecult/huginn/current/mind-chat";
 
 const USAGE: &str = "\
 usage:
-  mind-persona-hydrogen [--mode <persona|mod>] [--instance <slug>] [--endpoint <rudp://ip:port>]
+  mind-face [--mode <persona|mod>] [--instance <slug>] [--endpoint <rudp://ip:port>]
     [--state-dir <dir>] [--socket <path>] [--minds <csv>] [--operators <csv>] [--self-sender <mxid>]
     [--model <slug>] [--oauth-file <path>] [--flush-ceiling <tokens>] [--idle-flush-s <secs>]
     [--daily-turns <cap>] [--daily-cap <cap>] [--poll-s <secs>] [--turn-timeout-s <secs>]
@@ -308,7 +311,7 @@ fn parse_args_and_env(
 
     let mode = match mode {
         Some(m) => m,
-        None => lookup("MIND_HYDROGEN_MODE")
+        None => lookup("MIND_FACE_MODE")
             .map(|v| parse_mode(&v))
             .transpose()?
             .unwrap_or(Mode::Persona),
@@ -329,7 +332,7 @@ fn parse_args_and_env(
                 .ok_or_else(|| anyhow!("HUGINN_ENDPOINT or --endpoint is required"))?;
             let addr = parse_rudp_addr("HUGINN_ENDPOINT", &ep)?;
             let session = lookup("HUGINN_SESSION")
-                .unwrap_or_else(|| format!("{}-hydrogen", instance.0));
+                .unwrap_or_else(|| format!("{}-face", instance.0));
             (Some(ep), Some(addr), Some(session))
         }
         Mode::Mod => (None, None, None),
@@ -366,21 +369,21 @@ fn parse_args_and_env(
         .unwrap_or_else(|| format!("@{}:gamecult.org", instance.0));
 
     let model = model
-        .or_else(|| lookup("MIND_HYDROGEN_MODEL"))
+        .or_else(|| lookup("MIND_FACE_MODEL"))
         .unwrap_or_else(|| DEFAULT_MODEL.to_string());
-    let oauth_file = oauth_file.or_else(|| lookup("MIND_HYDROGEN_OAUTH_FILE").map(PathBuf::from));
+    let oauth_file = oauth_file.or_else(|| lookup("MIND_FACE_OAUTH_FILE").map(PathBuf::from));
 
     let flush_ceiling = match flush_ceiling {
         Some(v) => v,
-        None => lookup("MIND_HYDROGEN_FLUSH_CEILING")
-            .map(|v| parse_u64_flag("MIND_HYDROGEN_FLUSH_CEILING", &v))
+        None => lookup("MIND_FACE_FLUSH_CEILING")
+            .map(|v| parse_u64_flag("MIND_FACE_FLUSH_CEILING", &v))
             .transpose()?
             .unwrap_or(DEFAULT_FLUSH_CEILING),
     };
     let idle_flush_s = match idle_flush_s {
         Some(v) => v,
-        None => lookup("MIND_HYDROGEN_IDLE_FLUSH_S")
-            .map(|v| parse_u64_flag("MIND_HYDROGEN_IDLE_FLUSH_S", &v))
+        None => lookup("MIND_FACE_IDLE_FLUSH_S")
+            .map(|v| parse_u64_flag("MIND_FACE_IDLE_FLUSH_S", &v))
             .transpose()?
             .unwrap_or(DEFAULT_IDLE_FLUSH_S),
     };
@@ -390,8 +393,8 @@ fn parse_args_and_env(
     };
     let daily_turn_cap = match daily_turns {
         Some(v) => v,
-        None => lookup("MIND_HYDROGEN_DAILY_TURNS")
-            .map(|v| parse_u32_flag("MIND_HYDROGEN_DAILY_TURNS", &v))
+        None => lookup("MIND_FACE_DAILY_TURNS")
+            .map(|v| parse_u32_flag("MIND_FACE_DAILY_TURNS", &v))
             .transpose()?
             .unwrap_or(default_daily_turns),
     };
@@ -403,20 +406,20 @@ fn parse_args_and_env(
     };
     let poll_s = match poll_s {
         Some(v) => v,
-        None => lookup("MIND_HYDROGEN_POLL_S")
-            .map(|v| parse_u64_flag("MIND_HYDROGEN_POLL_S", &v))
+        None => lookup("MIND_FACE_POLL_S")
+            .map(|v| parse_u64_flag("MIND_FACE_POLL_S", &v))
             .transpose()?
             .unwrap_or(DEFAULT_POLL_S),
     };
     let turn_timeout_s = match turn_timeout_s {
         Some(v) => v,
-        None => lookup("MIND_HYDROGEN_TURN_TIMEOUT_S")
-            .map(|v| parse_u64_flag("MIND_HYDROGEN_TURN_TIMEOUT_S", &v))
+        None => lookup("MIND_FACE_TURN_TIMEOUT_S")
+            .map(|v| parse_u64_flag("MIND_FACE_TURN_TIMEOUT_S", &v))
             .transpose()?
             .unwrap_or(DEFAULT_TURN_TIMEOUT_S),
     };
-    let max_flush_failures = lookup("MIND_HYDROGEN_MAX_FLUSH_FAILURES")
-        .map(|v| parse_u32_flag("MIND_HYDROGEN_MAX_FLUSH_FAILURES", &v))
+    let max_flush_failures = lookup("MIND_FACE_MAX_FLUSH_FAILURES")
+        .map(|v| parse_u32_flag("MIND_FACE_MAX_FLUSH_FAILURES", &v))
         .transpose()?
         .unwrap_or(DEFAULT_MAX_FLUSH_FAILURES);
 
@@ -464,7 +467,7 @@ fn parse_args_and_env(
         },
     };
     let mind_chat_bin = mind_chat_bin
-        .or_else(|| lookup("MIND_HYDROGEN_MIND_CHAT_BIN").map(PathBuf::from))
+        .or_else(|| lookup("MIND_FACE_MIND_CHAT_BIN").map(PathBuf::from))
         .or_else(|| (mode == Mode::Mod).then(|| PathBuf::from(DEFAULT_MIND_CHAT_BIN)));
 
     if mode == Mode::Mod {
@@ -488,7 +491,7 @@ fn parse_args_and_env(
     }
 
     let huginn_bin = huginn_bin
-        .or_else(|| lookup("MIND_HYDROGEN_HUGINN_BIN").map(PathBuf::from))
+        .or_else(|| lookup("MIND_FACE_HUGINN_BIN").map(PathBuf::from))
         .unwrap_or_else(|| {
             let preferred = Path::new(DEFAULT_HUGINN_BIN);
             if preferred.exists() {
@@ -498,10 +501,10 @@ fn parse_args_and_env(
             }
         });
     let bwrap_bin = bwrap_bin
-        .or_else(|| lookup("MIND_HYDROGEN_BWRAP_BIN").map(PathBuf::from))
+        .or_else(|| lookup("MIND_FACE_BWRAP_BIN").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("/usr/bin/bwrap"));
     let agy_program = agy_bin
-        .or_else(|| lookup("MIND_HYDROGEN_AGY_BIN"))
+        .or_else(|| lookup("MIND_FACE_AGY_BIN"))
         .unwrap_or_else(|| "agy".to_string());
     let path_env = match mode {
         Mode::Persona => lookup("PATH")
@@ -656,7 +659,7 @@ fn main() {
             println!("{outcome}");
         }
         Err(err) => {
-            eprintln!("mind-persona-hydrogen: {err:#}");
+            eprintln!("mind-face: {err:#}");
             std::process::exit(1);
         }
     }
@@ -682,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_defaults_and_hydrogen_model_without_legacy_model_var() {
+    fn parses_defaults_and_helium_model_without_legacy_model_var() {
         let parsed = parse_args_and_env(&[], &base_env).unwrap();
         assert_eq!(parsed.driver.instance.0, "nibu");
         assert_eq!(parsed.driver.model, DEFAULT_MODEL);
@@ -701,19 +704,19 @@ mod tests {
     #[test]
     fn env_and_cli_overrides_apply_and_reject_invalid_inputs() {
         let custom_env = |key: &str| match key {
-            "MIND_HYDROGEN_MODEL" => Some("gemini-4-hydrogen-high".into()),
-            "MIND_HYDROGEN_OAUTH_FILE" => Some("/run/cred/agy-oauth".into()),
-            "MIND_HYDROGEN_FLUSH_CEILING" => Some("150000".into()),
-            "MIND_HYDROGEN_IDLE_FLUSH_S" => Some("3600".into()),
-            "MIND_HYDROGEN_DAILY_TURNS" => Some("45".into()),
+            "MIND_FACE_MODEL" => Some("gemini-helium-high".into()),
+            "MIND_FACE_OAUTH_FILE" => Some("/run/cred/agy-oauth".into()),
+            "MIND_FACE_FLUSH_CEILING" => Some("150000".into()),
+            "MIND_FACE_IDLE_FLUSH_S" => Some("3600".into()),
+            "MIND_FACE_DAILY_TURNS" => Some("45".into()),
             "MIND_CHAT_DAILY_CAP" => Some("20".into()),
-            "MIND_HYDROGEN_POLL_S" => Some("2".into()),
-            "MIND_HYDROGEN_TURN_TIMEOUT_S" => Some("120".into()),
+            "MIND_FACE_POLL_S" => Some("2".into()),
+            "MIND_FACE_TURN_TIMEOUT_S" => Some("120".into()),
             "MIND_CHAT_SOCKET" => Some("/tmp/custom/gate.sock".into()),
             other => base_env(other),
         };
         let parsed = parse_args_and_env(&[], &custom_env).unwrap();
-        assert_eq!(parsed.driver.model, "gemini-4-hydrogen-high");
+        assert_eq!(parsed.driver.model, "gemini-helium-high");
         assert_eq!(
             parsed.driver.oauth_file,
             Some(PathBuf::from("/run/cred/agy-oauth"))
@@ -729,12 +732,12 @@ mod tests {
         // CLI overrides win over env.
         let cli_args = vec![
             "--model".into(),
-            "gemini-4-hydrogen-low".into(),
+            "gemini-helium-low".into(),
             "--daily-turns".into(),
             "10".into(),
         ];
         let over = parse_args_and_env(&cli_args, &custom_env).unwrap();
-        assert_eq!(over.driver.model, "gemini-4-hydrogen-low");
+        assert_eq!(over.driver.model, "gemini-helium-low");
         assert_eq!(over.driver.daily_turn_cap, 10);
 
         // Missing BIFROST_CHAT_KEY_FILE fails loudly.
@@ -754,11 +757,11 @@ mod tests {
         let legacy_env = |key: &str| match key {
             "MIND_PERSONA_MODEL" => Some("legacy-4stage-model".into()),
             "RUNTIME_DIRECTORY" => None,
-            "MIND_HYDROGEN_MAX_FLUSH_FAILURES" => Some("5".into()),
+            "MIND_FACE_MAX_FLUSH_FAILURES" => Some("5".into()),
             "HUGINN_SESSION" => Some("custom-session".into()),
-            "MIND_HYDROGEN_HUGINN_BIN" => Some("/custom/huginn".into()),
-            "MIND_HYDROGEN_BWRAP_BIN" => Some("/custom/bwrap".into()),
-            "MIND_HYDROGEN_AGY_BIN" => Some("custom-agy".into()),
+            "MIND_FACE_HUGINN_BIN" => Some("/custom/huginn".into()),
+            "MIND_FACE_BWRAP_BIN" => Some("/custom/bwrap".into()),
+            "MIND_FACE_AGY_BIN" => Some("custom-agy".into()),
             "PATH" => Some("/usr/bin".into()),
             other => base_env(other),
         };
@@ -869,7 +872,7 @@ mod tests {
     fn mod_mode_parsing_defaults_overrides_and_fail_fast_checks() {
         let mod_env = |key: &str| match key {
             "EUREKA_INSTANCE" => Some("void".into()),
-            "MIND_HYDROGEN_MODE" => Some("mod".into()),
+            "MIND_FACE_MODE" => Some("mod".into()),
             "MIND_MOD_ROOMS" => Some("#public:gamecult.org, #lounge:gamecult.org".into()),
             "MIND_MOD_AUDIT_ROOM" => Some(" #operator:gamecult.org ".into()),
             "MIND_MOD_PROTECTED_USERS" => Some("@trusted:gamecult.org".into()),

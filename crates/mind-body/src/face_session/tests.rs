@@ -308,7 +308,7 @@ fn test_config(dir: &Path) -> Config {
         state_dir: dir.join("state"),
         socket_path: dir.join("sock").join("gate.sock"),
         huginn_endpoint: Some("rudp://10.77.0.1:18878".into()),
-        huginn_session: Some("nibu-hydrogen".into()),
+        huginn_session: Some("nibu-face".into()),
         mind_chat_bin: None,
         mod_rooms: Vec::new(),
         mod_prompt_file: None,
@@ -371,7 +371,7 @@ fn delivery(
 }
 
 #[test]
-fn hydrogen_driver_bootstrap_resume_and_waking_batch() {
+fn face_driver_bootstrap_resume_and_waking_batch() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
     let t0_s = 1_765_000_000_i64;
@@ -468,7 +468,7 @@ fn hydrogen_driver_bootstrap_resume_and_waking_batch() {
     spawner.push_child(ScriptedChild {
         turns: VecDeque::from([ScriptedTurn {
             lines: vec![
-                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-1","init":{"model":"gemini-4-hydrogen-medium"}}"#.into()),
+                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-1","init":{"model":"gemini-helium-medium"}}"#.into()),
                 ChildRead::Line(r#"{"event":"result","result":{"conversation_id":"cid-1","status":"ERROR"}}"#.into()),
             ],
             on_write: None,
@@ -486,7 +486,7 @@ fn hydrogen_driver_bootstrap_resume_and_waking_batch() {
     spawner.push_child(ScriptedChild {
         turns: VecDeque::from([ScriptedTurn {
             lines: vec![
-                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-1","init":{"model":"gemini-4-hydrogen-medium"}}"#.into()),
+                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-1","init":{"model":"gemini-helium-medium"}}"#.into()),
                 ChildRead::Line(
                     r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":100,"cache_read_tokens":50,"output_tokens":20}}}"#
                         .into(),
@@ -611,11 +611,11 @@ fn hydrogen_driver_bootstrap_resume_and_waking_batch() {
 }
 
 #[test]
-fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
+fn face_driver_context_occupancy_and_flush_and_clear() {
     // 1. Stream-json parser rules (real agy 1.5.26 nested wire envelope).
     assert_eq!(
         parse_stream_line(
-            r#"{"event":"init","conversation_id":"ed3662fa-b3af-4ba8-ab5c-452aca5bf18c","init":{"model":"gemini-4-hydrogen-medium","cwd":"/home/gamecultadmin","permission_mode":"always-proceed"}}"#
+            r#"{"event":"init","conversation_id":"ed3662fa-b3af-4ba8-ab5c-452aca5bf18c","init":{"model":"gemini-helium-medium","cwd":"/home/gamecultadmin","permission_mode":"always-proceed"}}"#
         ),
         StreamEvent::Init {
             conversation_id: "ed3662fa-b3af-4ba8-ab5c-452aca5bf18c".into()
@@ -764,7 +764,7 @@ fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
         turns: VecDeque::from([
             ScriptedTurn {
                 lines: vec![
-                    ChildRead::Line(r#"{"event":"init","conversation_id":"c-ceiling","init":{"model":"gemini-4-hydrogen-medium"}}"#.into()),
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"c-ceiling","init":{"model":"gemini-helium-medium"}}"#.into()),
                     ChildRead::Line(
                         r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":100000,"cache_read_tokens":50000,"output_tokens":5000}}}"#
                             .into(),
@@ -788,7 +788,7 @@ fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
     spawner.push_child(ScriptedChild {
         turns: VecDeque::from([ScriptedTurn {
             lines: vec![
-                ChildRead::Line(r#"{"event":"init","conversation_id":"c-reseeded","init":{"model":"gemini-4-hydrogen-medium"}}"#.into()),
+                ChildRead::Line(r#"{"event":"init","conversation_id":"c-reseeded","init":{"model":"gemini-helium-medium"}}"#.into()),
                 ChildRead::Line(
                     r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"user_input","subagent_info":null}}"#
                         .into(),
@@ -878,7 +878,7 @@ fn hydrogen_driver_context_occupancy_and_flush_and_clear() {
 }
 
 #[test]
-fn hydrogen_driver_daily_turn_cap_brake_isolation_and_sigterm() {
+fn face_driver_daily_turn_cap_brake_isolation_and_sigterm() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config(dir.path());
     cfg.daily_turn_cap = 1;
@@ -938,7 +938,7 @@ fn hydrogen_driver_daily_turn_cap_brake_isolation_and_sigterm() {
         turns: VecDeque::from([
             ScriptedTurn {
                 lines: vec![
-                    ChildRead::Line(r#"{"event":"init","conversation_id":"c-cap","init":{"model":"gemini-4-hydrogen-medium"}}"#.into()),
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"c-cap","init":{"model":"gemini-helium-medium"}}"#.into()),
                     ChildRead::Line(
                         r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":155000,"cache_read_tokens":0,"output_tokens":0}}}"#
                             .into(),
@@ -1065,7 +1065,7 @@ fn hydrogen_driver_daily_turn_cap_brake_isolation_and_sigterm() {
 }
 
 #[test]
-fn hydrogen_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
+fn face_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
     let dir = tempfile::tempdir().unwrap();
     let state_dir = dir.path().join("state");
     let socket_dir = dir.path().join("sock");
@@ -1100,7 +1100,7 @@ fn hydrogen_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
         mode: Mode::Persona,
         instance: Slug("nibu".into()),
         huginn_endpoint: Some("rudp://10.77.0.1:18878".into()),
-        huginn_session: Some("nibu-hydrogen".into()),
+        huginn_session: Some("nibu-face".into()),
         mind_chat_bin: None,
         model: DEFAULT_MODEL.into(),
         conversation_id: Some("conv-42".into()),
@@ -1126,6 +1126,14 @@ fn hydrogen_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
     assert!(
         argv.windows(3)
             .any(|w| w == ["--ro-bind", "/opt/gamecult/huginn", "/opt/gamecult/huginn"])
+    );
+    assert!(
+        argv.windows(3)
+            .any(|w| w == ["--ro-bind-try", "/opt/commons/opt/dotnet", "/opt/commons/opt/dotnet"])
+    );
+    assert!(
+        argv.windows(3)
+            .any(|w| w == ["--ro-bind-try", "/opt/rust", "/opt/rust"])
     );
     assert!(pos("/etc/gamecult").unwrap() > pos("/etc").unwrap());
     assert!(pos("/run/mind-chat").unwrap() > pos("/run").unwrap());
@@ -1193,7 +1201,7 @@ fn hydrogen_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
         let script = dir.path().join("fake-agy.sh");
         fs::write(
             &script,
-            "#!/bin/sh\nIFS= read -r line || exit 1\nprintf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"real-sh-cid\",\"init\":{\"model\":\"gemini-4-hydrogen-medium\"}}'\nprintf '%s\\n' '{\"event\":\"step_update\",\"step_update\":{\"state\":\"DONE\",\"step_type\":\"agent_response\",\"subagent_info\":null,\"usage\":{\"input_tokens\":50,\"cache_read_tokens\":10,\"output_tokens\":5}}}'\nprintf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"real-sh-cid\",\"status\":\"SUCCESS\"}}'\n",
+            "#!/bin/sh\nIFS= read -r line || exit 1\nprintf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"real-sh-cid\",\"init\":{\"model\":\"gemini-helium-medium\"}}'\nprintf '%s\\n' '{\"event\":\"step_update\",\"step_update\":{\"state\":\"DONE\",\"step_type\":\"agent_response\",\"subagent_info\":null,\"usage\":{\"input_tokens\":50,\"cache_read_tokens\":10,\"output_tokens\":5}}}'\nprintf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"real-sh-cid\",\"status\":\"SUCCESS\"}}'\n",
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1296,7 +1304,7 @@ fn hydrogen_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
 }
 
 #[test]
-fn hydrogen_driver_oauth_mtime_seed_source_and_turn_recovery_edge_cases() {
+fn face_driver_oauth_mtime_seed_source_and_turn_recovery_edge_cases() {
     use std::time::{Duration as StdDuration, SystemTime};
 
     // 1. Outcome::fmt variants and SystemClock::sleep.
@@ -1448,7 +1456,7 @@ fn hydrogen_driver_oauth_mtime_seed_source_and_turn_recovery_edge_cases() {
 }
 
 #[test]
-fn hydrogen_driver_stop_ladder_stewardship_cache_and_event_cap() {
+fn face_driver_stop_ladder_stewardship_cache_and_event_cap() {
     use std::cell::Cell as StdCell;
     use cultnet_rs::Selection;
     use eureka_pipeline::PipelineDocument;
@@ -1653,7 +1661,7 @@ fn hydrogen_driver_stop_ladder_stewardship_cache_and_event_cap() {
 }
 
 #[test]
-fn hydrogen_driver_resume_failure_ladder_and_flush_failure_bounds() {
+fn face_driver_resume_failure_ladder_and_flush_failure_bounds() {
     // 1. Live-child failure + resumed failures WITH saw_init do not reset conversation_id;
     //    only MAX_RESUME_FAILURES_BEFORE_RESET (3) resumed failures without init clear it.
     let dir = tempfile::tempdir().unwrap();
@@ -1755,7 +1763,7 @@ fn hydrogen_driver_resume_failure_ladder_and_flush_failure_bounds() {
         turns: VecDeque::from([
             ScriptedTurn {
                 lines: vec![
-                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-fresh","init":{"model":"gemini-4-hydrogen-medium"}}"#.into()),
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-fresh","init":{"model":"gemini-helium-medium"}}"#.into()),
                     ChildRead::Line(
                         r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":160000,"cache_read_tokens":0,"output_tokens":0}}}"#
                             .into(),
@@ -1869,7 +1877,7 @@ fn bwrap_spawner_writes_stdin_closes_eof_and_signals_process_group() {
         mode: Mode::Persona,
         instance: Slug("nibu".into()),
         huginn_endpoint: Some("rudp://10.77.0.1:18878".into()),
-        huginn_session: Some("nibu-hydrogen".into()),
+        huginn_session: Some("nibu-face".into()),
         mind_chat_bin: None,
         model: DEFAULT_MODEL.into(),
         conversation_id: None,
@@ -1906,7 +1914,7 @@ fn bwrap_spawner_writes_stdin_closes_eof_and_signals_process_group() {
 }
 
 #[test]
-fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
+fn face_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
     let t0_s = 1_766_100_000_i64;
@@ -2073,7 +2081,7 @@ fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
         turns: VecDeque::from([
             ScriptedTurn {
                 lines: vec![
-                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-s1","init":{"model":"gemini-4-hydrogen-medium"}}"#.into()),
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-s1","init":{"model":"gemini-helium-medium"}}"#.into()),
                     ChildRead::Line(
                         r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":155000,"cache_read_tokens":0,"output_tokens":0}}}"#
                             .into(),
@@ -2170,7 +2178,7 @@ fn hydrogen_driver_failed_waking_and_flush_turns_do_not_mark_client_shown() {
 }
 
 #[test]
-fn hydrogen_driver_open_floor_does_not_wake_on_public_human_chatter_or_other_mind_tag() {
+fn face_driver_open_floor_does_not_wake_on_public_human_chatter_or_other_mind_tag() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
     let t0_s = 1_766_200_000_i64;
@@ -2271,7 +2279,7 @@ fn hydrogen_driver_open_floor_does_not_wake_on_public_human_chatter_or_other_min
 }
 
 #[test]
-fn hydrogen_driver_persists_session_before_ack_on_success_at_flush_ceiling() {
+fn face_driver_persists_session_before_ack_on_success_at_flush_ceiling() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
     let t0_s = 1_766_300_000_i64;
@@ -2335,7 +2343,7 @@ fn hydrogen_driver_persists_session_before_ack_on_success_at_flush_ceiling() {
         turns: VecDeque::from([
             ScriptedTurn {
                 lines: vec![
-                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-ack","init":{"model":"gemini-4-hydrogen-medium"}}"#.into()),
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-ack","init":{"model":"gemini-helium-medium"}}"#.into()),
                     ChildRead::Line(
                         r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":155000,"cache_read_tokens":0,"output_tokens":0}}}"#
                             .into(),
@@ -2377,13 +2385,13 @@ fn hydrogen_driver_persists_session_before_ack_on_success_at_flush_ceiling() {
 }
 
 #[test]
-fn hydrogen_driver_bwrap_args_derives_socket_name_and_dir_from_socket_path() {
+fn face_driver_bwrap_args_derives_socket_name_and_dir_from_socket_path() {
     let dir = tempfile::tempdir().unwrap();
     let custom_spec = SandboxSpec {
         mode: Mode::Persona,
         instance: Slug("nibu".into()),
         huginn_endpoint: Some("rudp://10.77.0.1:18878".into()),
-        huginn_session: Some("nibu-hydrogen".into()),
+        huginn_session: Some("nibu-face".into()),
         mind_chat_bin: None,
         model: DEFAULT_MODEL.into(),
         conversation_id: None,
@@ -2537,6 +2545,10 @@ fn mod_mode_bwrap_args_isolates_huginn_and_mounts_single_mind_chat_binary() {
     assert!(
         !argv.iter().any(|a| a == "/opt/gamecult/huginn"),
         "mod sandbox must omit /opt/gamecult/huginn bind: {argv:?}"
+    );
+    assert!(
+        !argv.iter().any(|a| a == "/opt/commons/opt/dotnet" || a == "/opt/rust"),
+        "mod sandbox must omit dotnet/rust binds: {argv:?}"
     );
     assert!(
         !argv.iter().any(|a| a == "HUGINN_ENDPOINT" || a == "HUGINN_SESSION"),

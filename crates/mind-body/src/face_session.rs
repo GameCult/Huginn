@@ -1,4 +1,4 @@
-//! Host driver for one persistent, sandboxed Hydrogen (`agy`) Persona session.
+//! Host driver for one persistent, sandboxed Face (`agy`) Persona session.
 //!
 //! Runs on the host outside `bwrap`, sharing one `Arc<Mutex<chat_gate::Engine<C>>>`
 //! with the `0600` Unix gate socket (`MIND_CHAT_SOCKET`), keeping
@@ -38,8 +38,8 @@ pub enum Mode {
     Mod,
 }
 
-/// Default Hydrogen model slug (never falls back to legacy persona model vars).
-pub const DEFAULT_MODEL: &str = "gemini-4-hydrogen-medium";
+/// Default Face model slug (never falls back to legacy persona model vars).
+pub const DEFAULT_MODEL: &str = "gemini-helium-medium";
 /// Default context occupancy ceiling (tokens) triggering host flush-and-clear.
 pub const DEFAULT_FLUSH_CEILING: u64 = 155_000;
 /// Default idle duration (seconds) after a turn before host flush-and-clear.
@@ -62,7 +62,7 @@ pub const DEFAULT_MOD_DAILY_CAP: u32 = 20;
 pub const DEFAULT_MOD_DAILY_TURN_CAP: u32 = 500;
 
 /// Persisted session state file inside `state_dir`.
-pub const SESSION_FILE: &str = "hydrogen-session.json";
+pub const SESSION_FILE: &str = "face-session.json";
 /// Fixed socket path visible inside `bwrap`.
 pub const SANDBOX_CHAT_SOCKET: &str = "/run/mind-chat/gate.sock";
 /// Fixed home directory visible inside `bwrap`.
@@ -142,7 +142,7 @@ pub struct DailyTurns {
     pub count: u32,
 }
 
-/// Host-persisted session metadata (`<state_dir>/hydrogen-session.json`).
+/// Host-persisted session metadata (`<state_dir>/face-session.json`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionState {
     pub instance: String,
@@ -362,6 +362,12 @@ pub fn bwrap_args(spec: &SandboxSpec) -> Vec<String> {
             "--ro-bind".into(),
             "/opt/gamecult/huginn".into(),
             "/opt/gamecult/huginn".into(),
+            "--ro-bind-try".into(),
+            "/opt/commons/opt/dotnet".into(),
+            "/opt/commons/opt/dotnet".into(),
+            "--ro-bind-try".into(),
+            "/opt/rust".into(),
+            "/opt/rust".into(),
         ]);
     }
     args.extend([
@@ -608,7 +614,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
         let pending = match pending_res {
             Ok(pending) => pending,
             Err(err) => {
-                eprintln!("mind-persona-hydrogen: mouth pending failed: {err:#}");
+                eprintln!("mind-face: mouth pending failed: {err:#}");
                 sleep_poll(organs.clock, config.poll_s, stop);
                 continue;
             }
@@ -633,7 +639,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                     .lock()
                     .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
                 if let Err(err) = guard.ack_through(max_seq) {
-                    eprintln!("mind-persona-hydrogen: ack_through({max_seq}) failed: {err:#}");
+                    eprintln!("mind-face: ack_through({max_seq}) failed: {err:#}");
                 }
             }
         } else {
@@ -674,7 +680,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                                 }
                             }
                             Err(err) => {
-                                eprintln!("mind-persona-hydrogen: non-watched ack failed: {err:#}");
+                                eprintln!("mind-face: non-watched ack failed: {err:#}");
                             }
                         }
                         sleep_poll(organs.clock, config.poll_s, stop);
@@ -735,7 +741,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                     let (names, repos) = match resolve_stewardships(organs.mind, &mut stewardship_cache, organs.clock.now()) {
                         Ok(pair) => pair,
                         Err(err) => {
-                            eprintln!("mind-persona-hydrogen: stewardships_of failed: {err:#}");
+                            eprintln!("mind-face: stewardships_of failed: {err:#}");
                             sleep_poll(organs.clock, config.poll_s, stop);
                             continue;
                         }
@@ -771,7 +777,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                                 }
                             }
                             Err(err) => {
-                                eprintln!("mind-persona-hydrogen: non-waking ack failed: {err:#}");
+                                eprintln!("mind-face: non-waking ack failed: {err:#}");
                             }
                         }
                     } else {
@@ -811,10 +817,10 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                         match mind.ack_face_notices(&ids, session_label) {
                             Ok(AckFaceNoticesOutcome::Acked { .. }) => {}
                             Ok(AckFaceNoticesOutcome::Refused(refusal)) => {
-                                eprintln!("mind-persona-hydrogen: retry ack_face_notices refused: {refusal:?}");
+                                eprintln!("mind-face: retry ack_face_notices refused: {refusal:?}");
                             }
                             Err(err) => {
-                                eprintln!("mind-persona-hydrogen: retry ack_face_notices failed: {err:#}");
+                                eprintln!("mind-face: retry ack_face_notices failed: {err:#}");
                             }
                         }
                     }
@@ -825,7 +831,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                             let today = utc_day(now_ms);
                             if notice_cap_logged_day.as_deref() != Some(today.as_str()) {
                                 eprintln!(
-                                    "mind-persona-hydrogen: daily turn cap ({}) reached; deferring {} pending face notice(s) until next UTC day",
+                                    "mind-face: daily turn cap ({}) reached; deferring {} pending face notice(s) until next UTC day",
                                     config.daily_turn_cap,
                                     fresh.len()
                                 );
@@ -867,7 +873,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    eprintln!("mind-persona-hydrogen: pending_face_notices failed: {err:#}");
+                    eprintln!("mind-face: pending_face_notices failed: {err:#}");
                 }
             }
         }
@@ -891,7 +897,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                     Mode::Mod => format_mod_bootstrap_prompt(&seed_text, batch_text_ref),
                 },
                 Err(err) => {
-                    eprintln!("mind-persona-hydrogen: seed failed: {err:#}");
+                    eprintln!("mind-face: seed failed: {err:#}");
                     sleep_poll(organs.clock, config.poll_s, stop);
                     continue;
                 }
@@ -906,7 +912,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
             match organs.spawner.spawn(&spec) {
                 Ok(spawned) => child = Some(spawned),
                 Err(err) => {
-                    eprintln!("mind-persona-hydrogen: failed to spawn agy: {err:#}");
+                    eprintln!("mind-face: failed to spawn agy: {err:#}");
                     sleep_poll(organs.clock, config.poll_s, stop);
                     continue;
                 }
@@ -987,7 +993,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                                 .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
                             if let Err(err) = guard.ack_through(batch_max_seq) {
                                 eprintln!(
-                                    "mind-persona-hydrogen: ack_through({batch_max_seq}) failed: {err:#}"
+                                    "mind-face: ack_through({batch_max_seq}) failed: {err:#}"
                                 );
                             }
                         }
@@ -1009,10 +1015,10 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                             match mind.ack_face_notices(&notice_ids, session_label) {
                                 Ok(AckFaceNoticesOutcome::Acked { .. }) => {}
                                 Ok(AckFaceNoticesOutcome::Refused(refusal)) => {
-                                    eprintln!("mind-persona-hydrogen: ack_face_notices refused: {refusal:?}");
+                                    eprintln!("mind-face: ack_face_notices refused: {refusal:?}");
                                 }
                                 Err(err) => {
-                                    eprintln!("mind-persona-hydrogen: ack_face_notices failed: {err:#}");
+                                    eprintln!("mind-face: ack_face_notices failed: {err:#}");
                                 }
                             }
                         }
@@ -1042,7 +1048,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                 return Ok(Outcome::Dead(reason));
             }
             TurnOutcome::Failed { saw_init, reason } => {
-                eprintln!("mind-persona-hydrogen: turn failed ({reason})");
+                eprintln!("mind-face: turn failed ({reason})");
                 stop_child(&mut child, organs.clock);
                 discard_client_shown(organs.engine)?;
                 if resumed_start && !saw_init {
@@ -1102,7 +1108,7 @@ fn maybe_flush<C: Chat>(
         match organs.spawner.spawn(&spec) {
             Ok(spawned) => *child = Some(spawned),
             Err(err) => {
-                eprintln!("mind-persona-hydrogen: flush spawn failed: {err:#}");
+                eprintln!("mind-face: flush spawn failed: {err:#}");
                 session.flush_failures = session.flush_failures.saturating_add(1);
                 if session.flush_failures >= config.max_flush_failures {
                     clear_session_fields(session);
@@ -1134,7 +1140,7 @@ fn maybe_flush<C: Chat>(
         TurnOutcome::Stopped => Ok(Some(Outcome::Stopped)),
         TurnOutcome::Dead(reason) => Ok(Some(Outcome::Dead(reason))),
         TurnOutcome::Failed { reason, .. } => {
-            eprintln!("mind-persona-hydrogen: flush turn failed ({reason})");
+            eprintln!("mind-face: flush turn failed ({reason})");
             stop_child(child, organs.clock);
             discard_client_shown(organs.engine)?;
             session.flush_failures = session.flush_failures.saturating_add(1);
@@ -1224,11 +1230,11 @@ fn run_turn<C: Chat>(
                     if success {
                         match last_usage {
                             Some((input, cache_read, output)) => eprintln!(
-                                "mind-persona-hydrogen: turn ok context={} input={input} cache_read={cache_read} output={output}",
+                                "mind-face: turn ok context={} input={input} cache_read={cache_read} output={output}",
                                 session.context_tokens
                             ),
                             None => eprintln!(
-                                "mind-persona-hydrogen: turn ok context={} step_usage=none",
+                                "mind-face: turn ok context={} step_usage=none",
                                 session.context_tokens
                             ),
                         }
@@ -1462,7 +1468,7 @@ fn load_or_init_session(path: &Path, instance: &Slug, now_ms: u64) -> Result<Ses
             .with_context(|| format!("failed to parse {}", path.display()))?;
         ensure!(
             loaded.instance == instance.0,
-            "hydrogen session belongs to instance {}, not {}",
+            "face session belongs to instance {}, not {}",
             loaded.instance,
             instance.0
         );
@@ -1537,7 +1543,7 @@ fn notice_ack_session(config: &Config) -> &str {
         .huginn_session
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("hydrogen-persona")
+        .unwrap_or("mind-face")
 }
 
 fn daily_turns_used(session: &SessionState, now_ms: u64) -> u32 {
@@ -1581,7 +1587,7 @@ fn resolve_stewardships(
         }
         Err(err) => {
             if let Some((_, names, repos)) = cache {
-                eprintln!("mind-persona-hydrogen: stewardship refresh failed, using cached table: {err:#}");
+                eprintln!("mind-face: stewardship refresh failed, using cached table: {err:#}");
                 Ok((names.clone(), repos.clone()))
             } else {
                 Err(err)

@@ -1,9 +1,9 @@
-//! Subprocess boundary checks for `mind-persona-hydrogen` and `mind-chat` over `MIND_CHAT_SOCKET`.
+//! Subprocess boundary checks for `mind-face` and `mind-chat` over `MIND_CHAT_SOCKET`.
 
 use std::process::{Command, Output};
 
 fn run_bin(envs: &[(&str, &str)], args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_mind-persona-hydrogen"))
+    Command::new(env!("CARGO_BIN_EXE_mind-face"))
         .args(args)
         .env_clear()
         .envs(envs.iter().copied())
@@ -16,7 +16,7 @@ fn text(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn mind_persona_hydrogen_binary_usage_and_misconfigured_exit() {
+fn mind_face_binary_usage_and_misconfigured_exit() {
     for help in [&["--help"][..], &["-h"][..], &["help"][..]] {
         let out = run_bin(&[], help);
         assert_eq!(out.status.code(), Some(0), "{help:?}: {}", text(&out.stderr));
@@ -73,7 +73,7 @@ fn fake_agy_script_invokes_real_mind_chat_over_gate_socket() {
     };
     use mind_body::chat_gate::Config as GateConfig;
     use mind_body::control::HeldReason;
-    use mind_body::hydrogen_persona::{
+    use mind_body::face_session::{
         AgyChild, AgySpawner, BrakeCheck, ChildRead, ChildStop, Clock, Config,
         DEFAULT_MOD_BATCH_SIZE, DEFAULT_MOD_BATCH_WINDOW_S, DEFAULT_MODEL, Mode, Outcome,
         SANDBOX_PATH, SandboxSpec, SeedSource, SessionState, SESSION_FILE, serve_and_run,
@@ -219,7 +219,7 @@ fn fake_agy_script_invokes_real_mind_chat_over_gate_socket() {
     let script = dir.path().join("fake-agy.sh");
     fs::write(
         &script,
-        "#!/bin/sh\nset -e\nIFS= read -r line\n\"$MIND_CHAT_BIN\" status >\"$CHAT_OUT\"\n\"$MIND_CHAT_BIN\" say --room '#swarm:gamecult.org' --text 'hello via mind-chat' >>\"$CHAT_OUT\"\nprintf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"bin-cid-1\",\"init\":{\"model\":\"gemini-4-hydrogen-medium\"}}'\nprintf '%s\\n' '{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"bin-cid-1\",\"step_index\":1,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"subagent_info\":null,\"usage\":{\"input_tokens\":10,\"cache_read_tokens\":20,\"output_tokens\":3}}}'\nprintf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"bin-cid-1\",\"status\":\"SUCCESS\"}}'\n",
+        "#!/bin/sh\nset -e\nIFS= read -r line\n\"$MIND_CHAT_BIN\" status >\"$CHAT_OUT\"\n\"$MIND_CHAT_BIN\" say --room '#swarm:gamecult.org' --text 'hello via mind-chat' >>\"$CHAT_OUT\"\nprintf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"bin-cid-1\",\"init\":{\"model\":\"gemini-helium-medium\"}}'\nprintf '%s\\n' '{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"bin-cid-1\",\"step_index\":1,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"subagent_info\":null,\"usage\":{\"input_tokens\":10,\"cache_read_tokens\":20,\"output_tokens\":3}}}'\nprintf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"bin-cid-1\",\"status\":\"SUCCESS\"}}'\n",
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
@@ -261,7 +261,7 @@ fn fake_agy_script_invokes_real_mind_chat_over_gate_socket() {
         state_dir: state_dir.clone(),
         socket_path: sock_path.clone(),
         huginn_endpoint: Some("rudp://10.77.0.1:18878".into()),
-        huginn_session: Some("nibu-hydrogen".into()),
+        huginn_session: Some("nibu-face".into()),
         mind_chat_bin: None,
         mod_rooms: Vec::new(),
         mod_prompt_file: None,
