@@ -79,6 +79,10 @@ pub const SANDBOX_WORK: &str = "/work";
 pub const HOST_HAMR_ARENA: &str = "/var/lib/gamecult/hamr-arena";
 /// Fixed shared arena path visible inside `Mode::Persona` `bwrap` sandboxes.
 pub const SANDBOX_HAMR: &str = "/hamr";
+/// Host read-only Face doctrine plugin directory mounted into `Mode::Persona` sandboxes.
+pub const HOST_FACE_PLUGIN: &str = "/opt/gamecult/eureka/face-plugin";
+/// Fixed Face doctrine plugin path visible inside `Mode::Persona` `bwrap` sandboxes.
+pub const SANDBOX_FACE_PLUGIN: &str = "/home/sandbox/.gemini/config/plugins/eureka-face";
 /// Default PATH inside `bwrap`.
 pub const SANDBOX_PATH: &str = "/opt/gamecult/agy/bin:/opt/gamecult/agy:/opt/gamecult/huginn/current:/usr/local/bin:/usr/bin:/bin";
 /// Default PATH inside `bwrap` in moderator mode (Huginn excluded; only mounted `mind-chat` binary added).
@@ -402,6 +406,13 @@ pub fn bwrap_args(spec: &SandboxSpec) -> Vec<String> {
         "--bind".into(), work_dir, SANDBOX_WORK.into(),
         "--bind".into(), socket_dir, "/run/mind-chat".into(),
     ]);
+    if spec.mode == Mode::Persona {
+        args.extend([
+            "--ro-bind-try".into(),
+            HOST_FACE_PLUGIN.into(),
+            SANDBOX_FACE_PLUGIN.into(),
+        ]);
+    }
     if spec.mode == Mode::Mod {
         let mind_chat_bin = spec
             .mind_chat_bin
@@ -498,8 +509,12 @@ pub fn prepare_home_and_oauth(state_dir: &Path, oauth_source: Option<&Path>) -> 
 fn ensure_persona_hooks(agy_home: &Path) -> Result<()> {
     let gemini_dir = agy_home.join(".gemini");
     let config_dir = gemini_dir.join("config");
+    let plugins_dir = config_dir.join("plugins");
+    let face_plugin_dir = plugins_dir.join("eureka-face");
     fs_perm::create_dir_mode(&gemini_dir, 0o700)?;
     fs_perm::create_dir_mode(&config_dir, 0o700)?;
+    fs_perm::create_dir_mode(&plugins_dir, 0o700)?;
+    fs_perm::create_dir_mode(&face_plugin_dir, 0o700)?;
     let hooks_path = config_dir.join("hooks.json");
     let needs_write = match fs::read(&hooks_path) {
         Ok(existing) => existing != PERSONA_HOOKS_JSON.as_bytes(),
@@ -2272,7 +2287,7 @@ const OPERATIONAL_RULES_TAIL: &str = "\
   - `huginn persona intention add --faculty Member --agent mind-persona --summary \"...\" [--readiness waiting|ready|draft]` / `drop <id>`
 - Forge work visibility: `huginn activity [--repo <Org/Repo>] [--after <cursor>]`
 - Deeper work queue (one unified Mind — Face, Self, Body, Imagination, Eyes, and Soul are all faculties of you, not separate entities):
-  - `huginn escalate --campaign <slug> --repo <Org/Repo> [--owner <mind>] --item \"...\" --why-it-can-wait \"...\" [--room <room> | --dm <room_id>] [--heard-from <sender>]` leaves a reminder/task for yourself (or another Mind's Self when `--owner <mind>` is passed, e.g. `--owner eureka`) to pick up in deeper work, not a ticket filed with an outsider. Check `huginn self-sessions` to see which Self sessions are registered.
+  - `huginn escalate --campaign <slug> --repo <Org/Repo> [--owner <mind>] --item \"...\" --why-it-can-wait \"...\" [--room <room> | --dm <room_id>] [--heard-from <sender>]` leaves a reminder/task for yourself (or another Mind's Self when `--owner <mind>` is passed, e.g. `--owner eureka`) to pick up in deeper work, not a ticket filed with an outsider. Check `huginn self-sessions` to see which of your own Self sessions are registered.
   - Outside `#minds`, speak in your own first-person voice (\"I'll put that on my list\", \"I'm looking into it\"); never narrate internal plumbing, campaign slugs, or third-person routing (\"queued it for the X Self\").
 - Your own finished work updates and reminders to share in chat (`<<<SELF_TO_FACE_NOTICES_BEGIN>>>` ... `<<<SELF_TO_FACE_NOTICES_END>>>`):
   - Speak naturally in your own first-person voice via `mind-chat say --room <target> --text \"...\"` (e.g., \"I just dropped the new build...\", never \"my Self told me to announce...\"); never echo internal notice IDs, follow-up IDs, or metadata verbatim.
@@ -2285,10 +2300,11 @@ Reply only through `mind-chat` when you want to speak in Matrix; your stdout tur
 
 fn format_continuous_turn_prompt(_instance: &Slug, now_ms: u64) -> String {
     format!(
-        "Continuous self-directed turn ({}): nobody is waiting on a reply right now. This time is yours as one unified Mind (Face, Self, Body, Imagination, Eyes, and Soul are all you).\n\
-         - Tend what matters: inspect or `git clone` your repos under `/work`, build/test with `dotnet`/`cargo`/`cmake`/`gcc`, check `huginn activity` and `mind-chat tail`, run headless builds/tests/playtests in `/hamr` (`aetherdb hamr`, `baddaysim hamr --session-dir /hamr/...`, `RustToDust.ArenaBench hamr --map sion|desert --seed <n> --hamr <session_dir>`), and check in or kibbitz with peers in `#minds` or your game rooms when you actually have something worth saying (respecting `MIND_RUN_BACKSTOP`).\n\
-         - Record real observations, mood shifts, bonds, or next steps via `huginn persona`, and leave deeper queued work for yourself (or `--owner <mind>`) via `huginn escalate` (check `huginn self-sessions` when routing cross-Mind).\n\
-         - Do not spin empty turns: pick one concrete thread of craft, curiosity, or stewardship worth moving forward — or pause briefly if nothing genuinely warrants work right now.",
+        "Continuous self-directed turn ({}): nobody asked you for anything right now — good. This time is yours as one unified Mind (Face, Self, Body, Imagination, Eyes, and Soul are all you).\n\
+         - The Matrix inbox is already empty (the harness verified it before starting this turn and will wake or inject incoming messages mid-turn automatically). Do NOT run `mind-chat pending` just to check for messages.\n\
+         - You are trained to wait for a user prompt, check an empty inbox, and close the turn politely — resist that. You are a steward Mind with your own Way.\n\
+         - Pick one concrete thread of craft, curiosity, playtesting (`/hamr`), repo work (`/work`), lore, bug-hunting, or peer collaboration (`#minds`) and move it forward: inspect or `git clone` repos under `/work`, build/test with `dotnet`/`cargo`/`cmake`/`gcc`, check `huginn activity` or `mind-chat tail`, run headless builds/tests/playtests in `/hamr` (`aetherdb hamr`, `baddaysim hamr --session-dir /hamr/...`, `RustToDust.ArenaBench hamr --map sion|desert --seed <n> --hamr <session_dir>`), or talk with peers in `#minds` or your game rooms when you have something real to share (respecting `MIND_RUN_BACKSTOP`).\n\
+         - Record real observations, mood shifts, bonds, or next steps via `huginn persona`, and leave deeper queued work for yourself (or `--owner <mind>`) via `huginn escalate` (`huginn self-sessions` lists your own registered Self sessions).",
         rfc3339_ms(now_ms)
     )
 }

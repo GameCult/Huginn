@@ -1185,6 +1185,11 @@ fn face_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
         argv.windows(3)
             .any(|w| w == ["--bind-try", HOST_HAMR_ARENA, SANDBOX_HAMR])
     );
+    assert!(
+        argv.windows(3)
+            .any(|w| w == ["--ro-bind-try", HOST_FACE_PLUGIN, SANDBOX_FACE_PLUGIN])
+    );
+    assert!(pos(SANDBOX_FACE_PLUGIN).unwrap() > pos(SANDBOX_HOME).unwrap());
     assert!(pos("/etc/gamecult").unwrap() > pos("/etc").unwrap());
     assert!(pos("/run/mind-chat").unwrap() > pos("/run").unwrap());
     assert!(argv.windows(3).any(|w| w == ["--setenv", "HOME", SANDBOX_HOME]));
@@ -3394,7 +3399,9 @@ fn persona_hooks_json_written_0600_and_mod_mode_omits_hooks_and_toolchains() {
     };
     assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
     let hooks_path = cfg.state_dir.join("agy-home/.gemini/config/hooks.json");
+    let face_plugin_dir = cfg.state_dir.join("agy-home/.gemini/config/plugins/eureka-face");
     assert!(hooks_path.exists());
+    assert!(face_plugin_dir.is_dir());
     let parsed: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
     assert_eq!(
         parsed,
@@ -3413,6 +3420,7 @@ fn persona_hooks_json_written_0600_and_mod_mode_omits_hooks_and_toolchains() {
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(&hooks_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&face_plugin_dir).unwrap().permissions().mode() & 0o777, 0o700);
     }
     // Idempotency check: overwrite with stale bytes, run again -> repaired; run 3rd time -> content identical.
     fs::write(&hooks_path, b"stale").unwrap();
@@ -3441,6 +3449,7 @@ fn persona_hooks_json_written_0600_and_mod_mode_omits_hooks_and_toolchains() {
     };
     assert_eq!(run(&mod_cfg, &morgans, &mstop).unwrap(), Outcome::Stopped);
     assert!(!mod_dir.path().join("state/agy-home/.gemini/config/hooks.json").exists());
+    assert!(!mod_dir.path().join("state/agy-home/.gemini/config/plugins/eureka-face").exists());
 
     let mut bad_mod = mod_test_config(mod_dir.path(), prompt_file);
     bad_mod.continuous = true;
@@ -3461,7 +3470,14 @@ fn persona_hooks_json_written_0600_and_mod_mode_omits_hooks_and_toolchains() {
         path_env: SANDBOX_MOD_PATH.into(),
     };
     let mod_argv = bwrap_args(&mod_spec);
-    assert!(!mod_argv.iter().any(|a| a == "/opt/commons/opt/dotnet" || a == "/opt/rust" || a == HOST_HAMR_ARENA || a == SANDBOX_HAMR));
+    assert!(!mod_argv.iter().any(|a| {
+        a == "/opt/commons/opt/dotnet"
+            || a == "/opt/rust"
+            || a == HOST_HAMR_ARENA
+            || a == SANDBOX_HAMR
+            || a == HOST_FACE_PLUGIN
+            || a == SANDBOX_FACE_PLUGIN
+    }));
 
     let persona_spec = SandboxSpec {
         mode: Mode::Persona,
@@ -3473,6 +3489,30 @@ fn persona_hooks_json_written_0600_and_mod_mode_omits_hooks_and_toolchains() {
     assert!(persona_argv.windows(3).any(|w| w == ["--ro-bind-try", "/opt/commons/opt/dotnet", "/opt/commons/opt/dotnet"]));
     assert!(persona_argv.windows(3).any(|w| w == ["--ro-bind-try", "/opt/rust", "/opt/rust"]));
     assert!(persona_argv.windows(3).any(|w| w == ["--bind-try", HOST_HAMR_ARENA, SANDBOX_HAMR]));
+    let home_pos = persona_argv
+        .windows(3)
+        .position(|w| w == ["--bind", &persona_spec.agy_home.to_string_lossy(), SANDBOX_HOME])
+        .unwrap();
+    let plugin_pos = persona_argv
+        .windows(3)
+        .position(|w| w == ["--ro-bind-try", HOST_FACE_PLUGIN, SANDBOX_FACE_PLUGIN])
+        .unwrap();
+    assert!(plugin_pos > home_pos);
+}
+
+#[test]
+fn continuous_prompt_and_operational_rules_wire_agency_and_own_self_sessions() {
+    let prompt = format_continuous_turn_prompt(&Slug("nibu".into()), 1_767_100_000_000);
+    assert!(prompt.contains("Matrix inbox is already empty"), "{prompt}");
+    assert!(prompt.contains("Do NOT run `mind-chat pending`"), "{prompt}");
+    assert!(!prompt.to_lowercase().contains("pause briefly"), "{prompt}");
+    assert!(!prompt.to_lowercase().contains("backoff"), "{prompt}");
+    assert!(prompt.contains("own Way"), "{prompt}");
+    assert!(prompt.contains("your own registered Self sessions"), "{prompt}");
+    assert!(
+        OPERATIONAL_RULES_TAIL.contains("which of your own Self sessions are registered"),
+        "{OPERATIONAL_RULES_TAIL}"
+    );
 }
 
 #[test]
