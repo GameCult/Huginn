@@ -3958,7 +3958,7 @@ fn mid_turn_failed_turn_does_not_ack_injected_matrix_or_notices() {
     let clock = SharedClock::at(t0_s);
     let engine = Arc::new(Mutex::new(Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap()));
     let stop = Arc::new(AtomicBool::new(false));
-    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
+    chat_handle.stop_on_empty(Arc::clone(&stop), 2);
 
     let eng_hook = Arc::clone(&engine);
     let c_adv = clock.clone();
@@ -3992,15 +3992,23 @@ fn mid_turn_failed_turn_does_not_ack_injected_matrix_or_notices() {
     let spawner2 = ScriptedSpawner::new();
     let chat_handle_t2 = chat_handle.clone();
     spawner2.push_child(ScriptedChild {
-        turns: VecDeque::from([ScriptedTurn {
-            lines: vec![
-                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-mf"}"#.into()),
-                ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
-            ],
-            on_write: Some(Box::new(move |_| {
-                assert!(chat_handle_t2.acks().is_empty(), "failed turn must not ack mid-turn deliveries");
-            })),
-        }]),
+        turns: VecDeque::from([
+            ScriptedTurn {
+                lines: vec![
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-mf"}"#.into()),
+                    ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
+                ],
+                on_write: Some(Box::new(move |_| {
+                    assert!(chat_handle_t2.acks().is_empty(), "failed turn must not ack mid-turn deliveries");
+                })),
+            },
+            ScriptedTurn {
+                lines: vec![
+                    ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
+                ],
+                on_write: None,
+            },
+        ]),
         current: VecDeque::new(),
         writes: Arc::clone(&writes2),
         closed: Arc::new(Mutex::new(false)),
