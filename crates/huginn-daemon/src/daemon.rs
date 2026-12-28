@@ -10,7 +10,7 @@ use huginn_mind::eureka_pipeline::{AccountId, PipelineDocument, PipelineFollowUp
 use huginn_mind::wire::{ACTIVITY_REPOS_MAX, HuginnMindRequest, HuginnMindResponse, IndexStatus};
 use huginn_mind::{
     ChatHits, ChatQuery, ChatWindow, ChatWindowQuery, Members, Mind, MindRefusal, MindStore, PipelineAdmissionBatch,
-    PipelineAdmissionOutcome, SemanticQuery, SourceHits, SourceQuery,
+    PipelineAdmissionOutcome, SelfSessionSummary, SemanticQuery, SourceHits, SourceQuery,
 };
 
 /// Where the index attaches. Called after a batch commits, with the refs the
@@ -193,21 +193,26 @@ impl<S: MindStore, I: IndexSink<S>> Daemon<S, I> {
 
     /// One request as it arrived at `door`: a request the door does not
     /// answer is refused before the mind sees it, and every other goes to
-    /// `handle`. The wire reaches the mind only through here.
+    /// `handle_with_door`. The wire reaches the mind only through here.
     pub fn handle_at(&mut self, door: Door, request: HuginnMindRequest, now: DateTime<Utc>) -> Handled {
         if door == Door::Persona && !request.reaches_persona_door() {
             return Handled::Answered(HuginnMindResponse::Refused(MindRefusal::NotThisDoor));
         }
-        self.handle(request, now)
+        self.handle_with_door(door, request, now)
     }
 
-    /// One request, one answer, or a search to finish. `Admit` goes to the mind whole, because the
-    /// batch declares its own instance and admission's A1 is the check. Every
-    /// other request names an instance: `require_instance` now applies the
-    /// leaf's own grammar before it compares identity, so a name outside the
-    /// grammar (a fullwidth fold, say) is refused by name rather than read as
-    /// merely a foreign mind, and the daemon asks nothing twice.
+    /// One request on the full door, one answer, or a search to finish.
     pub fn handle(&mut self, request: HuginnMindRequest, now: DateTime<Utc>) -> Handled {
+        self.handle_with_door(Door::Full, request, now)
+    }
+
+    /// `Admit` goes to the mind whole, because the batch declares its own instance
+    /// and admission's A1 is the check. Every other request names an instance:
+    /// `require_instance` applies the leaf's own grammar before it compares
+    /// identity, so a name outside the grammar (a fullwidth fold, say) is refused
+    /// by name rather than read as merely a foreign mind, and the daemon asks
+    /// nothing twice.
+    fn handle_with_door(&mut self, door: Door, request: HuginnMindRequest, now: DateTime<Utc>) -> Handled {
         if let Some(declared) = request.instance()
             && !matches!(request, HuginnMindRequest::Admit(_))
             && let Err(refusal) = self.mind.require_instance(declared)
@@ -226,6 +231,7 @@ impl<S: MindStore, I: IndexSink<S>> Daemon<S, I> {
                 item,
                 why_it_can_wait,
                 origin,
+                owner,
             } => {
                 if provenance.imported_from.is_some() {
                     return Handled::Answered(HuginnMindResponse::Refused(MindRefusal::SelectionInvalid {
@@ -234,6 +240,16 @@ impl<S: MindStore, I: IndexSink<S>> Daemon<S, I> {
                         message: "an escalated goal cannot carry imported_from".into(),
                     }));
                 }
+                if let Some(ref target) = owner
+                    && let Err(refusal) = target.validate_slug()
+                {
+                    return Handled::Answered(HuginnMindResponse::Refused(MindRefusal::SelectionInvalid {
+                        field: "owner".into(),
+                        value: Some(target.0.clone()),
+                        message: format!("invalid owner slug: {refusal:?}"),
+                    }));
+                }
+                let resolved_owner = owner.unwrap_or_else(|| instance.clone());
                 provenance.agent = Short("mind-persona".into());
                 let follow_up = PipelineDocument::FollowUp(PipelineFollowUp {
                     source: PipelineRef {
@@ -246,7 +262,7 @@ impl<S: MindStore, I: IndexSink<S>> Daemon<S, I> {
                     locations: Vec::new(),
                     item,
                     why_it_can_wait,
-                    owner: Short("self-run".into()),
+                    owner: Short(resolved_owner.0),
                     origin,
                 });
                 self.admit_and_index(
@@ -287,6 +303,9 @@ impl<S: MindStore, I: IndexSink<S>> Daemon<S, I> {
                 HuginnMindResponse::UnregisterSelf(self.mind.unregister_self(&instance, provenance, label, now))
             }
             HuginnMindRequest::ListSelfSessions { .. } => match self.mind.list_self_sessions() {
+                Ok(sessions) if door == Door::Persona => HuginnMindResponse::SelfSessionSummaries(
+                    sessions.into_iter().map(SelfSessionSummary::from).collect(),
+                ),
                 Ok(sessions) => HuginnMindResponse::SelfSessions(sessions),
                 Err(refusal) => HuginnMindResponse::Refused(refusal),
             },
@@ -1224,6 +1243,7 @@ pub(crate) mod tests {
             item: Line("Check lock stall.".into()),
             why_it_can_wait: Line("Next Self run.".into()),
             origin: Some(MemoryOrigin::Direct { room: Short("!dm:gamecult.org".into()), with: vec![Short("@meta:gamecult.org".into())] }),
+            owner: None,
         };
         let HuginnMindResponse::Admit(PipelineAdmissionOutcome::Committed { writes, .. }) =
             daemon.handle_at(Door::Persona, escalate, now()).answered()
@@ -1243,10 +1263,53 @@ pub(crate) mod tests {
         let PipelineDocument::FollowUp(PipelineFollowUp { source, owner, locations, origin, .. }) = view.document else {
             panic!("expected FollowUp");
         };
-        assert_eq!(owner.0, "self-run");
+        assert_eq!(owner.0, INSTANCE);
         assert!(locations.is_empty());
         assert_eq!(source, PipelineRef { kind: PipelineKind::Campaign, id: Short(format!("{CAMPAIGN}:campaign:self")) });
         assert_eq!(origin, Some(MemoryOrigin::Direct { room: Short("!dm:gamecult.org".into()), with: vec![Short("@meta:gamecult.org".into())] }));
+
+        // Explicit valid owner persists; invalid owner slug is refused with SelectionInvalid { field: "owner" }.
+        let cross_mind = HuginnMindRequest::EscalateGoal {
+            instance: slug(INSTANCE),
+            provenance: provenance(),
+            campaign: slug(CAMPAIGN),
+            label: Label("esc-door-cross".into()),
+            repo: OrgRepo(REPO.into()),
+            item: Line("Route to another mind.".into()),
+            why_it_can_wait: Line("Next Self run.".into()),
+            origin: None,
+            owner: Some(slug(OTHER)),
+        };
+        let HuginnMindResponse::Admit(PipelineAdmissionOutcome::Committed { writes: cross_writes, .. }) =
+            daemon.handle_at(Door::Persona, cross_mind, now()).answered()
+        else {
+            panic!("cross-mind EscalateGoal must commit");
+        };
+        let HuginnMindResponse::View(Some(cross_view)) =
+            daemon.handle_at(Door::Persona, HuginnMindRequest::View { instance: slug(INSTANCE), id: cross_writes[0].clone() }, now()).answered()
+        else {
+            panic!("cross-mind FollowUp must be viewable");
+        };
+        let PipelineDocument::FollowUp(PipelineFollowUp { owner: cross_owner, .. }) = cross_view.document else {
+            panic!("expected FollowUp");
+        };
+        assert_eq!(cross_owner.0, OTHER);
+
+        let bad_owner = HuginnMindRequest::EscalateGoal {
+            instance: slug(INSTANCE),
+            provenance: provenance(),
+            campaign: slug(CAMPAIGN),
+            label: Label("esc-bad-owner".into()),
+            repo: OrgRepo(REPO.into()),
+            item: Line("Invalid owner.".into()),
+            why_it_can_wait: Line("Wait.".into()),
+            origin: None,
+            owner: Some(Slug("BAD OWNER!".into())),
+        };
+        assert!(matches!(
+            daemon.handle_at(Door::Persona, bad_owner, now()).answered(),
+            HuginnMindResponse::Refused(MindRefusal::SelectionInvalid { ref field, .. }) if field == "owner"
+        ));
 
         // Foreign instance refused before admission.
         let foreign = HuginnMindRequest::EscalateGoal {
@@ -1258,6 +1321,7 @@ pub(crate) mod tests {
             item: Line("Foreign.".into()),
             why_it_can_wait: Line("Wait.".into()),
             origin: None,
+            owner: None,
         };
         assert_eq!(
             daemon.handle_at(Door::Persona, foreign, now()).answered(),
@@ -1286,6 +1350,7 @@ pub(crate) mod tests {
             item: Line("Imported.".into()),
             why_it_can_wait: Line("Wait.".into()),
             origin: None,
+            owner: None,
         };
         assert!(matches!(
             daemon.handle_at(Door::Persona, imported, now()).answered(),
@@ -1703,13 +1768,18 @@ pub(crate) mod tests {
         };
         let list = HuginnMindRequest::ListSelfSessions { instance: slug(INSTANCE) };
 
-        // All three SelfSession requests are refused NotThisDoor on Door::Persona.
-        for req in [reg_a.clone(), unreg_a.clone(), list.clone()] {
+        // RegisterSelf and UnregisterSelf are refused NotThisDoor on Door::Persona,
+        // while ListSelfSessions returns empty SelfSessionSummaries before any registration.
+        for req in [reg_a.clone(), unreg_a.clone()] {
             assert_eq!(
                 daemon.handle_at(Door::Persona, req, now()).answered(),
                 HuginnMindResponse::Refused(MindRefusal::NotThisDoor)
             );
         }
+        assert_eq!(
+            daemon.handle_at(Door::Persona, list.clone(), now()).answered(),
+            HuginnMindResponse::SelfSessionSummaries(vec![])
+        );
 
         // Register on Door::Full succeeds.
         let r1 = daemon.handle_at(Door::Full, reg_a, now()).answered();
@@ -1744,6 +1814,21 @@ pub(crate) mod tests {
         assert_eq!(sessions.len(), 2);
         assert_eq!((sessions[0].label.0.as_str(), sessions[0].is_default), ("self-a", false));
         assert_eq!((sessions[1].label.0.as_str(), sessions[1].is_default), ("self-b", true));
+
+        // List on Door::Persona returns redacted SelfSessionSummaries without conversation_id.
+        let HuginnMindResponse::SelfSessionSummaries(summaries) =
+            daemon.handle_at(Door::Persona, list.clone(), now()).answered()
+        else {
+            panic!("ListSelfSessions on Door::Persona must answer with SelfSessionSummaries");
+        };
+        assert_eq!(summaries.len(), 2);
+        assert_eq!((summaries[0].label.0.as_str(), summaries[0].is_default), ("self-a", false));
+        assert_eq!((summaries[1].label.0.as_str(), summaries[1].is_default), ("self-b", true));
+        let redacted_json = serde_json::to_string(&summaries).unwrap();
+        assert!(!redacted_json.contains("conv-a") && !redacted_json.contains("conv-b"));
+        assert!(!redacted_json.contains("conversation_id"));
+        assert!(!redacted_json.contains("updated_by_agent"));
+        assert!(!redacted_json.contains("updated_by_session"));
 
         // Unregister on Door::Full marks inactive; second unregister returns AlreadyInactive.
         let u1 = daemon.handle_at(Door::Full, unreg_a.clone(), now()).answered();
