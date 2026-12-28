@@ -4265,15 +4265,18 @@ fn turn_finish_guard_clears_turn_inbox_without_deadlock_on_drop() {
     let (chat, _) = MockChat::new();
     let engine = Mutex::new(Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap());
 
-    let res: Result<()> = (|| {
+    fn simulate_tail_error(engine: &Mutex<Engine<MockChat>>, t0_ms: u64) -> Result<()> {
         {
             let mut guard = engine.lock().unwrap();
             guard.begin_turn(Some("cid-guard".into()), BTreeSet::new(), 0, BTreeSet::new());
             guard.stage_mid_turn_matrix(vec![delivery(1, "#swarm:gamecult.org", "$g1", "@meta:x", t0_ms, "hi", Some(Basis::Tag))]);
         }
-        let _turn_guard = TurnFinishGuard::new(&engine);
-        Err(anyhow!("simulated record_tail_lines error"))
-    })();
+        let _turn_guard = TurnFinishGuard::new(engine);
+        let tail_res: Result<()> = Err(anyhow!("simulated record_tail_lines error"));
+        tail_res?;
+        Ok(())
+    }
+    let res = simulate_tail_error(&engine, t0_ms);
     assert!(res.is_err());
 
     // Drop cleared turn_inbox (and did not deadlock); PollInbox returns empty.
