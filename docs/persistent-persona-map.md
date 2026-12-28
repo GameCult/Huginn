@@ -333,4 +333,35 @@ Extends [`docs/persistent-persona-map.md`](F:/Projects/Huginn/docs/persistent-pe
   2. `F:\Projects\Huginn\AGENTS.md:14`: still lists four workspace crates, omitting `mind-body`.
   3. `F:\Projects\Huginn\docs\eureka-body-map.md`: ends at `57b931f` (2026-11-19); live Face/Self/fence/relay architecture is tracked here in `docs/persistent-persona-map.md`.
 
+---
+
+# Face Doctrine Plugin Mount & Continuous Drift Prompt Addendum (2026-12-28)
+
+Extends [`docs/persistent-persona-map.md`](F:/Projects/Huginn/docs/persistent-persona-map.md) against **`GameCult/Eureka` `3946134`** (`3946134c6ee62e4a4f88515c142404d54649d9bc`) and **`GameCult/Huginn` `caa82f7`** (`caa82f7626e909bb3c9c37d7dade1a61b844f640`), deployed live on Yggdrasil and Starfire on `2026-12-28`.
+
+## 1. Verified Rollout State (2026-12-28)
+
+- **Eureka (`GameCult/Eureka` `origin/main` @ `3946134`):**
+  - Restored the operator-helpfulness drift passage in `doctrine/core.md` (`17,186 B` rendered as `rules/eureka-core.md`), strengthened unprompted Face agency in `doctrine/face.md` (`9,693 B` rendered as `rules/eureka-face.md`), and added `tools/install.py --target antigravity-face` emitting a minimal `eureka-face` plugin (`plugin.json`, `rules/eureka-core.md`, `rules/eureka-face.md`; explicitly omits/clears `agents/`, `skills/`, `scripts/`, `assets/`, and `hooks.json` so zero Self rules, hooks, agents, or skills ship to Face).
+  - Installed on Yggdrasil at `/opt/gamecult/eureka/face-plugin` (`root:root`, `a+rX`, dirs `0755` / files `0644`) and on Starfire at `C:\Users\Meta\.gemini\config\plugins\eureka`.
+- **Huginn (`GameCult/Huginn` `origin/main` @ `caa82f7`):**
+  - `crates/mind-body/src/face_session.rs` adds `HOST_FACE_PLUGIN = "/opt/gamecult/eureka/face-plugin"` and `SANDBOX_FACE_PLUGIN = "/home/sandbox/.gemini/config/plugins/eureka-face"` (pinned in `crates/mind-body/tests/public_surface.txt`).
+  - `bwrap_args` mounts `HOST_FACE_PLUGIN` onto `SANDBOX_FACE_PLUGIN` via `--ro-bind-try` **after** `--bind <agy_home> /home/sandbox` for `Mode::Persona` only (`Mode::Mod` omits both the mount and plugin dir); `ensure_persona_hooks` creates `<agy_home>/.gemini/config/plugins/eureka-face` (`0700`) as the mountpoint.
+  - `format_continuous_turn_prompt` declares `"Matrix inbox is already empty"`, forbids `"Do NOT run \`mind-chat pending\`"` polling, removes the `"pause briefly"` / backoff escape hatch, anchors turns in `"steward Mind with your own Way"`, and notes `"your own registered Self sessions"`; `OPERATIONAL_RULES_TAIL` clarifies `huginn self-sessions` lists `"which of your own Self sessions are registered"`.
+- **Live Yggdrasil rollout:**
+  - `/opt/gamecult/huginn/current` -> `/opt/gamecult/huginn/releases/caa82f7626e909bb3c9c37d7dade1a61b844f640`.
+  - Live `mind-face@nibu` and `mind-face@weksa` `bwrap` sandboxes verified mounting `/opt/gamecult/eureka/face-plugin` `ro` at `/home/sandbox/.gemini/config/plugins/eureka-face` (`/proc/<pid>/mountinfo` `ro`); `mind-mod@void` (`--mode mod --instance void-mod`) runs without `eureka-face`.
+  - `/etc/gamecult/minds/swarm.cc` remains **HELD**.
+
+## 2. Authority Map (Face Doctrine Plugin & Prompt Surface)
+
+| Surface | Detail |
+|---|---|
+| **Owner, inputs, outputs** | `GameCult/Eureka` (`tools/install.py --target antigravity-face`, `doctrine/{core,face}.md`) owns plugin emission -> `/opt/gamecult/eureka/face-plugin` (`plugin.json`, `rules/{eureka-core,eureka-face}.md`). `mind-body::face_session` (`bwrap_args`, `ensure_persona_hooks`, `format_continuous_turn_prompt`, `OPERATIONAL_RULES_TAIL`) owns sandbox mount, `0700` mountpoint creation, and continuous/rule prompt rendering (`Mode::Persona` only). |
+| **Derived state & forbidden writers** | `<agy_home>/.gemini/config/plugins/eureka-face` (`0700` empty mountpoint dir on host) and `/home/sandbox/.gemini/config/plugins/eureka-face` (`ro` mount inside `bwrap`). Forbidden: mounting `eureka-face` in `Mode::Mod`; installing Self rules (`eureka-self.md`), `hooks.json`, `agents/`, `skills/`, or `scripts/` into `/opt/gamecult/eureka/face-plugin`; sandbox processes writing to `/home/sandbox/.gemini/config/plugins/eureka-face` (`ro`); `format_continuous_turn_prompt` instructing `mind-chat pending` polling or `"pause briefly"` / backoff idle exits. |
+| **Shared paths & cut line** | `bwrap_args` mount ordering (`--bind <agy_home> /home/sandbox` before `--ro-bind-try HOST_FACE_PLUGIN SANDBOX_FACE_PLUGIN`) ensures the `ro` doctrine overlay shadows the writable home mount without copying doctrine bytes into per-Mind `agy-home`. Cut line: replaces ad-hoc drift instructions and eliminates Self-only plugin artifacts on Face rather than duplicating `doctrine/` text inside `face_session.rs`. |
+| **Verification layer** | `face_session::tests::{bwrap_args_mounts_face_plugin_ro_after_home_for_persona_only, persona_hooks_json_written_0600_and_mod_mode_omits_hooks_and_toolchains, continuous_prompt_and_operational_rules_wire_agency_and_own_self_sessions}` (`caa82f7`); `crates/mind-body/tests/public_surface.txt`; live Yggdrasil `/opt/gamecult/eureka/face-plugin` byte sizes (`17,186` / `9,693`) and `/proc/<pid>/mountinfo` `ro` mount verification. |
+| **Stale docs & state found** | No new drift introduced; prior stale-doc ledger (`README.md:45`, `crates/mind-body/README.md`, `AGENTS.md:14`, `docs/eureka-body-map.md`) remains unchanged. |
+
+
 
