@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::DateTime;
-use eureka_pipeline::Slug;
+use eureka_pipeline::{Label, Slug};
 use serde::{Deserialize, Serialize};
 
 use crate::chat_client::{
@@ -74,6 +74,10 @@ pub enum Request {
     },
     Redact { room: String, event: String, reason: String },
     Kick { room: String, user: String, reason: String },
+    PollInbox {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
+    },
     Status {},
 }
 
@@ -150,6 +154,38 @@ struct RecordedLine {
     at_unix_ms: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StagedNotices {
+    notice_ids: Vec<Label>,
+    matched_tail: Vec<TailLine>,
+    gapped_rooms: BTreeSet<String>,
+    batch_text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TurnInbox {
+    conversation_id: Option<String>,
+    initial_matrix_ids: BTreeSet<String>,
+    initial_matrix_max_seq: u64,
+    initial_notice_ids: BTreeSet<Label>,
+    staged_matrix: Vec<ChatDelivery>,
+    delivered_matrix: Vec<ChatDelivery>,
+    non_waking_matrix: Vec<(u64, String)>,
+    staged_notices: Option<StagedNotices>,
+    delivered_notice_ids: Vec<Label>,
+    flush_requested: bool,
+    flush_injected: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TurnSummary {
+    pub(crate) handled_matrix_ids: Vec<String>,
+    pub(crate) safe_ack_seq: u64,
+    pub(crate) delivered_notice_ids: Vec<Label>,
+    pub(crate) flush_injected: bool,
+    pub(crate) had_undelivered_staged: bool,
+}
+
 /// Stateful host gate engine driving a `Chat` mouth.
 pub struct Engine<C: Chat> {
     config: Config,
@@ -159,6 +195,7 @@ pub struct Engine<C: Chat> {
     warned_replies: BTreeSet<String>,
     client_shown: BTreeSet<String>,
     gapped_notice_rooms: BTreeSet<String>,
+    turn_inbox: Option<TurnInbox>,
 }
 
 impl<C: Chat> Engine<C> {
@@ -209,6 +246,7 @@ impl<C: Chat> Engine<C> {
             warned_replies: BTreeSet::new(),
             client_shown: BTreeSet::new(),
             gapped_notice_rooms: BTreeSet::new(),
+            turn_inbox: None,
         })
     }
 
@@ -324,6 +362,214 @@ impl<C: Chat> Engine<C> {
         self.gapped_notice_rooms.clear();
     }
 
+    pub(crate) fn begin_turn(
+        &mut self,
+        conversation_id: Option<String>,
+        initial_matrix_ids: BTreeSet<String>,
+        initial_matrix_max_seq: u64,
+        initial_notice_ids: BTreeSet<Label>,
+    ) {
+        self.turn_inbox = Some(TurnInbox {
+            conversation_id: conversation_id.filter(|s| !s.is_empty()),
+            initial_matrix_ids,
+            initial_matrix_max_seq,
+            initial_notice_ids,
+            staged_matrix: Vec::new(),
+            delivered_matrix: Vec::new(),
+            non_waking_matrix: Vec::new(),
+            staged_notices: None,
+            delivered_notice_ids: Vec::new(),
+            flush_requested: false,
+            flush_injected: false,
+        });
+    }
+
+    pub(crate) fn set_turn_conversation_id(&mut self, cid: String) {
+        if !cid.is_empty()
+            && let Some(turn) = &mut self.turn_inbox
+        {
+            turn.conversation_id = Some(cid);
+        }
+    }
+
+    pub(crate) fn in_flight_matrix_ids(&self) -> BTreeSet<String> {
+        let mut ids: BTreeSet<String> = self.client_shown.iter().cloned().collect();
+        if let Some(turn) = &self.turn_inbox {
+            ids.extend(turn.initial_matrix_ids.iter().cloned());
+            ids.extend(turn.staged_matrix.iter().map(|d| d.event_id.clone()));
+            ids.extend(turn.delivered_matrix.iter().map(|d| d.event_id.clone()));
+            ids.extend(turn.non_waking_matrix.iter().map(|(_, id)| id.clone()));
+        }
+        ids
+    }
+
+    pub(crate) fn in_flight_notice_ids(&self) -> BTreeSet<Label> {
+        let mut ids = BTreeSet::new();
+        if let Some(turn) = &self.turn_inbox {
+            ids.extend(turn.initial_notice_ids.iter().cloned());
+            if let Some(staged) = &turn.staged_notices {
+                ids.extend(staged.notice_ids.iter().cloned());
+            }
+            ids.extend(turn.delivered_notice_ids.iter().cloned());
+        }
+        ids
+    }
+
+    pub(crate) fn stage_mid_turn_matrix(&mut self, deliveries: Vec<ChatDelivery>) {
+        let in_flight = self.in_flight_matrix_ids();
+        let Some(turn) = &mut self.turn_inbox else {
+            return;
+        };
+        let mut seen = BTreeSet::new();
+        for d in deliveries {
+            if !in_flight.contains(&d.event_id) && seen.insert(d.event_id.clone()) {
+                turn.staged_matrix.push(d);
+            }
+        }
+        turn.staged_matrix.sort_by_key(|d| d.seq);
+    }
+
+    pub(crate) fn record_mid_turn_non_waking(&mut self, deliveries: &[ChatDelivery]) -> Result<()> {
+        let in_flight = self.in_flight_matrix_ids();
+        let mut seen = BTreeSet::new();
+        let fresh: Vec<ChatDelivery> = deliveries
+            .iter()
+            .filter(|d| !in_flight.contains(&d.event_id) && seen.insert(d.event_id.clone()))
+            .cloned()
+            .collect();
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        self.record_deliveries(&fresh, false)?;
+        if let Some(turn) = &mut self.turn_inbox {
+            for d in fresh {
+                turn.non_waking_matrix.push((d.seq, d.event_id));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stage_mid_turn_notices(
+        &mut self,
+        notice_ids: Vec<Label>,
+        matched_tail: Vec<TailLine>,
+        gapped_rooms: BTreeSet<String>,
+        batch_text: String,
+    ) {
+        let in_flight = self.in_flight_notice_ids();
+        let fresh_ids: Vec<Label> = notice_ids
+            .into_iter()
+            .filter(|id| !in_flight.contains(id))
+            .collect();
+        if fresh_ids.is_empty() {
+            return;
+        }
+        let Some(turn) = &mut self.turn_inbox else {
+            return;
+        };
+        if let Some(existing) = &mut turn.staged_notices {
+            for id in fresh_ids {
+                if !existing.notice_ids.contains(&id) {
+                    existing.notice_ids.push(id);
+                }
+            }
+            for line in matched_tail {
+                if !existing
+                    .matched_tail
+                    .iter()
+                    .any(|held| held.room == line.room && held.event_id == line.event_id)
+                {
+                    existing.matched_tail.push(line);
+                }
+            }
+            existing.gapped_rooms.extend(gapped_rooms);
+            if !batch_text.is_empty() {
+                if !existing.batch_text.is_empty() {
+                    existing.batch_text.push('\n');
+                }
+                existing.batch_text.push_str(&batch_text);
+            }
+        } else {
+            turn.staged_notices = Some(StagedNotices {
+                notice_ids: fresh_ids,
+                matched_tail,
+                gapped_rooms,
+                batch_text,
+            });
+        }
+    }
+
+    pub(crate) fn request_mid_turn_flush(&mut self) {
+        if let Some(turn) = &mut self.turn_inbox
+            && !turn.flush_injected
+        {
+            turn.flush_requested = true;
+        }
+    }
+
+    pub(crate) fn finish_turn(&mut self) -> TurnSummary {
+        self.clear_gapped_notice_rooms();
+        let Some(turn) = self.turn_inbox.take() else {
+            return TurnSummary::default();
+        };
+
+        let mut undelivered_matrix = Vec::new();
+        let mut shown_staged = Vec::new();
+        for d in turn.staged_matrix {
+            if self.client_shown.contains(&d.event_id) {
+                shown_staged.push(d);
+            } else {
+                undelivered_matrix.push(d);
+            }
+        }
+        let first_undelivered_seq = undelivered_matrix.iter().map(|d| d.seq).min();
+        let allow = |seq: u64| first_undelivered_seq.is_none_or(|floor| seq < floor);
+
+        let mut safe_ack_seq = if allow(turn.initial_matrix_max_seq) {
+            turn.initial_matrix_max_seq
+        } else {
+            0
+        };
+        let mut handled_matrix_ids = Vec::new();
+        let mut seen_ids = BTreeSet::new();
+        let mut push_id = |id: String| {
+            if seen_ids.insert(id.clone()) {
+                handled_matrix_ids.push(id);
+            }
+        };
+
+        for id in turn.initial_matrix_ids {
+            push_id(id);
+        }
+        for d in turn.delivered_matrix {
+            if allow(d.seq) {
+                safe_ack_seq = safe_ack_seq.max(d.seq);
+                push_id(d.event_id);
+            }
+        }
+        for (seq, id) in turn.non_waking_matrix {
+            if allow(seq) {
+                safe_ack_seq = safe_ack_seq.max(seq);
+                push_id(id);
+            }
+        }
+        for d in shown_staged {
+            if allow(d.seq) {
+                safe_ack_seq = safe_ack_seq.max(d.seq);
+                push_id(d.event_id);
+            }
+        }
+
+        let had_undelivered_staged = !undelivered_matrix.is_empty() || turn.staged_notices.is_some();
+        TurnSummary {
+            handled_matrix_ids,
+            safe_ack_seq,
+            delivered_notice_ids: turn.delivered_notice_ids,
+            flush_injected: turn.flush_injected,
+            had_undelivered_staged,
+        }
+    }
+
     /// Executes one gate request against the mouth and updates state atomically.
     pub fn handle(&mut self, request: Request, now_ms: u64) -> Result<Answer> {
         match request {
@@ -335,6 +581,7 @@ impl<C: Chat> Engine<C> {
             Request::OpenDirect { user, text, pose } => self.open_direct(user, text, pose, now_ms),
             Request::Redact { room, event, reason } => self.redact(room, event, reason, now_ms),
             Request::Kick { room, user, reason } => self.kick(room, user, reason, now_ms),
+            Request::PollInbox { conversation_id } => self.poll_inbox(conversation_id),
             Request::Status {} => Ok(Answer::ok(self.render_status(now_ms))),
         }
     }
@@ -352,7 +599,10 @@ impl<C: Chat> Engine<C> {
     }
 
     fn pending(&mut self, ack: bool) -> Result<Answer> {
-        let pending = match self.chat.pending(self.state.after_seq) {
+        if ack && self.turn_inbox.is_some() {
+            return Ok(Answer::refused("Refused host_owns_ack"));
+        }
+        let mut pending = match self.chat.pending(self.state.after_seq) {
             Ok(pending) => pending,
             Err(err) => return Ok(mouth_error_answer(&err)),
         };
@@ -361,6 +611,16 @@ impl<C: Chat> Engine<C> {
                 "Refused PersonaMismatch: mouth answered for {}, expected {}",
                 pending.persona, self.config.instance.0
             )));
+        }
+
+        if let Some(turn) = &self.turn_inbox {
+            let suppress: BTreeSet<&str> = turn
+                .initial_matrix_ids
+                .iter()
+                .map(String::as_str)
+                .chain(turn.delivered_matrix.iter().map(|d| d.event_id.as_str()))
+                .collect();
+            pending.deliveries.retain(|d| !suppress.contains(d.event_id.as_str()));
         }
 
         let max_seq = pending
@@ -690,12 +950,91 @@ impl<C: Chat> Engine<C> {
     }
 
     fn ack(&mut self, through: u64) -> Result<Answer> {
+        if self.turn_inbox.is_some() {
+            return Ok(Answer::refused("Refused host_owns_ack"));
+        }
         if let Err(err) = self.chat.ack(through) {
             return Ok(mouth_error_answer(&err));
         }
         self.state.after_seq = self.state.after_seq.max(through);
         write_state_atomic(&self.state_path, &self.state)?;
         Ok(Answer::ok(format!("Acked {through}")))
+    }
+
+    fn poll_inbox(&mut self, conversation_id: Option<String>) -> Result<Answer> {
+        let Some(turn) = self.turn_inbox.as_ref() else {
+            return Ok(Answer::ok(""));
+        };
+        if let Some(expected) = turn.conversation_id.as_deref()
+            && let Some(actual) = conversation_id.as_deref()
+            && actual != expected
+        {
+            return Ok(Answer::ok(""));
+        }
+        if turn.flush_requested && !turn.flush_injected {
+            let turn = self.turn_inbox.as_mut().expect("turn_inbox checked");
+            turn.flush_requested = false;
+            turn.flush_injected = true;
+            return Ok(Answer::ok(crate::face_session::MID_TURN_FLUSH_PROMPT));
+        }
+
+        let to_inject: Vec<ChatDelivery> = turn
+            .staged_matrix
+            .iter()
+            .filter(|d| !self.client_shown.contains(&d.event_id))
+            .cloned()
+            .collect();
+        if to_inject.is_empty() && turn.staged_notices.is_none() {
+            let turn = self.turn_inbox.as_mut().expect("turn_inbox checked");
+            let already_shown = std::mem::take(&mut turn.staged_matrix);
+            turn.delivered_matrix.extend(already_shown);
+            return Ok(Answer::ok(""));
+        }
+
+        if !to_inject.is_empty()
+            && let Err(err) = self.record_deliveries(&to_inject, true)
+        {
+            return Ok(Answer::unavailable(format!("Unavailable: {err:#}")));
+        }
+        if let Some(notices) = self.turn_inbox.as_ref().and_then(|t| t.staged_notices.as_ref()) {
+            let tail_lines = notices.matched_tail.clone();
+            let tail_refs: Vec<&TailLine> = tail_lines.iter().collect();
+            if let Err(err) = self.record_tail_lines(&tail_refs) {
+                return Ok(Answer::unavailable(format!("Unavailable: {err:#}")));
+            }
+        }
+
+        let mut gapped_rooms_to_add = BTreeSet::new();
+        let mut notice_batch_text = None;
+        {
+            let turn = self.turn_inbox.as_mut().expect("turn_inbox checked");
+            let drained_matrix = std::mem::take(&mut turn.staged_matrix);
+            turn.delivered_matrix.extend(drained_matrix);
+            if let Some(notices) = turn.staged_notices.take() {
+                gapped_rooms_to_add = notices.gapped_rooms;
+                turn.delivered_notice_ids.extend(notices.notice_ids);
+                if !notices.batch_text.is_empty() {
+                    notice_batch_text = Some(notices.batch_text);
+                }
+            }
+        }
+        if !gapped_rooms_to_add.is_empty() {
+            let canonical: BTreeSet<String> = gapped_rooms_to_add
+                .into_iter()
+                .map(|r| self.canonical_room(&r))
+                .collect();
+            self.gapped_notice_rooms.extend(canonical);
+        }
+
+        let mut sections = Vec::new();
+        if !to_inject.is_empty() {
+            let refs: Vec<&ChatDelivery> = to_inject.iter().collect();
+            sections.push(crate::face_session::format_waking_batch(&refs));
+        }
+        if let Some(text) = notice_batch_text {
+            sections.push(text);
+        }
+        Ok(Answer::ok(sections.join("\n\n")))
     }
 
     fn mark_read(&mut self, room: String, event: String, at_unix_ms: u64) -> Result<Answer> {
@@ -1009,8 +1348,6 @@ mod socket {
     use anyhow::{Context, Result};
 
     use super::{Answer, Engine, Request};
-    #[cfg(test)]
-    use super::Config;
     use crate::chat_client::Chat;
 
     const MAX_LINE_BYTES: u64 = 1024 * 1024;
@@ -1184,8 +1521,6 @@ mod socket {
     use anyhow::{Result, bail};
 
     use super::{Answer, Engine, Request};
-    #[cfg(test)]
-    use super::Config;
     use crate::chat_client::Chat;
 
     pub(super) struct InnerListener;
@@ -1385,6 +1720,7 @@ fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
+    #[cfg(unix)]
     use std::sync::atomic::Ordering;
 
     use super::*;
@@ -2849,5 +3185,278 @@ mod tests {
             .unwrap();
         assert_eq!(after_clear.exit, 0, "{after_clear:?}");
         assert!(engine.chat.sent.borrow().last().unwrap().basis.is_some());
+    }
+
+    #[test]
+    fn poll_inbox_empty_outside_turn_and_subagent_cid_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_000_000_000_u64;
+        let mut engine = Engine::open(cfg(dir.path(), Some(10)), MockChat::new(), t0).unwrap();
+
+        let outside = engine.handle(Request::PollInbox { conversation_id: None }, t0).unwrap();
+        assert_eq!(outside.exit, 0);
+        assert_eq!(outside.stdout, "");
+
+        engine.begin_turn(Some("cid-face".into()), BTreeSet::new(), 0, BTreeSet::new());
+        engine.stage_mid_turn_matrix(vec![delivery(1, "#swarm:gamecult.org", "$m1", "@meta:x", t0 + 100, "hello")]);
+        engine.stage_mid_turn_notices(
+            vec![Label("n1".into())],
+            vec![],
+            BTreeSet::new(),
+            "NOTICE-1".into(),
+        );
+        engine.request_mid_turn_flush();
+
+        // Subagent cid must not drain staged work or consume flush_requested.
+        let sub = engine
+            .handle(
+                Request::PollInbox {
+                    conversation_id: Some("cid-sub".into()),
+                },
+                t0 + 200,
+            )
+            .unwrap();
+        assert_eq!(sub.exit, 0);
+        assert_eq!(sub.stdout, "");
+
+        // Matching cid gets flush first, then staged matrix + notices on next PollInbox.
+        let flush = engine
+            .handle(
+                Request::PollInbox {
+                    conversation_id: Some("cid-face".into()),
+                },
+                t0 + 300,
+            )
+            .unwrap();
+        assert_eq!(flush.exit, 0);
+        assert_eq!(flush.stdout, crate::face_session::MID_TURN_FLUSH_PROMPT);
+
+        let drained = engine
+            .handle(
+                Request::PollInbox {
+                    conversation_id: Some("cid-face".into()),
+                },
+                t0 + 400,
+            )
+            .unwrap();
+        assert_eq!(drained.exit, 0);
+        assert!(drained.stdout.contains("hello"), "{}", drained.stdout);
+        assert!(drained.stdout.contains("NOTICE-1"), "{}", drained.stdout);
+    }
+
+    #[test]
+    fn poll_inbox_flush_priority_withholds_staged_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_010_000_000_u64;
+        let mut engine = Engine::open(cfg(dir.path(), Some(10)), MockChat::new(), t0).unwrap();
+
+        engine.begin_turn(Some("cid-1".into()), BTreeSet::new(), 0, BTreeSet::new());
+        engine.stage_mid_turn_matrix(vec![delivery(5, "#swarm:gamecult.org", "$m5", "@meta:x", t0 + 100, "staged msg")]);
+        engine.stage_mid_turn_notices(vec![Label("n5".into())], vec![], BTreeSet::new(), "staged notice".into());
+        engine.request_mid_turn_flush();
+
+        let first = engine
+            .handle(Request::PollInbox { conversation_id: Some("cid-1".into()) }, t0 + 200)
+            .unwrap();
+        assert_eq!(first.stdout, crate::face_session::MID_TURN_FLUSH_PROMPT);
+
+        // Subsequent flush request in same turn is ignored (one-shot); finish_turn keeps staged items undelivered.
+        engine.request_mid_turn_flush();
+        let summary = engine.finish_turn();
+        assert!(summary.flush_injected);
+        assert!(summary.had_undelivered_staged);
+        assert_eq!(summary.safe_ack_seq, 0);
+        assert!(summary.delivered_notice_ids.is_empty());
+    }
+
+    #[test]
+    fn poll_inbox_dedupes_client_shown_and_hides_delivered_from_manual_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_020_000_000_u64;
+        let mut engine = Engine::open(cfg(dir.path(), Some(10)), MockChat::new(), t0).unwrap();
+
+        let m1 = delivery(1, "#swarm:gamecult.org", "$m1", "@meta:x", t0 + 100, "initial");
+        let m2 = delivery(2, "#swarm:gamecult.org", "$m2", "@meta:x", t0 + 200, "via pending");
+        let m3 = delivery(3, "#swarm:gamecult.org", "$m3", "@meta:x", t0 + 300, "via hook");
+
+        engine.begin_turn(Some("cid-1".into()), BTreeSet::from(["$m1".into()]), 1, BTreeSet::new());
+        engine.stage_mid_turn_matrix(vec![m2.clone()]);
+
+        // Model calls `mind-chat pending` before PreInvocation -> sees $m2 (not $m1).
+        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+            persona: "nibu".into(),
+            deliveries: vec![m1.clone(), m2.clone()],
+            tail: None,
+            tail_gaps: vec![],
+        }));
+        let pend1 = engine.handle(Request::Pending { ack: false }, t0 + 250).unwrap();
+        assert_eq!(pend1.exit, 0);
+        assert!(!pend1.stdout.contains("$m1"), "{}", pend1.stdout);
+        assert!(pend1.stdout.contains("$m2"), "{}", pend1.stdout);
+
+        // PreInvocation fires -> $m2 was already in client_shown so it is NOT re-emitted!
+        let hook1 = engine.handle(Request::PollInbox { conversation_id: Some("cid-1".into()) }, t0 + 260).unwrap();
+        assert_eq!(hook1.stdout, "");
+
+        // Stage $m3, PreInvocation injects $m3, then manual `pending` hides $m1 and $m3.
+        engine.stage_mid_turn_matrix(vec![m3.clone()]);
+        let hook2 = engine.handle(Request::PollInbox { conversation_id: Some("cid-1".into()) }, t0 + 310).unwrap();
+        assert!(hook2.stdout.contains("via hook"), "{}", hook2.stdout);
+
+        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+            persona: "nibu".into(),
+            deliveries: vec![m1, m2, m3],
+            tail: None,
+            tail_gaps: vec![],
+        }));
+        let pend2 = engine.handle(Request::Pending { ack: false }, t0 + 320).unwrap();
+        assert!(!pend2.stdout.contains("$m1") && !pend2.stdout.contains("$m3"), "{}", pend2.stdout);
+
+        let summary = engine.finish_turn();
+        assert_eq!(summary.safe_ack_seq, 3);
+        assert!(!summary.had_undelivered_staged);
+    }
+
+    #[test]
+    fn active_turn_refuses_client_ack_and_pending_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_030_000_000_u64;
+        let mut engine = Engine::open(cfg(dir.path(), Some(10)), MockChat::new(), t0).unwrap();
+
+        engine.begin_turn(Some("cid-1".into()), BTreeSet::new(), 0, BTreeSet::new());
+
+        let pend_ack = engine.handle(Request::Pending { ack: true }, t0 + 100).unwrap();
+        assert_eq!(pend_ack.exit, 1);
+        assert_eq!(pend_ack.stdout, "Refused host_owns_ack");
+
+        let direct_ack = engine.handle(Request::Ack { through: 5 }, t0 + 200).unwrap();
+        assert_eq!(direct_ack.exit, 1);
+        assert_eq!(direct_ack.stdout, "Refused host_owns_ack");
+
+        assert!(engine.chat.acks.borrow().is_empty(), "zero chat.ack calls allowed while turn active");
+    }
+
+    #[test]
+    fn finish_turn_watermark_caps_safe_ack_seq_below_undelivered_staged() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_040_000_000_u64;
+        let mut engine = Engine::open(cfg(dir.path(), Some(10)), MockChat::new(), t0).unwrap();
+
+        engine.begin_turn(Some("cid-1".into()), BTreeSet::from(["$m10".into()]), 10, BTreeSet::new());
+        // Delivered seq 11
+        engine.stage_mid_turn_matrix(vec![delivery(11, "#swarm:gamecult.org", "$m11", "@meta:x", t0 + 100, "deliv 11")]);
+        let _ = engine.handle(Request::PollInbox { conversation_id: Some("cid-1".into()) }, t0 + 150).unwrap();
+        // Non-waking seq 12
+        engine.record_mid_turn_non_waking(&[delivery(12, "#swarm:gamecult.org", "$c12", "@eureka:x", t0 + 200, "chat 12")]).unwrap();
+        // Undelivered staged seq 13
+        engine.stage_mid_turn_matrix(vec![delivery(13, "#swarm:gamecult.org", "$m13", "@meta:x", t0 + 300, "undeliv 13")]);
+        // Non-waking seq 14 (after undelivered 13!)
+        engine.record_mid_turn_non_waking(&[delivery(14, "#swarm:gamecult.org", "$c14", "@eureka:x", t0 + 400, "chat 14")]).unwrap();
+
+        let summary = engine.finish_turn();
+        assert_eq!(summary.safe_ack_seq, 12);
+        assert!(summary.had_undelivered_staged);
+        assert_eq!(
+            summary.handled_matrix_ids,
+            vec!["$m10".to_string(), "$m11".to_string(), "$c12".to_string()]
+        );
+    }
+
+    #[test]
+    fn poll_inbox_extends_gapped_notice_rooms_and_write_failure_keeps_staged() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_050_000_000_u64;
+        let mut engine = Engine::open(cfg(dir.path(), Some(10)), MockChat::new(), t0).unwrap();
+
+        engine.begin_turn(Some("cid-1".into()), BTreeSet::new(), 0, BTreeSet::from([Label("n0".into())]));
+        engine.set_gapped_notice_rooms(BTreeSet::from(["!dm1:gamecult.org".into()]));
+
+        // Stage mid-turn matrix + notice with gapped !dm2, then simulate persistence failure on temp file path.
+        engine.stage_mid_turn_matrix(vec![delivery(2, "#swarm:gamecult.org", "$m2", "@meta:x", t0 + 100, "persist me")]);
+        engine.stage_mid_turn_notices(
+            vec![Label("n2".into())],
+            vec![],
+            BTreeSet::from(["!dm2:gamecult.org".into()]),
+            "NOTICE-2".into(),
+        );
+
+        let tmp_blocker = engine
+            .state_path
+            .with_extension(format!("json.tmp.{}", std::process::id()));
+        fs::create_dir_all(&tmp_blocker).unwrap();
+        let fail_ans = engine
+            .handle(Request::PollInbox { conversation_id: Some("cid-1".into()) }, t0 + 200)
+            .unwrap();
+        assert_eq!(fail_ans.exit, 3);
+        fs::remove_dir(&tmp_blocker).unwrap();
+
+        // Retry succeeds and still delivers both $m2 and NOTICE-2.
+        let ok_ans = engine
+            .handle(Request::PollInbox { conversation_id: Some("cid-1".into()) }, t0 + 300)
+            .unwrap();
+        assert_eq!(ok_ans.exit, 0);
+        assert!(ok_ans.stdout.contains("persist me"), "{}", ok_ans.stdout);
+        assert!(ok_ans.stdout.contains("NOTICE-2"), "{}", ok_ans.stdout);
+
+        // Both !dm1 and !dm2 omit SendBasis during the turn.
+        for (idx, room) in ["!dm1:gamecult.org", "!dm2:gamecult.org"].iter().enumerate() {
+            engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+                request_id: format!("r{idx}"),
+                event_id: Some(format!("$s{idx}")),
+                refusal: None,
+                newer: vec![],
+            }));
+            let say = engine
+                .handle(
+                    Request::Say {
+                        room: (*room).into(),
+                        text: Some("dm reply".into()),
+                        resend: None,
+                        pose: None,
+                    },
+                    t0 + 400 + idx as u64,
+                )
+                .unwrap();
+            assert_eq!(say.exit, 0, "{say:?}");
+            assert_eq!(engine.chat.sent.borrow().last().unwrap().basis, None);
+        }
+
+        // finish_turn clears both !dm1 and !dm2 so subsequent Say restores SendBasis.
+        let summary = engine.finish_turn();
+        assert_eq!(summary.delivered_notice_ids, vec![Label("n2".into())]);
+
+        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+            request_id: "r_after".into(),
+            event_id: Some("$s_after".into()),
+            refusal: None,
+            newer: vec![],
+        }));
+        let after = engine
+            .handle(
+                Request::Say {
+                    room: "!dm1:gamecult.org".into(),
+                    text: Some("after turn".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 500,
+            )
+            .unwrap();
+        assert_eq!(after.exit, 0);
+        assert!(engine.chat.sent.borrow().last().unwrap().basis.is_some());
+    }
+
+    #[test]
+    fn request_poll_inbox_omits_none_cid_and_rejects_unknown_fields() {
+        let none_json = serde_json::to_string(&Request::PollInbox { conversation_id: None }).unwrap();
+        assert_eq!(none_json, r#"{"op":"poll_inbox"}"#);
+
+        let some_json = serde_json::to_string(&Request::PollInbox {
+            conversation_id: Some("abc-123".into()),
+        })
+        .unwrap();
+        assert_eq!(some_json, r#"{"op":"poll_inbox","conversation_id":"abc-123"}"#);
+
+        assert!(serde_json::from_str::<Request>(r#"{"op":"poll_inbox","extra":1}"#).is_err());
     }
 }

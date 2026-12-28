@@ -126,7 +126,7 @@ mind_body::chat_client: struct MouthRefused # [derive (Clone , Copy , Debug , Pa
 mind_body::chat_client: struct ReplyTo # [derive (Clone , Debug , PartialEq , Eq , Serialize)] pub-fields[event_id: String, sender: String, excerpt: Option < String >, at_cap: bool]
 mind_body::chat_client: struct SendBasis # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[seen_event_id: Option < String >, since_unix_ms: u64]
 mind_body::chat_client: struct TailLine # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[room: String, event_id: String, at_unix_ms: u64, sender: String, form: Form, basis: Option < Basis >, body: String, reply_to: ReplyLink]
-mind_body::chat_gate: # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] # [serde (tag = "op" , rename_all = "snake_case" , deny_unknown_fields)] pub enum Request { Pending { ack : bool } , Tail { room : Option < String > } , Say { room : String , text : Option < String > , resend : Option < String > , # [serde (default , skip_serializing_if = "Option::is_none")] pose : Option < String > , } , Ack { through : u64 } , MarkRead { room : String , event : String , at_unix_ms : u64 } , OpenDirect { user : String , text : String , # [serde (default , skip_serializing_if = "Option::is_none")] pose : Option < String > , } , Redact { room : String , event : String , reason : String } , Kick { room : String , user : String , reason : String } , Status { } , }
+mind_body::chat_gate: # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] # [serde (tag = "op" , rename_all = "snake_case" , deny_unknown_fields)] pub enum Request { Pending { ack : bool } , Tail { room : Option < String > } , Say { room : String , text : Option < String > , resend : Option < String > , # [serde (default , skip_serializing_if = "Option::is_none")] pose : Option < String > , } , Ack { through : u64 } , MarkRead { room : String , event : String , at_unix_ms : u64 } , OpenDirect { user : String , text : String , # [serde (default , skip_serializing_if = "Option::is_none")] pose : Option < String > , } , Redact { room : String , event : String , reason : String } , Kick { room : String , user : String , reason : String } , PollInbox { # [serde (default , skip_serializing_if = "Option::is_none")] conversation_id : Option < String > , } , Status { } , }
 mind_body::chat_gate: const STATE_FILE : & str
 mind_body::chat_gate: const UNSETTLED_WINDOW_S : i64
 mind_body::chat_gate: fn call_socket (socket : & Path , request : & Request) -> Result < Answer >
@@ -226,6 +226,8 @@ mind_body::face_session: # [derive (Clone , Copy , Debug , Default , PartialEq ,
 mind_body::face_session: # [derive (Clone , Copy , Debug , PartialEq , Eq)] pub enum ChildStop { Interrupt , Terminate , Kill , }
 mind_body::face_session: # [derive (Clone , Copy , Debug , PartialEq , Eq)] pub enum Outcome { Dead (HeldReason) , Stopped , }
 mind_body::face_session: # [derive (Clone , Debug , PartialEq , Eq)] pub enum ChildRead { Line (String) , Timeout , Eof , Exited (Option < i32 >) , }
+mind_body::face_session: const DEFAULT_CONTINUOUS_COOLDOWN_S : u64
+mind_body::face_session: const DEFAULT_CONTINUOUS_DAILY_TURN_CAP : u32
 mind_body::face_session: const DEFAULT_DAILY_TURN_CAP : u32
 mind_body::face_session: const DEFAULT_FLUSH_CEILING : u64
 mind_body::face_session: const DEFAULT_IDLE_FLUSH_S : u64
@@ -236,7 +238,8 @@ mind_body::face_session: const DEFAULT_MOD_DAILY_CAP : u32
 mind_body::face_session: const DEFAULT_MOD_DAILY_TURN_CAP : u32
 mind_body::face_session: const DEFAULT_MODEL : & str
 mind_body::face_session: const DEFAULT_POLL_S : u64
-mind_body::face_session: const DEFAULT_TURN_TIMEOUT_S : u64
+mind_body::face_session: const DEFAULT_TURN_IDLE_TIMEOUT_S : u64
+mind_body::face_session: const DEFAULT_TURN_MAX_TIMEOUT_S : u64
 mind_body::face_session: const SANDBOX_CHAT_SOCKET : & str
 mind_body::face_session: const SANDBOX_HOME : & str
 mind_body::face_session: const SANDBOX_MOD_PATH : & str
@@ -257,13 +260,15 @@ mind_body::face_session: impl HuginnSeedSource: fn new (huginn_bin : impl Into <
 mind_body::face_session: impl SeedSource for FileSeedSource
 mind_body::face_session: impl SeedSource for HuginnSeedSource
 mind_body::face_session: impl fmt :: Display for Outcome
+mind_body::face_session: impl< 'a , C : Chat > TurnFinishGuard < 'a , C >
+mind_body::face_session: impl< C : Chat > Drop for TurnFinishGuard < '_ , C >
 mind_body::face_session: pub trait AgyChild { fn write_line (& mut self , line : & str) -> Result < () > ; fn close_input (& mut self) ; fn next (& mut self , timeout : Duration) -> ChildRead ; fn stop (& mut self , how : ChildStop) -> bool ; }
 mind_body::face_session: pub trait AgySpawner { fn spawn (& self , spec : & SandboxSpec) -> Result < Box < dyn AgyChild > > ; }
 mind_body::face_session: pub trait BrakeCheck { fn check (& self , instance : & Slug) -> std :: result :: Result < () , HeldReason > ; }
 mind_body::face_session: pub trait Clock { fn now (& self) -> DateTime < Utc > ; fn sleep (& self , duration : Duration) ; }
 mind_body::face_session: pub trait SeedSource { fn seed (& self , instance : & Slug) -> Result < String > ; }
 mind_body::face_session: struct BwrapSpawner  pub-fields[]
-mind_body::face_session: struct Config # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[mode: Mode, instance: Slug, state_dir: PathBuf, socket_path: PathBuf, huginn_endpoint: Option < String >, huginn_session: Option < String >, mind_chat_bin: Option < PathBuf >, mod_rooms: Vec < String >, mod_prompt_file: Option < PathBuf >, mod_batch_window_s: u64, mod_batch_size: usize, model: String, oauth_file: Option < PathBuf >, flush_ceiling: u64, idle_flush_s: u64, daily_turn_cap: u32, poll_s: u64, turn_timeout_s: u64, max_flush_failures: u32, agy_program: String, path_env: String]
+mind_body::face_session: struct Config # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[mode: Mode, instance: Slug, state_dir: PathBuf, socket_path: PathBuf, huginn_endpoint: Option < String >, huginn_session: Option < String >, mind_chat_bin: Option < PathBuf >, mod_rooms: Vec < String >, mod_prompt_file: Option < PathBuf >, mod_batch_window_s: u64, mod_batch_size: usize, model: String, oauth_file: Option < PathBuf >, flush_ceiling: u64, idle_flush_s: u64, daily_turn_cap: u32, continuous: bool, continuous_cooldown_s: u64, poll_s: u64, turn_idle_timeout_s: u64, turn_max_timeout_s: u64, max_flush_failures: u32, agy_program: String, path_env: String]
 mind_body::face_session: struct DailyTurns # [derive (Clone , Debug , Default , PartialEq , Eq , Serialize , Deserialize)] pub-fields[utc_day: String, count: u32]
 mind_body::face_session: struct FileSeedSource  pub-fields[0: PathBuf]
 mind_body::face_session: struct HuginnSeedSource  pub-fields[]

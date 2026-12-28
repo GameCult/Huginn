@@ -12,7 +12,9 @@ use crate::chat_client::{
     ChatOpenDirectReceipt, ChatOpenDirectRequest, ChatPending, ChatRead, ChatRedactReceipt,
     ChatRedactRequest, ChatSendReceipt, ChatSendRequest, Form, ReplyLink, TailLine,
 };
-use crate::chat_gate::{Config as GateConfig, Request as GateRequest, bind_gate, call_socket, serve_bound};
+use crate::chat_gate::{Config as GateConfig, Request as GateRequest};
+#[cfg(unix)]
+use crate::chat_gate::{bind_gate, call_socket, serve_bound};
 use crate::control::{ControlWriter, SwarmWriter, control_path, swarm_path, with_root};
 use crate::heartbeat::LineFacts;
 use crate::testkit::TestMind;
@@ -319,8 +321,11 @@ fn test_config(dir: &Path) -> Config {
         flush_ceiling: DEFAULT_FLUSH_CEILING,
         idle_flush_s: DEFAULT_IDLE_FLUSH_S,
         daily_turn_cap: DEFAULT_DAILY_TURN_CAP,
+        continuous: false,
+        continuous_cooldown_s: DEFAULT_CONTINUOUS_COOLDOWN_S,
         poll_s: 0,
-        turn_timeout_s: 30,
+        turn_idle_timeout_s: 30,
+        turn_max_timeout_s: 60,
         max_flush_failures: DEFAULT_MAX_FLUSH_FAILURES,
         agy_program: "agy".into(),
         path_env: SANDBOX_PATH.into(),
@@ -2477,8 +2482,11 @@ fn mod_test_config(dir: &Path, prompt_file: PathBuf) -> Config {
         flush_ceiling: 1000,
         idle_flush_s: 600,
         daily_turn_cap: 50,
+        continuous: false,
+        continuous_cooldown_s: DEFAULT_CONTINUOUS_COOLDOWN_S,
         poll_s: 5,
-        turn_timeout_s: 30,
+        turn_idle_timeout_s: 30,
+        turn_max_timeout_s: 60,
         max_flush_failures: DEFAULT_MAX_FLUSH_FAILURES,
         agy_program: "agy".into(),
         path_env: SANDBOX_MOD_PATH.into(),
@@ -3242,4 +3250,764 @@ fn face_notices_already_handled_retries_ack_without_rewaking_and_error_is_rollin
     let stop2 = Arc::new(AtomicBool::new(false));
     chat_handle.stop_on_empty(Arc::clone(&stop2), 1);
     assert_eq!(run(&cfg, &organs, &stop2).unwrap(), Outcome::Stopped);
+}
+
+#[derive(Clone)]
+struct SharedClock(Arc<Mutex<DateTime<Utc>>>);
+
+impl SharedClock {
+    fn at(unix_s: i64) -> Self {
+        Self(Arc::new(Mutex::new(Utc.timestamp_opt(unix_s, 0).unwrap())))
+    }
+
+    fn advance_s(&self, secs: i64) {
+        let mut g = self.0.lock().unwrap();
+        *g += ChronoDuration::seconds(secs);
+    }
+
+    fn now_ms(&self) -> u64 {
+        unix_ms(self.now())
+    }
+}
+
+impl Clock for SharedClock {
+    fn now(&self) -> DateTime<Utc> {
+        *self.0.lock().unwrap()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        let mut g = self.0.lock().unwrap();
+        *g += ChronoDuration::milliseconds(i64::try_from(duration.as_millis()).unwrap_or(0));
+    }
+}
+
+struct StepChild {
+    steps: VecDeque<Box<dyn FnMut() -> ChildRead>>,
+    writes: Arc<Mutex<Vec<String>>>,
+}
+
+impl AgyChild for StepChild {
+    fn write_line(&mut self, line: &str) -> Result<()> {
+        self.writes.lock().unwrap().push(line.to_string());
+        Ok(())
+    }
+
+    fn close_input(&mut self) {}
+
+    fn next(&mut self, _timeout: Duration) -> ChildRead {
+        match self.steps.pop_front() {
+            Some(mut f) => f(),
+            None => ChildRead::Timeout,
+        }
+    }
+
+    fn stop(&mut self, _how: ChildStop) -> bool {
+        true
+    }
+}
+
+#[test]
+fn defaults_helium_model_and_face_session_file() {
+    assert_eq!(DEFAULT_MODEL, "gemini-helium-medium");
+    assert_eq!(SESSION_FILE, "face-session.json");
+}
+
+#[test]
+fn persona_hooks_json_written_0600_and_mod_mode_omits_hooks_and_toolchains() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let t0_s = 1_767_000_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+
+    // 1. Mode::Persona writes hooks.json with exact PreInvocation flat JSON and skips rewrite if unchanged.
+    let (chat, chat_handle) = MockChat::new();
+    let engine = Arc::new(Mutex::new(Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap()));
+    let stop = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
+    let clock = FakeClock::at(t0_s);
+    let spawner = ScriptedSpawner::new();
+    let seed = FakeSeed::new("SEED");
+    let brake = FakeBrake::released();
+    let organs = Organs {
+        engine: &engine,
+        mind: None,
+        brake: &brake,
+        seed: &seed,
+        spawner: &spawner,
+        clock: &clock,
+    };
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    let hooks_path = cfg.state_dir.join("agy-home/.gemini/config/hooks.json");
+    assert!(hooks_path.exists());
+    let parsed: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    assert_eq!(
+        parsed,
+        json!({
+            "mind-inbox": {
+                "PreInvocation": [
+                    {
+                        "type": "command",
+                        "command": "mind-chat poll-inbox --hook pre-invocation"
+                    }
+                ]
+            }
+        })
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&hooks_path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    // Idempotency check: overwrite with stale bytes, run again -> repaired; run 3rd time -> content identical.
+    fs::write(&hooks_path, b"stale").unwrap();
+    let stop2 = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop2), 1);
+    assert_eq!(run(&cfg, &organs, &stop2).unwrap(), Outcome::Stopped);
+    assert_eq!(fs::read_to_string(&hooks_path).unwrap(), PERSONA_HOOKS_JSON);
+
+    // 2. Mode::Mod writes NO hooks.json, rejects continuous=true, and bwrap_args omits dotnet/rust.
+    let mod_dir = tempfile::tempdir().unwrap();
+    let prompt_file = mod_dir.path().join("mod-prompt.md");
+    fs::write(&prompt_file, "MOD SEED").unwrap();
+    let mod_cfg = mod_test_config(mod_dir.path(), prompt_file.clone());
+    let (mchat, mchat_handle) = MockChat::new();
+    let mengine = Arc::new(Mutex::new(Engine::open(mod_gate_config(mod_dir.path()), mchat, t0_ms).unwrap()));
+    let mstop = Arc::new(AtomicBool::new(false));
+    mchat_handle.stop_on_empty(Arc::clone(&mstop), 1);
+    let mseed = FileSeedSource(prompt_file.clone());
+    let morgans = Organs {
+        engine: &mengine,
+        mind: None,
+        brake: &brake,
+        seed: &mseed,
+        spawner: &spawner,
+        clock: &clock,
+    };
+    assert_eq!(run(&mod_cfg, &morgans, &mstop).unwrap(), Outcome::Stopped);
+    assert!(!mod_dir.path().join("state/agy-home/.gemini/config/hooks.json").exists());
+
+    let mut bad_mod = mod_test_config(mod_dir.path(), prompt_file);
+    bad_mod.continuous = true;
+    assert!(run(&bad_mod, &morgans, &mstop).is_err());
+
+    let mod_spec = SandboxSpec {
+        mode: Mode::Mod,
+        instance: Slug("void".into()),
+        huginn_endpoint: None,
+        huginn_session: None,
+        mind_chat_bin: None,
+        model: DEFAULT_MODEL.into(),
+        conversation_id: None,
+        agy_home: mod_dir.path().join("agy-home"),
+        work_dir: mod_dir.path().join("work"),
+        socket_path: mod_dir.path().join("gate.sock"),
+        agy_program: "agy".into(),
+        path_env: SANDBOX_MOD_PATH.into(),
+    };
+    let mod_argv = bwrap_args(&mod_spec);
+    assert!(!mod_argv.iter().any(|a| a == "/opt/commons/opt/dotnet" || a == "/opt/rust"));
+
+    let persona_spec = SandboxSpec {
+        mode: Mode::Persona,
+        instance: Slug("nibu".into()),
+        path_env: SANDBOX_PATH.into(),
+        ..mod_spec
+    };
+    let persona_argv = bwrap_args(&persona_spec);
+    assert!(persona_argv.windows(3).any(|w| w == ["--ro-bind-try", "/opt/commons/opt/dotnet", "/opt/commons/opt/dotnet"]));
+    assert!(persona_argv.windows(3).any(|w| w == ["--ro-bind-try", "/opt/rust", "/opt/rust"]));
+}
+
+#[test]
+fn continuous_mode_runs_self_directed_turn_respects_cooldown_and_wakes_immediately_on_matrix_or_notice() {
+    assert_eq!(DEFAULT_CONTINUOUS_DAILY_TURN_CAP, 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.continuous = true;
+    cfg.continuous_cooldown_s = 20;
+    cfg.poll_s = 5;
+    cfg.daily_turn_cap = 3;
+
+    let t0_s = 1_767_100_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+    let (chat, chat_handle) = MockChat::new();
+    // Poll 1: empty -> SelfDirected turn 1 immediately (no initial cooldown).
+    // Poll 2 (at +5s during 20s cooldown): empty -> waits 5s; Poll 3 (at +10s): Matrix wakes immediately!
+    // Poll 4 (at +10s after turn 2): empty -> waits 5s; Poll 5 (at +15s): FaceNotice wakes immediately!
+    // Poll 6..: daily_turn_cap == 3 reached -> stops spinning!
+    for _ in 0..2 {
+        chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![], tail: None, tail_gaps: vec![] });
+    }
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![delivery(1, "#swarm:gamecult.org", "$mw1", "@meta:gamecult.org", t0_ms + 10_000, "wake nibu", Some(Basis::Tag))],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    for _ in 0..2 {
+        chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![], tail: None, tail_gaps: vec![] });
+    }
+
+    let clock = SharedClock::at(t0_s);
+    let engine = Arc::new(Mutex::new(Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap()));
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED-CONT");
+    let stop = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop), 2);
+
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let spawner = ScriptedSpawner::new();
+    let child = ScriptedChild {
+        turns: VecDeque::from([
+            ScriptedTurn {
+                lines: vec![
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-cont"}"#.into()),
+                    ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
+                ],
+                on_write: None,
+            },
+            ScriptedTurn {
+                lines: vec![
+                    ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
+                ],
+                on_write: None,
+            },
+            ScriptedTurn {
+                lines: vec![
+                    ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
+                ],
+                on_write: None,
+            },
+        ]),
+        current: VecDeque::new(),
+        writes: Arc::clone(&writes),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    };
+    struct DynamicNoticeMind {
+        inner: TestMind,
+        queue_on_poll: Mutex<Option<usize>>,
+        polls: Mutex<usize>,
+    }
+    impl MindPort for DynamicNoticeMind {
+        fn instance(&self) -> &Slug { self.inner.instance() }
+        fn query(&self, s: &cultnet_rs::Selection) -> Result<huginn_mind::PipelineSelectionPage> { self.inner.query(s) }
+        fn admit(&self, a: &str, s: &str, d: Vec<eureka_pipeline::PipelineDocument>) -> Result<huginn_mind::PipelineAdmissionOutcome> { self.inner.admit(a, s, d) }
+        fn pending_face_notices(&self) -> Result<Vec<FaceNotice>> {
+            let mut p = self.polls.lock().unwrap();
+            *p += 1;
+            if *self.queue_on_poll.lock().unwrap() == Some(*p) {
+                let _ = self.inner.queue_face_notice("fn-cont-1", Some("#swarm:gamecult.org"), vec![], "Notice breaks cooldown");
+            }
+            self.inner.pending_face_notices()
+        }
+        fn ack_face_notices(&self, ids: &[Label], session: &str) -> Result<AckFaceNoticesOutcome> {
+            self.inner.ack_face_notices(ids, session)
+        }
+    }
+    let dyn_mind = DynamicNoticeMind {
+        inner: TestMind::seeded_as("nibu"),
+        queue_on_poll: Mutex::new(Some(4)), // Poll 1=SelfDirected, Poll 2=cooldown, Poll 3=Matrix(early return), Poll 4=cooldown(+5s), Poll 5=Notice breaks cooldown!
+        polls: Mutex::new(0),
+    };
+    spawner.push_child(child);
+
+    let organs = Organs {
+        engine: &engine,
+        mind: Some(&dyn_mind),
+        brake: &brake,
+        seed: &seed,
+        spawner: &spawner,
+        clock: &clock,
+    };
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    let w = writes.lock().unwrap();
+    assert_eq!(w.len(), 3, "exactly 3 turns (SelfDirected, Matrix, Notice) then capped: {w:?}");
+    assert!(w[0].contains("aetherdb hamr"), "{}", w[0]);
+    assert!(w[0].contains("BadDay.Cli"), "{}", w[0]);
+    assert!(w[0].contains("RustToDust.ArenaBench hamr"), "{}", w[0]);
+    assert!(w[1].contains("wake nibu"), "{}", w[1]);
+    assert!(w[2].contains("Notice breaks cooldown"), "{}", w[2]);
+    // Cooldown was broken early at +10s (Matrix) and +5s (Notice), so total elapsed is 15s + cap sleep (10s) < 40s!
+    let elapsed_s = clock.now().timestamp() - t0_s;
+    assert!(elapsed_s < 30, "expected early cooldown breakups, elapsed {elapsed_s}s");
+
+    // Also verify pure cooldown holds for full 20s when queues stay empty.
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut cfg2 = test_config(dir2.path());
+    cfg2.continuous = true;
+    cfg2.continuous_cooldown_s = 20;
+    cfg2.poll_s = 5;
+    cfg2.daily_turn_cap = 2;
+    let (chat2, chat2_handle) = MockChat::new();
+    let clock2 = SharedClock::at(t0_s);
+    let engine2 = Arc::new(Mutex::new(Engine::open(gate_config(dir2.path()), chat2, t0_ms).unwrap()));
+    let stop2 = Arc::new(AtomicBool::new(false));
+    chat2_handle.stop_on_empty(Arc::clone(&stop2), 7); // Turn 1 (poll 1), 4x5s cooldown polls (polls 2..5), Turn 2 (poll 6), capped (poll 7 -> stop)
+    let writes2 = Arc::new(Mutex::new(Vec::new()));
+    let spawner2 = ScriptedSpawner::new();
+    spawner2.push_child(ScriptedChild {
+        turns: VecDeque::from([
+            ScriptedTurn {
+                lines: vec![
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-c2"}"#.into()),
+                    ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
+                ],
+                on_write: None,
+            },
+            ScriptedTurn {
+                lines: vec![
+                    ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
+                ],
+                on_write: None,
+            },
+        ]),
+        current: VecDeque::new(),
+        writes: Arc::clone(&writes2),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+    let organs2 = Organs {
+        engine: &engine2,
+        mind: None,
+        brake: &brake,
+        seed: &FakeSeed::new("SEED2"),
+        spawner: &spawner2,
+        clock: &clock2,
+    };
+    assert_eq!(run(&cfg2, &organs2, &stop2).unwrap(), Outcome::Stopped);
+    assert_eq!(writes2.lock().unwrap().len(), 2);
+    assert!((clock2.now().timestamp() - t0_s) >= 20, "cooldown must hold 20s between self-directed turns");
+}
+
+#[test]
+fn continuous_mode_skips_cooldown_when_staged_item_undelivered_at_turn_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.continuous = true;
+    cfg.continuous_cooldown_s = 20;
+    cfg.poll_s = 5;
+
+    let t0_s = 1_767_200_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+    let (chat, chat_handle) = MockChat::new();
+    let m2 = delivery(2, "#swarm:gamecult.org", "$m2-late", "@meta:gamecult.org", t0_ms + 5_000, "late mid-turn msg", Some(Basis::Tag));
+    // Poll 1 (outer): empty -> SelfDirected Turn 1 starts.
+    chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![], tail: None, tail_gaps: vec![] });
+    // Poll 2 (mid-turn at +5s): returns $m2, staged into turn_inbox, then Turn 1 returns SUCCESS before PreInvocation!
+    chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![m2.clone()], tail: None, tail_gaps: vec![] });
+    // Poll 3 (outer immediately at +5s with 0s cooldown!): returns $m2 again -> Turn 2 injects $m2!
+    chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![m2], tail: None, tail_gaps: vec![] });
+
+    let clock = SharedClock::at(t0_s);
+    let engine = Arc::new(Mutex::new(Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap()));
+    let stop = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
+
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let c1 = clock.clone();
+    let child = StepChild {
+        steps: VecDeque::from([
+            Box::new(|| ChildRead::Line(r#"{"event":"init","conversation_id":"cid-late"}"#.into())) as Box<dyn FnMut() -> ChildRead>,
+            Box::new(move || {
+                c1.advance_s(5); // triggers mid-turn poll on next loop iteration
+                ChildRead::Timeout
+            }),
+            Box::new(|| ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())),
+            Box::new(|| ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())),
+        ]),
+        writes: Arc::clone(&writes),
+    };
+    struct OneChildSpawner(RefCell<Option<Box<dyn AgyChild>>>);
+    impl AgySpawner for OneChildSpawner {
+        fn spawn(&self, _: &SandboxSpec) -> Result<Box<dyn AgyChild>> {
+            Ok(self.0.borrow_mut().take().expect("one child"))
+        }
+    }
+    let spawner = OneChildSpawner(RefCell::new(Some(Box::new(child))));
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED-LATE");
+    let organs = Organs { engine: &engine, mind: None, brake: &brake, seed: &seed, spawner: &spawner, clock: &clock };
+
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    let w = writes.lock().unwrap();
+    assert_eq!(w.len(), 2);
+    assert!(w[1].contains("late mid-turn msg"), "{}", w[1]);
+    assert_eq!(chat_handle.acks(), vec![2]);
+    // Elapsed is only 5s (not 25s -> cooldown skipped!).
+    assert_eq!(clock.now().timestamp() - t0_s, 5);
+}
+
+#[test]
+fn mid_turn_flush_injection_rotates_once_without_second_flush_turn_and_falls_back_on_final_step_or_failure() {
+    let t0_s = 1_767_300_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED-FLUSH");
+
+    // (a) StepDoneUsage >= 155k -> PollInbox injects MID_TURN_FLUSH_PROMPT -> Success rotates immediately (no 2nd FLUSH_PROMPT turn!).
+    let dir_a = tempfile::tempdir().unwrap();
+    let cfg_a = test_config(dir_a.path());
+    let (chat_a, chat_a_handle) = MockChat::new();
+    chat_a_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![delivery(1, "#swarm:gamecult.org", "$fa1", "@meta:gamecult.org", t0_ms, "ping nibu", Some(Basis::Tag))],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    let engine_a = Arc::new(Mutex::new(Engine::open(gate_config(dir_a.path()), chat_a, t0_ms).unwrap()));
+    let stop_a = Arc::new(AtomicBool::new(false));
+    chat_a_handle.stop_on_empty(Arc::clone(&stop_a), 1);
+    let writes_a = Arc::new(Mutex::new(Vec::new()));
+    let eng_a_cb = Arc::clone(&engine_a);
+    let spawner_a_step = {
+        let eng_hook = Arc::clone(&eng_a_cb);
+        let hook_out = Arc::new(Mutex::new(String::new()));
+        let hook_out_cb = Arc::clone(&hook_out);
+        let child = StepChild {
+            steps: VecDeque::from([
+                Box::new(|| ChildRead::Line(r#"{"event":"init","conversation_id":"cid-fa"}"#.into())) as Box<dyn FnMut() -> ChildRead>,
+                Box::new(|| ChildRead::Line(r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":155000,"cache_read_tokens":0,"output_tokens":0}}}"#.into())),
+                Box::new(move || {
+                    let ans = eng_hook.lock().unwrap().handle(GateRequest::PollInbox { conversation_id: Some("cid-fa".into()) }, t0_ms + 1000).unwrap();
+                    *hook_out_cb.lock().unwrap() = ans.stdout;
+                    ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())
+                }),
+            ]),
+            writes: Arc::clone(&writes_a),
+        };
+        struct OneSpawner(RefCell<Option<Box<dyn AgyChild>>>);
+        impl AgySpawner for OneSpawner {
+            fn spawn(&self, _: &SandboxSpec) -> Result<Box<dyn AgyChild>> {
+                Ok(self.0.borrow_mut().take().expect("single child only"))
+            }
+        }
+        (OneSpawner(RefCell::new(Some(Box::new(child)))), hook_out)
+    };
+    let clock_a = FakeClock::at(t0_s);
+    let organs_a = Organs { engine: &engine_a, mind: None, brake: &brake, seed: &seed, spawner: &spawner_a_step.0, clock: &clock_a };
+    assert_eq!(run(&cfg_a, &organs_a, &stop_a).unwrap(), Outcome::Stopped);
+    assert_eq!(*spawner_a_step.1.lock().unwrap(), MID_TURN_FLUSH_PROMPT);
+    assert_eq!(writes_a.lock().unwrap().len(), 1, "must NOT run 2nd FLUSH_PROMPT turn");
+    let st_a: SessionState = serde_json::from_str(&fs::read_to_string(cfg_a.state_dir.join(SESSION_FILE)).unwrap()).unwrap();
+    assert_eq!(st_a.conversation_id, None);
+    assert!(!st_a.needs_flush);
+
+    // (b) Crossing 155k on final step without PollInbox -> fallback FLUSH_PROMPT runs.
+    let dir_b = tempfile::tempdir().unwrap();
+    let cfg_b = test_config(dir_b.path());
+    let (chat_b, chat_b_handle) = MockChat::new();
+    chat_b_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![delivery(1, "#swarm:gamecult.org", "$fb1", "@meta:gamecult.org", t0_ms, "ping nibu", Some(Basis::Tag))],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    let engine_b = Arc::new(Mutex::new(Engine::open(gate_config(dir_b.path()), chat_b, t0_ms).unwrap()));
+    let stop_b = Arc::new(AtomicBool::new(false));
+    chat_b_handle.stop_on_empty(Arc::clone(&stop_b), 1);
+    let writes_b = Arc::new(Mutex::new(Vec::new()));
+    let spawner_b = ScriptedSpawner::new();
+    spawner_b.push_child(ScriptedChild {
+        turns: VecDeque::from([
+            ScriptedTurn {
+                lines: vec![
+                    ChildRead::Line(r#"{"event":"init","conversation_id":"cid-fb"}"#.into()),
+                    ChildRead::Line(r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":155000,"cache_read_tokens":0,"output_tokens":0}}}"#.into()),
+                    ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
+                ],
+                on_write: None,
+            },
+            ScriptedTurn {
+                lines: vec![ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())],
+                on_write: None,
+            },
+        ]),
+        current: VecDeque::new(),
+        writes: Arc::clone(&writes_b),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+    let organs_b = Organs { engine: &engine_b, mind: None, brake: &brake, seed: &seed, spawner: &spawner_b, clock: &clock_a };
+    assert_eq!(run(&cfg_b, &organs_b, &stop_b).unwrap(), Outcome::Stopped);
+    assert_eq!(writes_b.lock().unwrap().len(), 2);
+    assert!(writes_b.lock().unwrap()[1].contains("Host flush before session reset"));
+
+    // (c) flush_injected == true + TurnOutcome::Failed -> fallback FLUSH_PROMPT runs!
+    let dir_c = tempfile::tempdir().unwrap();
+    let cfg_c = test_config(dir_c.path());
+    let (chat_c, chat_c_handle) = MockChat::new();
+    let w_c = delivery(1, "#swarm:gamecult.org", "$fc1", "@meta:gamecult.org", t0_ms, "ping nibu", Some(Basis::Tag));
+    chat_c_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![w_c.clone()], tail: None, tail_gaps: vec![] });
+    chat_c_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![w_c], tail: None, tail_gaps: vec![] });
+    let engine_c = Arc::new(Mutex::new(Engine::open(gate_config(dir_c.path()), chat_c, t0_ms).unwrap()));
+    let stop_c = Arc::new(AtomicBool::new(false));
+    chat_c_handle.stop_on_empty(Arc::clone(&stop_c), 1);
+    let writes_c1 = Arc::new(Mutex::new(Vec::new()));
+    let writes_c2 = Arc::new(Mutex::new(Vec::new()));
+    let writes_c3 = Arc::new(Mutex::new(Vec::new()));
+    let eng_c_hook = Arc::clone(&engine_c);
+    let spawner_c = ScriptedSpawner::new();
+    // Child 1: injects MID_TURN_FLUSH_PROMPT, then FAILS -> fallback FLUSH_PROMPT runs on Child 2 -> then Child 3 retries $fc1!
+    let child_c1 = StepChild {
+        steps: VecDeque::from([
+            Box::new(|| ChildRead::Line(r#"{"event":"init","conversation_id":"cid-fc"}"#.into())) as Box<dyn FnMut() -> ChildRead>,
+            Box::new(|| ChildRead::Line(r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":155000,"cache_read_tokens":0,"output_tokens":0}}}"#.into())),
+            Box::new(move || {
+                let ans = eng_c_hook.lock().unwrap().handle(GateRequest::PollInbox { conversation_id: Some("cid-fc".into()) }, t0_ms + 1000).unwrap();
+                assert_eq!(ans.stdout, MID_TURN_FLUSH_PROMPT);
+                ChildRead::Line(r#"{"event":"result","result":{"status":"ERROR"}}"#.into())
+            }),
+        ]),
+        writes: Arc::clone(&writes_c1),
+    };
+    struct MixedSpawner {
+        first: RefCell<Option<Box<dyn AgyChild>>>,
+        rest: ScriptedSpawner,
+    }
+    impl AgySpawner for MixedSpawner {
+        fn spawn(&self, spec: &SandboxSpec) -> Result<Box<dyn AgyChild>> {
+            if let Some(c) = self.first.borrow_mut().take() {
+                return Ok(c);
+            }
+            self.rest.spawn(spec)
+        }
+    }
+    spawner_c.push_child(ScriptedChild {
+        turns: VecDeque::from([ScriptedTurn {
+            lines: vec![ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())],
+            on_write: None,
+        }]),
+        current: VecDeque::new(),
+        writes: Arc::clone(&writes_c2),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+    spawner_c.push_child(ScriptedChild {
+        turns: VecDeque::from([ScriptedTurn {
+            lines: vec![
+                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-fc2"}"#.into()),
+                ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
+            ],
+            on_write: None,
+        }]),
+        current: VecDeque::new(),
+        writes: Arc::clone(&writes_c3),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+    let mixed = MixedSpawner { first: RefCell::new(Some(Box::new(child_c1))), rest: spawner_c };
+    let organs_c = Organs { engine: &engine_c, mind: None, brake: &brake, seed: &seed, spawner: &mixed, clock: &clock_a };
+    assert_eq!(run(&cfg_c, &organs_c, &stop_c).unwrap(), Outcome::Stopped);
+    assert!(writes_c2.lock().unwrap()[0].contains("Host flush before session reset"));
+    assert!(writes_c3.lock().unwrap()[0].contains("ping nibu"));
+    assert_eq!(chat_c_handle.acks(), vec![1]);
+}
+
+#[test]
+fn mid_turn_notice_excludes_rooms_with_unacked_delivery_from_gapped_rooms() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let t0_s = 1_767_400_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+
+    let mind = TestMind::seeded_as("nibu");
+    let _ = mind.queue_face_notice("fn-gap-excl", Some("#r:gamecult.org"), vec![], "Notice for #r");
+
+    let (chat, chat_handle) = MockChat::new();
+    let pending = ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![delivery(1, "#r:gamecult.org", "$d-r1", "@meta:gamecult.org", t0_ms + 100, "pending in #r", None)],
+        tail: None,
+        tail_gaps: vec!["#r:gamecult.org".into()],
+    };
+    let mut cfg_poll = cfg.clone();
+    cfg_poll.poll_s = 5;
+    cfg_poll.continuous = true;
+
+    let mut stage_poll = pending.clone();
+    let (_, gapped, _, _) = build_notice_stage(&mind.pending_face_notices().unwrap(), &stage_poll);
+    assert!(
+        !gapped.contains("#r:gamecult.org"),
+        "room with unacked delivery in pending.deliveries must be excluded from gapped_rooms: {gapped:?}"
+    );
+    // And when deliveries are empty, #r IS in gapped_rooms.
+    stage_poll.deliveries.clear();
+    let (_, gapped_when_empty, _, _) = build_notice_stage(&mind.pending_face_notices().unwrap(), &stage_poll);
+    assert!(gapped_when_empty.contains("#r:gamecult.org"));
+    let _ = (chat, chat_handle, cfg_poll);
+}
+
+#[test]
+fn turn_idle_and_max_timeouts_reset_on_valid_json_only() {
+    let t0_s = 1_767_500_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED-TO");
+
+    // 1. Blank and Unreadable lines do NOT reset idle_deadline -> fails with "turn idle timed out".
+    let dir1 = tempfile::tempdir().unwrap();
+    let mut cfg1 = test_config(dir1.path());
+    cfg1.turn_idle_timeout_s = 10;
+    cfg1.turn_max_timeout_s = 100;
+    let (chat1, chat1_handle) = MockChat::new();
+    chat1_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![delivery(1, "#swarm:gamecult.org", "$to1", "@meta:gamecult.org", t0_ms, "ping nibu", Some(Basis::Tag))],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    let engine1 = Arc::new(Mutex::new(Engine::open(gate_config(dir1.path()), chat1, t0_ms).unwrap()));
+    let clock1 = SharedClock::at(t0_s);
+    let stop1 = Arc::new(AtomicBool::new(false));
+    chat1_handle.stop_on_empty(Arc::clone(&stop1), 1);
+    let c1a = clock1.clone();
+    let c1b = clock1.clone();
+    let c1c = clock1.clone();
+    let child1 = StepChild {
+        steps: VecDeque::from([
+            Box::new(move || { c1a.advance_s(6); ChildRead::Line("   ".into()) }) as Box<dyn FnMut() -> ChildRead>,
+            Box::new(move || { c1b.advance_s(3); ChildRead::Line("{not-json".into()) }),
+            Box::new(move || { c1c.advance_s(2); ChildRead::Timeout }), // total 11s >= 10s idle -> timeout!
+        ]),
+        writes: Arc::new(Mutex::new(Vec::new())),
+    };
+    struct OneSpawner(RefCell<Option<Box<dyn AgyChild>>>);
+    impl AgySpawner for OneSpawner {
+        fn spawn(&self, _: &SandboxSpec) -> Result<Box<dyn AgyChild>> {
+            Ok(self.0.borrow_mut().take().expect("one child"))
+        }
+    }
+    let spawner1 = OneSpawner(RefCell::new(Some(Box::new(child1))));
+    let organs1 = Organs { engine: &engine1, mind: None, brake: &brake, seed: &seed, spawner: &spawner1, clock: &clock1 };
+    // Run a single turn directly via run_turn to assert exact reason string!
+    let prepared1 = prepare_home_and_oauth(&cfg1.state_dir, None).unwrap();
+    let sp1 = cfg1.state_dir.join(SESSION_FILE);
+    let mut sess1 = load_or_init_session(&sp1, &cfg1.instance, t0_ms).unwrap();
+    let mut ch1 = spawner1.spawn(&sandbox_spec(&cfg1, &prepared1, None)).unwrap();
+    let mut cache1 = None;
+    let out1 = run_turn(&mut ch1, "hi", &cfg1, &organs1, &sp1, &mut sess1, &mut cache1, false, &stop1).unwrap();
+    assert!(matches!(out1, TurnOutcome::Failed { ref reason, .. } if reason == "turn idle timed out"));
+
+    // 2. Valid JSON (StreamEvent::Other) resets idle_deadline past 10s, until max_timeout_s (25s) -> "turn exceeded max duration".
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut cfg2 = test_config(dir2.path());
+    cfg2.turn_idle_timeout_s = 10;
+    cfg2.turn_max_timeout_s = 25;
+    let (chat2, _) = MockChat::new();
+    let engine2 = Arc::new(Mutex::new(Engine::open(gate_config(dir2.path()), chat2, t0_ms).unwrap()));
+    let clock2 = SharedClock::at(t0_s);
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let mut steps2: VecDeque<Box<dyn FnMut() -> ChildRead>> = VecDeque::new();
+    for _ in 0..4 {
+        let c = clock2.clone();
+        steps2.push_back(Box::new(move || {
+            c.advance_s(7); // 4 * 7s = 28s > 25s max, while each step < 10s idle!
+            ChildRead::Line(r#"{"event":"step_update","step_update":{"state":"RUNNING"}}"#.into())
+        }));
+    }
+    steps2.push_back(Box::new(|| ChildRead::Timeout));
+    let prepared2 = prepare_home_and_oauth(&cfg2.state_dir, None).unwrap();
+    let sp2 = cfg2.state_dir.join(SESSION_FILE);
+    let mut sess2 = load_or_init_session(&sp2, &cfg2.instance, t0_ms).unwrap();
+    let mut ch2: Box<dyn AgyChild> = Box::new(StepChild { steps: steps2, writes: Arc::new(Mutex::new(Vec::new())) });
+    let spawner2 = ScriptedSpawner::new();
+    let organs2 = Organs { engine: &engine2, mind: None, brake: &brake, seed: &seed, spawner: &spawner2, clock: &clock2 };
+    let mut cache2 = None;
+    let out2 = run_turn(&mut ch2, "hi", &cfg2, &organs2, &sp2, &mut sess2, &mut cache2, false, &stop2).unwrap();
+    assert!(matches!(out2, TurnOutcome::Failed { ref reason, .. } if reason == "turn exceeded max duration"));
+}
+
+#[test]
+fn mid_turn_failed_turn_does_not_ack_injected_matrix_or_notices() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.poll_s = 5;
+
+    let t0_s = 1_767_600_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+    let mind = TestMind::seeded_as("nibu");
+    let _ = mind.queue_face_notice("fn-mid-fail", Some("#swarm:gamecult.org"), vec![], "mid-turn notice");
+
+    let (chat, chat_handle) = MockChat::new();
+    let m1 = delivery(1, "#swarm:gamecult.org", "$mf1", "@meta:gamecult.org", t0_ms, "init wake", Some(Basis::Tag));
+    let m2 = delivery(2, "#swarm:gamecult.org", "$mf2", "@meta:gamecult.org", t0_ms + 5_000, "mid-turn wake", Some(Basis::Tag));
+    // Poll 1: m1 starts Turn 1.
+    chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![m1.clone()], tail: None, tail_gaps: vec![] });
+    // Poll 2 (mid-turn): m1 + m2 + notice -> staged, PollInbox injects m2 + notice -> Turn 1 FAILS!
+    chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![m1.clone(), m2.clone()], tail: None, tail_gaps: vec![] });
+    // Poll 3 (retry after failure): m1 + m2 + notice -> Turn 2 SUCCEEDS -> both acked!
+    chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![m1, m2], tail: None, tail_gaps: vec![] });
+
+    let clock = SharedClock::at(t0_s);
+    let engine = Arc::new(Mutex::new(Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap()));
+    let stop = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
+
+    let eng_hook = Arc::clone(&engine);
+    let c_adv = clock.clone();
+    let writes1 = Arc::new(Mutex::new(Vec::new()));
+    let child1 = StepChild {
+        steps: VecDeque::from([
+            Box::new(|| ChildRead::Line(r#"{"event":"init","conversation_id":"cid-mf"}"#.into())) as Box<dyn FnMut() -> ChildRead>,
+            Box::new(move || { c_adv.advance_s(5); ChildRead::Timeout }),
+            Box::new(move || {
+                let ans = eng_hook.lock().unwrap().handle(GateRequest::PollInbox { conversation_id: Some("cid-mf".into()) }, t0_ms + 5_100).unwrap();
+                assert!(ans.stdout.contains("mid-turn wake"), "{}", ans.stdout);
+                assert!(ans.stdout.contains("mid-turn notice"), "{}", ans.stdout);
+                ChildRead::Line(r#"{"event":"result","result":{"status":"ERROR"}}"#.into())
+            }),
+        ]),
+        writes: Arc::clone(&writes1),
+    };
+    struct TwoPhaseSpawner {
+        first: RefCell<Option<Box<dyn AgyChild>>>,
+        second: ScriptedSpawner,
+    }
+    impl AgySpawner for TwoPhaseSpawner {
+        fn spawn(&self, spec: &SandboxSpec) -> Result<Box<dyn AgyChild>> {
+            if let Some(c) = self.first.borrow_mut().take() {
+                return Ok(c);
+            }
+            self.second.spawn(spec)
+        }
+    }
+    let writes2 = Arc::new(Mutex::new(Vec::new()));
+    let spawner2 = ScriptedSpawner::new();
+    let chat_handle_t2 = chat_handle.clone();
+    spawner2.push_child(ScriptedChild {
+        turns: VecDeque::from([ScriptedTurn {
+            lines: vec![
+                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-mf"}"#.into()),
+                ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
+            ],
+            on_write: Some(Box::new(move |_| {
+                assert!(chat_handle_t2.acks().is_empty(), "failed turn must not ack mid-turn deliveries");
+            })),
+        }]),
+        current: VecDeque::new(),
+        writes: Arc::clone(&writes2),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+    let spawner = TwoPhaseSpawner { first: RefCell::new(Some(Box::new(child1))), second: spawner2 };
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED-MF");
+    let organs = Organs { engine: &engine, mind: Some(&mind), brake: &brake, seed: &seed, spawner: &spawner, clock: &clock };
+
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    assert_eq!(chat_handle.acks(), vec![2]);
+    assert!(mind.pending_face_notices().unwrap().is_empty());
+    let w2 = &writes2.lock().unwrap()[0];
+    assert!(w2.contains("init wake") && w2.contains("mid-turn wake"), "{w2}");
+    let st: SessionState = serde_json::from_str(&fs::read_to_string(cfg.state_dir.join(SESSION_FILE)).unwrap()).unwrap();
+    assert!(st.handled_events.contains(&"$mf1".to_string()));
+    assert!(st.handled_events.contains(&"$mf2".to_string()));
+    assert!(st.handled_notices.contains(&"fn-mid-fail".to_string()));
 }

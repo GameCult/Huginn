@@ -12,8 +12,10 @@
 //!   `mind-chat open-direct --user <mxid> --text <text> [--pose <label>]`
 //!   `mind-chat redact --room <room> --event <event_id> --reason <reason>`
 //!   `mind-chat kick --room <room> --user <mxid> --reason <reason>`
+//!   `mind-chat poll-inbox [--hook pre-invocation]`
 //!   `mind-chat status`
 
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -25,6 +27,7 @@ use mind_body::chat_gate::{Answer, Config, Engine, Request, call_socket, serve_g
 use mind_body::chat_rudp::{RudpChat, connection_id};
 
 const CHAT_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_HOOK_STDIN_BYTES: u64 = 1024 * 1024;
 
 const USAGE: &str = "\
 usage:
@@ -37,6 +40,7 @@ usage:
   mind-chat open-direct --user <mxid> --text <text> [--pose <label>]
   mind-chat redact --room <room> --event <event_id> --reason <reason>
   mind-chat kick --room <room> --user <mxid> --reason <reason>
+  mind-chat poll-inbox [--hook pre-invocation]
   mind-chat status";
 
 #[cfg(unix)]
@@ -169,6 +173,52 @@ fn run_gate(args: &[String]) -> Result<()> {
     let (config, socket) = parse_gate_args(args, &setting)?;
     let chat = open_rudp(&config.instance.0)?;
     serve_gate(config, chat, &socket, now_ms)
+}
+
+fn parse_poll_inbox_args(args: &[String]) -> Result<bool> {
+    let mut hook_pre_invocation = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--hook" => {
+                let val = it.next().ok_or_else(|| anyhow!("{USAGE}"))?;
+                if hook_pre_invocation || val != "pre-invocation" {
+                    bail!("{USAGE}");
+                }
+                hook_pre_invocation = true;
+            }
+            _ => bail!("{USAGE}"),
+        }
+    }
+    Ok(hook_pre_invocation)
+}
+
+fn read_pre_invocation_conversation_id(reader: impl Read) -> Option<String> {
+    let mut buf = Vec::new();
+    if reader.take(MAX_HOOK_STDIN_BYTES).read_to_end(&mut buf).is_err() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&buf).ok()?;
+    val.get("conversationId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn format_pre_invocation_stdout(stdout: &str) -> Result<String> {
+    if stdout.is_empty() {
+        return Ok("{}".to_string());
+    }
+    serde_json::to_string(&serde_json::json!({
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": stdout
+                }
+            }
+        ]
+    }))
+    .context("failed to encode PreInvocation protojson")
 }
 
 fn parse_client_request(cmd: &str, args: &[String]) -> Result<Request> {
@@ -329,6 +379,10 @@ fn parse_client_request(cmd: &str, args: &[String]) -> Result<Request> {
                 reason: reason.ok_or_else(|| anyhow!("{USAGE}"))?,
             })
         }
+        "poll-inbox" => {
+            let _ = parse_poll_inbox_args(args)?;
+            Ok(Request::PollInbox { conversation_id: None })
+        }
         "status" => {
             if !args.is_empty() {
                 bail!("{USAGE}");
@@ -404,11 +458,29 @@ fn main() {
         return;
     }
 
-    let request = match parse_client_request(&args[0], &args[1..]) {
-        Ok(req) => req,
-        Err(error) => {
-            eprintln!("InvalidInput: {error:#}");
-            std::process::exit(2);
+    let is_poll_inbox = args[0] == "poll-inbox";
+    let hook_pre_invocation = if is_poll_inbox {
+        match parse_poll_inbox_args(&args[1..]) {
+            Ok(hook) => hook,
+            Err(error) => {
+                eprintln!("InvalidInput: {error:#}");
+                std::process::exit(2);
+            }
+        }
+    } else {
+        false
+    };
+
+    let request = if hook_pre_invocation {
+        let conversation_id = read_pre_invocation_conversation_id(std::io::stdin().lock());
+        Request::PollInbox { conversation_id }
+    } else {
+        match parse_client_request(&args[0], &args[1..]) {
+            Ok(req) => req,
+            Err(error) => {
+                eprintln!("InvalidInput: {error:#}");
+                std::process::exit(2);
+            }
         }
     };
 
@@ -434,8 +506,29 @@ fn main() {
         }
     };
 
+    if hook_pre_invocation {
+        if answer.exit == 0 {
+            match format_pre_invocation_stdout(&answer.stdout) {
+                Ok(out) => println!("{out}"),
+                Err(error) => {
+                    eprintln!("Unavailable: {error:#}");
+                    std::process::exit(3);
+                }
+            }
+            return;
+        }
+        if !answer.stderr.is_empty() {
+            eprintln!("{}", answer.stderr);
+        } else if !answer.stdout.is_empty() {
+            eprintln!("{}", answer.stdout);
+        }
+        std::process::exit(i32::from(answer.exit));
+    }
+
     if !answer.stdout.is_empty() {
         println!("{}", answer.stdout);
+    } else if is_poll_inbox && answer.exit == 0 {
+        println!("none");
     }
     if !answer.stderr.is_empty() {
         eprintln!("{}", answer.stderr);
@@ -519,6 +612,27 @@ mod tests {
 
         assert_eq!(parse_client_request("status", &[]).unwrap(), Request::Status {});
         assert!(parse_client_request("status", &s(&["extra"])).is_err());
+        assert_eq!(
+            parse_client_request("poll-inbox", &[]).unwrap(),
+            Request::PollInbox { conversation_id: None }
+        );
+        assert!(!parse_poll_inbox_args(&[]).unwrap());
+        assert!(parse_poll_inbox_args(&s(&["--hook", "pre-invocation"])).unwrap());
+        assert!(parse_poll_inbox_args(&s(&["--hook", "pre-invocation", "--hook", "pre-invocation"])).is_err());
+        assert!(parse_poll_inbox_args(&s(&["--hook", "other"])).is_err());
+        assert!(parse_poll_inbox_args(&s(&["--hook"])).is_err());
+        assert!(parse_poll_inbox_args(&s(&["extra"])).is_err());
+        assert_eq!(
+            read_pre_invocation_conversation_id(br#"{"conversationId":"cid-1","invocationNum":2}"#.as_slice()),
+            Some("cid-1".into())
+        );
+        assert_eq!(
+            read_pre_invocation_conversation_id(br#"{"conversationId":""}"#.as_slice()),
+            None
+        );
+        assert_eq!(read_pre_invocation_conversation_id(b"not-json".as_slice()), None);
+        assert_eq!(format_pre_invocation_stdout("").unwrap(), "{}");
+        assert!(format_pre_invocation_stdout("hi").unwrap().contains("injectSteps"));
         assert!(parse_client_request("unknown", &[]).is_err());
     }
 

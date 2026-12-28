@@ -131,3 +131,71 @@ fn mind_chat_client_relays_socket_stdout_stderr_and_exit_code() {
 
     srv.join().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn mind_chat_poll_inbox_hook_protojson_contract() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("mock-hook.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let srv = std::thread::spawn(move || {
+        let mut received = Vec::new();
+        for reply in [
+            r#"{"exit":0,"stdout":"","stderr":""}"#,
+            r#"{"exit":0,"stdout":"line1\n\"quoted\"","stderr":""}"#,
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            received.push(line);
+            writeln!(stream, "{reply}").unwrap();
+            stream.flush().unwrap();
+        }
+        received
+    });
+
+    let run_hook = |stdin_bytes: &[u8]| -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_mind-chat"))
+            .args(["poll-inbox", "--hook", "pre-invocation"])
+            .env_clear()
+            .env("MIND_CHAT_SOCKET", &sock)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let empty_out = run_hook(br#"{"conversationId":"cid-empty"}"#);
+    assert_eq!(empty_out.status.code(), Some(0));
+    assert_eq!(text(&empty_out.stdout), "{}\n");
+
+    let non_empty_out = run_hook(br#"{"conversationId":"cid-hook-1","invocationNum":1}"#);
+    assert_eq!(non_empty_out.status.code(), Some(0));
+    let stdout = text(&non_empty_out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!({
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": "line1\n\"quoted\""
+                    }
+                }
+            ]
+        })
+    );
+    assert!(!stdout.contains(&["additional", "Context"].concat()));
+
+    let received = srv.join().unwrap();
+    assert!(received[0].contains("\"conversation_id\":\"cid-empty\""), "{}", received[0]);
+    assert!(received[1].contains("\"conversation_id\":\"cid-hook-1\""), "{}", received[1]);
+}

@@ -19,11 +19,13 @@ use eureka_state::HuginnClient;
 use mind_body::chat_gate::Config as GateConfig;
 use mind_body::chat_rudp::{RudpChat, connection_id};
 use mind_body::face_session::{
-    BrakeCheck, BwrapSpawner, Config, DEFAULT_DAILY_TURN_CAP, DEFAULT_FLUSH_CEILING,
+    BrakeCheck, BwrapSpawner, Config, DEFAULT_CONTINUOUS_COOLDOWN_S,
+    DEFAULT_CONTINUOUS_DAILY_TURN_CAP, DEFAULT_DAILY_TURN_CAP, DEFAULT_FLUSH_CEILING,
     DEFAULT_IDLE_FLUSH_S, DEFAULT_MAX_FLUSH_FAILURES, DEFAULT_MOD_BATCH_SIZE,
     DEFAULT_MOD_BATCH_WINDOW_S, DEFAULT_MOD_DAILY_CAP, DEFAULT_MOD_DAILY_TURN_CAP,
-    DEFAULT_MODEL, DEFAULT_POLL_S, DEFAULT_TURN_TIMEOUT_S, FileSeedSource, HuginnSeedSource, Mode,
-    Outcome, SANDBOX_MOD_PATH, SANDBOX_PATH, SystemBrakeCheck, SystemClock, serve_and_run,
+    DEFAULT_MODEL, DEFAULT_POLL_S, DEFAULT_TURN_IDLE_TIMEOUT_S, DEFAULT_TURN_MAX_TIMEOUT_S,
+    FileSeedSource, HuginnSeedSource, Mode, Outcome, SANDBOX_MOD_PATH, SANDBOX_PATH,
+    SystemBrakeCheck, SystemClock, serve_and_run,
 };
 use mind_body::queue::HuginnMind;
 
@@ -37,7 +39,8 @@ usage:
   mind-face [--mode <persona|mod>] [--instance <slug>] [--endpoint <rudp://ip:port>]
     [--state-dir <dir>] [--socket <path>] [--minds <csv>] [--operators <csv>] [--self-sender <mxid>]
     [--model <slug>] [--oauth-file <path>] [--flush-ceiling <tokens>] [--idle-flush-s <secs>]
-    [--daily-turns <cap>] [--daily-cap <cap>] [--poll-s <secs>] [--turn-timeout-s <secs>]
+    [--daily-turns <cap>] [--daily-cap <cap>] [--continuous] [--continuous-cooldown-s <secs>]
+    [--poll-s <secs>] [--turn-idle-timeout-s <secs>] [--turn-max-timeout-s <secs>]
     [--mod-rooms <csv>] [--mod-audit-room <room>] [--mod-protected-users <csv>]
     [--mod-prompt-file <path>] [--mod-batch-window-s <secs>] [--mod-batch-size <n>]
     [--mod-daily-cap <cap>] [--mind-chat-bin <path>]";
@@ -110,6 +113,14 @@ fn parse_u32_flag(name: &str, raw: &str) -> Result<u32> {
         .map_err(|_| anyhow!("{name} must be an unsigned integer"))
 }
 
+fn parse_bool_env(name: &str, raw: &str) -> Result<bool> {
+    match raw {
+        "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        other => bail!("{name} must be 1, true, 0, or false (got {other:?})"),
+    }
+}
+
 fn parse_mode(raw: &str) -> Result<Mode> {
     match raw {
         "persona" => Ok(Mode::Persona),
@@ -142,8 +153,11 @@ fn parse_args_and_env(
     let mut idle_flush_s: Option<u64> = None;
     let mut daily_turns: Option<u32> = None;
     let mut daily_cap: Option<u32> = None;
+    let mut continuous: Option<bool> = None;
+    let mut continuous_cooldown_s: Option<u64> = None;
     let mut poll_s: Option<u64> = None;
-    let mut turn_timeout_s: Option<u64> = None;
+    let mut turn_idle_timeout_s: Option<u64> = None;
+    let mut turn_max_timeout_s: Option<u64> = None;
     let mut huginn_bin: Option<PathBuf> = None;
     let mut bwrap_bin: Option<PathBuf> = None;
     let mut agy_bin: Option<String> = None;
@@ -235,15 +249,32 @@ fn parse_args_and_env(
                     bail!("{USAGE}");
                 }
             }
+            "--continuous" => {
+                if continuous.replace(true).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--continuous-cooldown-s" => {
+                let parsed = parse_u64_flag("--continuous-cooldown-s", &next_val()?)?;
+                if continuous_cooldown_s.replace(parsed).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
             "--poll-s" => {
                 let parsed = parse_u64_flag("--poll-s", &next_val()?)?;
                 if poll_s.replace(parsed).is_some() {
                     bail!("{USAGE}");
                 }
             }
-            "--turn-timeout-s" => {
-                let parsed = parse_u64_flag("--turn-timeout-s", &next_val()?)?;
-                if turn_timeout_s.replace(parsed).is_some() {
+            "--turn-idle-timeout-s" => {
+                let parsed = parse_u64_flag("--turn-idle-timeout-s", &next_val()?)?;
+                if turn_idle_timeout_s.replace(parsed).is_some() {
+                    bail!("{USAGE}");
+                }
+            }
+            "--turn-max-timeout-s" => {
+                let parsed = parse_u64_flag("--turn-max-timeout-s", &next_val()?)?;
+                if turn_max_timeout_s.replace(parsed).is_some() {
                     bail!("{USAGE}");
                 }
             }
@@ -387,7 +418,22 @@ fn parse_args_and_env(
             .transpose()?
             .unwrap_or(DEFAULT_IDLE_FLUSH_S),
     };
+    let continuous = match continuous {
+        Some(v) => v,
+        None => lookup("MIND_FACE_CONTINUOUS")
+            .map(|v| parse_bool_env("MIND_FACE_CONTINUOUS", &v))
+            .transpose()?
+            .unwrap_or(false),
+    };
+    let continuous_cooldown_s = match continuous_cooldown_s {
+        Some(v) => v,
+        None => lookup("MIND_FACE_CONTINUOUS_COOLDOWN_S")
+            .map(|v| parse_u64_flag("MIND_FACE_CONTINUOUS_COOLDOWN_S", &v))
+            .transpose()?
+            .unwrap_or(DEFAULT_CONTINUOUS_COOLDOWN_S),
+    };
     let default_daily_turns = match mode {
+        Mode::Persona if continuous => DEFAULT_CONTINUOUS_DAILY_TURN_CAP,
         Mode::Persona => DEFAULT_DAILY_TURN_CAP,
         Mode::Mod => DEFAULT_MOD_DAILY_TURN_CAP,
     };
@@ -411,12 +457,19 @@ fn parse_args_and_env(
             .transpose()?
             .unwrap_or(DEFAULT_POLL_S),
     };
-    let turn_timeout_s = match turn_timeout_s {
+    let turn_idle_timeout_s = match turn_idle_timeout_s {
         Some(v) => v,
-        None => lookup("MIND_FACE_TURN_TIMEOUT_S")
-            .map(|v| parse_u64_flag("MIND_FACE_TURN_TIMEOUT_S", &v))
+        None => lookup("MIND_FACE_TURN_IDLE_TIMEOUT_S")
+            .map(|v| parse_u64_flag("MIND_FACE_TURN_IDLE_TIMEOUT_S", &v))
             .transpose()?
-            .unwrap_or(DEFAULT_TURN_TIMEOUT_S),
+            .unwrap_or(DEFAULT_TURN_IDLE_TIMEOUT_S),
+    };
+    let turn_max_timeout_s = match turn_max_timeout_s {
+        Some(v) => v,
+        None => lookup("MIND_FACE_TURN_MAX_TIMEOUT_S")
+            .map(|v| parse_u64_flag("MIND_FACE_TURN_MAX_TIMEOUT_S", &v))
+            .transpose()?
+            .unwrap_or(DEFAULT_TURN_MAX_TIMEOUT_S),
     };
     let max_flush_failures = lookup("MIND_FACE_MAX_FLUSH_FAILURES")
         .map(|v| parse_u32_flag("MIND_FACE_MAX_FLUSH_FAILURES", &v))
@@ -471,6 +524,9 @@ fn parse_args_and_env(
         .or_else(|| (mode == Mode::Mod).then(|| PathBuf::from(DEFAULT_MIND_CHAT_BIN)));
 
     if mode == Mode::Mod {
+        if continuous {
+            bail!("--continuous / MIND_FACE_CONTINUOUS is not allowed in mod mode");
+        }
         if mod_rooms.is_empty() {
             bail!("--mod-rooms or MIND_MOD_ROOMS must be non-empty in mod mode");
         }
@@ -488,6 +544,16 @@ fn parse_args_and_env(
         {
             bail!("mod audit room {audit} must not overlap --mod-rooms / MIND_MOD_ROOMS");
         }
+    }
+
+    if continuous && continuous_cooldown_s == 0 {
+        bail!("--continuous-cooldown-s must be greater than 0");
+    }
+    if turn_idle_timeout_s == 0 {
+        bail!("--turn-idle-timeout-s must be greater than 0");
+    }
+    if turn_max_timeout_s < turn_idle_timeout_s {
+        bail!("--turn-max-timeout-s must be >= --turn-idle-timeout-s");
     }
 
     let huginn_bin = huginn_bin
@@ -531,8 +597,11 @@ fn parse_args_and_env(
             flush_ceiling,
             idle_flush_s,
             daily_turn_cap,
+            continuous,
+            continuous_cooldown_s,
             poll_s,
-            turn_timeout_s,
+            turn_idle_timeout_s,
+            turn_max_timeout_s,
             max_flush_failures,
             agy_program,
             path_env,
@@ -692,8 +761,17 @@ mod tests {
         assert_eq!(parsed.driver.flush_ceiling, DEFAULT_FLUSH_CEILING);
         assert_eq!(parsed.driver.idle_flush_s, DEFAULT_IDLE_FLUSH_S);
         assert_eq!(parsed.driver.daily_turn_cap, DEFAULT_DAILY_TURN_CAP);
+        assert!(!parsed.driver.continuous);
+        assert_eq!(
+            parsed.driver.continuous_cooldown_s,
+            DEFAULT_CONTINUOUS_COOLDOWN_S
+        );
         assert_eq!(parsed.driver.poll_s, DEFAULT_POLL_S);
-        assert_eq!(parsed.driver.turn_timeout_s, DEFAULT_TURN_TIMEOUT_S);
+        assert_eq!(
+            parsed.driver.turn_idle_timeout_s,
+            DEFAULT_TURN_IDLE_TIMEOUT_S
+        );
+        assert_eq!(parsed.driver.turn_max_timeout_s, DEFAULT_TURN_MAX_TIMEOUT_S);
         assert_eq!(
             parsed.driver.socket_path,
             PathBuf::from("/run/mind-persona-nibu/mind-chat/gate.sock")
@@ -711,7 +789,10 @@ mod tests {
             "MIND_FACE_DAILY_TURNS" => Some("45".into()),
             "MIND_CHAT_DAILY_CAP" => Some("20".into()),
             "MIND_FACE_POLL_S" => Some("2".into()),
-            "MIND_FACE_TURN_TIMEOUT_S" => Some("120".into()),
+            "MIND_FACE_TURN_IDLE_TIMEOUT_S" => Some("120".into()),
+            "MIND_FACE_TURN_MAX_TIMEOUT_S" => Some("900".into()),
+            "MIND_FACE_CONTINUOUS" => Some("true".into()),
+            "MIND_FACE_CONTINUOUS_COOLDOWN_S" => Some("15".into()),
             "MIND_CHAT_SOCKET" => Some("/tmp/custom/gate.sock".into()),
             other => base_env(other),
         };
@@ -725,8 +806,11 @@ mod tests {
         assert_eq!(parsed.driver.idle_flush_s, 3_600);
         assert_eq!(parsed.driver.daily_turn_cap, 45);
         assert_eq!(parsed.gate.daily_cap, Some(20));
+        assert!(parsed.driver.continuous);
+        assert_eq!(parsed.driver.continuous_cooldown_s, 15);
         assert_eq!(parsed.driver.poll_s, 2);
-        assert_eq!(parsed.driver.turn_timeout_s, 120);
+        assert_eq!(parsed.driver.turn_idle_timeout_s, 120);
+        assert_eq!(parsed.driver.turn_max_timeout_s, 900);
         assert_eq!(parsed.driver.socket_path, PathBuf::from("/tmp/custom/gate.sock"));
 
         // CLI overrides win over env.
@@ -791,8 +875,11 @@ mod tests {
             "--flush-ceiling", "90000",
             "--idle-flush-s", "1200",
             "--daily-cap", "30",
+            "--continuous",
+            "--continuous-cooldown-s", "45",
             "--poll-s", "3",
-            "--turn-timeout-s", "90",
+            "--turn-idle-timeout-s", "90",
+            "--turn-max-timeout-s", "400",
             "--huginn-bin", "/bin/hug",
             "--bwrap-bin", "/bin/bw",
             "--agy-bin", "my-agy",
@@ -812,8 +899,11 @@ mod tests {
         assert_eq!(over.driver.flush_ceiling, 90_000);
         assert_eq!(over.driver.idle_flush_s, 1_200);
         assert_eq!(over.gate.daily_cap, Some(30));
+        assert!(over.driver.continuous);
+        assert_eq!(over.driver.continuous_cooldown_s, 45);
         assert_eq!(over.driver.poll_s, 3);
-        assert_eq!(over.driver.turn_timeout_s, 90);
+        assert_eq!(over.driver.turn_idle_timeout_s, 90);
+        assert_eq!(over.driver.turn_max_timeout_s, 400);
         assert_eq!(over.huginn_bin, PathBuf::from("/bin/hug"));
         assert_eq!(over.bwrap_bin, PathBuf::from("/bin/bw"));
         assert_eq!(over.driver.agy_program, "my-agy");
@@ -833,8 +923,10 @@ mod tests {
             ["--idle-flush-s", "1", "--idle-flush-s", "2"],
             ["--daily-turns", "1", "--daily-turns", "2"],
             ["--daily-cap", "1", "--daily-cap", "2"],
+            ["--continuous-cooldown-s", "1", "--continuous-cooldown-s", "2"],
             ["--poll-s", "1", "--poll-s", "2"],
-            ["--turn-timeout-s", "1", "--turn-timeout-s", "2"],
+            ["--turn-idle-timeout-s", "1", "--turn-idle-timeout-s", "2"],
+            ["--turn-max-timeout-s", "1", "--turn-max-timeout-s", "2"],
             ["--huginn-bin", "/a", "--huginn-bin", "/b"],
             ["--bwrap-bin", "/a", "--bwrap-bin", "/b"],
             ["--agy-bin", "a", "--agy-bin", "b"],
@@ -842,11 +934,49 @@ mod tests {
             let v: Vec<String> = dup.into_iter().map(String::from).collect();
             assert!(parse_args_and_env(&v, &base_env).is_err(), "expected dup failure: {dup:?}");
         }
+        assert!(parse_args_and_env(&["--continuous".into(), "--continuous".into()], &base_env).is_err());
         assert!(parse_args_and_env(&["--instance".into()], &base_env).is_err());
         assert!(parse_args_and_env(&["--instance".into(), "Bad_Slug!".into()], &base_env).is_err());
         assert!(parse_args_and_env(&["--endpoint".into(), "http://127.0.0.1:1".into()], &base_env).is_err());
         assert!(parse_args_and_env(&["--socket".into(), "bare.sock".into()], &base_env).is_err());
         assert!(parse_args_and_env(&["--daily-turns".into(), "nope".into()], &base_env).is_err());
+
+        // Legacy codename env vars are ignored, and continuous/timeout bounds are enforced.
+        let legacy_model_key = ["MIND_HYDRO", "GEN_MODEL"].concat();
+        let legacy_cont_key = ["MIND_HYDRO", "GEN_CONTINUOUS"].concat();
+        let legacy_turns_key = ["MIND_HYDRO", "GEN_DAILY_TURNS"].concat();
+        let legacy_model_val = ["gemini-4-hydro", "gen-medium"].concat();
+        let legacy_codename_env = |key: &str| {
+            if key == legacy_model_key {
+                Some(legacy_model_val.clone())
+            } else if key == legacy_cont_key {
+                Some("1".into())
+            } else if key == legacy_turns_key {
+                Some("12".into())
+            } else {
+                base_env(key)
+            }
+        };
+        let ignored = parse_args_and_env(&[], &legacy_codename_env).unwrap();
+        assert_eq!(ignored.driver.model, DEFAULT_MODEL);
+        assert!(!ignored.driver.continuous);
+        assert_eq!(ignored.driver.daily_turn_cap, DEFAULT_DAILY_TURN_CAP);
+
+        let cont_default = parse_args_and_env(&["--continuous".into()], &base_env).unwrap();
+        assert_eq!(cont_default.driver.daily_turn_cap, DEFAULT_CONTINUOUS_DAILY_TURN_CAP);
+        assert_eq!(cont_default.driver.daily_turn_cap, 1_000);
+
+        let bad_cont = |k: &str| if k == "MIND_FACE_CONTINUOUS" { Some("maybe".into()) } else { base_env(k) };
+        assert!(parse_args_and_env(&[], &bad_cont).is_err());
+        assert!(
+            parse_args_and_env(&["--continuous".into(), "--continuous-cooldown-s".into(), "0".into()], &base_env).is_err()
+        );
+        assert!(
+            parse_args_and_env(&["--turn-idle-timeout-s".into(), "300".into(), "--turn-max-timeout-s".into(), "200".into()], &base_env).is_err()
+        );
+        assert!(
+            parse_args_and_env(&["--turn-idle-timeout-s".into(), "0".into()], &base_env).is_err()
+        );
 
         for missing in [
             "EUREKA_INSTANCE",
@@ -946,5 +1076,8 @@ mod tests {
         let overlap = |k: &str| if k == "MIND_MOD_AUDIT_ROOM" { Some("#public:gamecult.org".into()) } else { mod_env(k) };
         assert!(parse_args_and_env(&[], &overlap).is_err());
         assert!(parse_args_and_env(&["--mode".into(), "bogus".into()], &mod_env).is_err());
+        assert!(parse_args_and_env(&["--continuous".into()], &mod_env).is_err());
+        let mod_cont_env = |k: &str| if k == "MIND_FACE_CONTINUOUS" { Some("1".into()) } else { mod_env(k) };
+        assert!(parse_args_and_env(&[], &mod_cont_env).is_err());
     }
 }
