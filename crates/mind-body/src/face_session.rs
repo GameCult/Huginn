@@ -56,8 +56,6 @@ pub const DEFAULT_POLL_S: u64 = 5;
 pub const DEFAULT_TURN_IDLE_TIMEOUT_S: u64 = 600;
 /// Default absolute per-turn wall-clock timeout cap (seconds).
 pub const DEFAULT_TURN_MAX_TIMEOUT_S: u64 = 1_800;
-/// Upper bound (1 year in seconds) for duration settings passed to `chrono::Duration::seconds`.
-pub const MAX_DURATION_S: u64 = 86_400 * 365;
 /// Default consecutive failed flushes before force-clearing `conversation_id`.
 pub const DEFAULT_MAX_FLUSH_FAILURES: u32 = 3;
 /// Default moderator rolling batch window (seconds).
@@ -92,6 +90,7 @@ const SIGNAL_STEP_MS: i64 = 2_000;
 const KILL_WAIT_MS: i64 = 1_000;
 const MAX_RESUME_FAILURES_BEFORE_RESET: u32 = 3;
 const MAX_CONTINUOUS_FAILURE_BACKOFF_S: u64 = 300;
+const MAX_DURATION_S: u64 = 86_400 * 365;
 const STEWARDSHIP_REFRESH_S: i64 = 3_600;
 const PERSONA_HOOKS_JSON: &str = "{\n  \"mind-inbox\": {\n    \"PreInvocation\": [\n      {\n        \"type\": \"command\",\n        \"command\": \"mind-chat poll-inbox --hook pre-invocation\"\n      }\n    ]\n  }\n}\n";
 

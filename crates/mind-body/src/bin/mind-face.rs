@@ -24,13 +24,14 @@ use mind_body::face_session::{
     DEFAULT_IDLE_FLUSH_S, DEFAULT_MAX_FLUSH_FAILURES, DEFAULT_MOD_BATCH_SIZE,
     DEFAULT_MOD_BATCH_WINDOW_S, DEFAULT_MOD_DAILY_CAP, DEFAULT_MOD_DAILY_TURN_CAP,
     DEFAULT_MODEL, DEFAULT_POLL_S, DEFAULT_TURN_IDLE_TIMEOUT_S, DEFAULT_TURN_MAX_TIMEOUT_S,
-    FileSeedSource, HuginnSeedSource, MAX_DURATION_S, Mode, Outcome, SANDBOX_MOD_PATH,
-    SANDBOX_PATH, SystemBrakeCheck, SystemClock, serve_and_run,
+    FileSeedSource, HuginnSeedSource, Mode, Outcome, SANDBOX_MOD_PATH, SANDBOX_PATH,
+    SystemBrakeCheck, SystemClock, serve_and_run,
 };
 use mind_body::queue::HuginnMind;
 
 const CHAT_TIMEOUT: Duration = Duration::from_secs(20);
 const HUGINN_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_DURATION_S: u64 = 86_400 * 365;
 const DEFAULT_HUGINN_BIN: &str = "/opt/gamecult/huginn/current/huginn";
 const DEFAULT_MIND_CHAT_BIN: &str = "/opt/gamecult/huginn/current/mind-chat";
 
