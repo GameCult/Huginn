@@ -77,7 +77,7 @@ pub use receipt::{DocumentVersion, Faculty, HuginnCommitReceipt, IMPORT_EXTERNAL
 pub use refusal::{MindRefusal, RunId};
 pub use self_session::{
     HuginnSelfSessionEntry, RegisterSelfOutcome, SELF_SESSION_CONV_ID_MAX, SELF_SESSION_REPOS_MAX,
-    SELF_SESSION_ROOMS_MAX, SelfSession, UnregisterSelfOutcome,
+    SELF_SESSION_ROOMS_MAX, SelfSession, SelfSessionSummary, UnregisterSelfOutcome,
 };
 pub use store::{MindStore, OwnedRedbMessagePackBackingStore};
 pub use wire::{

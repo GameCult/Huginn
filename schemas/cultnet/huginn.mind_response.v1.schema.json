@@ -243,6 +243,21 @@
       ]
     },
     {
+      "type": "object",
+      "properties": {
+        "SelfSessionSummaries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SelfSessionSummary"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "SelfSessionSummaries"
+      ]
+    },
+    {
       "description": "The answer did not fit one send and is being held for the client to\nfetch. Nothing in a mind produces this: the daemon's serve module does,\nin place of an answer, and the answer it stands for is the named\nMessagePack of the `HuginnMindResponse` the mind gave.",
       "type": "object",
       "properties": {
@@ -6624,6 +6639,38 @@
         "updated_at_ms",
         "updated_by_agent",
         "updated_by_session"
+      ]
+    },
+    "SelfSessionSummary": {
+      "description": "Redacted projection of an active Self session returned over the persona door.\nOmits `conversation_id`, `updated_by_agent`, and `updated_by_session`.",
+      "type": "object",
+      "properties": {
+        "is_default": {
+          "type": "boolean"
+        },
+        "label": {
+          "$ref": "#/$defs/Label"
+        },
+        "repos": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OrgRepo"
+          }
+        },
+        "rooms": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Short"
+          }
+        },
+        "updated_at": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "is_default",
+        "updated_at"
       ]
     },
     "Sha": {

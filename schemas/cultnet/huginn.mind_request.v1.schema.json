@@ -294,6 +294,16 @@
                 }
               ]
             },
+            "owner": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Slug"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "provenance": {
               "$ref": "#/$defs/PipelineProvenance"
             },
@@ -501,7 +511,7 @@
       ]
     },
     {
-      "description": "Lists active registered Self sessions (full door only).",
+      "description": "Lists active registered Self sessions (full door returns `SelfSessions`;\npersona door returns redacted `SelfSessionSummaries`).",
       "type": "object",
       "properties": {
         "ListSelfSessions": {

@@ -18,7 +18,7 @@ use crate::persona::{PersonaPutOutcome, PersonaStateView};
 use crate::query::{PipelineDocumentView, PipelineSelectionPage, RootTouched, SemanticQuery};
 use crate::receipt::{HuginnCommitReceipt, PipelineProvenance};
 use crate::refusal::MindRefusal;
-use crate::self_session::{RegisterSelfOutcome, SelfSession, UnregisterSelfOutcome};
+use crate::self_session::{RegisterSelfOutcome, SelfSession, SelfSessionSummary, UnregisterSelfOutcome};
 use crate::store::MindStore;
 
 /// The envelope's `service_id`: one service, one mind, whichever mind the
@@ -120,6 +120,8 @@ pub enum HuginnMindRequest {
         item: Line,
         why_it_can_wait: Line,
         origin: Option<MemoryOrigin>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<Slug>,
     },
     /// Queues a Self -> Face notice on the full door.
     NotifyFace {
@@ -159,7 +161,8 @@ pub enum HuginnMindRequest {
         provenance: PipelineProvenance,
         label: Label,
     },
-    /// Lists active registered Self sessions (full door only).
+    /// Lists active registered Self sessions (full door returns `SelfSessions`;
+    /// persona door returns redacted `SelfSessionSummaries`).
     ListSelfSessions { instance: Slug },
 }
 
@@ -510,12 +513,12 @@ impl HuginnMindRequest {
             | Self::RootsTouched { .. }
             | Self::EscalateGoal { .. }
             | Self::PendingFaceNotices { .. }
-            | Self::AckFaceNotices { .. } => true,
+            | Self::AckFaceNotices { .. }
+            | Self::ListSelfSessions { .. } => true,
             Self::Admit(_)
             | Self::NotifyFace { .. }
             | Self::RegisterSelf { .. }
-            | Self::UnregisterSelf { .. }
-            | Self::ListSelfSessions { .. } => false,
+            | Self::UnregisterSelf { .. } => false,
         }
     }
 
@@ -567,6 +570,7 @@ pub enum HuginnMindResponse {
     RegisterSelf(RegisterSelfOutcome),
     UnregisterSelf(UnregisterSelfOutcome),
     SelfSessions(Vec<SelfSession>),
+    SelfSessionSummaries(Vec<SelfSessionSummary>),
     /// The answer did not fit one send and is being held for the client to
     /// fetch. Nothing in a mind produces this: the daemon's serve module does,
     /// in place of an answer, and the answer it stands for is the named
@@ -722,6 +726,7 @@ mod tests {
                     rooms: Short("#swarm:gamecult.org".into()),
                     heard_from: vec![Short("@alice:gamecult.org".into())],
                 }),
+                owner: Some(slug(OTHER_INSTANCE)),
             },
             HuginnMindRequest::NotifyFace {
                 instance: slug(INSTANCE),
@@ -900,6 +905,13 @@ mod tests {
                 updated_by_agent: Short("self".into()),
                 updated_by_session: Short("s1".into()),
             }]),
+            HuginnMindResponse::SelfSessionSummaries(vec![SelfSessionSummary {
+                label: Label("self-dev".into()),
+                rooms: vec![Short("#swarm:gamecult.org".into())],
+                repos: vec![OrgRepo("GameCult/Huginn".into())],
+                is_default: true,
+                updated_at: "2026-10-10T10:00:00Z".into(),
+            }]),
             HuginnMindResponse::Deferred(DeferredAnswer {
                 manifest: cultnet_rs::pack_content("huginn.mind_response", "package", "", "", "", b"body", 4)
                     .unwrap()
@@ -946,7 +958,6 @@ mod tests {
                         | HuginnMindRequest::NotifyFace { .. }
                         | HuginnMindRequest::RegisterSelf { .. }
                         | HuginnMindRequest::UnregisterSelf { .. }
-                        | HuginnMindRequest::ListSelfSessions { .. }
                 ),
                 "{request:?}"
             );
@@ -964,9 +975,40 @@ mod tests {
             item: Line("Follow up.".into()),
             why_it_can_wait: Line("Next run.".into()),
             origin: None,
+            owner: None,
         };
         let bytes = rmp_serde::to_vec_named(&escalate_no_origin).unwrap();
         assert_eq!(rmp_serde::from_slice::<HuginnMindRequest>(&bytes).unwrap(), escalate_no_origin);
+
+        // Old-client EscalateGoal encoded without `owner` decodes cleanly as `owner: None`.
+        #[derive(Serialize)]
+        struct LegacyEscalateGoal {
+            instance: Slug,
+            provenance: PipelineProvenance,
+            campaign: Slug,
+            label: Label,
+            repo: OrgRepo,
+            item: Line,
+            why_it_can_wait: Line,
+            origin: Option<MemoryOrigin>,
+        }
+        #[derive(Serialize)]
+        enum LegacyRequest {
+            EscalateGoal(LegacyEscalateGoal),
+        }
+        let legacy_bytes = rmp_serde::to_vec_named(&LegacyRequest::EscalateGoal(LegacyEscalateGoal {
+            instance: slug(INSTANCE),
+            provenance: provenance(Faculty::Member),
+            campaign: slug(CAMPAIGN),
+            label: Label("esc-legacy".into()),
+            repo: OrgRepo("GameCult/Huginn".into()),
+            item: Line("Legacy.".into()),
+            why_it_can_wait: Line("Wait.".into()),
+            origin: None,
+        }))
+        .unwrap();
+        let decoded_legacy = rmp_serde::from_slice::<HuginnMindRequest>(&legacy_bytes).unwrap();
+        assert!(matches!(decoded_legacy, HuginnMindRequest::EscalateGoal { owner: None, .. }));
         assert_eq!(
             requests()[3].instance(),
             Some(&slug(OTHER_INSTANCE)),

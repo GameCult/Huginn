@@ -1,8 +1,9 @@
 //! Active Self session registration (`huginn.self_session.v1`).
 //!
 //! Stored in the mind's CultCache beside pipeline documents, the persona
-//! document, and face notices, keyed by `SelfSession.label`. Full door only:
-//! Persona sessions cannot register, unregister, or list Self sessions.
+//! document, and face notices, keyed by `SelfSession.label`. Persona sessions
+//! cannot register or unregister Self sessions, and listing on the persona door
+//! returns redacted `SelfSessionSummary` records without `conversation_id`.
 //!
 //! Single-default invariant: at most one active `SelfSession` per Mind may
 //! hold `is_default == true`. Registering a session with `is_default == true`
@@ -44,6 +45,31 @@ pub struct SelfSession {
     pub updated_at_ms: u64,
     pub updated_by_agent: Short,
     pub updated_by_session: Short,
+}
+
+/// Redacted projection of an active Self session returned over the persona door.
+/// Omits `conversation_id`, `updated_by_agent`, and `updated_by_session`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SelfSessionSummary {
+    pub label: Label,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rooms: Vec<Short>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<OrgRepo>,
+    pub is_default: bool,
+    pub updated_at: String,
+}
+
+impl From<SelfSession> for SelfSessionSummary {
+    fn from(session: SelfSession) -> Self {
+        Self {
+            label: session.label,
+            rooms: session.rooms,
+            repos: session.repos,
+            is_default: session.is_default,
+            updated_at: session.updated_at,
+        }
+    }
 }
 
 /// CultCache envelope payload for one `SelfSession`, keyed by `session.label`.
