@@ -1858,7 +1858,22 @@ fn face_driver_resume_failure_ladder_and_flush_failure_bounds() {
         clock: &clock,
     };
     let stop_never = AtomicBool::new(false);
-    assert!(maybe_flush(&cfg, &organs_fail, &prepared, &state_file, &mut sess, &mut child_slot, &stop_never).unwrap().is_none());
+    let mut cache_fail = None;
+    assert!(
+        maybe_flush(
+            &cfg,
+            &organs_fail,
+            &prepared,
+            &state_file,
+            &mut sess,
+            &mut child_slot,
+            &mut cache_fail,
+            false,
+            &stop_never
+        )
+        .unwrap()
+        .is_none()
+    );
     assert_eq!(sess.conversation_id, None);
     assert!(!sess.needs_flush);
 }
@@ -3525,7 +3540,7 @@ fn continuous_mode_runs_self_directed_turn_respects_cooldown_and_wakes_immediate
     let w = writes.lock().unwrap();
     assert_eq!(w.len(), 3, "exactly 3 turns (SelfDirected, Matrix, Notice) then capped: {w:?}");
     assert!(w[0].contains("aetherdb hamr"), "{}", w[0]);
-    assert!(w[0].contains("BadDay.Cli"), "{}", w[0]);
+    assert!(w[0].contains("baddaysim hamr"), "{}", w[0]);
     assert!(w[0].contains("RustToDust.ArenaBench hamr"), "{}", w[0]);
     assert!(w[1].contains("wake nibu"), "{}", w[1]);
     assert!(w[2].contains("Notice breaks cooldown"), "{}", w[2]);
@@ -3912,7 +3927,7 @@ fn turn_idle_and_max_timeouts_reset_on_valid_json_only() {
         }));
     }
     steps2.push_back(Box::new(|| ChildRead::Timeout));
-    let prepared2 = prepare_home_and_oauth(&cfg2.state_dir, None).unwrap();
+    let _prepared2 = prepare_home_and_oauth(&cfg2.state_dir, None).unwrap();
     let sp2 = cfg2.state_dir.join(SESSION_FILE);
     let mut sess2 = load_or_init_session(&sp2, &cfg2.instance, t0_ms).unwrap();
     let mut ch2: Box<dyn AgyChild> = Box::new(StepChild { steps: steps2, writes: Arc::new(Mutex::new(Vec::new())) });
@@ -4010,4 +4025,238 @@ fn mid_turn_failed_turn_does_not_ack_injected_matrix_or_notices() {
     assert!(st.handled_events.contains(&"$mf1".to_string()));
     assert!(st.handled_events.contains(&"$mf2".to_string()));
     assert!(st.handled_notices.contains(&"fn-mid-fail".to_string()));
+}
+
+#[test]
+fn continuous_line_stream_enforces_max_idle_and_exit_grace_timeouts() {
+    let t0_s = 1_767_700_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED-STREAM");
+
+    // 1. Continuous stream of valid JSON lines (zero Timeouts) still hits turn_max_timeout_s.
+    let dir1 = tempfile::tempdir().unwrap();
+    let mut cfg1 = test_config(dir1.path());
+    cfg1.turn_idle_timeout_s = 10;
+    cfg1.turn_max_timeout_s = 25;
+    let (chat1, _) = MockChat::new();
+    let engine1 = Arc::new(Mutex::new(Engine::open(gate_config(dir1.path()), chat1, t0_ms).unwrap()));
+    let clock1 = SharedClock::at(t0_s);
+    let stop1 = AtomicBool::new(false);
+    let mut steps1: VecDeque<Box<dyn FnMut() -> ChildRead>> = VecDeque::new();
+    for _ in 0..10 {
+        let c = clock1.clone();
+        steps1.push_back(Box::new(move || {
+            c.advance_s(7); // 4 * 7s = 28s >= 25s max, NO Timeout event emitted!
+            ChildRead::Line(r#"{"event":"step_update","step_update":{"state":"RUNNING"}}"#.into())
+        }));
+    }
+    let sp1 = cfg1.state_dir.join(SESSION_FILE);
+    let mut sess1 = load_or_init_session(&sp1, &cfg1.instance, t0_ms).unwrap();
+    let mut ch1: Box<dyn AgyChild> = Box::new(StepChild { steps: steps1, writes: Arc::new(Mutex::new(Vec::new())) });
+    let spawner1 = ScriptedSpawner::new();
+    let organs1 = Organs { engine: &engine1, mind: None, brake: &brake, seed: &seed, spawner: &spawner1, clock: &clock1 };
+    let mut cache1 = None;
+    let out1 = run_turn(&mut ch1, "hi", &cfg1, &organs1, &sp1, &mut sess1, &mut cache1, false, &stop1).unwrap();
+    assert!(matches!(out1, TurnOutcome::Failed { ref reason, .. } if reason == "turn exceeded max duration"));
+
+    // 2. Continuous stream of Blank/Unreadable lines (zero Timeouts) still hits turn_idle_timeout_s.
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut cfg2 = test_config(dir2.path());
+    cfg2.turn_idle_timeout_s = 10;
+    cfg2.turn_max_timeout_s = 100;
+    let (chat2, _) = MockChat::new();
+    let engine2 = Arc::new(Mutex::new(Engine::open(gate_config(dir2.path()), chat2, t0_ms).unwrap()));
+    let clock2 = SharedClock::at(t0_s);
+    let stop2 = AtomicBool::new(false);
+    let mut steps2: VecDeque<Box<dyn FnMut() -> ChildRead>> = VecDeque::new();
+    for i in 0..10 {
+        let c = clock2.clone();
+        steps2.push_back(Box::new(move || {
+            c.advance_s(4); // 3 * 4s = 12s >= 10s idle, NO Timeout event emitted!
+            if i % 2 == 0 {
+                ChildRead::Line("   ".into())
+            } else {
+                ChildRead::Line("{corrupt-json".into())
+            }
+        }));
+    }
+    let sp2 = cfg2.state_dir.join(SESSION_FILE);
+    let mut sess2 = load_or_init_session(&sp2, &cfg2.instance, t0_ms).unwrap();
+    let mut ch2: Box<dyn AgyChild> = Box::new(StepChild { steps: steps2, writes: Arc::new(Mutex::new(Vec::new())) });
+    let spawner2 = ScriptedSpawner::new();
+    let organs2 = Organs { engine: &engine2, mind: None, brake: &brake, seed: &seed, spawner: &spawner2, clock: &clock2 };
+    let mut cache2 = None;
+    let out2 = run_turn(&mut ch2, "hi", &cfg2, &organs2, &sp2, &mut sess2, &mut cache2, false, &stop2).unwrap();
+    assert!(matches!(out2, TurnOutcome::Failed { ref reason, .. } if reason == "turn idle timed out"));
+
+    // 3. ChildRead::Exited followed by continuous Line events (no Timeout/Eof) still triggers FLUSH_GRACE_MS.
+    let dir3 = tempfile::tempdir().unwrap();
+    let mut cfg3 = test_config(dir3.path());
+    cfg3.turn_idle_timeout_s = 100;
+    cfg3.turn_max_timeout_s = 200;
+    let (chat3, _) = MockChat::new();
+    let engine3 = Arc::new(Mutex::new(Engine::open(gate_config(dir3.path()), chat3, t0_ms).unwrap()));
+    let clock3 = SharedClock::at(t0_s);
+    let stop3 = AtomicBool::new(false);
+    let c3 = clock3.clone();
+    let steps3: VecDeque<Box<dyn FnMut() -> ChildRead>> = VecDeque::from([
+        Box::new(|| ChildRead::Exited(Some(9))) as Box<dyn FnMut() -> ChildRead>,
+        Box::new(move || {
+            c3.advance_s(3); // >= 2000ms FLUSH_GRACE_MS
+            ChildRead::Line(r#"{"event":"step_update","step_update":{"state":"RUNNING"}}"#.into())
+        }),
+    ]);
+    let sp3 = cfg3.state_dir.join(SESSION_FILE);
+    let mut sess3 = load_or_init_session(&sp3, &cfg3.instance, t0_ms).unwrap();
+    let mut ch3: Box<dyn AgyChild> = Box::new(StepChild { steps: steps3, writes: Arc::new(Mutex::new(Vec::new())) });
+    let spawner3 = ScriptedSpawner::new();
+    let organs3 = Organs { engine: &engine3, mind: None, brake: &brake, seed: &seed, spawner: &spawner3, clock: &clock3 };
+    let mut cache3 = None;
+    let out3 = run_turn(&mut ch3, "hi", &cfg3, &organs3, &sp3, &mut sess3, &mut cache3, false, &stop3).unwrap();
+    assert!(matches!(out3, TurnOutcome::Failed { ref reason, .. } if reason == "agy exited (Some(9)) before result"));
+}
+
+#[test]
+fn continuous_mode_applies_exponential_backoff_and_daily_fuse_on_failures() {
+    assert_eq!(continuous_failure_backoff_s(20, 1), 20);
+    assert_eq!(continuous_failure_backoff_s(20, 2), 40);
+    assert_eq!(continuous_failure_backoff_s(20, 3), 80);
+    assert_eq!(continuous_failure_backoff_s(20, 4), 160);
+    assert_eq!(continuous_failure_backoff_s(20, 5), 300);
+    assert_eq!(continuous_failure_backoff_s(20, 10), 300);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.continuous = true;
+    cfg.continuous_cooldown_s = 20;
+    cfg.poll_s = 5;
+    cfg.daily_turn_cap = 4;
+
+    let t0_s = 1_767_800_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+    let (chat, chat_handle) = MockChat::new();
+    let m_undeliv = delivery(
+        1,
+        "#swarm:gamecult.org",
+        "$undeliv-fail",
+        "@meta:gamecult.org",
+        t0_ms + 5_000,
+        "staged mid-turn",
+        Some(Basis::Tag),
+    );
+    // Poll 1: empty -> SelfDirected Turn 1 starts.
+    chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![], tail: None, tail_gaps: vec![] });
+    // Poll 2 (mid-turn at +5s): stages $undeliv-fail, then Turn 1 FAILS (had_undelivered_staged == true -> STILL 20s backoff!).
+    // Polls 3..6 (+5s..+20s): 4 polls during 20s backoff (unacked $undeliv-fail must NOT wake early!).
+    // Poll 7 (+25s): wakes Turn 2 -> FAILS -> 40s backoff (daily_turns = 2).
+    // Polls 8..15 (+25s..+60s): 8 polls during 40s backoff.
+    // Poll 16 (+65s): wakes Turn 3 -> SUCCEEDS (acks $undeliv-fail, resets continuous_failures = 0, daily_turns = 3).
+    for _ in 0..15 {
+        chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![m_undeliv.clone()], tail: None, tail_gaps: vec![] });
+    }
+    // Polls 17..20 (+65s..+80s): 4 polls during 20s success cooldown.
+    // Poll 21 (+85s): SelfDirected Turn 4 FAILS (daily_turns = 4 == daily_turn_cap, 20s backoff reset verified).
+    // Remaining empty polls (+85s..): daily_turn_cap == 4 holds -> zero Turn 5!
+    for _ in 0..5 {
+        chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![], tail: None, tail_gaps: vec![] });
+    }
+
+    let clock = SharedClock::at(t0_s);
+    let engine = Arc::new(Mutex::new(Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap()));
+    let stop = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop), 2);
+
+    let turn_times = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let spawns = Arc::new(Mutex::new(0_usize));
+    struct TrackingSpawner {
+        clock: SharedClock,
+        times: Arc<Mutex<Vec<i64>>>,
+        spawns: Arc<Mutex<usize>>,
+        c1: SharedClock,
+    }
+    impl AgySpawner for TrackingSpawner {
+        fn spawn(&self, _: &SandboxSpec) -> Result<Box<dyn AgyChild>> {
+            let mut n = self.spawns.lock().unwrap();
+            *n += 1;
+            let idx = *n;
+            self.times.lock().unwrap().push(self.clock.now().timestamp() - 1_767_800_000);
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let child: Box<dyn AgyChild> = match idx {
+                1 => {
+                    let c = self.c1.clone();
+                    Box::new(StepChild {
+                        steps: VecDeque::from([
+                            Box::new(|| ChildRead::Line(r#"{"event":"init","conversation_id":"cid-f1"}"#.into())) as Box<dyn FnMut() -> ChildRead>,
+                            Box::new(move || { c.advance_s(5); ChildRead::Timeout }),
+                            Box::new(|| ChildRead::Line(r#"{"event":"result","result":{"status":"ERROR"}}"#.into())),
+                        ]),
+                        writes,
+                    })
+                }
+                2 | 4 => Box::new(StepChild {
+                    steps: VecDeque::from([
+                        Box::new(|| ChildRead::Line(r#"{"event":"result","result":{"status":"ERROR"}}"#.into())) as Box<dyn FnMut() -> ChildRead>,
+                    ]),
+                    writes,
+                }),
+                3 => Box::new(StepChild {
+                    steps: VecDeque::from([
+                        Box::new(|| ChildRead::Line(r#"{"event":"init","conversation_id":"cid-ok"}"#.into())) as Box<dyn FnMut() -> ChildRead>,
+                        Box::new(|| ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())),
+                    ]),
+                    writes,
+                }),
+                other => panic!("unexpected spawn #{other}; daily fuse should have stopped spins"),
+            };
+            Ok(child)
+        }
+    }
+    let spawner = TrackingSpawner {
+        clock: clock.clone(),
+        times: Arc::clone(&turn_times),
+        spawns: Arc::clone(&spawns),
+        c1: clock.clone(),
+    };
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED-BACKOFF");
+    let organs = Organs { engine: &engine, mind: None, brake: &brake, seed: &seed, spawner: &spawner, clock: &clock };
+
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    let times = turn_times.lock().unwrap().clone();
+    // Turn 1 at 0s (mid-turn poll at +5s, fails at +5s -> 20s backoff until +25s)
+    // Turn 2 at 25s (fails -> 40s backoff until +65s)
+    // Turn 3 at 65s (succeeds, acks $undeliv-fail -> 20s cooldown until +85s)
+    // Turn 4 at 85s (fails -> daily_turns reaches cap 4 -> no Turn 5!)
+    assert_eq!(times, vec![0, 25, 65, 85]);
+    assert_eq!(*spawns.lock().unwrap(), 4);
+    let persisted: SessionState = serde_json::from_str(&fs::read_to_string(cfg.state_dir.join(SESSION_FILE)).unwrap()).unwrap();
+    assert_eq!(persisted.daily_turns.count, 4);
+}
+
+#[test]
+fn turn_finish_guard_clears_turn_inbox_without_deadlock_on_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let t0_ms = 1_767_900_000_000_u64;
+    let (chat, _) = MockChat::new();
+    let engine = Mutex::new(Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap());
+
+    let res: Result<()> = (|| {
+        {
+            let mut guard = engine.lock().unwrap();
+            guard.begin_turn(Some("cid-guard".into()), BTreeSet::new(), 0, BTreeSet::new());
+            guard.stage_mid_turn_matrix(vec![delivery(1, "#swarm:gamecult.org", "$g1", "@meta:x", t0_ms, "hi", Some(Basis::Tag))]);
+        }
+        let _turn_guard = TurnFinishGuard::new(&engine);
+        Err(anyhow!("simulated record_tail_lines error"))
+    })();
+    assert!(res.is_err());
+
+    // Drop cleared turn_inbox (and did not deadlock); PollInbox returns empty.
+    let ans = engine
+        .lock()
+        .unwrap()
+        .handle(GateRequest::PollInbox { conversation_id: Some("cid-guard".into()) }, t0_ms + 100)
+        .unwrap();
+    assert_eq!(ans.stdout, "");
 }

@@ -56,6 +56,8 @@ pub const DEFAULT_POLL_S: u64 = 5;
 pub const DEFAULT_TURN_IDLE_TIMEOUT_S: u64 = 600;
 /// Default absolute per-turn wall-clock timeout cap (seconds).
 pub const DEFAULT_TURN_MAX_TIMEOUT_S: u64 = 1_800;
+/// Upper bound (1 year in seconds) for duration settings passed to `chrono::Duration::seconds`.
+pub const MAX_DURATION_S: u64 = 86_400 * 365;
 /// Default consecutive failed flushes before force-clearing `conversation_id`.
 pub const DEFAULT_MAX_FLUSH_FAILURES: u32 = 3;
 /// Default moderator rolling batch window (seconds).
@@ -89,6 +91,7 @@ const FLUSH_GRACE_MS: i64 = 2_000;
 const SIGNAL_STEP_MS: i64 = 2_000;
 const KILL_WAIT_MS: i64 = 1_000;
 const MAX_RESUME_FAILURES_BEFORE_RESET: u32 = 3;
+const MAX_CONTINUOUS_FAILURE_BACKOFF_S: u64 = 300;
 const STEWARDSHIP_REFRESH_S: i64 = 3_600;
 const PERSONA_HOOKS_JSON: &str = "{\n  \"mind-inbox\": {\n    \"PreInvocation\": [\n      {\n        \"type\": \"command\",\n        \"command\": \"mind-chat poll-inbox --hook pre-invocation\"\n      }\n    ]\n  }\n}\n";
 
@@ -629,10 +632,23 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
     if config.continuous {
         ensure!(config.continuous_cooldown_s > 0, "continuous_cooldown_s must be > 0");
     }
+    ensure!(
+        config.continuous_cooldown_s <= MAX_DURATION_S,
+        "continuous_cooldown_s must be <= {MAX_DURATION_S}"
+    );
+    ensure!(config.poll_s <= MAX_DURATION_S, "poll_s must be <= {MAX_DURATION_S}");
     ensure!(config.turn_idle_timeout_s > 0, "turn_idle_timeout_s must be > 0");
+    ensure!(
+        config.turn_idle_timeout_s <= MAX_DURATION_S,
+        "turn_idle_timeout_s must be <= {MAX_DURATION_S}"
+    );
     ensure!(
         config.turn_max_timeout_s >= config.turn_idle_timeout_s,
         "turn_max_timeout_s must be >= turn_idle_timeout_s"
+    );
+    ensure!(
+        config.turn_max_timeout_s <= MAX_DURATION_S,
+        "turn_max_timeout_s must be <= {MAX_DURATION_S}"
     );
 
     if let Err(reason) = organs.brake.check(&config.instance) {
@@ -649,6 +665,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
     let mut child: Option<Box<dyn AgyChild>> = None;
     let mut stewardship_cache: Option<(DateTime<Utc>, Vec<Name>, Vec<OrgRepo>)> = None;
     let mut resume_failures: u32 = 0;
+    let mut continuous_failures: u32 = 0;
     let mut batch_window_started: Option<DateTime<Utc>> = None;
     let mut notice_cap_logged_day: Option<String> = None;
     let mut self_cap_logged_day: Option<String> = None;
@@ -840,6 +857,23 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
             continue;
         }
 
+        if let Some(until) = cooldown_until
+            && continuous_failures > 0
+            && organs.clock.now() < until
+        {
+            let now = organs.clock.now();
+            let remaining_ms =
+                u64::try_from((until - now).num_milliseconds().max(0)).unwrap_or(0);
+            let poll_ms = config.poll_s.saturating_mul(1000);
+            let wait_ms = if poll_ms > 0 {
+                remaining_ms.min(poll_ms)
+            } else {
+                remaining_ms
+            };
+            sleep_ms(organs.clock, wait_ms, stop);
+            continue;
+        }
+
         if wake_batch.is_some() {
             cooldown_until = None;
         } else if config.mode == Mode::Persona && config.continuous {
@@ -940,16 +974,19 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                 ),
                 WakeBatch::SelfDirected { .. } => (BTreeSet::new(), 0, BTreeSet::new()),
             };
-            let mut guard = organs
-                .engine
-                .lock()
-                .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-            guard.begin_turn(
-                session.conversation_id.clone(),
-                initial_matrix_ids,
-                initial_matrix_max_seq,
-                initial_notice_ids,
-            );
+            {
+                let mut guard = organs
+                    .engine
+                    .lock()
+                    .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+                guard.begin_turn(
+                    session.conversation_id.clone(),
+                    initial_matrix_ids,
+                    initial_matrix_max_seq,
+                    initial_notice_ids,
+                );
+            }
+            let turn_guard = TurnFinishGuard::new(organs.engine);
             if let WakeBatch::Notices {
                 matched_tail,
                 gapped_rooms,
@@ -957,10 +994,20 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
             } = &wake
             {
                 let tail_refs: Vec<&TailLine> = matched_tail.iter().collect();
-                guard.record_tail_lines(&tail_refs)?;
-                guard.set_gapped_notice_rooms(gapped_rooms.clone());
+                let tail_res = {
+                    let mut guard = organs
+                        .engine
+                        .lock()
+                        .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+                    let res = guard.record_tail_lines(&tail_refs);
+                    if res.is_ok() {
+                        guard.set_gapped_notice_rooms(gapped_rooms.clone());
+                    }
+                    res
+                };
+                tail_res?;
             }
-            Some(TurnFinishGuard::new(organs.engine))
+            Some(turn_guard)
         } else {
             None
         };
@@ -986,6 +1033,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
         match turn {
             TurnOutcome::Success => {
                 resume_failures = 0;
+                continuous_failures = 0;
                 batch_window_started = None;
                 let end_ms = unix_ms(organs.clock.now());
                 session.last_turn_at_unix_ms = Some(end_ms);
@@ -1097,8 +1145,10 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                                 Some(
                                     organs.clock.now()
                                         + ChronoDuration::seconds(
-                                            i64::try_from(config.continuous_cooldown_s)
-                                                .unwrap_or(i64::MAX),
+                                            i64::try_from(
+                                                config.continuous_cooldown_s.min(MAX_DURATION_S),
+                                            )
+                                            .unwrap_or(i64::MAX),
                                         ),
                                 )
                             };
@@ -1134,32 +1184,38 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                 eprintln!("mind-face: turn failed ({reason})");
                 stop_child(&mut child, organs.clock);
                 discard_client_shown(organs.engine)?;
+                let mut session_dirty = false;
                 if summary.flush_injected && session.conversation_id.is_some() {
                     session.needs_flush = true;
-                    save_session(&session_path, &session)?;
+                    session_dirty = true;
                 }
                 if resumed_start && !saw_init {
                     resume_failures = resume_failures.saturating_add(1);
                     if resume_failures >= MAX_RESUME_FAILURES_BEFORE_RESET {
                         clear_session_fields(&mut session);
-                        save_session(&session_path, &session)?;
+                        session_dirty = true;
                         resume_failures = 0;
                     }
                 }
                 if config.continuous {
-                    if summary.had_undelivered_staged {
-                        cooldown_until = None;
-                    } else {
-                        cooldown_until = Some(
-                            organs.clock.now()
-                                + ChronoDuration::seconds(
-                                    i64::try_from(config.continuous_cooldown_s)
-                                        .unwrap_or(i64::MAX),
-                                ),
-                        );
-                    }
+                    continuous_failures = continuous_failures.saturating_add(1);
+                    let now = organs.clock.now();
+                    increment_daily_turns(&mut session, unix_ms(now));
+                    session_dirty = true;
+                    let backoff_s = continuous_failure_backoff_s(
+                        config.continuous_cooldown_s,
+                        continuous_failures,
+                    );
+                    cooldown_until = Some(
+                        now + ChronoDuration::seconds(
+                            i64::try_from(backoff_s).unwrap_or(i64::MAX),
+                        ),
+                    );
                 } else {
                     sleep_poll(organs.clock, config.poll_s, stop);
+                }
+                if session_dirty {
+                    save_session(&session_path, &session)?;
                 }
             }
         }
@@ -1635,11 +1691,14 @@ fn run_turn<C: Chat>(
     }
 
     let start = organs.clock.now();
-    let idle_timeout_s = i64::try_from(config.turn_idle_timeout_s).unwrap_or(i64::MAX);
-    let max_timeout_s = i64::try_from(config.turn_max_timeout_s).unwrap_or(i64::MAX);
+    let idle_timeout_s =
+        i64::try_from(config.turn_idle_timeout_s.min(MAX_DURATION_S)).unwrap_or(i64::MAX);
+    let max_timeout_s =
+        i64::try_from(config.turn_max_timeout_s.min(MAX_DURATION_S)).unwrap_or(i64::MAX);
+    let poll_s = i64::try_from(config.poll_s.min(MAX_DURATION_S)).unwrap_or(i64::MAX);
     let mut idle_deadline = start + ChronoDuration::seconds(idle_timeout_s);
     let max_deadline = start + ChronoDuration::seconds(max_timeout_s);
-    let poll_interval = ChronoDuration::seconds(i64::try_from(config.poll_s).unwrap_or(i64::MAX));
+    let poll_interval = ChronoDuration::seconds(poll_s);
     let mut next_poll_at = if enable_mid_turn && config.mode == Mode::Persona && config.poll_s > 0 {
         Some(start + poll_interval)
     } else {
@@ -1656,6 +1715,11 @@ fn run_turn<C: Chat>(
         }
         if let Err(reason) = organs.brake.check(&config.instance) {
             return Ok(TurnOutcome::Dead(reason));
+        }
+        if let Some(outcome) =
+            check_turn_deadlines(organs.clock.now(), exited_at, max_deadline, idle_deadline, saw_init)
+        {
+            return Ok(outcome);
         }
 
         if let Some(poll_at) = next_poll_at {
@@ -1739,29 +1803,7 @@ fn run_turn<C: Chat>(
                     StreamEvent::Other | StreamEvent::Blank | StreamEvent::Unreadable => {}
                 }
             }
-            ChildRead::Timeout => {
-                let now = organs.clock.now();
-                if let Some((at, code)) = exited_at
-                    && (now - at).num_milliseconds() >= FLUSH_GRACE_MS
-                {
-                    return Ok(TurnOutcome::Failed {
-                        saw_init,
-                        reason: format!("agy exited ({code:?}) before result"),
-                    });
-                }
-                if now >= max_deadline {
-                    return Ok(TurnOutcome::Failed {
-                        saw_init,
-                        reason: "turn exceeded max duration".to_string(),
-                    });
-                }
-                if now >= idle_deadline {
-                    return Ok(TurnOutcome::Failed {
-                        saw_init,
-                        reason: "turn idle timed out".to_string(),
-                    });
-                }
-            }
+            ChildRead::Timeout => {}
             ChildRead::Eof => {
                 let reason = match exited_at {
                     Some((_, code)) => format!("agy exited ({code:?}) before result"),
@@ -1775,7 +1817,50 @@ fn run_turn<C: Chat>(
                 }
             }
         }
+
+        if let Some(outcome) =
+            check_turn_deadlines(organs.clock.now(), exited_at, max_deadline, idle_deadline, saw_init)
+        {
+            return Ok(outcome);
+        }
     }
+}
+
+fn check_turn_deadlines(
+    now: DateTime<Utc>,
+    exited_at: Option<(DateTime<Utc>, Option<i32>)>,
+    max_deadline: DateTime<Utc>,
+    idle_deadline: DateTime<Utc>,
+    saw_init: bool,
+) -> Option<TurnOutcome> {
+    if let Some((at, code)) = exited_at
+        && (now - at).num_milliseconds() >= FLUSH_GRACE_MS
+    {
+        return Some(TurnOutcome::Failed {
+            saw_init,
+            reason: format!("agy exited ({code:?}) before result"),
+        });
+    }
+    if now >= max_deadline {
+        return Some(TurnOutcome::Failed {
+            saw_init,
+            reason: "turn exceeded max duration".to_string(),
+        });
+    }
+    if now >= idle_deadline {
+        return Some(TurnOutcome::Failed {
+            saw_init,
+            reason: "turn idle timed out".to_string(),
+        });
+    }
+    None
+}
+
+fn continuous_failure_backoff_s(cooldown_s: u64, failures: u32) -> u64 {
+    let base = cooldown_s.clamp(1, MAX_DURATION_S);
+    let cap = MAX_CONTINUOUS_FAILURE_BACKOFF_S.max(base);
+    let shift = failures.saturating_sub(1).min(30);
+    base.saturating_mul(1_u64 << shift).min(cap)
 }
 
 /// Parsed `agy --output-format stream-json` line.
@@ -2154,7 +2239,7 @@ Reply only through `mind-chat` when you want to speak in Matrix; your stdout tur
 fn format_continuous_turn_prompt(_instance: &Slug, now_ms: u64) -> String {
     format!(
         "Continuous self-directed turn ({}): nobody is waiting on a reply right now. This time is yours as one unified Mind (Face, Self, Body, Imagination, Eyes, and Soul are all you).\n\
-         - Tend what matters: inspect your repos under `/work`, check `huginn activity` and `mind-chat tail`, run headless builds/tests/playtests (`aetherdb hamr`, `BadDay.Cli`, `RustToDust.ArenaBench hamr --map sion|desert --seed <n> --hamr <session_dir>`), and check in or kibbitz with peers in `#minds` or your game rooms when you actually have something worth saying (respecting `MIND_RUN_BACKSTOP`).\n\
+         - Tend what matters: inspect your repos under `/work`, check `huginn activity` and `mind-chat tail`, run headless builds/tests/playtests (`aetherdb hamr`, `baddaysim hamr --session-dir <dir>`, `RustToDust.ArenaBench hamr --map sion|desert --seed <n> --hamr <session_dir>`), and check in or kibbitz with peers in `#minds` or your game rooms when you actually have something worth saying (respecting `MIND_RUN_BACKSTOP`).\n\
          - Record real observations, mood shifts, bonds, or next steps via `huginn persona`, and leave deeper queued work for yourself via `huginn escalate`.\n\
          - Do not spin empty turns: pick one concrete thread of craft, curiosity, or stewardship worth moving forward — or pause briefly if nothing genuinely warrants work right now.",
         rfc3339_ms(now_ms)

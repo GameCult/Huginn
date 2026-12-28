@@ -195,7 +195,10 @@ fn parse_poll_inbox_args(args: &[String]) -> Result<bool> {
 
 fn read_pre_invocation_conversation_id(reader: impl Read) -> Option<String> {
     let mut buf = Vec::new();
-    if reader.take(MAX_HOOK_STDIN_BYTES).read_to_end(&mut buf).is_err() {
+    if reader.take(MAX_HOOK_STDIN_BYTES + 1).read_to_end(&mut buf).is_err() {
+        return None;
+    }
+    if buf.len() as u64 > MAX_HOOK_STDIN_BYTES {
         return None;
     }
     let val: serde_json::Value = serde_json::from_slice(&buf).ok()?;
@@ -631,6 +634,11 @@ mod tests {
             None
         );
         assert_eq!(read_pre_invocation_conversation_id(b"not-json".as_slice()), None);
+        let oversized = format!(
+            "{{\"conversationId\":\"cid-big\",\"pad\":\"{}\"}}",
+            "x".repeat((MAX_HOOK_STDIN_BYTES as usize) + 32)
+        );
+        assert_eq!(read_pre_invocation_conversation_id(oversized.as_bytes()), None);
         assert_eq!(format_pre_invocation_stdout("").unwrap(), "{}");
         assert!(format_pre_invocation_stdout("hi").unwrap().contains("injectSteps"));
         assert!(parse_client_request("unknown", &[]).is_err());

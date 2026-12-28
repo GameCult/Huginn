@@ -24,8 +24,8 @@ use mind_body::face_session::{
     DEFAULT_IDLE_FLUSH_S, DEFAULT_MAX_FLUSH_FAILURES, DEFAULT_MOD_BATCH_SIZE,
     DEFAULT_MOD_BATCH_WINDOW_S, DEFAULT_MOD_DAILY_CAP, DEFAULT_MOD_DAILY_TURN_CAP,
     DEFAULT_MODEL, DEFAULT_POLL_S, DEFAULT_TURN_IDLE_TIMEOUT_S, DEFAULT_TURN_MAX_TIMEOUT_S,
-    FileSeedSource, HuginnSeedSource, Mode, Outcome, SANDBOX_MOD_PATH, SANDBOX_PATH,
-    SystemBrakeCheck, SystemClock, serve_and_run,
+    FileSeedSource, HuginnSeedSource, MAX_DURATION_S, Mode, Outcome, SANDBOX_MOD_PATH,
+    SANDBOX_PATH, SystemBrakeCheck, SystemClock, serve_and_run,
 };
 use mind_body::queue::HuginnMind;
 
@@ -549,11 +549,26 @@ fn parse_args_and_env(
     if continuous && continuous_cooldown_s == 0 {
         bail!("--continuous-cooldown-s must be greater than 0");
     }
+    if continuous_cooldown_s > MAX_DURATION_S {
+        bail!("--continuous-cooldown-s must be <= {MAX_DURATION_S}");
+    }
+    if poll_s == 0 {
+        bail!("--poll-s / MIND_FACE_POLL_S must be greater than 0");
+    }
+    if poll_s > MAX_DURATION_S {
+        bail!("--poll-s / MIND_FACE_POLL_S must be <= {MAX_DURATION_S}");
+    }
     if turn_idle_timeout_s == 0 {
         bail!("--turn-idle-timeout-s must be greater than 0");
     }
+    if turn_idle_timeout_s > MAX_DURATION_S {
+        bail!("--turn-idle-timeout-s / MIND_FACE_TURN_IDLE_TIMEOUT_S must be <= {MAX_DURATION_S}");
+    }
     if turn_max_timeout_s < turn_idle_timeout_s {
         bail!("--turn-max-timeout-s must be >= --turn-idle-timeout-s");
+    }
+    if turn_max_timeout_s > MAX_DURATION_S {
+        bail!("--turn-max-timeout-s / MIND_FACE_TURN_MAX_TIMEOUT_S must be <= {MAX_DURATION_S}");
     }
 
     let huginn_bin = huginn_bin
@@ -977,6 +992,35 @@ mod tests {
         assert!(
             parse_args_and_env(&["--turn-idle-timeout-s".into(), "0".into()], &base_env).is_err()
         );
+        assert!(parse_args_and_env(&["--poll-s".into(), "0".into()], &base_env).is_err());
+        let zero_poll_env = |k: &str| if k == "MIND_FACE_POLL_S" { Some("0".into()) } else { base_env(k) };
+        assert!(parse_args_and_env(&[], &zero_poll_env).is_err());
+
+        let too_big = (MAX_DURATION_S + 1).to_string();
+        for flag in [
+            "--poll-s",
+            "--continuous-cooldown-s",
+            "--turn-idle-timeout-s",
+            "--turn-max-timeout-s",
+        ] {
+            assert!(
+                parse_args_and_env(&[flag.into(), too_big.clone()], &base_env).is_err(),
+                "expected upper-bound failure for {flag}"
+            );
+        }
+        let max_u64 = u64::MAX.to_string();
+        for env_key in [
+            "MIND_FACE_POLL_S",
+            "MIND_FACE_CONTINUOUS_COOLDOWN_S",
+            "MIND_FACE_TURN_IDLE_TIMEOUT_S",
+            "MIND_FACE_TURN_MAX_TIMEOUT_S",
+        ] {
+            let big_env = |k: &str| if k == env_key { Some(max_u64.clone()) } else { base_env(k) };
+            assert!(
+                parse_args_and_env(&[], &big_env).is_err(),
+                "expected upper-bound failure for {env_key}"
+            );
+        }
 
         for missing in [
             "EUREKA_INSTANCE",
