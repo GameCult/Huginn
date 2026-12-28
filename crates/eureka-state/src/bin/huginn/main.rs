@@ -952,7 +952,6 @@ fn activity(settings: &Settings, repos: Vec<String>, after: Option<u64>) -> Resu
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn escalate(
     settings: &Settings,
     campaign: String,
