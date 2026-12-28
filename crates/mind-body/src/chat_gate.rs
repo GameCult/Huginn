@@ -3855,7 +3855,13 @@ mod tests {
         let pend2 = engine.handle(Request::Pending { ack: false }, t0 + 360).unwrap();
         assert_eq!(pend2.exit, 0);
 
-        engine.set_gapped_notice_rooms(BTreeSet::from(["!#r2:gamecult.org:gamecult.org".into()]));
+        engine.set_gapped_notice_rooms(BTreeSet::from([
+            "!dm:gamecult.org".into(),
+            "#r2:gamecult.org".into(),
+        ]));
+        engine
+            .gapped_notice_rooms
+            .insert("!#r2:gamecult.org:gamecult.org".into());
         engine.stage_mid_turn_matrix(vec![m2]);
         let poll_b = engine
             .handle(Request::PollInbox { conversation_id: Some("cid-1a".into()) }, t0 + 370)
