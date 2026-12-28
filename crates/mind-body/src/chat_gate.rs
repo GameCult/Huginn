@@ -3846,9 +3846,10 @@ mod tests {
         // Case B: early-return poll_inbox (to_inject empty, staged_notices None, already_shown non-empty)
         // must also prune both raw room_id and canonical room name from gapped_notice_rooms.
         let m2 = delivery(2, "#r2:gamecult.org", "$m2", "@meta:x", t0 + 350, "already shown 2");
+        engine.stage_mid_turn_matrix(vec![m2.clone()]);
         engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
-            deliveries: vec![m2.clone()],
+            deliveries: vec![m2],
             tail: None,
             tail_gaps: vec![],
         }));
@@ -3862,7 +3863,6 @@ mod tests {
         engine
             .gapped_notice_rooms
             .insert("!#r2:gamecult.org:gamecult.org".into());
-        engine.stage_mid_turn_matrix(vec![m2]);
         let poll_b = engine
             .handle(Request::PollInbox { conversation_id: Some("cid-1a".into()) }, t0 + 370)
             .unwrap();
