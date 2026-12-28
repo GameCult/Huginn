@@ -240,7 +240,9 @@ mind_body::face_session: const DEFAULT_MODEL : & str
 mind_body::face_session: const DEFAULT_POLL_S : u64
 mind_body::face_session: const DEFAULT_TURN_IDLE_TIMEOUT_S : u64
 mind_body::face_session: const DEFAULT_TURN_MAX_TIMEOUT_S : u64
+mind_body::face_session: const HOST_HAMR_ARENA : & str
 mind_body::face_session: const SANDBOX_CHAT_SOCKET : & str
+mind_body::face_session: const SANDBOX_HAMR : & str
 mind_body::face_session: const SANDBOX_HOME : & str
 mind_body::face_session: const SANDBOX_MOD_PATH : & str
 mind_body::face_session: const SANDBOX_PATH : & str

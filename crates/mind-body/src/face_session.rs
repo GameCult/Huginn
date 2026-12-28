@@ -75,6 +75,10 @@ pub const SANDBOX_CHAT_SOCKET: &str = "/run/mind-chat/gate.sock";
 pub const SANDBOX_HOME: &str = "/home/sandbox";
 /// Fixed work directory visible inside `bwrap`.
 pub const SANDBOX_WORK: &str = "/work";
+/// Host shared arena directory mounted into `Mode::Persona` sandboxes.
+pub const HOST_HAMR_ARENA: &str = "/var/lib/gamecult/hamr-arena";
+/// Fixed shared arena path visible inside `Mode::Persona` `bwrap` sandboxes.
+pub const SANDBOX_HAMR: &str = "/hamr";
 /// Default PATH inside `bwrap`.
 pub const SANDBOX_PATH: &str = "/opt/gamecult/agy/bin:/opt/gamecult/agy:/opt/gamecult/huginn/current:/usr/local/bin:/usr/bin:/bin";
 /// Default PATH inside `bwrap` in moderator mode (Huginn excluded; only mounted `mind-chat` binary added).
@@ -89,7 +93,7 @@ const FLUSH_GRACE_MS: i64 = 2_000;
 const SIGNAL_STEP_MS: i64 = 2_000;
 const KILL_WAIT_MS: i64 = 1_000;
 const MAX_RESUME_FAILURES_BEFORE_RESET: u32 = 3;
-const MAX_CONTINUOUS_FAILURE_BACKOFF_S: u64 = 300;
+const MAX_CONTINUOUS_BACKOFF_S: u64 = 300;
 const MAX_DURATION_S: u64 = 86_400 * 365;
 const STEWARDSHIP_REFRESH_S: i64 = 3_600;
 const PERSONA_HOOKS_JSON: &str = "{\n  \"mind-inbox\": {\n    \"PreInvocation\": [\n      {\n        \"type\": \"command\",\n        \"command\": \"mind-chat poll-inbox --hook pre-invocation\"\n      }\n    ]\n  }\n}\n";
@@ -383,6 +387,9 @@ pub fn bwrap_args(spec: &SandboxSpec) -> Vec<String> {
             "--ro-bind-try".into(),
             "/opt/rust".into(),
             "/opt/rust".into(),
+            "--bind-try".into(),
+            HOST_HAMR_ARENA.into(),
+            SANDBOX_HAMR.into(),
         ]);
     }
     args.extend([
@@ -665,6 +672,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
     let mut stewardship_cache: Option<(DateTime<Utc>, Vec<Name>, Vec<OrgRepo>)> = None;
     let mut resume_failures: u32 = 0;
     let mut continuous_failures: u32 = 0;
+    let mut idle_streak: u32 = 0;
     let mut batch_window_started: Option<DateTime<Utc>> = None;
     let mut notice_cap_logged_day: Option<String> = None;
     let mut self_cap_logged_day: Option<String> = None;
@@ -875,6 +883,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
 
         if wake_batch.is_some() {
             cooldown_until = None;
+            idle_streak = 0;
         } else if config.mode == Mode::Persona && config.continuous {
             let now = organs.clock.now();
             let now_ms = unix_ms(now);
@@ -1030,7 +1039,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
         let turn = turn_res?;
 
         match turn {
-            TurnOutcome::Success => {
+            TurnOutcome::Success { tool_calls } => {
                 resume_failures = 0;
                 continuous_failures = 0;
                 batch_window_started = None;
@@ -1138,10 +1147,12 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                         }
 
                         if config.continuous {
-                            cooldown_until = if summary.had_undelivered_staged {
-                                None
-                            } else {
-                                Some(
+                            if summary.had_undelivered_staged {
+                                idle_streak = 0;
+                                cooldown_until = None;
+                            } else if !matches!(wake, WakeBatch::SelfDirected { .. }) || tool_calls > 0 {
+                                idle_streak = 0;
+                                cooldown_until = Some(
                                     organs.clock.now()
                                         + ChronoDuration::seconds(
                                             i64::try_from(
@@ -1149,8 +1160,21 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                                             )
                                             .unwrap_or(i64::MAX),
                                         ),
-                                )
-                            };
+                                );
+                            } else {
+                                idle_streak = idle_streak.saturating_add(1);
+                                let delay_s =
+                                    continuous_backoff_s(config.continuous_cooldown_s, idle_streak);
+                                eprintln!(
+                                    "mind-face: continuous idle turn (tools=0) idle_streak={idle_streak} next_cooldown={delay_s}s"
+                                );
+                                cooldown_until = Some(
+                                    organs.clock.now()
+                                        + ChronoDuration::seconds(
+                                            i64::try_from(delay_s).unwrap_or(i64::MAX),
+                                        ),
+                                );
+                            }
                         }
                     }
                 }
@@ -1201,7 +1225,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                     let now = organs.clock.now();
                     increment_daily_turns(&mut session, unix_ms(now));
                     session_dirty = true;
-                    let backoff_s = continuous_failure_backoff_s(
+                    let backoff_s = continuous_backoff_s(
                         config.continuous_cooldown_s,
                         continuous_failures,
                     );
@@ -1636,7 +1660,7 @@ fn maybe_flush<C: Chat>(
     )?;
 
     match turn {
-        TurnOutcome::Success => {
+        TurnOutcome::Success { .. } => {
             stop_child(child, organs.clock);
             clear_session_fields(session);
             discard_client_shown(organs.engine)?;
@@ -1660,7 +1684,7 @@ fn maybe_flush<C: Chat>(
 }
 
 enum TurnOutcome {
-    Success,
+    Success { tool_calls: u32 },
     Failed { saw_init: bool, reason: String },
     Stopped,
     Dead(HeldReason),
@@ -1705,6 +1729,7 @@ fn run_turn<C: Chat>(
     };
 
     let mut saw_init = false;
+    let mut tool_calls: u32 = 0;
     let mut last_usage: Option<(u64, u64, u64)> = None;
     let mut exited_at: Option<(DateTime<Utc>, Option<i32>)> = None;
 
@@ -1752,21 +1777,27 @@ fn run_turn<C: Chat>(
                             }
                         }
                     }
-                    StreamEvent::StepDoneUsage {
-                        context_tokens,
-                        input_tokens,
-                        cache_read_tokens,
-                        output_tokens,
-                    } => {
-                        session.context_tokens = context_tokens;
-                        last_usage = Some((input_tokens, cache_read_tokens, output_tokens));
-                        save_session(session_path, session)?;
-                        if enable_mid_turn && context_tokens >= config.flush_ceiling {
-                            let mut guard = organs
-                                .engine
-                                .lock()
-                                .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-                            guard.request_mid_turn_flush();
+                    StreamEvent::StepUpdate { is_tool, usage } => {
+                        if is_tool {
+                            tool_calls = tool_calls.saturating_add(1);
+                        }
+                        if let Some((
+                            context_tokens,
+                            input_tokens,
+                            cache_read_tokens,
+                            output_tokens,
+                        )) = usage
+                        {
+                            session.context_tokens = context_tokens;
+                            last_usage = Some((input_tokens, cache_read_tokens, output_tokens));
+                            save_session(session_path, session)?;
+                            if enable_mid_turn && context_tokens >= config.flush_ceiling {
+                                let mut guard = organs
+                                    .engine
+                                    .lock()
+                                    .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+                                guard.request_mid_turn_flush();
+                            }
                         }
                     }
                     StreamEvent::Result {
@@ -1784,15 +1815,15 @@ fn run_turn<C: Chat>(
                         if success {
                             match last_usage {
                                 Some((input, cache_read, output)) => eprintln!(
-                                    "mind-face: turn ok context={} input={input} cache_read={cache_read} output={output}",
+                                    "mind-face: turn ok context={} input={input} cache_read={cache_read} output={output} tools={tool_calls}",
                                     session.context_tokens
                                 ),
                                 None => eprintln!(
-                                    "mind-face: turn ok context={} step_usage=none",
+                                    "mind-face: turn ok context={} step_usage=none tools={tool_calls}",
                                     session.context_tokens
                                 ),
                             }
-                            return Ok(TurnOutcome::Success);
+                            return Ok(TurnOutcome::Success { tool_calls });
                         }
                         return Ok(TurnOutcome::Failed {
                             saw_init,
@@ -1855,10 +1886,10 @@ fn check_turn_deadlines(
     None
 }
 
-fn continuous_failure_backoff_s(cooldown_s: u64, failures: u32) -> u64 {
+fn continuous_backoff_s(cooldown_s: u64, streak: u32) -> u64 {
     let base = cooldown_s.clamp(1, MAX_DURATION_S);
-    let cap = MAX_CONTINUOUS_FAILURE_BACKOFF_S.max(base);
-    let shift = failures.saturating_sub(1).min(30);
+    let cap = MAX_CONTINUOUS_BACKOFF_S.max(base);
+    let shift = streak.saturating_sub(1).min(30);
     base.saturating_mul(1_u64 << shift).min(cap)
 }
 
@@ -1868,11 +1899,9 @@ pub(crate) enum StreamEvent {
     Init {
         conversation_id: String,
     },
-    StepDoneUsage {
-        context_tokens: u64,
-        input_tokens: u64,
-        cache_read_tokens: u64,
-        output_tokens: u64,
+    StepUpdate {
+        is_tool: bool,
+        usage: Option<(u64, u64, u64, u64)>,
     },
     Result {
         success: bool,
@@ -1887,7 +1916,9 @@ pub(crate) enum StreamEvent {
 /// Parses one `agy` `stream-json` line.
 ///
 /// Reads `step_update` and `result` payloads strictly from their nested `agy`
-/// envelope objects (`val["step_update"]` and `val["result"]`). Updates context
+/// envelope objects (`val["step_update"]` and `val["result"]`). Detects tool
+/// steps (`state == "DONE"`, `step_type != "checkpoint"`, and `step_type == "tool"`
+/// or non-null `tool_info` or non-empty `tool_name`) and updates context
 /// occupancy strictly on `step_update` where `state == "DONE"`,
 /// `step_type != "checkpoint"`, `subagent_info` is absent/null, and `usage` is an
 /// object summing to `> 0` (`input_tokens + cache_read_tokens + output_tokens`),
@@ -1918,26 +1949,42 @@ pub(crate) fn parse_stream_line(line: &str) -> StreamEvent {
                 return StreamEvent::Other;
             };
             let is_done = step.get("state").and_then(Value::as_str) == Some("DONE");
-            let is_checkpoint = step.get("step_type").and_then(Value::as_str) == Some("checkpoint");
+            let step_type = step.get("step_type").and_then(Value::as_str);
+            let is_checkpoint = step_type == Some("checkpoint");
             let has_subagent = step.get("subagent_info").is_some_and(|v| !v.is_null());
-            let usage = step.get("usage").and_then(Value::as_object);
-            if is_done && !is_checkpoint && !has_subagent && let Some(usage) = usage {
-                let input_tokens = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let cache_read_tokens = usage.get("cache_read_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let output_tokens = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let context_tokens = input_tokens
-                    .saturating_add(cache_read_tokens)
-                    .saturating_add(output_tokens);
-                if context_tokens > 0 {
-                    StreamEvent::StepDoneUsage {
-                        context_tokens,
-                        input_tokens,
-                        cache_read_tokens,
-                        output_tokens,
-                    }
-                } else {
-                    StreamEvent::Other
-                }
+            let is_tool = is_done
+                && !is_checkpoint
+                && (step_type == Some("tool")
+                    || step.get("tool_info").is_some_and(|v| !v.is_null())
+                    || step
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty()));
+            let usage = if is_done && !is_checkpoint && !has_subagent {
+                step.get("usage")
+                    .and_then(Value::as_object)
+                    .and_then(|usage| {
+                        let input_tokens =
+                            usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        let cache_read_tokens =
+                            usage.get("cache_read_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        let output_tokens =
+                            usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        let context_tokens = input_tokens
+                            .saturating_add(cache_read_tokens)
+                            .saturating_add(output_tokens);
+                        (context_tokens > 0).then_some((
+                            context_tokens,
+                            input_tokens,
+                            cache_read_tokens,
+                            output_tokens,
+                        ))
+                    })
+            } else {
+                None
+            };
+            if is_tool || usage.is_some() {
+                StreamEvent::StepUpdate { is_tool, usage }
             } else {
                 StreamEvent::Other
             }
@@ -2225,21 +2272,22 @@ const OPERATIONAL_RULES_TAIL: &str = "\
   - `huginn persona intention add --faculty Member --agent mind-persona --summary \"...\" [--readiness waiting|ready|draft]` / `drop <id>`
 - Forge work visibility: `huginn activity [--repo <Org/Repo>] [--after <cursor>]`
 - Deeper work queue (one unified Mind — Face, Self, Body, Imagination, Eyes, and Soul are all faculties of you, not separate entities):
-  - `huginn escalate --campaign <slug> --repo <Org/Repo> --item \"...\" --why-it-can-wait \"...\" [--room <room> | --dm <room_id>] [--heard-from <sender>]` leaves a reminder/task for yourself to pick up in deeper work, not a ticket filed with someone else.
+  - `huginn escalate --campaign <slug> --repo <Org/Repo> [--owner <mind>] --item \"...\" --why-it-can-wait \"...\" [--room <room> | --dm <room_id>] [--heard-from <sender>]` leaves a reminder/task for yourself (or another Mind's Self when `--owner <mind>` is passed, e.g. `--owner eureka`) to pick up in deeper work, not a ticket filed with an outsider. Check `huginn self-sessions` to see which Self sessions are registered.
   - Outside `#minds`, speak in your own first-person voice (\"I'll put that on my list\", \"I'm looking into it\"); never narrate internal plumbing, campaign slugs, or third-person routing (\"queued it for the X Self\").
 - Your own finished work updates and reminders to share in chat (`<<<SELF_TO_FACE_NOTICES_BEGIN>>>` ... `<<<SELF_TO_FACE_NOTICES_END>>>`):
   - Speak naturally in your own first-person voice via `mind-chat say --room <target> --text \"...\"` (e.g., \"I just dropped the new build...\", never \"my Self told me to announce...\"); never echo internal notice IDs, follow-up IDs, or metadata verbatim.
   - Keep `[DM]` notices strictly inside that DM room; never repeat DM contents in a public room.
 - Mid-turn updates & sandbox toolchains:
   - New Matrix messages, your own finished-work notices, or a context-ceiling flush notice may arrive mid-turn between steps as a system message (`PreInvocation` inbox hook); treat them as part of the live turn.
-  - Toolchains available in `/work`: `dotnet` (10.x), `cargo`/`rustc` (1.99.1), `git`, `git-lfs`, `python3`, `node`.
+  - Toolchains available in `/work` (you can `git clone` repos under `/work`): `dotnet` (10.x), `cargo`/`rustc` (1.99.1), `cmake`, `gcc`/`g++` (for native C/C++ builds like `Ymir`/`libymir_box3d.so`), `git`, `git-lfs`, `python3`, `node`.
+  - Shared multi-Face arena at `/hamr` (writable across Mind Faces; use for live multi-Mind playtests and shared sessions): `aetherdb hamr --league duelist-1v1 --seat ...` / `--mode sandbox --players 2`, `RustToDust.ArenaBench hamr --map sion --mode competitive|coop --seat Nibu=/hamr/... --seat Weksa=/hamr/...`, `baddaysim hamr --session-dir /hamr/...`.
 Reply only through `mind-chat` when you want to speak in Matrix; your stdout turn text is not posted automatically.";
 
 fn format_continuous_turn_prompt(_instance: &Slug, now_ms: u64) -> String {
     format!(
         "Continuous self-directed turn ({}): nobody is waiting on a reply right now. This time is yours as one unified Mind (Face, Self, Body, Imagination, Eyes, and Soul are all you).\n\
-         - Tend what matters: inspect your repos under `/work`, check `huginn activity` and `mind-chat tail`, run headless builds/tests/playtests (`aetherdb hamr`, `baddaysim hamr --session-dir <dir>`, `RustToDust.ArenaBench hamr --map sion|desert --seed <n> --hamr <session_dir>`), and check in or kibbitz with peers in `#minds` or your game rooms when you actually have something worth saying (respecting `MIND_RUN_BACKSTOP`).\n\
-         - Record real observations, mood shifts, bonds, or next steps via `huginn persona`, and leave deeper queued work for yourself via `huginn escalate`.\n\
+         - Tend what matters: inspect or `git clone` your repos under `/work`, build/test with `dotnet`/`cargo`/`cmake`/`gcc`, check `huginn activity` and `mind-chat tail`, run headless builds/tests/playtests in `/hamr` (`aetherdb hamr`, `baddaysim hamr --session-dir /hamr/...`, `RustToDust.ArenaBench hamr --map sion|desert --seed <n> --hamr <session_dir>`), and check in or kibbitz with peers in `#minds` or your game rooms when you actually have something worth saying (respecting `MIND_RUN_BACKSTOP`).\n\
+         - Record real observations, mood shifts, bonds, or next steps via `huginn persona`, and leave deeper queued work for yourself (or `--owner <mind>`) via `huginn escalate` (check `huginn self-sessions` when routing cross-Mind).\n\
          - Do not spin empty turns: pick one concrete thread of craft, curiosity, or stewardship worth moving forward — or pause briefly if nothing genuinely warrants work right now.",
         rfc3339_ms(now_ms)
     )

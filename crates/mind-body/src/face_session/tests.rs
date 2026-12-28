@@ -630,22 +630,18 @@ fn face_driver_context_occupancy_and_flush_and_clear() {
         parse_stream_line(
             r#"{"event":"step_update","step_update":{"conversation_id":"ed3662fa-b3af-4ba8-ab5c-452aca5bf18c","step_index":6,"state":"DONE","step_type":"agent_response","text_delta":"\n","duration_seconds":1.127109334,"usage":{"input_tokens":2139,"output_tokens":9,"thinking_tokens":7,"cache_read_tokens":8014,"total_tokens":2148}}}"#
         ),
-        StreamEvent::StepDoneUsage {
-            context_tokens: 10_162,
-            input_tokens: 2_139,
-            cache_read_tokens: 8_014,
-            output_tokens: 9,
+        StreamEvent::StepUpdate {
+            is_tool: false,
+            usage: Some((10_162, 2_139, 8_014, 9)),
         }
     );
     assert_eq!(
         parse_stream_line(
             r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","subagent_info":null,"usage":{"input_tokens":100000,"cache_read_tokens":50000,"output_tokens":5000}}}"#
         ),
-        StreamEvent::StepDoneUsage {
-            context_tokens: 155_000,
-            input_tokens: 100_000,
-            cache_read_tokens: 50_000,
-            output_tokens: 5_000,
+        StreamEvent::StepUpdate {
+            is_tool: false,
+            usage: Some((155_000, 100_000, 50_000, 5_000)),
         }
     );
     assert_eq!(
@@ -686,10 +682,24 @@ fn face_driver_context_occupancy_and_flush_and_clear() {
             status: "ERROR".into(),
         }
     );
-    // Empty or all-zero usage on step_update must not emit StepDoneUsage or zero out context_tokens.
+    // Empty or all-zero usage on non-tool step_update must not emit usage or zero out context_tokens.
     assert_eq!(
         parse_stream_line(
-            r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"user_input","subagent_info":null,"usage":{}}}"#
+            r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"user_input","tool_info":null,"tool_name":null,"subagent_info":null,"usage":{}}}"#
+        ),
+        StreamEvent::Other
+    );
+    // Unknown step_type without tool_info/tool_name is NOT a tool call.
+    assert_eq!(
+        parse_stream_line(
+            r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"thinking","tool_info":null,"tool_name":null,"subagent_info":null,"usage":null}}"#
+        ),
+        StreamEvent::Other
+    );
+    // Live agy 1.5.26 tool step: ACTIVE is Other (no double-count), DONE emits is_tool=true with usage=None.
+    assert_eq!(
+        parse_stream_line(
+            r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"command":"ls"},"subagent_info":null,"usage":null}}"#
         ),
         StreamEvent::Other
     );
@@ -697,7 +707,38 @@ fn face_driver_context_occupancy_and_flush_and_clear() {
         parse_stream_line(
             r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","subagent_info":null,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0}}}"#
         ),
-        StreamEvent::Other
+        StreamEvent::StepUpdate {
+            is_tool: true,
+            usage: None,
+        }
+    );
+    assert_eq!(
+        parse_stream_line(
+            r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"other","tool_info":{"cmd":"pwd"},"tool_name":null,"subagent_info":null,"usage":null}}"#
+        ),
+        StreamEvent::StepUpdate {
+            is_tool: true,
+            usage: None,
+        }
+    );
+    assert_eq!(
+        parse_stream_line(
+            r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"other","tool_info":null,"tool_name":"run_command","subagent_info":null,"usage":null}}"#
+        ),
+        StreamEvent::StepUpdate {
+            is_tool: true,
+            usage: None,
+        }
+    );
+    // Tool detection must never shadow StepUpdate usage when both are present.
+    assert_eq!(
+        parse_stream_line(
+            r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"cmd":"cargo test"},"subagent_info":null,"usage":{"input_tokens":500,"cache_read_tokens":200,"output_tokens":50}}}"#
+        ),
+        StreamEvent::StepUpdate {
+            is_tool: true,
+            usage: Some((750, 500, 200, 50)),
+        }
     );
     // Flat (non-nested) step_update and result lines are rejected (no compatibility fallback).
     assert_eq!(
@@ -1139,6 +1180,10 @@ fn face_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
     assert!(
         argv.windows(3)
             .any(|w| w == ["--ro-bind-try", "/opt/rust", "/opt/rust"])
+    );
+    assert!(
+        argv.windows(3)
+            .any(|w| w == ["--bind-try", HOST_HAMR_ARENA, SANDBOX_HAMR])
     );
     assert!(pos("/etc/gamecult").unwrap() > pos("/etc").unwrap());
     assert!(pos("/run/mind-chat").unwrap() > pos("/run").unwrap());
@@ -3416,7 +3461,7 @@ fn persona_hooks_json_written_0600_and_mod_mode_omits_hooks_and_toolchains() {
         path_env: SANDBOX_MOD_PATH.into(),
     };
     let mod_argv = bwrap_args(&mod_spec);
-    assert!(!mod_argv.iter().any(|a| a == "/opt/commons/opt/dotnet" || a == "/opt/rust"));
+    assert!(!mod_argv.iter().any(|a| a == "/opt/commons/opt/dotnet" || a == "/opt/rust" || a == HOST_HAMR_ARENA || a == SANDBOX_HAMR));
 
     let persona_spec = SandboxSpec {
         mode: Mode::Persona,
@@ -3427,6 +3472,7 @@ fn persona_hooks_json_written_0600_and_mod_mode_omits_hooks_and_toolchains() {
     let persona_argv = bwrap_args(&persona_spec);
     assert!(persona_argv.windows(3).any(|w| w == ["--ro-bind-try", "/opt/commons/opt/dotnet", "/opt/commons/opt/dotnet"]));
     assert!(persona_argv.windows(3).any(|w| w == ["--ro-bind-try", "/opt/rust", "/opt/rust"]));
+    assert!(persona_argv.windows(3).any(|w| w == ["--bind-try", HOST_HAMR_ARENA, SANDBOX_HAMR]));
 }
 
 #[test]
@@ -3538,6 +3584,9 @@ fn continuous_mode_runs_self_directed_turn_respects_cooldown_and_wakes_immediate
     assert!(w[0].contains("aetherdb hamr"), "{}", w[0]);
     assert!(w[0].contains("baddaysim hamr"), "{}", w[0]);
     assert!(w[0].contains("RustToDust.ArenaBench hamr"), "{}", w[0]);
+    assert!(w[0].contains("/hamr"), "{}", w[0]);
+    assert!(w[0].contains("cmake") && w[0].contains("gcc"), "{}", w[0]);
+    assert!(w[0].contains("--owner"), "{}", w[0]);
     assert!(w[1].contains("wake nibu"), "{}", w[1]);
     assert!(w[2].contains("Notice breaks cooldown"), "{}", w[2]);
     // Cooldown was broken early at +10s (Matrix) and +5s (Notice), so total elapsed is 15s + cap sleep (10s) < 40s!
@@ -4123,12 +4172,12 @@ fn continuous_line_stream_enforces_max_idle_and_exit_grace_timeouts() {
 
 #[test]
 fn continuous_mode_applies_exponential_backoff_and_daily_fuse_on_failures() {
-    assert_eq!(continuous_failure_backoff_s(20, 1), 20);
-    assert_eq!(continuous_failure_backoff_s(20, 2), 40);
-    assert_eq!(continuous_failure_backoff_s(20, 3), 80);
-    assert_eq!(continuous_failure_backoff_s(20, 4), 160);
-    assert_eq!(continuous_failure_backoff_s(20, 5), 300);
-    assert_eq!(continuous_failure_backoff_s(20, 10), 300);
+    assert_eq!(continuous_backoff_s(20, 1), 20);
+    assert_eq!(continuous_backoff_s(20, 2), 40);
+    assert_eq!(continuous_backoff_s(20, 3), 80);
+    assert_eq!(continuous_backoff_s(20, 4), 160);
+    assert_eq!(continuous_backoff_s(20, 5), 300);
+    assert_eq!(continuous_backoff_s(20, 10), 300);
 
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config(dir.path());
@@ -4286,4 +4335,171 @@ fn turn_finish_guard_clears_turn_inbox_without_deadlock_on_drop() {
         .handle(GateRequest::PollInbox { conversation_id: Some("cid-guard".into()) }, t0_ms + 100)
         .unwrap();
     assert_eq!(ans.stdout, "");
+}
+
+#[test]
+fn continuous_mode_applies_adaptive_idle_backoff_and_resets_on_tool_wake_or_staged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.continuous = true;
+    cfg.continuous_cooldown_s = 20;
+    cfg.poll_s = 20;
+    cfg.daily_turn_cap = 20;
+
+    let t0_s = 1_768_000_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+    let (chat, chat_handle) = MockChat::new();
+
+    // Turn 1 @ 0s: zero-tool SelfDirected (unknown step_type "thinking" must NOT reset idle_streak) -> 20s cooldown.
+    // Turn 2 @ 20s (1 empty poll): zero-tool SelfDirected -> 40s cooldown.
+    // Turn 3 @ 60s (2 empty polls): zero-tool SelfDirected -> 80s cooldown.
+    // Turn 4 @ 140s (4 empty polls): zero-tool SelfDirected -> 160s cooldown.
+    // Turn 5 @ 300s (8 empty polls): zero-tool SelfDirected -> 300s cooldown.
+    // Turn 6 @ 600s (15 empty polls): zero-tool SelfDirected -> 300s cooldown (capped).
+    // Turn 7 @ 900s (15 empty polls): tool-calling SelfDirected -> resets idle_streak=0 -> 20s cooldown!
+    // Turn 8 @ 920s (1 empty poll): zero-tool SelfDirected -> 20s cooldown.
+    // Turn 9 @ 940s (1 empty poll): zero-tool SelfDirected -> 40s cooldown.
+    // Poll at 940+20 = 960s: Matrix wakeup breaks 40s idle backoff immediately -> Turn 10 @ 960s -> 20s cooldown!
+    // Turn 11 @ 980s (1 empty poll): zero-tool SelfDirected -> 20s cooldown.
+    // Turn 12 @ 1000s (1 empty poll): zero-tool SelfDirected -> 40s cooldown.
+    // Poll at 1000+20 = 1020s: FaceNotice breaks 40s idle backoff immediately -> Turn 13 @ 1020s -> 20s cooldown!
+    // Turn 14 @ 1040s (1 empty poll): mid-turn Matrix stages $late-idle -> had_undelivered_staged resets idle_streak=0 & 0s cooldown -> Turn 15 @ 1040s!
+    let empty = || ChatPending { persona: "nibu".into(), deliveries: vec![], tail: None, tail_gaps: vec![] };
+    for _ in 0..(1 + 1 + 2 + 4 + 8 + 15 + 15 + 1 + 1) {
+        chat_handle.push_pending(empty());
+    }
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![delivery(1, "#swarm:gamecult.org", "$idle-wake-1", "@meta:gamecult.org", t0_ms + 960_000, "wake from idle", Some(Basis::Tag))],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    for _ in 0..(1 + 1 + 1 + 1) {
+        chat_handle.push_pending(empty());
+    }
+    let m_late = delivery(2, "#swarm:gamecult.org", "$idle-staged-2", "@meta:gamecult.org", t0_ms + 1_040_000, "staged mid-turn", Some(Basis::Tag));
+    // Turn 14 mid-turn poll at +20s? No, Turn 14 starts at 1040s and advances clock +20s during turn -> mid-turn poll returns $idle-staged-2, then Turn 15 outer poll returns $idle-staged-2.
+    chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![m_late.clone()], tail: None, tail_gaps: vec![] });
+    chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![m_late], tail: None, tail_gaps: vec![] });
+
+    let clock = SharedClock::at(t0_s);
+    let engine = Arc::new(Mutex::new(Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap()));
+    let stop = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
+
+    let turn_times = Arc::new(Mutex::new(Vec::<i64>::new()));
+    struct IdleTurnChild {
+        clock: SharedClock,
+        t0_s: i64,
+        times: Arc<Mutex<Vec<i64>>>,
+        steps: VecDeque<Box<dyn FnMut() -> ChildRead>>,
+    }
+    impl AgyChild for IdleTurnChild {
+        fn write_line(&mut self, _line: &str) -> Result<()> {
+            self.times.lock().unwrap().push(self.clock.now().timestamp() - self.t0_s);
+            Ok(())
+        }
+        fn close_input(&mut self) {}
+        fn next(&mut self, _timeout: Duration) -> ChildRead {
+            match self.steps.pop_front() {
+                Some(mut f) => f(),
+                None => ChildRead::Timeout,
+            }
+        }
+        fn stop(&mut self, _how: ChildStop) -> bool {
+            true
+        }
+    }
+    let mut steps: VecDeque<Box<dyn FnMut() -> ChildRead>> = VecDeque::new();
+    // Turn 1: init + unknown step_type "thinking" (must NOT reset idle_streak!) + SUCCESS
+    steps.push_back(Box::new(|| ChildRead::Line(r#"{"event":"init","conversation_id":"cid-idle"}"#.into())));
+    steps.push_back(Box::new(|| ChildRead::Line(r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"thinking","tool_info":null,"tool_name":null,"usage":null}}"#.into())));
+    steps.push_back(Box::new(|| ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())));
+    // Turns 2..6: zero-tool idle turns
+    for _ in 2..=6 {
+        steps.push_back(Box::new(|| ChildRead::Line(r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","tool_info":null,"tool_name":null,"usage":{"input_tokens":100,"cache_read_tokens":1000,"output_tokens":20}}}"#.into())));
+        steps.push_back(Box::new(|| ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())));
+    }
+    // Turn 7: tool-calling turn (ACTIVE + DONE) -> resets idle_streak = 0
+    steps.push_back(Box::new(|| ChildRead::Line(r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"cmd":"ls"},"usage":null}}"#.into())));
+    steps.push_back(Box::new(|| ChildRead::Line(r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"cmd":"ls"},"usage":null}}"#.into())));
+    steps.push_back(Box::new(|| ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())));
+    // Turns 8..13: zero-tool turns (Turn 10 is Matrix, Turn 13 is FaceNotice)
+    for _ in 8..=13 {
+        steps.push_back(Box::new(|| ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())));
+    }
+    // Turn 14: advances clock +20s so mid-turn poll stages $idle-staged-2, then SUCCESS without PollInbox
+    let c_mid = clock.clone();
+    steps.push_back(Box::new(move || {
+        c_mid.advance_s(20);
+        ChildRead::Timeout
+    }));
+    steps.push_back(Box::new(|| ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())));
+    // Turn 15: Matrix wakeup from staged item
+    steps.push_back(Box::new(|| ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())));
+
+    struct OneIdleSpawner(RefCell<Option<Box<dyn AgyChild>>>);
+    impl AgySpawner for OneIdleSpawner {
+        fn spawn(&self, _: &SandboxSpec) -> Result<Box<dyn AgyChild>> {
+            Ok(self.0.borrow_mut().take().expect("one child"))
+        }
+    }
+    let spawner = OneIdleSpawner(RefCell::new(Some(Box::new(IdleTurnChild {
+        clock: clock.clone(),
+        t0_s,
+        times: Arc::clone(&turn_times),
+        steps,
+    }))));
+
+    struct NoticeOnPollMind {
+        inner: TestMind,
+        polls: Mutex<usize>,
+    }
+    impl MindPort for NoticeOnPollMind {
+        fn instance(&self) -> &Slug { self.inner.instance() }
+        fn query(&self, s: &cultnet_rs::Selection) -> Result<huginn_mind::PipelineSelectionPage> { self.inner.query(s) }
+        fn admit(&self, a: &str, s: &str, d: Vec<eureka_pipeline::PipelineDocument>) -> Result<huginn_mind::PipelineAdmissionOutcome> { self.inner.admit(a, s, d) }
+        fn pending_face_notices(&self) -> Result<Vec<FaceNotice>> {
+            let mut p = self.polls.lock().unwrap();
+            *p += 1;
+            // Notice arrives on the poll after Turn 12's 20s sleep (at +1020s, breaking 40s backoff!).
+            if *p == 52 {
+                let _ = self.inner.queue_face_notice("fn-idle-break", Some("#swarm:gamecult.org"), vec![], "Notice breaks idle backoff");
+            }
+            self.inner.pending_face_notices()
+        }
+        fn ack_face_notices(&self, ids: &[Label], session: &str) -> Result<AckFaceNoticesOutcome> {
+            self.inner.ack_face_notices(ids, session)
+        }
+    }
+    let notice_mind = NoticeOnPollMind {
+        inner: TestMind::seeded_as("nibu"),
+        polls: Mutex::new(0),
+    };
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED-IDLE");
+    let organs = Organs { engine: &engine, mind: Some(&notice_mind), brake: &brake, seed: &seed, spawner: &spawner, clock: &clock };
+
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    let times = turn_times.lock().unwrap().clone();
+    assert_eq!(
+        times,
+        vec![
+            0,    // Turn 1 (idle -> 20s)
+            20,   // Turn 2 (idle -> 40s)
+            60,   // Turn 3 (idle -> 80s)
+            140,  // Turn 4 (idle -> 160s)
+            300,  // Turn 5 (idle -> 300s)
+            600,  // Turn 6 (idle -> 300s cap)
+            900,  // Turn 7 (tool call -> resets idle_streak=0 -> 20s)
+            920,  // Turn 8 (idle -> 20s)
+            940,  // Turn 9 (idle -> 40s)
+            960,  // Turn 10 (Matrix wakes during 40s backoff -> resets idle_streak=0 -> 20s)
+            980,  // Turn 11 (idle -> 20s)
+            1000, // Turn 12 (idle -> 40s)
+            1020, // Turn 13 (FaceNotice wakes during 40s backoff -> resets idle_streak=0 -> 20s)
+            1040, // Turn 14 (stages $idle-staged-2 mid-turn at +20s -> 0s cooldown)
+            1060, // Turn 15 (runs immediately after Turn 14 ends at 1060s)
+        ]
+    );
 }
