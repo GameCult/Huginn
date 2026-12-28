@@ -4116,7 +4116,7 @@ fn huginn_escalate_and_activity_cli_round_trip() {
     let PipelineDocument::FollowUp(PipelineFollowUp { source, owner, locations, origin, .. }) = doc else {
         panic!("expected FollowUp");
     };
-    assert_eq!(owner.0, "self-run");
+    assert_eq!(owner.0, INSTANCE);
     assert!(locations.is_empty());
     assert_eq!(source, PipelineRef { kind: PipelineKind::Campaign, id: Short(format!("{CAMPAIGN}:campaign:self")) });
     assert_eq!(
@@ -4126,6 +4126,38 @@ fn huginn_escalate_and_activity_cli_round_trip() {
             heard_from: vec![Short("@meta:gamecult.org".into())],
         })
     );
+
+    // Explicit --owner routes the follow-up to another Mind slug and verifies via read-back.
+    let cross_escalated = at(
+        persona_addr,
+        &[
+            "escalate",
+            "--campaign",
+            CAMPAIGN,
+            "--repo",
+            REPO,
+            "--label",
+            "esc-cli-cross",
+            "--owner",
+            "eureka",
+            "--item",
+            "Cross-mind follow-up.",
+            "--why-it-can-wait",
+            "Eureka Self can inspect.",
+            "--session",
+            "p-session-cross",
+        ],
+        None,
+    );
+    assert_eq!(cross_escalated.code, 0, "{} {}", cross_escalated.out, cross_escalated.err);
+    assert!(cross_escalated.out.contains("read back 1 equal"), "{}", cross_escalated.out);
+    let cross_raw = at(persona_addr, &["view", "--raw", &format!("{CAMPAIGN}:follow_up:esc-cli-cross")], None);
+    assert_eq!(cross_raw.code, 0, "{} {}", cross_raw.out, cross_raw.err);
+    let cross_doc: PipelineDocument = serde_json::from_str(&cross_raw.out).unwrap();
+    let PipelineDocument::FollowUp(PipelineFollowUp { owner: cross_owner, .. }) = cross_doc else {
+        panic!("expected FollowUp");
+    };
+    assert_eq!(cross_owner.0, "eureka");
 
     // Omitting --label auto-generates a valid label and --dm sets Direct origin.
     let dm_escalated = at(
@@ -4159,11 +4191,12 @@ fn huginn_escalate_and_activity_cli_round_trip() {
     assert_eq!(admit_refused.code, 1, "{} {}", admit_refused.out, admit_refused.err);
     assert!(admit_refused.out.contains("NotThisDoor"), "{}", admit_refused.out);
 
-    // escalate negative validations: no --json, no --heard-from without --room/--dm, no blank item.
+    // escalate negative validations: no --json, no --heard-from without --room/--dm, no blank item, no invalid --owner.
     for bad in [
         vec!["escalate", "--json", "--campaign", CAMPAIGN, "--repo", REPO, "--item", "x", "--why-it-can-wait", "y", "--session", "s"],
         vec!["escalate", "--campaign", CAMPAIGN, "--repo", REPO, "--item", "x", "--why-it-can-wait", "y", "--heard-from", "@a", "--session", "s"],
         vec!["escalate", "--campaign", CAMPAIGN, "--repo", REPO, "--item", "   ", "--why-it-can-wait", "y", "--session", "s"],
+        vec!["escalate", "--campaign", CAMPAIGN, "--repo", REPO, "--owner", "BAD OWNER!", "--item", "x", "--why-it-can-wait", "y", "--session", "s"],
     ] {
         let ran = at(persona_addr, &bad, None);
         assert_eq!(ran.code, 2, "{bad:?}: {} {}", ran.out, ran.err);
@@ -4542,7 +4575,8 @@ fn huginn_self_session_cli_round_trip() {
     assert_eq!((empty_json.code, empty_json.err.as_str()), (0, ""));
     assert_eq!(serde_json::from_str::<Value>(&empty_json.out).unwrap(), json!([]));
 
-    // All three verbs are refused NotThisDoor on Door::Persona.
+    // register-self and unregister-self are refused NotThisDoor on Door::Persona;
+    // self-sessions is allowed on Door::Persona (returns redacted summaries).
     for args in [
         vec![
             "register-self",
@@ -4554,12 +4588,14 @@ fn huginn_self_session_cli_round_trip() {
             "s-1",
         ],
         vec!["unregister-self", "--label", "self-a", "--session", "s-1"],
-        vec!["self-sessions"],
     ] {
         let refused = at(persona_addr, &args, None);
         assert_eq!(refused.code, 1, "{args:?}: {} {}", refused.out, refused.err);
         assert!(refused.out.contains("NotThisDoor"), "{args:?}: {}", refused.out);
     }
+    let persona_empty = at(persona_addr, &["self-sessions", "--json"], None);
+    assert_eq!((persona_empty.code, persona_empty.err.as_str()), (0, ""));
+    assert_eq!(serde_json::from_str::<Value>(&persona_empty.out).unwrap(), json!([]));
 
     // Missing both --conversation-id and ANTIGRAVITY_CONVERSATION_ID fails loud (exit 2).
     let missing_cid = at(server.addr, &["register-self", "--label", "self-a", "--session", "s-1"], None);
@@ -4636,6 +4672,23 @@ fn huginn_self_session_cli_round_trip() {
     assert!(listed_human.out.contains("self-alpha conversation=conv-explicit-b default=yes"), "{}", listed_human.out);
     assert!(listed_human.out.contains("self-beta conversation=conv-env-a default=no"), "{}", listed_human.out);
 
+    // Door::Persona returns SelfSessionSummaries without conversation_id or updater identity.
+    let persona_listed_json = at(persona_addr, &["self-sessions", "--json"], None);
+    assert_eq!(persona_listed_json.code, 0, "{} {}", persona_listed_json.out, persona_listed_json.err);
+    let summaries: Vec<huginn_mind::SelfSessionSummary> =
+        serde_json::from_str(&persona_listed_json.out).expect("persona self-sessions --json parses as Vec<SelfSessionSummary>");
+    assert_eq!(summaries.len(), 2);
+    assert_eq!((summaries[0].label.0.as_str(), summaries[0].is_default), ("self-alpha", true));
+    assert_eq!((summaries[1].label.0.as_str(), summaries[1].is_default), ("self-beta", false));
+    assert!(!persona_listed_json.out.contains("conv-explicit-b") && !persona_listed_json.out.contains("conv-env-a"));
+    assert!(!persona_listed_json.out.contains("conversation_id"));
+    assert!(!persona_listed_json.out.contains("updated_by_agent"));
+    assert!(!persona_listed_json.out.contains("updated_by_session"));
+    let persona_listed_human = at(persona_addr, &["self-sessions"], None);
+    assert_eq!(persona_listed_human.code, 0, "{} {}", persona_listed_human.out, persona_listed_human.err);
+    assert!(persona_listed_human.out.contains("self-alpha default=yes"), "{}", persona_listed_human.out);
+    assert!(!persona_listed_human.out.contains("conversation="), "{}", persona_listed_human.out);
+
     // Unregister self-alpha, then confirm AlreadyInactive on second call.
     let unreg1 = at(server.addr, &["unregister-self", "--label", "self-alpha", "--session", "s-3"], None);
     assert_eq!(unreg1.code, 0, "{} {}", unreg1.out, unreg1.err);
@@ -4675,11 +4728,12 @@ fn huginn_face_inbox_cli_filters_and_json() {
     assert_eq!((empty_json.code, empty_json.err.as_str()), (0, ""));
     assert_eq!(serde_json::from_str::<Value>(&empty_json.out).unwrap(), json!([]));
 
-    // 1. Escalate two follow-ups from Face (mind-persona + owner=self-run).
-    for (label, item, why, room_flag, room_val) in [
-        ("esc-open-1", "First open brief.", "Can wait for Self.", "--room", "#swarm:gamecult.org"),
-        ("esc-closed-2", "Will be resolved.", "Done shortly.", "--dm", "!dm-2:gamecult.org"),
-        ("esc-open-3", "Second open brief.", "Also waits.", "--dm", "!dm-3:gamecult.org"),
+    // 1. Escalate follow-ups from Face (two default owner=INSTANCE, one cross-Mind owner="eureka", one to be resolved).
+    for (label, owner_opt, item, why, room_flag, room_val) in [
+        ("esc-open-1", None, "First open brief.", "Can wait for Self.", "--room", "#swarm:gamecult.org"),
+        ("esc-closed-2", None, "Will be resolved.", "Done shortly.", "--dm", "!dm-2:gamecult.org"),
+        ("esc-open-3", None, "Second open brief.", "Also waits.", "--dm", "!dm-3:gamecult.org"),
+        ("esc-cross-4", Some("eureka"), "Cross-mind brief.", "Eureka Self handles.", "--room", "#minds:gamecult.org"),
     ] {
         let mut args = vec![
             "escalate",
@@ -4698,6 +4752,9 @@ fn huginn_face_inbox_cli_filters_and_json() {
             "--session",
             "p-1",
         ];
+        if let Some(target) = owner_opt {
+            args.extend(["--owner", target]);
+        }
         if room_flag == "--dm" {
             args.extend(["--heard-from", "@meta:gamecult.org"]);
         }
@@ -4756,15 +4813,16 @@ fn huginn_face_inbox_cli_filters_and_json() {
     );
     assert_eq!(admitted.code, 0, "{} {}", admitted.out, admitted.err);
 
-    // 3. face-inbox --json must include ONLY esc-open-1 and esc-open-3, in ascending ordinal order, with all 10 fields.
+    // 3. face-inbox --json must include esc-open-1, esc-open-3, and esc-cross-4, in ascending ordinal order, with owner.
     let inbox_json = at(server.addr, &["face-inbox", "--json"], None);
     assert_eq!(inbox_json.code, 0, "{} {}", inbox_json.out, inbox_json.err);
     let items: Vec<Value> = serde_json::from_str(&inbox_json.out).expect("valid JSON array");
-    assert_eq!(items.len(), 2, "only open mind-persona self-run follow-ups: {items:?}");
+    assert_eq!(items.len(), 3, "only open mind-persona follow-ups regardless of owner: {items:?}");
     assert_eq!(items[0]["id"], format!("{CAMPAIGN}:follow_up:esc-open-1"));
     assert_eq!(items[0]["campaign"], CAMPAIGN);
     assert_eq!(items[0]["label"], "esc-open-1");
     assert_eq!(items[0]["repo"], REPO);
+    assert_eq!(items[0]["owner"], INSTANCE);
     assert_eq!(items[0]["item"], "First open brief.");
     assert_eq!(items[0]["why_it_can_wait"], "Can wait for Self.");
     assert!(items[0]["origin"].is_object());
@@ -4773,12 +4831,18 @@ fn huginn_face_inbox_cli_filters_and_json() {
 
     assert_eq!(items[1]["id"], format!("{CAMPAIGN}:follow_up:esc-open-3"));
     assert_eq!(items[1]["label"], "esc-open-3");
+    assert_eq!(items[1]["owner"], INSTANCE);
+    assert_eq!(items[2]["id"], format!("{CAMPAIGN}:follow_up:esc-cross-4"));
+    assert_eq!(items[2]["label"], "esc-cross-4");
+    assert_eq!(items[2]["owner"], "eureka");
     assert!(items[0]["ordinal"].as_u64().unwrap() < items[1]["ordinal"].as_u64().unwrap());
+    assert!(items[1]["ordinal"].as_u64().unwrap() < items[2]["ordinal"].as_u64().unwrap());
 
-    // Human output lists both open briefs and excludes resolved/self-authored/hands-owned ones.
+    // Human output lists open briefs (with owner=) and excludes resolved/self-authored/hands-owned ones.
     let inbox_human = at(server.addr, &["face-inbox"], None);
     assert_eq!(inbox_human.code, 0, "{} {}", inbox_human.out, inbox_human.err);
     assert!(inbox_human.out.contains("esc-open-1") && inbox_human.out.contains("First open brief."), "{}", inbox_human.out);
     assert!(inbox_human.out.contains("esc-open-3") && inbox_human.out.contains("Second open brief."), "{}", inbox_human.out);
+    assert!(inbox_human.out.contains("esc-cross-4") && inbox_human.out.contains("owner=eureka"), "{}", inbox_human.out);
     assert!(!inbox_human.out.contains("esc-closed-2") && !inbox_human.out.contains("self-authored") && !inbox_human.out.contains("hands-owned"), "{}", inbox_human.out);
 }

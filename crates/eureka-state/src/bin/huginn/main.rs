@@ -254,6 +254,9 @@ enum Command {
         /// The follow-up's label; generated from the timestamp if omitted.
         #[arg(long)]
         label: Option<String>,
+        /// Target Mind slug that owns handling this escalation; defaults to EUREKA_INSTANCE.
+        #[arg(long)]
+        owner: Option<String>,
         /// The room alias or id where the need arose (conflicts with --dm).
         #[arg(long, conflicts_with = "dm")]
         room: Option<String>,
@@ -301,7 +304,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// List open escalated briefs from Face (`owner == "self-run"`, admitted by `mind-persona`).
+    /// List open escalated briefs from Face (admitted by `mind-persona`).
     FaceInbox {
         /// Print the open inbox briefs as a JSON array.
         #[arg(long)]
@@ -514,6 +517,7 @@ fn run(settings: &Settings, command: Command) -> Result<u8, Trouble> {
             item,
             why_it_can_wait,
             label,
+            owner,
             room,
             dm,
             heard_from,
@@ -527,6 +531,7 @@ fn run(settings: &Settings, command: Command) -> Result<u8, Trouble> {
             item,
             why_it_can_wait,
             label,
+            owner,
             room,
             dm,
             heard_from,
@@ -947,6 +952,7 @@ fn activity(settings: &Settings, repos: Vec<String>, after: Option<u64>) -> Resu
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn escalate(
     settings: &Settings,
     campaign: String,
@@ -954,6 +960,7 @@ fn escalate(
     item: String,
     why_it_can_wait: String,
     label: Option<String>,
+    owner: Option<String>,
     room: Option<String>,
     dm: Option<String>,
     heard_from: Vec<String>,
@@ -971,6 +978,20 @@ fn escalate(
     if why_it_can_wait.trim().is_empty() {
         return Err(Trouble::invalid("--why-it-can-wait must not be blank"));
     }
+    let owner = match owner {
+        Some(raw) => {
+            let slug = Slug(raw);
+            slug.validate_slug().map_err(|refusal| {
+                Trouble::invalid(format!("--owner is not a valid Mind slug: {refusal:?}"))
+            })?;
+            Some(slug)
+        }
+        None => None,
+    };
+    let expected_owner = match &owner {
+        Some(slug) => slug.0.clone(),
+        None => settings.client()?.instance().0.clone(),
+    };
     let campaign = Slug(campaign);
     let label = Label(label.unwrap_or_else(|| {
         format!("esc-{}-{}", chrono::Utc::now().timestamp_millis(), std::process::id())
@@ -1001,7 +1022,7 @@ fn escalate(
         locations: Vec::new(),
         item: item.clone(),
         why_it_can_wait: why_it_can_wait.clone(),
-        owner: Short("self-run".into()),
+        owner: Short(expected_owner),
         origin: origin.clone(),
     });
     expected
@@ -1023,6 +1044,7 @@ fn escalate(
         item,
         why_it_can_wait,
         origin,
+        owner,
     })?;
     handle_admit_outcome(settings, response, &[expected])
 }
@@ -1162,6 +1184,7 @@ struct FaceInboxItem {
     campaign: String,
     label: String,
     repo: String,
+    owner: String,
     item: String,
     why_it_can_wait: String,
     origin: Option<MemoryOrigin>,
@@ -1198,7 +1221,7 @@ fn face_inbox(settings: &Settings, json: bool) -> Result<u8, Trouble> {
             let PipelineDocument::FollowUp(fu) = view.document else {
                 continue;
             };
-            if fu.owner.0 != "self-run" || view.admission.provenance.agent.0 != "mind-persona" {
+            if view.admission.provenance.agent.0 != "mind-persona" {
                 continue;
             }
             entries.push(FaceInboxItem {
@@ -1206,6 +1229,7 @@ fn face_inbox(settings: &Settings, json: bool) -> Result<u8, Trouble> {
                 campaign: fu.campaign.0,
                 label: fu.label.0,
                 repo: fu.repo.0,
+                owner: fu.owner.0,
                 item: fu.item.0,
                 why_it_can_wait: fu.why_it_can_wait.0,
                 origin: fu.origin,
@@ -1238,8 +1262,8 @@ fn face_inbox(settings: &Settings, json: bool) -> Result<u8, Trouble> {
             None => String::new(),
         };
         say(format_args!(
-            "{} repo={} at={} ordinal={}{origin}",
-            entry.id, entry.repo, entry.admitted_at, entry.ordinal
+            "{} owner={} repo={} at={} ordinal={}{origin}",
+            entry.id, entry.owner, entry.repo, entry.admitted_at, entry.ordinal
         ));
         say(format_args!("  {}", entry.item));
         say(format_args!("  why: {}", entry.why_it_can_wait));
@@ -1384,36 +1408,67 @@ fn unregister_self(
     }
 }
 
+fn format_self_session_line(
+    label: &str,
+    conversation_id: Option<&str>,
+    is_default: bool,
+    updated_at: &str,
+    rooms: &[Short],
+    repos: &[OrgRepo],
+) -> String {
+    let default_str = if is_default { "yes" } else { "no" };
+    let mut line = match conversation_id {
+        Some(cid) => format!("{label} conversation={cid} default={default_str} updated={updated_at}"),
+        None => format!("{label} default={default_str} updated={updated_at}"),
+    };
+    if !rooms.is_empty() {
+        let rooms: Vec<&str> = rooms.iter().map(|r| r.0.as_str()).collect();
+        line.push_str(&format!(" rooms={}", rooms.join(",")));
+    }
+    if !repos.is_empty() {
+        let repos: Vec<&str> = repos.iter().map(|r| r.0.as_str()).collect();
+        line.push_str(&format!(" repos={}", repos.join(",")));
+    }
+    line
+}
+
+fn render_self_sessions<T: Serialize>(
+    items: &[T],
+    json: bool,
+    render_line: impl Fn(&T) -> String,
+) -> Result<u8, Trouble> {
+    if json {
+        say(serde_json::to_string_pretty(items).map_err(|error| Trouble::Internal(error.to_string()))?);
+        return Ok(0);
+    }
+    if items.is_empty() {
+        say("none");
+        return Ok(0);
+    }
+    for item in items {
+        say(render_line(item));
+    }
+    Ok(0)
+}
+
 fn self_sessions(settings: &Settings, json: bool) -> Result<u8, Trouble> {
     match settings.ask(|instance| HuginnMindRequest::ListSelfSessions {
         instance: instance.clone(),
     })? {
-        HuginnMindResponse::SelfSessions(sessions) => {
-            if json {
-                say(serde_json::to_string_pretty(&sessions).map_err(|error| Trouble::Internal(error.to_string()))?);
-                return Ok(0);
-            }
-            if sessions.is_empty() {
-                say("none");
-                return Ok(0);
-            }
-            for s in sessions {
-                let default_str = if s.is_default { "yes" } else { "no" };
-                let mut line = format!(
-                    "{} conversation={} default={default_str} updated={}",
-                    s.label.0, s.conversation_id.0, s.updated_at
-                );
-                if !s.rooms.is_empty() {
-                    let rooms: Vec<&str> = s.rooms.iter().map(|r| r.0.as_str()).collect();
-                    line.push_str(&format!(" rooms={}", rooms.join(",")));
-                }
-                if !s.repos.is_empty() {
-                    let repos: Vec<&str> = s.repos.iter().map(|r| r.0.as_str()).collect();
-                    line.push_str(&format!(" repos={}", repos.join(",")));
-                }
-                say(line);
-            }
-            Ok(0)
+        HuginnMindResponse::SelfSessions(sessions) => render_self_sessions(&sessions, json, |s| {
+            format_self_session_line(
+                &s.label.0,
+                Some(&s.conversation_id.0),
+                s.is_default,
+                &s.updated_at,
+                &s.rooms,
+                &s.repos,
+            )
+        }),
+        HuginnMindResponse::SelfSessionSummaries(summaries) => {
+            render_self_sessions(&summaries, json, |s| {
+                format_self_session_line(&s.label.0, None, s.is_default, &s.updated_at, &s.rooms, &s.repos)
+            })
         }
         HuginnMindResponse::Refused(refusal) => Ok(refused(&refusal)),
         other => Err(unexpected(&other)),
@@ -1519,6 +1574,7 @@ pub(crate) fn unexpected(answer: &HuginnMindResponse) -> Trouble {
         HuginnMindResponse::RegisterSelf(_) => "register self",
         HuginnMindResponse::UnregisterSelf(_) => "unregister self",
         HuginnMindResponse::SelfSessions(_) => "self sessions",
+        HuginnMindResponse::SelfSessionSummaries(_) => "self session summaries",
         HuginnMindResponse::Refused(_) => "a refusal",
         HuginnMindResponse::Deferred(_) => "a deferral",
     };
