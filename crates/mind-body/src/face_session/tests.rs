@@ -4351,21 +4351,24 @@ fn continuous_mode_applies_adaptive_idle_backoff_and_resets_on_tool_wake_or_stag
     let (chat, chat_handle) = MockChat::new();
 
     // Turn 1 @ 0s: zero-tool SelfDirected (unknown step_type "thinking" must NOT reset idle_streak) -> 20s cooldown.
-    // Turn 2 @ 20s (1 empty poll): zero-tool SelfDirected -> 40s cooldown.
-    // Turn 3 @ 60s (2 empty polls): zero-tool SelfDirected -> 80s cooldown.
-    // Turn 4 @ 140s (4 empty polls): zero-tool SelfDirected -> 160s cooldown.
-    // Turn 5 @ 300s (8 empty polls): zero-tool SelfDirected -> 300s cooldown.
-    // Turn 6 @ 600s (15 empty polls): zero-tool SelfDirected -> 300s cooldown (capped).
-    // Turn 7 @ 900s (15 empty polls): tool-calling SelfDirected -> resets idle_streak=0 -> 20s cooldown!
-    // Turn 8 @ 920s (1 empty poll): zero-tool SelfDirected -> 20s cooldown.
-    // Turn 9 @ 940s (1 empty poll): zero-tool SelfDirected -> 40s cooldown.
-    // Poll at 940+20 = 960s: Matrix wakeup breaks 40s idle backoff immediately -> Turn 10 @ 960s -> 20s cooldown!
-    // Turn 11 @ 980s (1 empty poll): zero-tool SelfDirected -> 20s cooldown.
-    // Turn 12 @ 1000s (1 empty poll): zero-tool SelfDirected -> 40s cooldown.
-    // Poll at 1000+20 = 1020s: FaceNotice breaks 40s idle backoff immediately -> Turn 13 @ 1020s -> 20s cooldown!
-    // Turn 14 @ 1040s (1 empty poll): mid-turn Matrix stages $late-idle -> had_undelivered_staged resets idle_streak=0 & 0s cooldown -> Turn 15 @ 1040s!
+    // Turn 2 @ 20s (1 cooldown poll + 1 start poll): zero-tool SelfDirected -> 40s cooldown.
+    // Turn 3 @ 60s (2 cooldown polls + 1 start poll): zero-tool SelfDirected -> 80s cooldown.
+    // Turn 4 @ 140s (4 cooldown polls + 1 start poll): zero-tool SelfDirected -> 160s cooldown.
+    // Turn 5 @ 300s (8 cooldown polls + 1 start poll): zero-tool SelfDirected -> 300s cooldown.
+    // Turn 6 @ 600s (15 cooldown polls + 1 start poll): zero-tool SelfDirected -> 300s cooldown (cap).
+    // Turn 7 @ 900s (15 cooldown polls + 1 start poll): tool-calling SelfDirected -> resets idle_streak=0 -> 20s cooldown!
+    // Turn 8 @ 920s (1 cooldown poll + 1 start poll): zero-tool SelfDirected -> 20s cooldown.
+    // Turn 9 @ 940s (1 cooldown poll + 1 start poll): zero-tool SelfDirected -> 40s cooldown.
+    // Turn 10 @ 960s (1 cooldown poll + Matrix wakeup): Matrix wakes immediately at 960s (breaking 40s backoff) -> 20s cooldown!
+    // Turn 11 @ 980s (1 cooldown poll + 1 start poll): zero-tool SelfDirected -> 20s cooldown.
+    // Turn 12 @ 1000s (1 cooldown poll + 1 start poll): zero-tool SelfDirected -> 40s cooldown.
+    // Turn 13 @ 1020s (1 cooldown poll + FaceNotice at t=1020s): FaceNotice breaks 40s backoff immediately -> 20s cooldown!
+    // Turn 14 @ 1040s (1 cooldown poll + 1 start poll): mid-turn Matrix stages $idle-staged-2 at +20s -> had_undelivered_staged=true -> 0s cooldown!
+    // Turn 15 @ 1060s (immediate start poll): consumes $idle-staged-2!
     let empty = || ChatPending { persona: "nibu".into(), deliveries: vec![], tail: None, tail_gaps: vec![] };
-    for _ in 0..(1 + 1 + 2 + 4 + 8 + 15 + 15 + 1 + 1) {
+    let empty_polls_before_matrix =
+        1 + (1 + 1) + (2 + 1) + (4 + 1) + (8 + 1) + (15 + 1) + (15 + 1) + (1 + 1) + (1 + 1) + 1;
+    for _ in 0..empty_polls_before_matrix {
         chat_handle.push_pending(empty());
     }
     chat_handle.push_pending(ChatPending {
@@ -4374,11 +4377,10 @@ fn continuous_mode_applies_adaptive_idle_backoff_and_resets_on_tool_wake_or_stag
         tail: None,
         tail_gaps: vec![],
     });
-    for _ in 0..(1 + 1 + 1 + 1) {
+    for _ in 0..((1 + 1) + (1 + 1) + (1 + 1) + (1 + 1)) {
         chat_handle.push_pending(empty());
     }
     let m_late = delivery(2, "#swarm:gamecult.org", "$idle-staged-2", "@meta:gamecult.org", t0_ms + 1_040_000, "staged mid-turn", Some(Basis::Tag));
-    // Turn 14 mid-turn poll at +20s? No, Turn 14 starts at 1040s and advances clock +20s during turn -> mid-turn poll returns $idle-staged-2, then Turn 15 outer poll returns $idle-staged-2.
     chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![m_late.clone()], tail: None, tail_gaps: vec![] });
     chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![m_late], tail: None, tail_gaps: vec![] });
 
@@ -4453,17 +4455,19 @@ fn continuous_mode_applies_adaptive_idle_backoff_and_resets_on_tool_wake_or_stag
 
     struct NoticeOnPollMind {
         inner: TestMind,
-        polls: Mutex<usize>,
+        clock: SharedClock,
+        t0_s: i64,
+        sent: Mutex<bool>,
     }
     impl MindPort for NoticeOnPollMind {
         fn instance(&self) -> &Slug { self.inner.instance() }
         fn query(&self, s: &cultnet_rs::Selection) -> Result<huginn_mind::PipelineSelectionPage> { self.inner.query(s) }
         fn admit(&self, a: &str, s: &str, d: Vec<eureka_pipeline::PipelineDocument>) -> Result<huginn_mind::PipelineAdmissionOutcome> { self.inner.admit(a, s, d) }
         fn pending_face_notices(&self) -> Result<Vec<FaceNotice>> {
-            let mut p = self.polls.lock().unwrap();
-            *p += 1;
-            // Notice arrives on the poll after Turn 12's 20s sleep (at +1020s, breaking 40s backoff!).
-            if *p == 52 {
+            let elapsed = self.clock.now().timestamp() - self.t0_s;
+            let mut sent = self.sent.lock().unwrap();
+            if elapsed == 1020 && !*sent {
+                *sent = true;
                 let _ = self.inner.queue_face_notice("fn-idle-break", Some("#swarm:gamecult.org"), vec![], "Notice breaks idle backoff");
             }
             self.inner.pending_face_notices()
@@ -4474,7 +4478,9 @@ fn continuous_mode_applies_adaptive_idle_backoff_and_resets_on_tool_wake_or_stag
     }
     let notice_mind = NoticeOnPollMind {
         inner: TestMind::seeded_as("nibu"),
-        polls: Mutex::new(0),
+        clock: clock.clone(),
+        t0_s,
+        sent: Mutex::new(false),
     };
     let brake = FakeBrake::released();
     let seed = FakeSeed::new("SEED-IDLE");
