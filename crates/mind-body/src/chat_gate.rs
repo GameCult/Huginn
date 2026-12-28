@@ -274,9 +274,12 @@ impl<C: Chat> Engine<C> {
             return Ok(());
         }
         let mut next_state = self.state.clone();
-        apply_deliveries(&mut next_state, deliveries, shown);
+        let advanced_rooms = apply_deliveries(&mut next_state, deliveries, shown);
         write_state_atomic(&self.state_path, &next_state)?;
         self.state = next_state;
+        if shown {
+            self.prune_gapped_rooms(advanced_rooms);
+        }
         Ok(())
     }
 
@@ -307,9 +310,10 @@ impl<C: Chat> Engine<C> {
             return Ok(());
         }
         let mut next_state = self.state.clone();
-        apply_tail_lines(&mut next_state, lines);
+        let advanced_rooms = apply_tail_lines(&mut next_state, lines);
         write_state_atomic(&self.state_path, &next_state)?;
         self.state = next_state;
+        self.prune_gapped_rooms(advanced_rooms);
         Ok(())
     }
 
@@ -325,6 +329,22 @@ impl<C: Chat> Engine<C> {
     /// Host-only: clears temporary gapped notice room authorization after a turn.
     pub(crate) fn clear_gapped_notice_rooms(&mut self) {
         self.gapped_notice_rooms.clear();
+    }
+
+    fn prune_gapped_rooms(&mut self, rooms: impl IntoIterator<Item = String>) -> BTreeSet<String> {
+        let mut pruned = BTreeSet::new();
+        for room in rooms {
+            let canonical = self.canonical_room(&room);
+            pruned.insert(room);
+            pruned.insert(canonical);
+        }
+        if !pruned.is_empty() && !self.gapped_notice_rooms.is_empty() {
+            let state = &self.state;
+            self.gapped_notice_rooms.retain(|entry| {
+                !pruned.contains(entry) && !pruned.contains(&canonical_room_in(state, entry))
+            });
+        }
+        pruned
     }
 
     pub(crate) fn begin_turn(
@@ -432,6 +452,7 @@ impl<C: Chat> Engine<C> {
         let Some(turn) = &mut self.turn_inbox else {
             return;
         };
+        let state = &self.state;
         if let Some(existing) = &mut turn.staged_notices {
             for id in fresh_ids {
                 if !existing.notice_ids.contains(&id) {
@@ -448,6 +469,14 @@ impl<C: Chat> Engine<C> {
                 }
             }
             existing.gapped_rooms.extend(gapped_rooms);
+            let tail_rooms: BTreeSet<String> = existing
+                .matched_tail
+                .iter()
+                .map(|line| canonical_room_in(state, &line.room))
+                .collect();
+            existing
+                .gapped_rooms
+                .retain(|room| !tail_rooms.contains(&canonical_room_in(state, room)));
             if !batch_text.is_empty() {
                 if !existing.batch_text.is_empty() {
                     existing.batch_text.push('\n');
@@ -455,6 +484,14 @@ impl<C: Chat> Engine<C> {
                 existing.batch_text.push_str(&batch_text);
             }
         } else {
+            let tail_rooms: BTreeSet<String> = matched_tail
+                .iter()
+                .map(|line| canonical_room_in(state, &line.room))
+                .collect();
+            let gapped_rooms = gapped_rooms
+                .into_iter()
+                .filter(|room| !tail_rooms.contains(&canonical_room_in(state, room)))
+                .collect();
             turn.staged_notices = Some(StagedNotices {
                 notice_ids: fresh_ids,
                 matched_tail,
@@ -613,6 +650,7 @@ impl<C: Chat> Engine<C> {
         let batch_hit_backstop = facts.iter().any(|fact| fact.mind_run >= MIND_RUN_BACKSTOP);
 
         let mut touched_rooms = BTreeSet::new();
+        let mut advanced_rooms = Vec::new();
         for delivery in &pending.deliveries {
             if delivery.room_id != delivery.room_alias {
                 self.state.aliases.insert(delivery.room_id.clone(), delivery.room_alias.clone());
@@ -640,7 +678,10 @@ impl<C: Chat> Engine<C> {
                 },
                 false,
             );
-            advance_seen(room, &delivery.event_id, delivery.at_unix_ms);
+            if advance_seen(room, &delivery.event_id, delivery.at_unix_ms) {
+                advanced_rooms.push(delivery.room_alias.clone());
+                advanced_rooms.push(delivery.room_id.clone());
+            }
             self.client_shown.insert(delivery.event_id.clone());
             lines.push(format_delivery(delivery));
         }
@@ -665,6 +706,7 @@ impl<C: Chat> Engine<C> {
             lines.push(format!("acked {max_seq}"));
         }
         write_state_atomic(&self.state_path, &self.state)?;
+        self.prune_gapped_rooms(advanced_rooms);
         Ok(Answer::ok(lines.join("\n")))
     }
 
@@ -687,15 +729,17 @@ impl<C: Chat> Engine<C> {
 
         let canonical_filter = room_filter.as_deref().map(|r| self.canonical_room(r));
         let mut lines = Vec::new();
+        let mut advanced_rooms = Vec::new();
         let tail_entries = pending.tail.unwrap_or_default();
         for entry in &tail_entries {
+            let room_key = canonical_room_in(&self.state, &entry.room);
             if let Some(ref filter) = canonical_filter
-                && &entry.room != filter
+                && &room_key != filter
                 && room_filter.as_deref() != Some(entry.room.as_str())
             {
                 continue;
             }
-            let room = self.state.rooms.entry(entry.room.clone()).or_default();
+            let room = self.state.rooms.entry(room_key.clone()).or_default();
             record_line(
                 room,
                 RecordedLine {
@@ -705,7 +749,10 @@ impl<C: Chat> Engine<C> {
                 },
                 false,
             );
-            advance_seen(room, &entry.event_id, entry.at_unix_ms);
+            if advance_seen(room, &entry.event_id, entry.at_unix_ms) {
+                advanced_rooms.push(entry.room.clone());
+                advanced_rooms.push(room_key);
+            }
             self.client_shown.insert(entry.event_id.clone());
             lines.push(format_tail_line(entry));
         }
@@ -724,6 +771,7 @@ impl<C: Chat> Engine<C> {
         }
 
         write_state_atomic(&self.state_path, &self.state)?;
+        self.prune_gapped_rooms(advanced_rooms);
         Ok(Answer::ok(lines.join("\n")))
     }
 
@@ -953,9 +1001,18 @@ impl<C: Chat> Engine<C> {
             .cloned()
             .collect();
         if to_inject.is_empty() && turn.staged_notices.is_none() {
-            let turn = self.turn_inbox.as_mut().expect("turn_inbox checked");
-            let already_shown = std::mem::take(&mut turn.staged_matrix);
-            turn.delivered_matrix.extend(already_shown);
+            let already_shown = {
+                let turn = self.turn_inbox.as_mut().expect("turn_inbox checked");
+                let drained = std::mem::take(&mut turn.staged_matrix);
+                turn.delivered_matrix.extend(drained.iter().cloned());
+                drained
+            };
+            if !already_shown.is_empty() {
+                let rooms = already_shown
+                    .iter()
+                    .flat_map(|d| [d.room_alias.clone(), d.room_id.clone()]);
+                self.prune_gapped_rooms(rooms);
+            }
             return Ok(Answer::ok(""));
         }
 
@@ -979,12 +1036,13 @@ impl<C: Chat> Engine<C> {
             self.state = next_state;
         }
 
+        let drained_matrix;
         let mut gapped_rooms_to_add = BTreeSet::new();
         let mut notice_batch_text = None;
         {
             let turn = self.turn_inbox.as_mut().expect("turn_inbox checked");
-            let drained_matrix = std::mem::take(&mut turn.staged_matrix);
-            turn.delivered_matrix.extend(drained_matrix);
+            drained_matrix = std::mem::take(&mut turn.staged_matrix);
+            turn.delivered_matrix.extend(drained_matrix.iter().cloned());
             if let Some(notices) = turn.staged_notices.take() {
                 gapped_rooms_to_add = notices.gapped_rooms;
                 turn.delivered_notice_ids.extend(notices.notice_ids);
@@ -993,18 +1051,17 @@ impl<C: Chat> Engine<C> {
                 }
             }
         }
-        let injected_rooms: BTreeSet<String> = to_inject
+        let seen_rooms: Vec<String> = drained_matrix
             .iter()
-            .map(|d| self.canonical_room(&d.room_alias))
+            .flat_map(|d| [d.room_alias.clone(), d.room_id.clone()])
+            .chain(tail_lines.iter().map(|t| t.room.clone()))
             .collect();
-        for room in &injected_rooms {
-            self.gapped_notice_rooms.remove(room);
-        }
+        let pruned = self.prune_gapped_rooms(seen_rooms);
         if !gapped_rooms_to_add.is_empty() {
             let canonical: BTreeSet<String> = gapped_rooms_to_add
                 .into_iter()
                 .map(|r| self.canonical_room(&r))
-                .filter(|r| !injected_rooms.contains(r))
+                .filter(|r| !pruned.contains(r))
                 .collect();
             self.gapped_notice_rooms.extend(canonical);
         }
@@ -1553,7 +1610,8 @@ fn canonical_room_in(state: &GateState, room: &str) -> String {
     state.aliases.get(room).cloned().unwrap_or_else(|| room.to_string())
 }
 
-fn apply_deliveries(state: &mut GateState, deliveries: &[ChatDelivery], shown: bool) {
+fn apply_deliveries(state: &mut GateState, deliveries: &[ChatDelivery], shown: bool) -> Vec<String> {
+    let mut advanced_rooms = Vec::new();
     for delivery in deliveries {
         if delivery.room_id != delivery.room_alias {
             state.aliases.insert(delivery.room_id.clone(), delivery.room_alias.clone());
@@ -1579,16 +1637,19 @@ fn apply_deliveries(state: &mut GateState, deliveries: &[ChatDelivery], shown: b
             },
             false,
         );
-        if shown {
-            advance_seen(room, &delivery.event_id, delivery.at_unix_ms);
+        if shown && advance_seen(room, &delivery.event_id, delivery.at_unix_ms) {
+            advanced_rooms.push(delivery.room_alias.clone());
+            advanced_rooms.push(delivery.room_id.clone());
         }
     }
+    advanced_rooms
 }
 
-fn apply_tail_lines(state: &mut GateState, lines: &[&TailLine]) {
+fn apply_tail_lines(state: &mut GateState, lines: &[&TailLine]) -> Vec<String> {
+    let mut advanced_rooms = Vec::new();
     for entry in lines {
         let room_key = canonical_room_in(state, &entry.room);
-        let room = state.rooms.entry(room_key).or_default();
+        let room = state.rooms.entry(room_key.clone()).or_default();
         record_line(
             room,
             RecordedLine {
@@ -1598,14 +1659,23 @@ fn apply_tail_lines(state: &mut GateState, lines: &[&TailLine]) {
             },
             false,
         );
-        advance_seen(room, &entry.event_id, entry.at_unix_ms);
+        if advance_seen(room, &entry.event_id, entry.at_unix_ms) {
+            advanced_rooms.push(entry.room.clone());
+            advanced_rooms.push(room_key);
+        }
     }
+    advanced_rooms
 }
 
-fn advance_seen(room: &mut RoomState, event_id: &str, at_unix_ms: u64) {
+fn advance_seen(room: &mut RoomState, event_id: &str, at_unix_ms: u64) -> bool {
     if room.seen_event_id.is_none() || at_unix_ms >= room.seen_at_unix_ms {
+        let changed = room.seen_event_id.as_deref() != Some(event_id)
+            || at_unix_ms > room.seen_at_unix_ms;
         room.seen_event_id = Some(event_id.to_string());
         room.seen_at_unix_ms = at_unix_ms;
+        changed
+    } else {
+        false
     }
 }
 
@@ -3689,6 +3759,376 @@ mod tests {
             .unwrap();
         assert_eq!(say_dm.exit, 0, "{say_dm:?}");
         assert_eq!(engine.chat.sent.borrow().last().unwrap().basis, None);
+    }
+
+    #[test]
+    fn poll_inbox_prunes_already_shown_matrix_rooms_from_gapped_notice_rooms() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_060_000_000_u64;
+        let mut engine = Engine::open(cfg(dir.path(), Some(10)), MockChat::new(), t0).unwrap();
+
+        // Case A: #r is staged in gapped_rooms alongside staged $m1; model runs pending(ack=false)
+        // before poll_inbox -> poll_inbox sees $m1 in already_shown and MUST NOT gap #r.
+        engine.begin_turn(Some("cid-1a".into()), BTreeSet::new(), 0, BTreeSet::new());
+        let m1 = delivery(1, "#r:gamecult.org", "$m1", "@meta:x", t0 + 100, "fresh via pending");
+        engine.stage_mid_turn_matrix(vec![m1.clone()]);
+        engine.stage_mid_turn_notices(
+            vec![Label("n1".into())],
+            vec![],
+            BTreeSet::from(["#r:gamecult.org".into(), "!dm:gamecult.org".into()]),
+            "NOTICE-1A".into(),
+        );
+
+        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+            persona: "nibu".into(),
+            deliveries: vec![m1.clone()],
+            tail: None,
+            tail_gaps: vec![],
+        }));
+        let pend = engine.handle(Request::Pending { ack: false }, t0 + 150).unwrap();
+        assert_eq!(pend.exit, 0);
+        assert!(pend.stdout.contains("$m1"), "{}", pend.stdout);
+
+        let poll_a = engine
+            .handle(Request::PollInbox { conversation_id: Some("cid-1a".into()) }, t0 + 200)
+            .unwrap();
+        assert_eq!(poll_a.exit, 0);
+        assert!(!poll_a.stdout.contains("fresh via pending"), "{}", poll_a.stdout);
+        assert!(poll_a.stdout.contains("NOTICE-1A"), "{}", poll_a.stdout);
+
+        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+            request_id: "r1".into(),
+            event_id: Some("$s1".into()),
+            refusal: None,
+            newer: vec![],
+        }));
+        let say_r = engine
+            .handle(
+                Request::Say {
+                    room: "#r:gamecult.org".into(),
+                    text: Some("reply after already_shown".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 250,
+            )
+            .unwrap();
+        assert_eq!(say_r.exit, 0, "{say_r:?}");
+        assert_eq!(
+            engine.chat.sent.borrow().last().unwrap().basis,
+            Some(SendBasis {
+                seen_event_id: Some("$m1".into()),
+                since_unix_ms: t0,
+            })
+        );
+
+        // !dm had no Matrix delivery or tail, so it still omits SendBasis.
+        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+            request_id: "r2".into(),
+            event_id: Some("$s2".into()),
+            refusal: None,
+            newer: vec![],
+        }));
+        let say_dm = engine
+            .handle(
+                Request::Say {
+                    room: "!dm:gamecult.org".into(),
+                    text: Some("gapped dm".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 300,
+            )
+            .unwrap();
+        assert_eq!(say_dm.exit, 0, "{say_dm:?}");
+        assert_eq!(engine.chat.sent.borrow().last().unwrap().basis, None);
+
+        // Case B: early-return poll_inbox (to_inject empty, staged_notices None, already_shown non-empty)
+        // must also prune both raw room_id and canonical room name from gapped_notice_rooms.
+        let m2 = delivery(2, "#r2:gamecult.org", "$m2", "@meta:x", t0 + 350, "already shown 2");
+        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+            persona: "nibu".into(),
+            deliveries: vec![m2.clone()],
+            tail: None,
+            tail_gaps: vec![],
+        }));
+        let pend2 = engine.handle(Request::Pending { ack: false }, t0 + 360).unwrap();
+        assert_eq!(pend2.exit, 0);
+
+        engine.set_gapped_notice_rooms(BTreeSet::from(["!#r2:gamecult.org:gamecult.org".into()]));
+        engine.stage_mid_turn_matrix(vec![m2]);
+        let poll_b = engine
+            .handle(Request::PollInbox { conversation_id: Some("cid-1a".into()) }, t0 + 370)
+            .unwrap();
+        assert_eq!(poll_b.exit, 0);
+        assert_eq!(poll_b.stdout, "");
+        assert!(engine.gapped_notice_rooms.contains("!dm:gamecult.org"));
+        assert!(!engine.gapped_notice_rooms.contains("#r2:gamecult.org"));
+        assert!(!engine.gapped_notice_rooms.contains("!#r2:gamecult.org:gamecult.org"));
+
+        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+            request_id: "r3".into(),
+            event_id: Some("$s3".into()),
+            refusal: None,
+            newer: vec![],
+        }));
+        let say_r2 = engine
+            .handle(
+                Request::Say {
+                    room: "#r2:gamecult.org".into(),
+                    text: Some("reply after early return".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 400,
+            )
+            .unwrap();
+        assert_eq!(say_r2.exit, 0, "{say_r2:?}");
+        assert_eq!(
+            engine.chat.sent.borrow().last().unwrap().basis,
+            Some(SendBasis {
+                seen_event_id: Some("$m2".into()),
+                since_unix_ms: t0,
+            })
+        );
+    }
+
+    #[test]
+    fn poll_inbox_prunes_merged_and_later_matched_tail_rooms_from_gapped_notice_rooms() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_070_000_000_u64;
+        let mut engine = Engine::open(cfg(dir.path(), Some(10)), MockChat::new(), t0).unwrap();
+
+        engine.begin_turn(Some("cid-1b".into()), BTreeSet::new(), 0, BTreeSet::new());
+
+        // Mid-turn notice poll 1 stages gapped #r (and !dm_only); poll 2 merges matched_tail for #r.
+        engine.stage_mid_turn_notices(
+            vec![Label("n1".into())],
+            vec![],
+            BTreeSet::from(["#r:gamecult.org".into(), "!dm_only:gamecult.org".into()]),
+            "NOTICE-1".into(),
+        );
+        engine.stage_mid_turn_notices(
+            vec![Label("n2".into())],
+            vec![TailLine {
+                room: "#r:gamecult.org".into(),
+                event_id: "$tail1".into(),
+                sender: "@peer:x".into(),
+                form: Form::Message,
+                basis: None,
+                body: "tail caught up".into(),
+                reply_to: ReplyLink::Absent,
+                at_unix_ms: t0 + 100,
+            }],
+            BTreeSet::new(),
+            "NOTICE-2".into(),
+        );
+
+        let poll1 = engine
+            .handle(Request::PollInbox { conversation_id: Some("cid-1b".into()) }, t0 + 200)
+            .unwrap();
+        assert_eq!(poll1.exit, 0);
+        assert!(poll1.stdout.contains("NOTICE-1") && poll1.stdout.contains("NOTICE-2"), "{}", poll1.stdout);
+        assert_eq!(
+            engine.state.rooms.get("#r:gamecult.org").and_then(|r| r.seen_event_id.as_deref()),
+            Some("$tail1")
+        );
+        assert!(!engine.gapped_notice_rooms.contains("#r:gamecult.org"));
+        assert!(engine.gapped_notice_rooms.contains("!dm_only:gamecult.org"));
+
+        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+            request_id: "r1".into(),
+            event_id: Some("$s1".into()),
+            refusal: None,
+            newer: vec![],
+        }));
+        let say_r = engine
+            .handle(
+                Request::Say {
+                    room: "#r:gamecult.org".into(),
+                    text: Some("reply with tail basis".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 250,
+            )
+            .unwrap();
+        assert_eq!(say_r.exit, 0, "{say_r:?}");
+        assert_eq!(
+            engine.chat.sent.borrow().last().unwrap().basis,
+            Some(SendBasis {
+                seen_event_id: Some("$tail1".into()),
+                since_unix_ms: t0,
+            })
+        );
+
+        // Even if !dm_only was already in gapped_notice_rooms from poll1, a later notice poll
+        // bringing matched_tail for !dm_only keeps gapped_notice_rooms intact on write failure,
+        // then prunes !dm_only once persistence succeeds.
+        engine.stage_mid_turn_notices(
+            vec![Label("n3".into())],
+            vec![TailLine {
+                room: "!dm_only:gamecult.org".into(),
+                event_id: "$tail_dm".into(),
+                sender: "@peer:x".into(),
+                form: Form::Message,
+                basis: None,
+                body: "dm caught up".into(),
+                reply_to: ReplyLink::Absent,
+                at_unix_ms: t0 + 300,
+            }],
+            BTreeSet::new(),
+            "NOTICE-3".into(),
+        );
+        let tmp_blocker = engine
+            .state_path
+            .with_extension(format!("json.tmp.{}", std::process::id()));
+        fs::create_dir_all(&tmp_blocker).unwrap();
+        let fail_poll = engine
+            .handle(Request::PollInbox { conversation_id: Some("cid-1b".into()) }, t0 + 350)
+            .unwrap();
+        assert_eq!(fail_poll.exit, 3);
+        fs::remove_dir(&tmp_blocker).unwrap();
+        assert!(engine.gapped_notice_rooms.contains("!dm_only:gamecult.org"));
+
+        let ok_poll = engine
+            .handle(Request::PollInbox { conversation_id: Some("cid-1b".into()) }, t0 + 400)
+            .unwrap();
+        assert_eq!(ok_poll.exit, 0);
+        assert!(!engine.gapped_notice_rooms.contains("!dm_only:gamecult.org"));
+
+        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+            request_id: "r2".into(),
+            event_id: Some("$s2".into()),
+            refusal: None,
+            newer: vec![],
+        }));
+        let say_dm = engine
+            .handle(
+                Request::Say {
+                    room: "!dm_only:gamecult.org".into(),
+                    text: Some("dm with tail basis".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 450,
+            )
+            .unwrap();
+        assert_eq!(say_dm.exit, 0, "{say_dm:?}");
+        assert_eq!(
+            engine.chat.sent.borrow().last().unwrap().basis,
+            Some(SendBasis {
+                seen_event_id: Some("$tail_dm".into()),
+                since_unix_ms: t0,
+            })
+        );
+    }
+
+    #[test]
+    fn manual_tail_and_pending_prune_gapped_notice_rooms_when_seen_advances() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_080_000_000_u64;
+        let mut engine = Engine::open(cfg(dir.path(), Some(10)), MockChat::new(), t0).unwrap();
+
+        engine.begin_turn(Some("cid-1c".into()), BTreeSet::new(), 0, BTreeSet::new());
+        engine.set_gapped_notice_rooms(BTreeSet::from([
+            "#r:gamecult.org".into(),
+            "!#r_alias:gamecult.org:gamecult.org".into(),
+        ]));
+
+        // Model runs `tail --room #r` advancing seen_event_id -> say --room #r sends Some(SendBasis).
+        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+            persona: "nibu".into(),
+            deliveries: vec![],
+            tail: Some(vec![TailLine {
+                room: "#r:gamecult.org".into(),
+                event_id: "$t1".into(),
+                sender: "@meta:x".into(),
+                form: Form::Message,
+                basis: None,
+                body: "seen via tail".into(),
+                reply_to: ReplyLink::Absent,
+                at_unix_ms: t0 + 100,
+            }]),
+            tail_gaps: vec![],
+        }));
+        let tail_ans = engine
+            .handle(Request::Tail { room: Some("#r:gamecult.org".into()) }, t0 + 150)
+            .unwrap();
+        assert_eq!(tail_ans.exit, 0);
+        assert!(!engine.gapped_notice_rooms.contains("#r:gamecult.org"));
+
+        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+            request_id: "r1".into(),
+            event_id: Some("$s1".into()),
+            refusal: None,
+            newer: vec![],
+        }));
+        let say_r = engine
+            .handle(
+                Request::Say {
+                    room: "#r:gamecult.org".into(),
+                    text: Some("reply after tail".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 200,
+            )
+            .unwrap();
+        assert_eq!(say_r.exit, 0, "{say_r:?}");
+        assert_eq!(
+            engine.chat.sent.borrow().last().unwrap().basis,
+            Some(SendBasis {
+                seen_event_id: Some("$t1".into()),
+                since_unix_ms: t0,
+            })
+        );
+
+        // Model runs `pending(ack=false)` for #r_alias when stale raw room_id was in gapped_notice_rooms:
+        // state.aliases learns !#r_alias -> #r_alias and both raw + canonical are pruned.
+        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+            persona: "nibu".into(),
+            deliveries: vec![delivery(
+                1,
+                "#r_alias:gamecult.org",
+                "$p1",
+                "@meta:x",
+                t0 + 250,
+                "seen via pending",
+            )],
+            tail: None,
+            tail_gaps: vec![],
+        }));
+        let pend_ans = engine.handle(Request::Pending { ack: false }, t0 + 300).unwrap();
+        assert_eq!(pend_ans.exit, 0);
+        assert!(!engine.gapped_notice_rooms.contains("!#r_alias:gamecult.org:gamecult.org"));
+        assert!(!engine.gapped_notice_rooms.contains("#r_alias:gamecult.org"));
+
+        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+            request_id: "r2".into(),
+            event_id: Some("$s2".into()),
+            refusal: None,
+            newer: vec![],
+        }));
+        let say_alias = engine
+            .handle(
+                Request::Say {
+                    room: "#r_alias:gamecult.org".into(),
+                    text: Some("reply after pending".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 350,
+            )
+            .unwrap();
+        assert_eq!(say_alias.exit, 0, "{say_alias:?}");
+        assert_eq!(
+            engine.chat.sent.borrow().last().unwrap().basis,
+            Some(SendBasis {
+                seen_event_id: Some("$p1".into()),
+                since_unix_ms: t0,
+            })
+        );
     }
 
     #[test]
