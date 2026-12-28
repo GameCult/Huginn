@@ -3279,10 +3279,6 @@ impl SharedClock {
         let mut g = self.0.lock().unwrap();
         *g += ChronoDuration::seconds(secs);
     }
-
-    fn now_ms(&self) -> u64 {
-        unix_ms(self.now())
-    }
 }
 
 impl Clock for SharedClock {
@@ -4169,8 +4165,31 @@ fn continuous_mode_applies_exponential_backoff_and_daily_fuse_on_failures() {
 
     let turn_times = Arc::new(Mutex::new(Vec::<i64>::new()));
     let spawns = Arc::new(Mutex::new(0_usize));
+    struct TurnChild {
+        clock: SharedClock,
+        t0_s: i64,
+        times: Arc<Mutex<Vec<i64>>>,
+        steps: VecDeque<Box<dyn FnMut() -> ChildRead>>,
+    }
+    impl AgyChild for TurnChild {
+        fn write_line(&mut self, _line: &str) -> Result<()> {
+            self.times.lock().unwrap().push(self.clock.now().timestamp() - self.t0_s);
+            Ok(())
+        }
+        fn close_input(&mut self) {}
+        fn next(&mut self, _timeout: Duration) -> ChildRead {
+            match self.steps.pop_front() {
+                Some(mut f) => f(),
+                None => ChildRead::Timeout,
+            }
+        }
+        fn stop(&mut self, _how: ChildStop) -> bool {
+            true
+        }
+    }
     struct TrackingSpawner {
         clock: SharedClock,
+        t0_s: i64,
         times: Arc<Mutex<Vec<i64>>>,
         spawns: Arc<Mutex<usize>>,
         c1: SharedClock,
@@ -4180,40 +4199,37 @@ fn continuous_mode_applies_exponential_backoff_and_daily_fuse_on_failures() {
             let mut n = self.spawns.lock().unwrap();
             *n += 1;
             let idx = *n;
-            self.times.lock().unwrap().push(self.clock.now().timestamp() - 1_767_800_000);
-            let writes = Arc::new(Mutex::new(Vec::new()));
-            let child: Box<dyn AgyChild> = match idx {
+            let steps: VecDeque<Box<dyn FnMut() -> ChildRead>> = match idx {
                 1 => {
                     let c = self.c1.clone();
-                    Box::new(StepChild {
-                        steps: VecDeque::from([
-                            Box::new(|| ChildRead::Line(r#"{"event":"init","conversation_id":"cid-f1"}"#.into())) as Box<dyn FnMut() -> ChildRead>,
-                            Box::new(move || { c.advance_s(5); ChildRead::Timeout }),
-                            Box::new(|| ChildRead::Line(r#"{"event":"result","result":{"status":"ERROR"}}"#.into())),
-                        ]),
-                        writes,
-                    })
+                    VecDeque::from([
+                        Box::new(|| ChildRead::Line(r#"{"event":"init","conversation_id":"cid-f1"}"#.into())) as Box<dyn FnMut() -> ChildRead>,
+                        Box::new(move || { c.advance_s(5); ChildRead::Timeout }),
+                        Box::new(|| ChildRead::Line(r#"{"event":"result","result":{"status":"ERROR"}}"#.into())),
+                    ])
                 }
-                2 | 4 => Box::new(StepChild {
-                    steps: VecDeque::from([
-                        Box::new(|| ChildRead::Line(r#"{"event":"result","result":{"status":"ERROR"}}"#.into())) as Box<dyn FnMut() -> ChildRead>,
-                    ]),
-                    writes,
-                }),
-                3 => Box::new(StepChild {
-                    steps: VecDeque::from([
-                        Box::new(|| ChildRead::Line(r#"{"event":"init","conversation_id":"cid-ok"}"#.into())) as Box<dyn FnMut() -> ChildRead>,
-                        Box::new(|| ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())),
-                    ]),
-                    writes,
-                }),
+                2 => VecDeque::from([
+                    Box::new(|| ChildRead::Line(r#"{"event":"result","result":{"status":"ERROR"}}"#.into())) as Box<dyn FnMut() -> ChildRead>,
+                ]),
+                // Turn 3 succeeds (child stays alive and is reused by Turn 4, which fails).
+                3 => VecDeque::from([
+                    Box::new(|| ChildRead::Line(r#"{"event":"init","conversation_id":"cid-ok"}"#.into())) as Box<dyn FnMut() -> ChildRead>,
+                    Box::new(|| ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())),
+                    Box::new(|| ChildRead::Line(r#"{"event":"result","result":{"status":"ERROR"}}"#.into())),
+                ]),
                 other => panic!("unexpected spawn #{other}; daily fuse should have stopped spins"),
             };
-            Ok(child)
+            Ok(Box::new(TurnChild {
+                clock: self.clock.clone(),
+                t0_s: self.t0_s,
+                times: Arc::clone(&self.times),
+                steps,
+            }))
         }
     }
     let spawner = TrackingSpawner {
         clock: clock.clone(),
+        t0_s,
         times: Arc::clone(&turn_times),
         spawns: Arc::clone(&spawns),
         c1: clock.clone(),
@@ -4227,9 +4243,9 @@ fn continuous_mode_applies_exponential_backoff_and_daily_fuse_on_failures() {
     // Turn 1 at 0s (mid-turn poll at +5s, fails at +5s -> 20s backoff until +25s)
     // Turn 2 at 25s (fails -> 40s backoff until +65s)
     // Turn 3 at 65s (succeeds, acks $undeliv-fail -> 20s cooldown until +85s)
-    // Turn 4 at 85s (fails -> daily_turns reaches cap 4 -> no Turn 5!)
+    // Turn 4 at 85s (reuses persistent child, fails -> daily_turns reaches cap 4 -> no Turn 5!)
     assert_eq!(times, vec![0, 25, 65, 85]);
-    assert_eq!(*spawns.lock().unwrap(), 4);
+    assert_eq!(*spawns.lock().unwrap(), 3);
     let persisted: SessionState = serde_json::from_str(&fs::read_to_string(cfg.state_dir.join(SESSION_FILE)).unwrap()).unwrap();
     assert_eq!(persisted.daily_turns.count, 4);
 }
