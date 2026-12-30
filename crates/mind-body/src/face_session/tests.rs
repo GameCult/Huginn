@@ -6208,8 +6208,9 @@ fn mod_telemetry_snapshot_formats_sorted_sanitized_and_enforces_safety_guards() 
     assert!(rendered_lines[2].contains("last=self_directed(tools=1,out=42) age=45s sig=\""), "{}", rendered_lines[2]);
     // Verify sanitization bounds: instance <= 64 chars, sig <= 120 chars, no embedded newlines.
     let nibu_prefix = rendered_lines[2].strip_prefix("- ").unwrap();
-    let inst_part = nibu_prefix.split(':').next().unwrap();
+    let inst_part = nibu_prefix.split(": turns=").next().unwrap();
     assert_eq!(inst_part.chars().count(), 64, "{inst_part}");
+    assert!(!inst_part.contains('\n') && !inst_part.contains('\r'), "{inst_part}");
     let sig_part = rendered_lines[2]
         .split("sig=\"")
         .nth(1)
