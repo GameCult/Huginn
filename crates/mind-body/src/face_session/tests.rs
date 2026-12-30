@@ -6672,8 +6672,8 @@ fn telemetry_emits_on_failed_continuous_turn_rollover_and_rejects_fifo() {
     cfg.daily_turn_cap = 20;
     cfg.telemetry_file = Some(telem_path.clone());
 
-    // 23:59:50 UTC on 2026-12-30
-    let t0_s = 1_798_675_190_i64;
+    // 23:40:00 UTC on 2026-12-30
+    let t0_s = 1_798_674_000_i64;
     let t0_ms = (t0_s as u64) * 1000;
     let (chat, chat_handle) = MockChat::new();
     let empty = || ChatPending {
