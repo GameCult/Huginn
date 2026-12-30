@@ -25,7 +25,9 @@ use serde_json::{Value, json};
 
 use crate::address::{Addressee, Name, localpart};
 use crate::chat_client::{Chat, ChatDelivery, Form, ReplyLink, TailLine};
-use crate::chat_gate::{Config as GateConfig, Engine, bind_gate, serve_bound};
+use crate::chat_gate::{
+    Config as GateConfig, Engine, bind_gate, is_minds_coordination_room, serve_bound,
+};
 use crate::control::{HeldReason, instance_brake_released};
 use crate::heartbeat::{EXCHANGE_MINUTES, LineFacts, Speaker, own_rooms, pending_facts, stewardships_of, wakes};
 use crate::queue::MindPort;
@@ -1474,20 +1476,15 @@ fn poll_matrix_and_notices_outer<C: Chat>(
                 }
             };
 
-        let own = own_rooms(
-            repos.iter().map(|r| r.0.as_str()),
-            unhandled.iter().map(|d| d.room_alias.as_str()),
+        let any_waking = any_waking_delivery(
+            &config.instance,
+            &own_sender,
+            &minds,
+            &operators,
+            names,
+            repos,
+            &unhandled,
         );
-        let addressee = build_addressee(&config.instance, &own_sender, names, repos);
-        let facts = pending_facts(&unhandled, &own_sender, &minds, &own);
-        let any_waking = unhandled.iter().zip(&facts).any(|(delivery, line_facts)| {
-            let speaker = speaker_of(&own_sender, &operators, &minds, delivery);
-            let narrowed = LineFacts {
-                open_floor: false,
-                ..*line_facts
-            };
-            wakes(&addressee, delivery, speaker, narrowed).is_some()
-        });
 
         if !any_waking {
             let owned: Vec<ChatDelivery> = unhandled.iter().map(|d| (*d).clone()).collect();
@@ -1631,20 +1628,15 @@ fn poll_mid_turn<C: Chat>(
     if !unhandled.is_empty() {
         match resolve_stewardships(organs.mind, stewardship_cache, organs.clock.now()) {
             Ok((names, repos)) => {
-                let own = own_rooms(
-                    repos.iter().map(|r| r.0.as_str()),
-                    unhandled.iter().map(|d| d.room_alias.as_str()),
+                let any_waking = any_waking_delivery(
+                    &config.instance,
+                    &own_sender,
+                    &minds,
+                    &operators,
+                    names,
+                    repos,
+                    &unhandled,
                 );
-                let addressee = build_addressee(&config.instance, &own_sender, names, repos);
-                let facts = pending_facts(&unhandled, &own_sender, &minds, &own);
-                let any_waking = unhandled.iter().zip(&facts).any(|(delivery, line_facts)| {
-                    let speaker = speaker_of(&own_sender, &operators, &minds, delivery);
-                    let narrowed = LineFacts {
-                        open_floor: false,
-                        ..*line_facts
-                    };
-                    wakes(&addressee, delivery, speaker, narrowed).is_some()
-                });
                 let owned: Vec<ChatDelivery> = unhandled.iter().map(|d| (*d).clone()).collect();
                 let mut guard = organs
                     .engine
@@ -2413,6 +2405,54 @@ fn speaker_of(own_sender: &str, operators: &[String], minds: &[String], delivery
         Speaker::Mind
     } else {
         Speaker::Member
+    }
+}
+
+fn any_waking_delivery(
+    instance: &Slug,
+    own_sender: &str,
+    minds: &[String],
+    operators: &[String],
+    names: Vec<Name>,
+    repos: Vec<OrgRepo>,
+    unhandled: &[&ChatDelivery],
+) -> bool {
+    let own = own_rooms(
+        repos.iter().map(|r| r.0.as_str()),
+        unhandled.iter().map(|d| d.room_alias.as_str()),
+    );
+    let addressee = build_addressee(instance, own_sender, names, repos);
+    let (minds_room, other_rooms): (Vec<&ChatDelivery>, Vec<&ChatDelivery>) = unhandled
+        .iter()
+        .copied()
+        .partition(|d| is_minds_coordination_room(&d.room_alias));
+
+    let other_waking = !other_rooms.is_empty() && {
+        let facts = pending_facts(&other_rooms, own_sender, minds, &own);
+        other_rooms.iter().zip(&facts).any(|(delivery, line_facts)| {
+            let speaker = speaker_of(own_sender, operators, minds, delivery);
+            let narrowed = LineFacts {
+                open_floor: false,
+                ..*line_facts
+            };
+            wakes(&addressee, delivery, speaker, narrowed).is_some()
+        })
+    };
+    if other_waking {
+        return true;
+    }
+
+    !minds_room.is_empty() && {
+        let facts = pending_facts(&minds_room, own_sender, minds, &own);
+        minds_room.iter().zip(&facts).any(|(delivery, line_facts)| {
+            let speaker = speaker_of(own_sender, operators, minds, delivery);
+            let narrowed = LineFacts {
+                open_floor: false,
+                mind_run: if speaker == Speaker::Mind { 0 } else { line_facts.mind_run },
+                ..*line_facts
+            };
+            wakes(&addressee, delivery, speaker, narrowed).is_some()
+        })
     }
 }
 

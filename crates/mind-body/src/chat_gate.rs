@@ -153,6 +153,8 @@ struct RecordedLine {
     event_id: String,
     sender: String,
     at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local_send: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -648,7 +650,7 @@ impl<C: Chat> Engine<C> {
         let window_ms = u64::try_from(EXCHANGE_MINUTES * 60_000).unwrap_or(0);
         let fact_lines: Vec<FactLine<'_>> = collect_delivery_fact_lines(&pending.deliveries)
             .into_iter()
-            .filter(|line| !is_minds_coordination_room(line.room))
+            .filter(|line| !is_minds_coordination_room(&self.canonical_room(line.room)))
             .collect();
         let facts = line_facts(&fact_lines, &self.config.own_sender, &minds, &[], window_ms);
         let batch_hit_backstop = facts.iter().any(|fact| fact.mind_run >= MIND_RUN_BACKSTOP);
@@ -669,6 +671,7 @@ impl<C: Chat> Engine<C> {
                         event_id: format!("ctx:{}:{}", ctx.at_unix_ms, ctx.sender),
                         sender: ctx.sender.clone(),
                         at_unix_ms: ctx.at_unix_ms,
+                        local_send: false,
                     },
                     true,
                 );
@@ -679,6 +682,7 @@ impl<C: Chat> Engine<C> {
                     event_id: delivery.event_id.clone(),
                     sender: delivery.sender.clone(),
                     at_unix_ms: delivery.at_unix_ms,
+                    local_send: false,
                 },
                 false,
             );
@@ -697,7 +701,7 @@ impl<C: Chat> Engine<C> {
             lines.push(format!("tail_gap {gap}"));
         }
         let trailing_hit_backstop = touched_rooms.iter().any(|room_key| {
-            if is_minds_coordination_room(room_key) {
+            if is_minds_coordination_room(&self.canonical_room(room_key)) {
                 return false;
             }
             let Some(room) = self.state.rooms.get(room_key) else { return false };
@@ -753,6 +757,7 @@ impl<C: Chat> Engine<C> {
                     event_id: entry.event_id.clone(),
                     sender: entry.sender.clone(),
                     at_unix_ms: entry.at_unix_ms,
+                    local_send: false,
                 },
                 false,
             );
@@ -913,6 +918,7 @@ impl<C: Chat> Engine<C> {
                             event_id: event_id.clone(),
                             sender: self.config.own_sender.clone(),
                             at_unix_ms: now_ms,
+                            local_send: true,
                         },
                         false,
                     );
@@ -1631,6 +1637,7 @@ fn apply_deliveries(state: &mut GateState, deliveries: &[ChatDelivery], shown: b
                     event_id: format!("ctx:{}:{}", ctx.at_unix_ms, ctx.sender),
                     sender: ctx.sender.clone(),
                     at_unix_ms: ctx.at_unix_ms,
+                    local_send: false,
                 },
                 true,
             );
@@ -1641,6 +1648,7 @@ fn apply_deliveries(state: &mut GateState, deliveries: &[ChatDelivery], shown: b
                 event_id: delivery.event_id.clone(),
                 sender: delivery.sender.clone(),
                 at_unix_ms: delivery.at_unix_ms,
+                local_send: false,
             },
             false,
         );
@@ -1663,6 +1671,7 @@ fn apply_tail_lines(state: &mut GateState, lines: &[&TailLine]) -> Vec<String> {
                 event_id: entry.event_id.clone(),
                 sender: entry.sender.clone(),
                 at_unix_ms: entry.at_unix_ms,
+                local_send: false,
             },
             false,
         );
@@ -1686,7 +1695,7 @@ fn advance_seen(room: &mut RoomState, event_id: &str, at_unix_ms: u64) -> bool {
     }
 }
 
-fn is_minds_coordination_room(room_key: &str) -> bool {
+pub(crate) fn is_minds_coordination_room(room_key: &str) -> bool {
     room_key
         .strip_prefix('#')
         .map(|rest| rest.split_once(':').map_or(rest, |(local, _)| local))
@@ -1695,20 +1704,31 @@ fn is_minds_coordination_room(room_key: &str) -> bool {
 
 fn record_line(room: &mut RoomState, line: RecordedLine, is_context: bool) {
     if is_context {
-        if room.lines.iter().any(|held| {
-            held.sender == line.sender
-                && (held.at_unix_ms == line.at_unix_ms
-                    || (!held.event_id.starts_with("ctx:")
-                        && held.at_unix_ms.abs_diff(line.at_unix_ms) <= CONTEXT_DEDUPE_SKEW_MS))
-        }) {
+        if room.lines.iter().any(|held| held.at_unix_ms == line.at_unix_ms && held.sender == line.sender) {
+            return;
+        }
+        if let Some((best_idx, _)) = room
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, held)| {
+                held.local_send
+                    && held.sender == line.sender
+                    && held.at_unix_ms.abs_diff(line.at_unix_ms) <= CONTEXT_DEDUPE_SKEW_MS
+            })
+            .min_by_key(|(_, held)| held.at_unix_ms.abs_diff(line.at_unix_ms))
+        {
+            room.lines[best_idx].at_unix_ms = line.at_unix_ms;
+            room.lines[best_idx].local_send = false;
+            room.lines.sort_by_key(|held| held.at_unix_ms);
             return;
         }
     } else {
         room.lines.retain(|held| {
             held.event_id != line.event_id
                 && !(held.event_id.starts_with("ctx:")
-                    && held.sender == line.sender
-                    && held.at_unix_ms.abs_diff(line.at_unix_ms) <= CONTEXT_DEDUPE_SKEW_MS)
+                    && held.at_unix_ms == line.at_unix_ms
+                    && held.sender == line.sender)
         });
     }
     if !room.lines.iter().any(|held| held.event_id == line.event_id) {
@@ -2313,7 +2333,7 @@ mod tests {
         let shared_ctx = vec![
             ContextLine { sender: "@nibu:gamecult.org".into(), at_unix_ms: t0 + 1000, text: "c1".into() },
             ContextLine { sender: "@eureka:gamecult.org".into(), at_unix_ms: t0 + 1000, text: "c2".into() },
-            ContextLine { sender: "@meta:gamecult.org".into(), at_unix_ms: t0 + 10_000, text: "c3".into() },
+            ContextLine { sender: "@meta:gamecult.org".into(), at_unix_ms: t0 + 2000, text: "c3".into() },
         ];
         let mut d_overlap = delivery(1, "#dedupe:gamecult.org", "$d1", "@nibu:gamecult.org", t0 + 1000, "real c1");
         d_overlap.context = shared_ctx.clone();
@@ -2324,7 +2344,7 @@ mod tests {
             ContextLine { sender: "@nibu:gamecult.org".into(), at_unix_ms: t0 + 2500, text: "c4".into() },
         ];
         let mut d_after_ctx = delivery(4, "#dedupe:gamecult.org", "$d2b", "@nibu:gamecult.org", t0 + 2500, "real m3");
-        d_after_ctx.context = vec![ContextLine { sender: "@nibu:gamecult.org".into(), at_unix_ms: t0 + 12_000, text: "c5".into() }];
+        d_after_ctx.context = vec![ContextLine { sender: "@nibu:gamecult.org".into(), at_unix_ms: t0 + 3000, text: "c5".into() }];
         // Same timestamp + sender in another room + distinct sender @meta at same timestamp in #dedupe:
         let d_other_room = delivery(5, "#b:gamecult.org", "$b1", "@nibu:gamecult.org", t0 + 1000, "other room");
         let d_human_same_ts = delivery(6, "#dedupe:gamecult.org", "$h1", "@meta:gamecult.org", t0 + 2500, "human");
@@ -2341,8 +2361,8 @@ mod tests {
         let ids: Vec<&str> = dedupe_lines.iter().map(|l| l.event_id.as_str()).collect();
         assert!(ids.contains(&"$d1") && ids.contains(&"$d0") && ids.contains(&"$d2b") && ids.contains(&"$h1"), "{ids:?}");
         assert!(ids.contains(&format!("ctx:{}:@eureka:gamecult.org", t0 + 1000).as_str()), "{ids:?}");
-        assert!(ids.contains(&format!("ctx:{}:@meta:gamecult.org", t0 + 10_000).as_str()), "{ids:?}");
-        assert!(ids.contains(&format!("ctx:{}:@nibu:gamecult.org", t0 + 12_000).as_str()), "{ids:?}");
+        assert!(ids.contains(&format!("ctx:{}:@meta:gamecult.org", t0 + 2000).as_str()), "{ids:?}");
+        assert!(ids.contains(&format!("ctx:{}:@nibu:gamecult.org", t0 + 3000).as_str()), "{ids:?}");
         assert!(!ids.contains(&format!("ctx:{}:@nibu:gamecult.org", t0 + 1000).as_str()), "{ids:?}");
         assert!(!ids.contains(&format!("ctx:{}:@nibu:gamecult.org", t0 + 2500).as_str()), "{ids:?}");
 
@@ -3188,6 +3208,7 @@ mod tests {
                 event_id: format!("$op{i}"),
                 sender: "@void:gamecult.org".into(),
                 at_unix_ms: t0 + 1400 + (i as u64) * 1000,
+                local_send: false,
             });
         }
         room.seen_event_id = Some("$op0".into());
@@ -4171,66 +4192,144 @@ mod tests {
     }
 
     #[test]
-    fn record_line_dedupes_context_echo_within_skew_window() {
-        // 1. Real $event followed by ctx: echo 150ms later collapses to 1 line.
+    fn record_line_one_shot_local_send_reconciliation() {
+        let t0 = 1_767_000_000_000_u64;
+
+        // (a) local_send=true $ev at t=1000 followed by ctx:1139 snaps to 1139 (local_send=false) and stays 1 line,
+        //     and a repeat ctx:1139 stays 1 line.
         let mut room_a = RoomState::default();
         record_line(
             &mut room_a,
             RecordedLine {
-                event_id: "$real1".into(),
+                event_id: "$ev1".into(),
                 sender: "@nibu:gamecult.org".into(),
-                at_unix_ms: 1_767_000_000_000,
+                at_unix_ms: t0 + 1_000,
+                local_send: true,
             },
             false,
         );
         record_line(
             &mut room_a,
             RecordedLine {
-                event_id: "ctx:1767000000150:@nibu:gamecult.org".into(),
+                event_id: format!("ctx:{}:@nibu:gamecult.org", t0 + 1_139),
                 sender: "@nibu:gamecult.org".into(),
-                at_unix_ms: 1_767_000_000_150,
+                at_unix_ms: t0 + 1_139,
+                local_send: false,
             },
             true,
         );
         assert_eq!(room_a.lines.len(), 1);
-        assert_eq!(room_a.lines[0].event_id, "$real1");
+        assert_eq!(room_a.lines[0].event_id, "$ev1");
+        assert_eq!(room_a.lines[0].at_unix_ms, t0 + 1_139);
+        assert!(!room_a.lines[0].local_send);
 
-        // 2. ctx: echo followed by real $event 150ms earlier collapses to the real $event (1 line).
+        record_line(
+            &mut room_a,
+            RecordedLine {
+                event_id: format!("ctx:{}:@nibu:gamecult.org", t0 + 1_139),
+                sender: "@nibu:gamecult.org".into(),
+                at_unix_ms: t0 + 1_139,
+                local_send: false,
+            },
+            true,
+        );
+        assert_eq!(room_a.lines.len(), 1);
+
+        // (b) Rapid double local_send (t=0, t=2000) followed by ctx:130 and ctx:2130 reconciles 1-to-1 and keeps BOTH lines.
         let mut room_b = RoomState::default();
         record_line(
             &mut room_b,
-            RecordedLine {
-                event_id: "ctx:1767000000150:@nibu:gamecult.org".into(),
-                sender: "@nibu:gamecult.org".into(),
-                at_unix_ms: 1_767_000_000_150,
-            },
+            RecordedLine { event_id: "$r1".into(), sender: "@nibu:gamecult.org".into(), at_unix_ms: t0, local_send: true },
+            false,
+        );
+        record_line(
+            &mut room_b,
+            RecordedLine { event_id: "$r2".into(), sender: "@nibu:gamecult.org".into(), at_unix_ms: t0 + 2_000, local_send: true },
+            false,
+        );
+        record_line(
+            &mut room_b,
+            RecordedLine { event_id: format!("ctx:{}:@nibu:gamecult.org", t0 + 130), sender: "@nibu:gamecult.org".into(), at_unix_ms: t0 + 130, local_send: false },
             true,
         );
         record_line(
             &mut room_b,
-            RecordedLine {
-                event_id: "$real1".into(),
-                sender: "@nibu:gamecult.org".into(),
-                at_unix_ms: 1_767_000_000_000,
-            },
-            false,
-        );
-        assert_eq!(room_b.lines.len(), 1);
-        assert_eq!(room_b.lines[0].event_id, "$real1");
-
-        // 3. Two distinct real $event posts 150ms apart stay 2 lines.
-        record_line(
-            &mut room_b,
-            RecordedLine {
-                event_id: "$real2".into(),
-                sender: "@nibu:gamecult.org".into(),
-                at_unix_ms: 1_767_000_000_150,
-            },
-            false,
+            RecordedLine { event_id: format!("ctx:{}:@nibu:gamecult.org", t0 + 2_130), sender: "@nibu:gamecult.org".into(), at_unix_ms: t0 + 2_130, local_send: false },
+            true,
         );
         assert_eq!(room_b.lines.len(), 2);
-        assert_eq!(room_b.lines[0].event_id, "$real1");
-        assert_eq!(room_b.lines[1].event_id, "$real2");
+        assert_eq!(room_b.lines[0].event_id, "$r1");
+        assert_eq!(room_b.lines[0].at_unix_ms, t0 + 130);
+        assert!(!room_b.lines[0].local_send);
+        assert_eq!(room_b.lines[1].event_id, "$r2");
+        assert_eq!(room_b.lines[1].at_unix_ms, t0 + 2_130);
+        assert!(!room_b.lines[1].local_send);
+
+        // (c) 3 rapid ctx: Mind lines (t=0, 1500, 3000) + real $ev4 (t=4500, local_send=false) keeps ALL 4 lines (does NOT bypass MIND_RUN_BACKSTOP).
+        let mut room_c = RoomState::default();
+        for (idx, offset) in [0_u64, 1_500, 3_000].into_iter().enumerate() {
+            record_line(
+                &mut room_c,
+                RecordedLine {
+                    event_id: format!("ctx:{}:@nibu:gamecult.org", t0 + offset),
+                    sender: "@nibu:gamecult.org".into(),
+                    at_unix_ms: t0 + offset,
+                    local_send: false,
+                },
+                true,
+            );
+            assert_eq!(room_c.lines.len(), idx + 1);
+        }
+        record_line(
+            &mut room_c,
+            RecordedLine {
+                event_id: "$ev4".into(),
+                sender: "@nibu:gamecult.org".into(),
+                at_unix_ms: t0 + 4_500,
+                local_send: false,
+            },
+            false,
+        );
+        assert_eq!(room_c.lines.len(), 4);
+        assert_eq!(
+            trailing_mind_run(&room_c, "#aetheria:gamecult.org", "@nibu:gamecult.org", &["@nibu:gamecult.org".into()], t0 + 5_000),
+            4
+        );
+
+        // (d) Human $h1 (t=0, local_send=false) + 3 Mind ctx: + human ctx:2000 keeps the human break (does NOT trigger MIND_RUN_BACKSTOP).
+        let mut room_d = RoomState::default();
+        record_line(
+            &mut room_d,
+            RecordedLine { event_id: "$h1".into(), sender: "@meta:gamecult.org".into(), at_unix_ms: t0, local_send: false },
+            false,
+        );
+        for offset in [500_u64, 1_000, 1_500] {
+            record_line(
+                &mut room_d,
+                RecordedLine {
+                    event_id: format!("ctx:{}:@nibu:gamecult.org", t0 + offset),
+                    sender: "@nibu:gamecult.org".into(),
+                    at_unix_ms: t0 + offset,
+                    local_send: false,
+                },
+                true,
+            );
+        }
+        record_line(
+            &mut room_d,
+            RecordedLine {
+                event_id: format!("ctx:{}:@meta:gamecult.org", t0 + 2_000),
+                sender: "@meta:gamecult.org".into(),
+                at_unix_ms: t0 + 2_000,
+                local_send: false,
+            },
+            true,
+        );
+        assert_eq!(room_d.lines.len(), 5);
+        assert_eq!(
+            trailing_mind_run(&room_d, "#aetheria:gamecult.org", "@nibu:gamecult.org", &["@nibu:gamecult.org".into()], t0 + 3_000),
+            0
+        );
     }
 
     #[test]
@@ -4240,15 +4339,17 @@ mod tests {
         assert!(is_minds_coordination_room("#minds"));
         assert!(!is_minds_coordination_room("#minds-extra:gamecult.org"));
         assert!(!is_minds_coordination_room("!minds:gamecult.org"));
+        assert!(!is_minds_coordination_room("#general:gamecult.org"));
         assert!(!is_minds_coordination_room("#aetheria:gamecult.org"));
 
         let dir = tempfile::tempdir().unwrap();
         let t0 = 1_767_100_000_000_u64;
-        // Daily cap = 5 so 5th say in #minds succeeds, then 6th hits daily_cap.
-        let mut engine = Engine::open(cfg(dir.path(), Some(5)), MockChat::new(), t0).unwrap();
+        // Daily cap = 6 so 5 says in #minds + 1 alias say (!minds_id -> #minds) succeed, then 7th hits daily_cap.
+        let mut engine = Engine::open(cfg(dir.path(), Some(6)), MockChat::new(), t0).unwrap();
 
-        // 1. pending in #minds with 4+ consecutive Mind lines does NOT report MIND_RUN_BACKSTOP.
+        // 1. pending in #minds (and via room_id alias -> #minds) with 4+ consecutive Mind lines does NOT report MIND_RUN_BACKSTOP.
         let mut d_minds = delivery(1, "#minds:gamecult.org", "$mm5", "@eureka:gamecult.org", t0 + 5_000, "5th mind line");
+        d_minds.room_id = "!minds_id:gamecult.org".into();
         d_minds.context = (1..=4)
             .map(|i| ContextLine {
                 sender: "@eureka:gamecult.org".into(),
@@ -4266,26 +4367,30 @@ mod tests {
         assert_eq!(pend_minds.exit, 0);
         assert!(!pend_minds.stdout.contains("MIND_RUN_BACKSTOP"), "{}", pend_minds.stdout);
 
-        // 2. 4 consecutive Mind lines in #aetheria:gamecult.org STILL refuse 5th say with mind_run_backstop.
-        let d_aeth = (1..=4)
-            .map(|i| delivery(i + 1, "#aetheria:gamecult.org", &format!("$ae{i}"), "@eureka:gamecult.org", t0 + 10_000 + i * 1_000, "mind line"))
-            .collect::<Vec<_>>();
-        engine.record_deliveries(&d_aeth, true).unwrap();
-        let aeth_refused = engine
-            .handle(
-                Request::Say {
-                    room: "#aetheria:gamecult.org".into(),
-                    text: Some("5th mind line".into()),
-                    resend: None,
-                    pose: None,
-                },
-                t0 + 20_000,
-            )
-            .unwrap();
-        assert_eq!(aeth_refused.exit, 1);
-        assert!(aeth_refused.stdout.contains("Refused mind_run_backstop"), "{}", aeth_refused.stdout);
+        // 2. 4 consecutive Mind lines in #aetheria, #general, and #minds-extra STILL refuse 5th say with mind_run_backstop.
+        for (room_idx, room_name) in ["#aetheria:gamecult.org", "#general:gamecult.org", "#minds-extra:gamecult.org"].into_iter().enumerate() {
+            let base = ((room_idx as u64) + 1) * 10;
+            let lines = (1..=4_u64)
+                .map(|i| delivery(base + i, room_name, &format!("$r{room_idx}-{i}"), "@eureka:gamecult.org", t0 + 10_000 + i * 1_000, "mind line"))
+                .collect::<Vec<_>>();
+            engine.record_deliveries(&lines, true).unwrap();
+            let refused = engine
+                .handle(
+                    Request::Say {
+                        room: room_name.into(),
+                        text: Some("5th mind line".into()),
+                        resend: None,
+                        pose: None,
+                    },
+                    t0 + 20_000,
+                )
+                .unwrap();
+            assert_eq!(refused.exit, 1, "{room_name}: {refused:?}");
+            assert!(refused.stdout.contains("Refused mind_run_backstop"), "{room_name}: {}", refused.stdout);
+        }
 
-        // 3. 5 consecutive says in #minds:gamecult.org all succeed (with SendBasis intact), then 6th hits daily_cap.
+        // 3. 5 consecutive says in #minds:gamecult.org + 1 say via !minds_id:gamecult.org (resolved via state.aliases) all succeed,
+        //    then 7th hits daily_cap.
         for i in 1..=5 {
             engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
                 request_id: format!("req-{i}"),
@@ -4307,11 +4412,30 @@ mod tests {
             assert_eq!(ok.exit, 0, "say #{i} failed: {ok:?}");
             assert!(engine.chat.sent.borrow().last().unwrap().basis.is_some());
         }
+        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+            request_id: "req-alias".into(),
+            event_id: Some("$ms6".into()),
+            refusal: None,
+            newer: vec![],
+        }));
+        let alias_ok = engine
+            .handle(
+                Request::Say {
+                    room: "!minds_id:gamecult.org".into(),
+                    text: Some("coord via room id".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 36_000,
+            )
+            .unwrap();
+        assert_eq!(alias_ok.exit, 0, "alias say failed: {alias_ok:?}");
+
         let capped = engine
             .handle(
                 Request::Say {
                     room: "#minds:gamecult.org".into(),
-                    text: Some("6th hits daily cap".into()),
+                    text: Some("7th hits daily cap".into()),
                     resend: None,
                     pose: None,
                 },

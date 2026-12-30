@@ -5079,3 +5079,105 @@ fn wake_matrix_and_mid_turn_poll_inbox_reset_backstop_before_say() {
     assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
     assert_eq!(chat_handle.acks(), vec![6]);
 }
+
+#[test]
+fn minds_room_allows_addressed_by_mind_wake_after_backstop_and_does_not_taint_other_rooms() {
+    let instance = Slug("nibu".into());
+    let own_sender = "@nibu:gamecult.org";
+    let minds = vec!["@eureka:gamecult.org".into(), own_sender.into()];
+    let operators = vec!["@meta:gamecult.org".into()];
+    let t0 = 1_767_500_000_000_u64;
+
+    // 1. In #minds, 4 prior Mind lines + AddressedByMind (@eureka tags @nibu) -> WAKES!
+    let mut minds_tag = delivery(5, "#minds:gamecult.org", "$m5", "@eureka:gamecult.org", t0 + 5_000, "nibu check this", Some(Basis::Tag));
+    minds_tag.mentions.push(own_sender.into());
+    let m1 = delivery(1, "#minds:gamecult.org", "$m1", "@eureka:gamecult.org", t0 + 1_000, "m1", None);
+    let m2 = delivery(2, "#minds:gamecult.org", "$m2", "@eureka:gamecult.org", t0 + 2_000, "m2", None);
+    let m3 = delivery(3, "#minds:gamecult.org", "$m3", "@eureka:gamecult.org", t0 + 3_000, "m3", None);
+    let m4 = delivery(4, "#minds:gamecult.org", "$m4", "@eureka:gamecult.org", t0 + 4_000, "m4", None);
+    assert!(any_waking_delivery(
+        &instance,
+        own_sender,
+        &minds,
+        &operators,
+        vec![],
+        vec![],
+        &[&m1, &m2, &m3, &m4, &minds_tag],
+    ));
+
+    // 2. Unmentioned Mind chatter in #minds STILL does NOT wake.
+    assert!(!any_waking_delivery(
+        &instance,
+        own_sender,
+        &minds,
+        &operators,
+        vec![],
+        vec![],
+        &[&m1, &m2, &m3, &m4],
+    ));
+
+    // 3. 4 Mind lines in #minds + AddressedByMind in #aetheria -> #aetheria still wakes!
+    let mut aeth_tag = delivery(6, "#aetheria:gamecult.org", "$a1", "@eureka:gamecult.org", t0 + 6_000, "nibu look", Some(Basis::Tag));
+    aeth_tag.mentions.push(own_sender.into());
+    assert!(any_waking_delivery(
+        &instance,
+        own_sender,
+        &minds,
+        &operators,
+        vec![],
+        vec![],
+        &[&m1, &m2, &m3, &m4, &aeth_tag],
+    ));
+
+    // 4. 4 Mind lines in #aetheria + AddressedByMind in #aetheria -> STILL suppressed by MIND_RUN_BACKSTOP!
+    let a1 = delivery(1, "#aetheria:gamecult.org", "$aa1", "@eureka:gamecult.org", t0 + 1_000, "a1", None);
+    let a2 = delivery(2, "#aetheria:gamecult.org", "$aa2", "@eureka:gamecult.org", t0 + 2_000, "a2", None);
+    let a3 = delivery(3, "#aetheria:gamecult.org", "$aa3", "@eureka:gamecult.org", t0 + 3_000, "a3", None);
+    let a4 = delivery(4, "#aetheria:gamecult.org", "$aa4", "@eureka:gamecult.org", t0 + 4_000, "a4", None);
+    assert!(!any_waking_delivery(
+        &instance,
+        own_sender,
+        &minds,
+        &operators,
+        vec![],
+        vec![],
+        &[&a1, &a2, &a3, &a4, &aeth_tag],
+    ));
+
+    // 5. End-to-end driver test: 4 prior Mind lines + AddressedByMind in #minds wakes Mode::Persona and allows immediate say.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let (chat, chat_handle) = MockChat::new();
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![m1, m2, m3, m4, minds_tag],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    let engine = Arc::new(Mutex::new(Engine::open(gate_config(dir.path()), chat, t0).unwrap()));
+    let stop = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
+    let spawner = ScriptedSpawner::new();
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    spawner.push_child(ScriptedChild {
+        turns: VecDeque::from([ScriptedTurn {
+            lines: vec![
+                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-minds"}"#.into()),
+                ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
+            ],
+            on_write: None,
+        }]),
+        current: VecDeque::new(),
+        writes,
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+    let clock = FakeClock::at((t0 / 1000) as i64);
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED-MINDS");
+    let organs = Organs { engine: &engine, mind: None, brake: &brake, seed: &seed, spawner: &spawner, clock: &clock };
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    assert_eq!(seed.calls.get(), 1);
+    assert_eq!(chat_handle.acks(), vec![5]);
+}
