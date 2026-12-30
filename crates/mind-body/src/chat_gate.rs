@@ -1704,7 +1704,12 @@ pub(crate) fn is_minds_coordination_room(room_key: &str) -> bool {
 
 fn record_line(room: &mut RoomState, line: RecordedLine, is_context: bool) {
     if is_context {
-        if room.lines.iter().any(|held| held.at_unix_ms == line.at_unix_ms && held.sender == line.sender) {
+        if let Some(held) = room
+            .lines
+            .iter_mut()
+            .find(|held| held.at_unix_ms == line.at_unix_ms && held.sender == line.sender)
+        {
+            held.local_send = false;
             return;
         }
         if let Some((best_idx, _)) = room
@@ -2154,15 +2159,24 @@ mod tests {
         assert!(resent.stdout.contains("$ev4"), "{}", resent.stdout);
         assert!(engine.chat.sent.borrow().last().unwrap().resend);
 
-        // 4. 4 consecutive Mind lines spaced 2 minutes apart (< 30m EXCHANGE_MINUTES, > 60s) trigger MIND_RUN_BACKSTOP.
-        // $ev4 from @nibu is at t0+5000 (1 Mind line). Add 3 more Mind lines spaced 120_000ms apart.
+        // 4. MIND_RUN_BACKSTOP consecutive Mind lines within 30m EXCHANGE_MINUTES trigger MIND_RUN_BACKSTOP.
+        // $ev4 from @nibu is at t0+5000 (1 Mind line). Add (MIND_RUN_BACKSTOP - 1) more Mind lines spaced 10_000ms apart.
+        let extra_minds: Vec<ChatDelivery> = (1..MIND_RUN_BACKSTOP)
+            .map(|i| {
+                let sender = if i % 2 == 1 { "@eureka:gamecult.org" } else { "@nibu:gamecult.org" };
+                delivery(
+                    (i as u64) + 2,
+                    "#swarm:gamecult.org",
+                    &format!("$ev{}", i + 4),
+                    sender,
+                    t0 + 5_000 + (i as u64) * 10_000,
+                    &format!("m{}", i + 1),
+                )
+            })
+            .collect();
         engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
-            deliveries: vec![
-                delivery(3, "#swarm:gamecult.org", "$ev5", "@eureka:gamecult.org", t0 + 125_000, "m2"),
-                delivery(4, "#swarm:gamecult.org", "$ev6", "@nibu:gamecult.org", t0 + 245_000, "m3"),
-                delivery(5, "#swarm:gamecult.org", "$ev7", "@eureka:gamecult.org", t0 + 365_000, "m4"),
-            ],
+            deliveries: extra_minds,
             tail: None,
             tail_gaps: vec![],
         }));
@@ -2170,7 +2184,7 @@ mod tests {
         assert!(p2.stdout.contains("MIND_RUN_BACKSTOP"), "{}", p2.stdout);
         let backstopped = engine
             .handle(
-                Request::Say { room: "#swarm:gamecult.org".into(), text: Some("5th mind line".into()), resend: None, pose: None },
+                Request::Say { room: "#swarm:gamecult.org".into(), text: Some("mind line past backstop".into()), resend: None, pose: None },
                 t0 + 366_000,
             )
             .unwrap();
@@ -2366,19 +2380,37 @@ mod tests {
         assert!(!ids.contains(&format!("ctx:{}:@nibu:gamecult.org", t0 + 1000).as_str()), "{ids:?}");
         assert!(!ids.contains(&format!("ctx:{}:@nibu:gamecult.org", t0 + 2500).as_str()), "{ids:?}");
 
-        // 2. Batch with 4 Mind lines in #b followed by human line -> batch_hit_backstop fires
+        // 2. Batch with MIND_RUN_BACKSTOP Mind lines in #b followed by human line -> batch_hit_backstop fires
         //    even though trailing_mind_run in #b is 0! Putting an identical (sender, ts) in #other2
         //    and a second Mind sender at the same ts in #b kills room/sender/at_ms predicate mutants.
+        let mut batch_deliveries = vec![
+            delivery(5, "#other2:gamecult.org", "$o1", "@nibu:gamecult.org", t0 + 130_000, "other"),
+            delivery(6, "#b:gamecult.org", "$b2", "@nibu:gamecult.org", t0 + 130_000, "m1"),
+            delivery(7, "#b:gamecult.org", "$b3", "@eureka:gamecult.org", t0 + 130_000, "m2"),
+        ];
+        for i in 2..MIND_RUN_BACKSTOP {
+            let sender = if i % 2 == 0 { "@nibu:gamecult.org" } else { "@eureka:gamecult.org" };
+            batch_deliveries.push(delivery(
+                6 + i as u64,
+                "#b:gamecult.org",
+                &format!("$bm{i}"),
+                sender,
+                t0 + 130_000 + ((i as u64) - 1) * 10_000,
+                &format!("m{}", i + 1),
+            ));
+        }
+        let human_seq = 6 + MIND_RUN_BACKSTOP as u64;
+        batch_deliveries.push(delivery(
+            human_seq,
+            "#b:gamecult.org",
+            "$b5",
+            "@meta:gamecult.org",
+            t0 + 380_000,
+            "human break",
+        ));
         eng.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
-            deliveries: vec![
-                delivery(5, "#other2:gamecult.org", "$o1", "@nibu:gamecult.org", t0 + 130_000, "other"),
-                delivery(6, "#b:gamecult.org", "$b2", "@nibu:gamecult.org", t0 + 130_000, "m1"),
-                delivery(7, "#b:gamecult.org", "$b3", "@eureka:gamecult.org", t0 + 130_000, "m2"),
-                delivery(8, "#b:gamecult.org", "$b4", "@nibu:gamecult.org", t0 + 250_000, "m3"),
-                delivery(9, "#b:gamecult.org", "$b4b", "@eureka:gamecult.org", t0 + 370_000, "m4"),
-                delivery(10, "#b:gamecult.org", "$b5", "@meta:gamecult.org", t0 + 380_000, "human break"),
-            ],
+            deliveries: batch_deliveries,
             tail: None,
             tail_gaps: vec![],
         }));
@@ -2387,18 +2419,32 @@ mod tests {
 
         // 2b. Human break in #hbreak at the exact same (sender, ts) as a prior human line in #other_h
         //     must NOT be deduped across rooms (kills held.room == room -> !=).
+        let mut hbreak_deliveries = Vec::new();
+        let mut seq = human_seq + 1;
+        for i in 0..(MIND_RUN_BACKSTOP - 1) {
+            let sender = if i % 2 == 0 { "@nibu:gamecult.org" } else { "@eureka:gamecult.org" };
+            hbreak_deliveries.push(delivery(
+                seq,
+                "#hbreak:gamecult.org",
+                &format!("$hb{i}"),
+                sender,
+                t0 + 400_000 + (i as u64) * 500,
+                "m",
+            ));
+            seq += 1;
+        }
+        hbreak_deliveries.push(delivery(seq, "#other_h:gamecult.org", "$oh1", "@meta:gamecult.org", t0 + 415_000, "other human"));
+        seq += 1;
+        hbreak_deliveries.push(delivery(seq, "#hbreak:gamecult.org", "$hb_human", "@meta:gamecult.org", t0 + 415_000, "human break"));
+        seq += 1;
+        hbreak_deliveries.push(delivery(seq, "#hbreak:gamecult.org", "$hb_post1", "@nibu:gamecult.org", t0 + 420_000, "m_post1"));
+        seq += 1;
+        hbreak_deliveries.push(delivery(seq, "#hbreak:gamecult.org", "$hb_post2", "@eureka:gamecult.org", t0 + 425_000, "m_post2"));
+        seq += 1;
+        hbreak_deliveries.push(delivery(seq, "#hbreak:gamecult.org", "$hb_final", "@meta:gamecult.org", t0 + 430_000, "final human"));
         eng.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
-            deliveries: vec![
-                delivery(11, "#hbreak:gamecult.org", "$hb1", "@nibu:gamecult.org", t0 + 400_000, "m1"),
-                delivery(12, "#hbreak:gamecult.org", "$hb2", "@eureka:gamecult.org", t0 + 405_000, "m2"),
-                delivery(13, "#hbreak:gamecult.org", "$hb3", "@nibu:gamecult.org", t0 + 410_000, "m3"),
-                delivery(14, "#other_h:gamecult.org", "$oh1", "@meta:gamecult.org", t0 + 415_000, "other human"),
-                delivery(15, "#hbreak:gamecult.org", "$hb_human", "@meta:gamecult.org", t0 + 415_000, "human break"),
-                delivery(16, "#hbreak:gamecult.org", "$hb4", "@nibu:gamecult.org", t0 + 420_000, "m4"),
-                delivery(17, "#hbreak:gamecult.org", "$hb5", "@eureka:gamecult.org", t0 + 425_000, "m5"),
-                delivery(18, "#hbreak:gamecult.org", "$hb6", "@meta:gamecult.org", t0 + 430_000, "final human"),
-            ],
+            deliveries: hbreak_deliveries,
             tail: None,
             tail_gaps: vec![],
         }));
@@ -2407,7 +2453,7 @@ mod tests {
 
         // 3. Pushing 35 lines into a room caps stored history at ROOM_LINES_CAP (32), keeping newest.
         let many: Vec<ChatDelivery> = (0..35_u64)
-            .map(|i| delivery(20 + i, "#cap:gamecult.org", &format!("$c{i}"), "@meta:gamecult.org", t0 + 500_000 + i * 1000, "x"))
+            .map(|i| delivery(seq + 1 + i, "#cap:gamecult.org", &format!("$c{i}"), "@meta:gamecult.org", t0 + 500_000 + i * 1000, "x"))
             .collect();
         eng.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
@@ -4219,6 +4265,42 @@ mod tests {
             true,
         );
         assert_eq!(room_a.lines.len(), 1);
+
+        // Exact-ms ctx: match also clears local_send=false so a later ctx: within skew stays distinct.
+        let mut room_exact = RoomState::default();
+        record_line(
+            &mut room_exact,
+            RecordedLine {
+                event_id: "$exact1".into(),
+                sender: "@nibu:gamecult.org".into(),
+                at_unix_ms: t0 + 1_000,
+                local_send: true,
+            },
+            false,
+        );
+        record_line(
+            &mut room_exact,
+            RecordedLine {
+                event_id: format!("ctx:{}:@nibu:gamecult.org", t0 + 1_000),
+                sender: "@nibu:gamecult.org".into(),
+                at_unix_ms: t0 + 1_000,
+                local_send: false,
+            },
+            true,
+        );
+        assert_eq!(room_exact.lines.len(), 1);
+        assert!(!room_exact.lines[0].local_send);
+        record_line(
+            &mut room_exact,
+            RecordedLine {
+                event_id: format!("ctx:{}:@nibu:gamecult.org", t0 + 1_150),
+                sender: "@nibu:gamecult.org".into(),
+                at_unix_ms: t0 + 1_150,
+                local_send: false,
+            },
+            true,
+        );
+        assert_eq!(room_exact.lines.len(), 2);
         assert_eq!(room_a.lines[0].event_id, "$ev1");
         assert_eq!(room_a.lines[0].at_unix_ms, t0 + 1_139);
         assert!(!room_a.lines[0].local_send);
@@ -4234,6 +4316,42 @@ mod tests {
             true,
         );
         assert_eq!(room_a.lines.len(), 1);
+
+        // Exact-ms ctx: match also clears local_send=false so a later ctx: within skew stays distinct.
+        let mut room_exact = RoomState::default();
+        record_line(
+            &mut room_exact,
+            RecordedLine {
+                event_id: "$exact1".into(),
+                sender: "@nibu:gamecult.org".into(),
+                at_unix_ms: t0 + 1_000,
+                local_send: true,
+            },
+            false,
+        );
+        record_line(
+            &mut room_exact,
+            RecordedLine {
+                event_id: format!("ctx:{}:@nibu:gamecult.org", t0 + 1_000),
+                sender: "@nibu:gamecult.org".into(),
+                at_unix_ms: t0 + 1_000,
+                local_send: false,
+            },
+            true,
+        );
+        assert_eq!(room_exact.lines.len(), 1);
+        assert!(!room_exact.lines[0].local_send);
+        record_line(
+            &mut room_exact,
+            RecordedLine {
+                event_id: format!("ctx:{}:@nibu:gamecult.org", t0 + 1_150),
+                sender: "@nibu:gamecult.org".into(),
+                at_unix_ms: t0 + 1_150,
+                local_send: false,
+            },
+            true,
+        );
+        assert_eq!(room_exact.lines.len(), 2);
 
         // (b) Rapid double local_send (t=0, t=2000) followed by ctx:130 and ctx:2130 reconciles 1-to-1 and keeps BOTH lines.
         let mut room_b = RoomState::default();
@@ -4344,13 +4462,14 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let t0 = 1_767_100_000_000_u64;
-        // Daily cap = 6 so 5 says in #minds + 1 alias say (!minds_id -> #minds) succeed, then 7th hits daily_cap.
-        let mut engine = Engine::open(cfg(dir.path(), Some(6)), MockChat::new(), t0).unwrap();
+        // Daily cap = MIND_RUN_BACKSTOP + 2 so (MIND_RUN_BACKSTOP + 1) says in #minds (+ alias) succeed, then next hits daily_cap.
+        let cap = (MIND_RUN_BACKSTOP + 2) as u32;
+        let mut engine = Engine::open(cfg(dir.path(), Some(cap)), MockChat::new(), t0).unwrap();
 
-        // 1. pending in #minds (and via room_id alias -> #minds) with 4+ consecutive Mind lines does NOT report MIND_RUN_BACKSTOP.
-        let mut d_minds = delivery(1, "#minds:gamecult.org", "$mm5", "@eureka:gamecult.org", t0 + 5_000, "5th mind line");
+        // 1. pending in #minds (and via room_id alias -> #minds) with MIND_RUN_BACKSTOP+ consecutive Mind lines does NOT report MIND_RUN_BACKSTOP.
+        let mut d_minds = delivery(1, "#minds:gamecult.org", "$mm_top", "@eureka:gamecult.org", t0 + 25_000, "mind line past backstop");
         d_minds.room_id = "!minds_id:gamecult.org".into();
-        d_minds.context = (1..=4)
+        d_minds.context = (1..=MIND_RUN_BACKSTOP as u64)
             .map(|i| ContextLine {
                 sender: "@eureka:gamecult.org".into(),
                 text: format!("ctx {i}"),
@@ -4363,35 +4482,35 @@ mod tests {
             tail: None,
             tail_gaps: vec![],
         }));
-        let pend_minds = engine.handle(Request::Pending { ack: false }, t0 + 6_000).unwrap();
+        let pend_minds = engine.handle(Request::Pending { ack: false }, t0 + 26_000).unwrap();
         assert_eq!(pend_minds.exit, 0);
         assert!(!pend_minds.stdout.contains("MIND_RUN_BACKSTOP"), "{}", pend_minds.stdout);
 
-        // 2. 4 consecutive Mind lines in #aetheria, #general, and #minds-extra STILL refuse 5th say with mind_run_backstop.
+        // 2. MIND_RUN_BACKSTOP consecutive Mind lines in #aetheria, #general, and #minds-extra STILL refuse next say with mind_run_backstop.
         for (room_idx, room_name) in ["#aetheria:gamecult.org", "#general:gamecult.org", "#minds-extra:gamecult.org"].into_iter().enumerate() {
-            let base = ((room_idx as u64) + 1) * 10;
-            let lines = (1..=4_u64)
-                .map(|i| delivery(base + i, room_name, &format!("$r{room_idx}-{i}"), "@eureka:gamecult.org", t0 + 10_000 + i * 1_000, "mind line"))
+            let base = ((room_idx as u64) + 1) * 100;
+            let lines = (1..=MIND_RUN_BACKSTOP as u64)
+                .map(|i| delivery(base + i, room_name, &format!("$r{room_idx}-{i}"), "@eureka:gamecult.org", t0 + 30_000 + i * 1_000, "mind line"))
                 .collect::<Vec<_>>();
             engine.record_deliveries(&lines, true).unwrap();
             let refused = engine
                 .handle(
                     Request::Say {
                         room: room_name.into(),
-                        text: Some("5th mind line".into()),
+                        text: Some("mind line past backstop".into()),
                         resend: None,
                         pose: None,
                     },
-                    t0 + 20_000,
+                    t0 + 60_000,
                 )
                 .unwrap();
             assert_eq!(refused.exit, 1, "{room_name}: {refused:?}");
             assert!(refused.stdout.contains("Refused mind_run_backstop"), "{room_name}: {}", refused.stdout);
         }
 
-        // 3. 5 consecutive says in #minds:gamecult.org + 1 say via !minds_id:gamecult.org (resolved via state.aliases) all succeed,
-        //    then 7th hits daily_cap.
-        for i in 1..=5 {
+        // 3. (MIND_RUN_BACKSTOP + 1) consecutive says in #minds:gamecult.org + 1 say via !minds_id:gamecult.org (resolved via state.aliases) all succeed,
+        //    then next hits daily_cap.
+        for i in 1..=(MIND_RUN_BACKSTOP as u64 + 1) {
             engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
                 request_id: format!("req-{i}"),
                 event_id: Some(format!("$ms{i}")),
@@ -4406,7 +4525,7 @@ mod tests {
                         resend: None,
                         pose: None,
                     },
-                    t0 + 30_000 + i * 1_000,
+                    t0 + 70_000 + i * 1_000,
                 )
                 .unwrap();
             assert_eq!(ok.exit, 0, "say #{i} failed: {ok:?}");
@@ -4414,7 +4533,7 @@ mod tests {
         }
         engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "req-alias".into(),
-            event_id: Some("$ms6".into()),
+            event_id: Some("$ms_alias".into()),
             refusal: None,
             newer: vec![],
         }));
@@ -4426,7 +4545,7 @@ mod tests {
                     resend: None,
                     pose: None,
                 },
-                t0 + 36_000,
+                t0 + 100_000,
             )
             .unwrap();
         assert_eq!(alias_ok.exit, 0, "alias say failed: {alias_ok:?}");
@@ -4435,11 +4554,11 @@ mod tests {
             .handle(
                 Request::Say {
                     room: "#minds:gamecult.org".into(),
-                    text: Some("7th hits daily cap".into()),
+                    text: Some("hits daily cap".into()),
                     resend: None,
                     pose: None,
                 },
-                t0 + 40_000,
+                t0 + 101_000,
             )
             .unwrap();
         assert_eq!(capped.exit, 1);
@@ -4452,8 +4571,8 @@ mod tests {
         let t0 = 1_767_150_000_000_u64;
         let mut engine = Engine::open(cfg(dir.path(), Some(10)), MockChat::new(), t0).unwrap();
 
-        // 4 consecutive Mind lines in #aetheria:gamecult.org -> say refuses with mind_run_backstop.
-        let prior: Vec<ChatDelivery> = (1..=4)
+        // MIND_RUN_BACKSTOP consecutive Mind lines in #aetheria:gamecult.org -> say refuses with mind_run_backstop.
+        let prior: Vec<ChatDelivery> = (1..=MIND_RUN_BACKSTOP as u64)
             .map(|i| delivery(i, "#aetheria:gamecult.org", &format!("$m{i}"), "@eureka:gamecult.org", t0 + i * 1_000, "mind"))
             .collect();
         engine.record_deliveries(&prior, true).unwrap();
@@ -4465,7 +4584,7 @@ mod tests {
                     resend: None,
                     pose: None,
                 },
-                t0 + 5_000,
+                t0 + 25_000,
             )
             .unwrap();
         assert_eq!(refused.exit, 1);
@@ -4474,15 +4593,15 @@ mod tests {
         // Mid-turn human message arrives via PollInbox -> immediately updates room.lines + seen_event_id and unblocks say!
         engine.begin_turn(Some("cid-reset".into()), BTreeSet::new(), 0, BTreeSet::new());
         engine.stage_mid_turn_matrix(vec![delivery(
-            5,
+            MIND_RUN_BACKSTOP as u64 + 1,
             "#aetheria:gamecult.org",
             "$human1",
             "@meta:gamecult.org",
-            t0 + 6_000,
+            t0 + 26_000,
             "hey nibu",
         )]);
         let injected = engine
-            .handle(Request::PollInbox { conversation_id: Some("cid-reset".into()) }, t0 + 6_500)
+            .handle(Request::PollInbox { conversation_id: Some("cid-reset".into()) }, t0 + 26_500)
             .unwrap();
         assert_eq!(injected.exit, 0);
         assert!(injected.stdout.contains("hey nibu"), "{}", injected.stdout);
@@ -4505,7 +4624,7 @@ mod tests {
                     resend: None,
                     pose: None,
                 },
-                t0 + 7_000,
+                t0 + 27_000,
             )
             .unwrap();
         assert_eq!(allowed.exit, 0, "{allowed:?}");

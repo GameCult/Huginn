@@ -1685,17 +1685,19 @@ fn face_driver_stop_ladder_stewardship_cache_and_event_cap() {
     let mut gcfg = gate_config(dir.path());
     gcfg.minds = vec!["@eureka:gamecult.org".into()];
     let (chat, chat_handle) = MockChat::new();
-    let mut d_tag = delivery(5, "#swarm:gamecult.org", "$m5", "@eureka:gamecult.org", day1_ms + 5000, "tag", Some(Basis::Tag));
+    let cap = crate::heartbeat::MIND_RUN_BACKSTOP as u64;
+    let mut batch: Vec<ChatDelivery> = (1..=cap)
+        .map(|i| {
+            let sender = if i % 2 == 1 { "@nibu:gamecult.org" } else { "@eureka:gamecult.org" };
+            delivery(i, "#swarm:gamecult.org", &format!("$m{i}"), sender, day1_ms + i * 1000, &format!("m{i}"), None)
+        })
+        .collect();
+    let mut d_tag = delivery(cap + 1, "#swarm:gamecult.org", "$m_tag", "@eureka:gamecult.org", day1_ms + (cap + 1) * 1000, "tag", Some(Basis::Tag));
     d_tag.mentions.push("@nibu:gamecult.org".into());
+    batch.push(d_tag);
     chat_handle.push_pending(ChatPending {
         persona: "nibu".into(),
-        deliveries: vec![
-            delivery(1, "#swarm:gamecult.org", "$m1", "@nibu:gamecult.org", day1_ms + 1000, "m1", None),
-            delivery(2, "#swarm:gamecult.org", "$m2", "@eureka:gamecult.org", day1_ms + 2000, "m2", None),
-            delivery(3, "#swarm:gamecult.org", "$m3", "@nibu:gamecult.org", day1_ms + 3000, "m3", None),
-            delivery(4, "#swarm:gamecult.org", "$m4", "@eureka:gamecult.org", day1_ms + 4000, "m4", None),
-            d_tag,
-        ],
+        deliveries: batch,
         tail: None,
         tail_gaps: vec![],
     });
@@ -1715,7 +1717,7 @@ fn face_driver_stop_ladder_stewardship_cache_and_event_cap() {
     };
     assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
     assert_eq!(seed.calls.get(), 0);
-    assert_eq!(chat_handle.acks(), vec![5]);
+    assert_eq!(chat_handle.acks(), vec![cap + 1]);
 }
 
 #[test]
@@ -4965,8 +4967,9 @@ fn wake_matrix_and_mid_turn_poll_inbox_reset_backstop_before_say() {
         newer: vec![],
     });
 
+    let cap = crate::heartbeat::MIND_RUN_BACKSTOP as u64;
     // Poll 1 (outer): @meta speaks in #aetheria (wakes Nibu -> WakeBatch::Matrix).
-    let wake_aeth = delivery(5, "#aetheria:gamecult.org", "$ae-human", "@meta:gamecult.org", t0_ms + 5_000, "nibu check aetheria", Some(Basis::Tag));
+    let wake_aeth = delivery(cap + 1, "#aetheria:gamecult.org", "$ae-human", "@meta:gamecult.org", t0_ms + 25_000, "nibu check aetheria", Some(Basis::Tag));
     chat_handle.push_pending(ChatPending {
         persona: "nibu".into(),
         deliveries: vec![wake_aeth],
@@ -4974,7 +4977,7 @@ fn wake_matrix_and_mid_turn_poll_inbox_reset_backstop_before_say() {
         tail_gaps: vec![],
     });
     // Poll 2 (mid-turn): @meta speaks in #swarm (staged into turn_inbox -> injected by PollInbox).
-    let mid_swarm = delivery(6, "#swarm:gamecult.org", "$sw-human", "@meta:gamecult.org", t0_ms + 10_000, "nibu check swarm", Some(Basis::Tag));
+    let mid_swarm = delivery(cap + 2, "#swarm:gamecult.org", "$sw-human", "@meta:gamecult.org", t0_ms + 30_000, "nibu check swarm", Some(Basis::Tag));
     chat_handle.push_pending(ChatPending {
         persona: "nibu".into(),
         deliveries: vec![mid_swarm],
@@ -4984,11 +4987,11 @@ fn wake_matrix_and_mid_turn_poll_inbox_reset_backstop_before_say() {
 
     let engine = Arc::new(Mutex::new(Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap()));
     {
-        // Pre-fill 4 consecutive Mind lines in BOTH #aetheria and #swarm.
+        // Pre-fill MIND_RUN_BACKSTOP consecutive Mind lines in BOTH #aetheria and #swarm.
         let mut prior = Vec::new();
-        for i in 1..=4_u64 {
+        for i in 1..=cap {
             prior.push(delivery(i, "#aetheria:gamecult.org", &format!("$ae-m{i}"), "@eureka:gamecult.org", t0_ms + i * 1_000, "mind aeth", None));
-            prior.push(delivery(10 + i, "#swarm:gamecult.org", &format!("$sw-m{i}"), "@eureka:gamecult.org", t0_ms + i * 1_000, "mind swarm", None));
+            prior.push(delivery(100 + i, "#swarm:gamecult.org", &format!("$sw-m{i}"), "@eureka:gamecult.org", t0_ms + i * 1_000, "mind swarm", None));
         }
         engine.lock().unwrap().record_deliveries(&prior, true).unwrap();
     }
@@ -5015,12 +5018,12 @@ fn wake_matrix_and_mid_turn_poll_inbox_reset_backstop_before_say() {
                             resend: None,
                             pose: None,
                         },
-                        t0_ms + 6_000,
+                        t0_ms + 26_000,
                     )
                     .unwrap();
                 assert_eq!(aeth_say.exit, 0, "initial WakeBatch::Matrix must unblock say before run_turn finishes: {aeth_say:?}");
 
-                // #swarm still has 4 prior Mind lines and no human message yet -> refused.
+                // #swarm still has MIND_RUN_BACKSTOP prior Mind lines and no human message yet -> refused.
                 let swarm_blocked = guard
                     .handle(
                         GateRequest::Say {
@@ -5029,7 +5032,7 @@ fn wake_matrix_and_mid_turn_poll_inbox_reset_backstop_before_say() {
                             resend: None,
                             pose: None,
                         },
-                        t0_ms + 6_500,
+                        t0_ms + 26_500,
                     )
                     .unwrap();
                 assert_eq!(swarm_blocked.exit, 1);
@@ -5042,7 +5045,7 @@ fn wake_matrix_and_mid_turn_poll_inbox_reset_backstop_before_say() {
             Box::new(move || {
                 let mut guard = eng_step3.lock().unwrap();
                 let injected = guard
-                    .handle(GateRequest::PollInbox { conversation_id: Some("cid-bs".into()) }, t0_ms + 11_000)
+                    .handle(GateRequest::PollInbox { conversation_id: Some("cid-bs".into()) }, t0_ms + 31_000)
                     .unwrap();
                 assert_eq!(injected.exit, 0);
                 assert!(injected.stdout.contains("nibu check swarm"), "{}", injected.stdout);
@@ -5056,7 +5059,7 @@ fn wake_matrix_and_mid_turn_poll_inbox_reset_backstop_before_say() {
                             resend: None,
                             pose: None,
                         },
-                        t0_ms + 11_500,
+                        t0_ms + 31_500,
                     )
                     .unwrap();
                 assert_eq!(swarm_say.exit, 0, "mid-turn PollInbox must unblock say immediately: {swarm_say:?}");
@@ -5077,7 +5080,7 @@ fn wake_matrix_and_mid_turn_poll_inbox_reset_backstop_before_say() {
     let organs = Organs { engine: &engine, mind: None, brake: &brake, seed: &seed, spawner: &spawner, clock: &clock };
 
     assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
-    assert_eq!(chat_handle.acks(), vec![6]);
+    assert_eq!(chat_handle.acks(), vec![cap + 2]);
 }
 
 #[test]
@@ -5087,14 +5090,16 @@ fn minds_room_allows_addressed_by_mind_wake_after_backstop_and_does_not_taint_ot
     let minds = vec!["@eureka:gamecult.org".into(), own_sender.into()];
     let operators = vec!["@meta:gamecult.org".into()];
     let t0 = 1_767_500_000_000_u64;
+    let cap = crate::heartbeat::MIND_RUN_BACKSTOP as u64;
 
-    // 1. In #minds, 4 prior Mind lines + AddressedByMind (@eureka tags @nibu) -> WAKES!
-    let mut minds_tag = delivery(5, "#minds:gamecult.org", "$m5", "@eureka:gamecult.org", t0 + 5_000, "nibu check this", Some(Basis::Tag));
+    // 1. In #minds, MIND_RUN_BACKSTOP prior Mind lines + AddressedByMind (@eureka tags @nibu) -> WAKES!
+    let minds_prior: Vec<ChatDelivery> = (1..=cap)
+        .map(|i| delivery(i, "#minds:gamecult.org", &format!("$m{i}"), "@eureka:gamecult.org", t0 + i * 1_000, &format!("m{i}"), None))
+        .collect();
+    let mut minds_tag = delivery(cap + 1, "#minds:gamecult.org", "$m_tag", "@eureka:gamecult.org", t0 + (cap + 1) * 1_000, "nibu check this", Some(Basis::Tag));
     minds_tag.mentions.push(own_sender.into());
-    let m1 = delivery(1, "#minds:gamecult.org", "$m1", "@eureka:gamecult.org", t0 + 1_000, "m1", None);
-    let m2 = delivery(2, "#minds:gamecult.org", "$m2", "@eureka:gamecult.org", t0 + 2_000, "m2", None);
-    let m3 = delivery(3, "#minds:gamecult.org", "$m3", "@eureka:gamecult.org", t0 + 3_000, "m3", None);
-    let m4 = delivery(4, "#minds:gamecult.org", "$m4", "@eureka:gamecult.org", t0 + 4_000, "m4", None);
+    let mut minds_all_refs: Vec<&ChatDelivery> = minds_prior.iter().collect();
+    minds_all_refs.push(&minds_tag);
     assert!(any_waking_delivery(
         &instance,
         own_sender,
@@ -5102,10 +5107,11 @@ fn minds_room_allows_addressed_by_mind_wake_after_backstop_and_does_not_taint_ot
         &operators,
         vec![],
         vec![],
-        &[&m1, &m2, &m3, &m4, &minds_tag],
+        &minds_all_refs,
     ));
 
     // 2. Unmentioned Mind chatter in #minds STILL does NOT wake.
+    let minds_prior_refs: Vec<&ChatDelivery> = minds_prior.iter().collect();
     assert!(!any_waking_delivery(
         &instance,
         own_sender,
@@ -5113,12 +5119,14 @@ fn minds_room_allows_addressed_by_mind_wake_after_backstop_and_does_not_taint_ot
         &operators,
         vec![],
         vec![],
-        &[&m1, &m2, &m3, &m4],
+        &minds_prior_refs,
     ));
 
-    // 3. 4 Mind lines in #minds + AddressedByMind in #aetheria -> #aetheria still wakes!
-    let mut aeth_tag = delivery(6, "#aetheria:gamecult.org", "$a1", "@eureka:gamecult.org", t0 + 6_000, "nibu look", Some(Basis::Tag));
+    // 3. MIND_RUN_BACKSTOP Mind lines in #minds + AddressedByMind in #aetheria -> #aetheria still wakes!
+    let mut aeth_tag = delivery(cap + 2, "#aetheria:gamecult.org", "$a1", "@eureka:gamecult.org", t0 + (cap + 2) * 1_000, "nibu look", Some(Basis::Tag));
     aeth_tag.mentions.push(own_sender.into());
+    let mut cross_refs: Vec<&ChatDelivery> = minds_prior.iter().collect();
+    cross_refs.push(&aeth_tag);
     assert!(any_waking_delivery(
         &instance,
         own_sender,
@@ -5126,14 +5134,15 @@ fn minds_room_allows_addressed_by_mind_wake_after_backstop_and_does_not_taint_ot
         &operators,
         vec![],
         vec![],
-        &[&m1, &m2, &m3, &m4, &aeth_tag],
+        &cross_refs,
     ));
 
-    // 4. 4 Mind lines in #aetheria + AddressedByMind in #aetheria -> STILL suppressed by MIND_RUN_BACKSTOP!
-    let a1 = delivery(1, "#aetheria:gamecult.org", "$aa1", "@eureka:gamecult.org", t0 + 1_000, "a1", None);
-    let a2 = delivery(2, "#aetheria:gamecult.org", "$aa2", "@eureka:gamecult.org", t0 + 2_000, "a2", None);
-    let a3 = delivery(3, "#aetheria:gamecult.org", "$aa3", "@eureka:gamecult.org", t0 + 3_000, "a3", None);
-    let a4 = delivery(4, "#aetheria:gamecult.org", "$aa4", "@eureka:gamecult.org", t0 + 4_000, "a4", None);
+    // 4. MIND_RUN_BACKSTOP Mind lines in #aetheria + AddressedByMind in #aetheria -> STILL suppressed by MIND_RUN_BACKSTOP!
+    let aeth_prior: Vec<ChatDelivery> = (1..=cap)
+        .map(|i| delivery(i, "#aetheria:gamecult.org", &format!("$aa{i}"), "@eureka:gamecult.org", t0 + i * 1_000, &format!("a{i}"), None))
+        .collect();
+    let mut aeth_refs: Vec<&ChatDelivery> = aeth_prior.iter().collect();
+    aeth_refs.push(&aeth_tag);
     assert!(!any_waking_delivery(
         &instance,
         own_sender,
@@ -5141,16 +5150,18 @@ fn minds_room_allows_addressed_by_mind_wake_after_backstop_and_does_not_taint_ot
         &operators,
         vec![],
         vec![],
-        &[&a1, &a2, &a3, &a4, &aeth_tag],
+        &aeth_refs,
     ));
 
-    // 5. End-to-end driver test: 4 prior Mind lines + AddressedByMind in #minds wakes Mode::Persona and allows immediate say.
+    // 5. End-to-end driver test: MIND_RUN_BACKSTOP prior Mind lines + AddressedByMind in #minds wakes Mode::Persona and allows immediate say.
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(dir.path());
     let (chat, chat_handle) = MockChat::new();
+    let mut full_batch = minds_prior;
+    full_batch.push(minds_tag);
     chat_handle.push_pending(ChatPending {
         persona: "nibu".into(),
-        deliveries: vec![m1, m2, m3, m4, minds_tag],
+        deliveries: full_batch,
         tail: None,
         tail_gaps: vec![],
     });
@@ -5179,5 +5190,5 @@ fn minds_room_allows_addressed_by_mind_wake_after_backstop_and_does_not_taint_ot
     let organs = Organs { engine: &engine, mind: None, brake: &brake, seed: &seed, spawner: &spawner, clock: &clock };
     assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
     assert_eq!(seed.calls.get(), 1);
-    assert_eq!(chat_handle.acks(), vec![5]);
+    assert_eq!(chat_handle.acks(), vec![cap + 1]);
 }

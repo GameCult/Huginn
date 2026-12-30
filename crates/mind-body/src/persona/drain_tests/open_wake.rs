@@ -158,15 +158,21 @@ fn t_w2_a_line_that_wakes_nothing_starts_no_turn_and_the_wake_record_holds_it_if
 /// has seen is what the run is counted over, whatever was acked, so a chain does not restart at each ack.
 #[test]
 fn t_w2_minds_tagging_her_in_a_row_stop_waking_her_at_the_backstop() {
+    let total = crate::heartbeat::MIND_RUN_BACKSTOP as u64 + 2;
     let tagged = |seq: u64, tick: i64| ChatDelivery { mentions: vec![EUREKA.into()], ..line_at(seq, MINDS, LIBBY, &format!("libby says {seq}"), BASE_MS + u64::try_from(tick).unwrap() * 1000) };
     let rig = Rig::new(vec![tagged(1, 0)]);
-    for seq in 2..=6 {
-        arrives(&rig, 100 * (seq as i64 - 1), tagged(seq, 100 * (seq as i64 - 1)));
+    for seq in 2..=total {
+        arrives(&rig, 30 * (seq as i64 - 1), tagged(seq, 30 * (seq as i64 - 1)));
     }
-    assert_eq!(rig.run(Tally::default()), Outcome::Drained { wakes: 1, turns: 4, ended: Some(End::Idle), acked_through: Some(6) }, "four Mind lines wake her, the fifth and sixth do not");
+    assert_eq!(
+        rig.run(Tally::default()),
+        Outcome::Drained { wakes: 1, turns: crate::heartbeat::MIND_RUN_BACKSTOP, ended: Some(End::Idle), acked_through: Some(total) },
+        "MIND_RUN_BACKSTOP Mind lines wake her, the lines past the backstop do not"
+    );
     let seen: String = rig.agent.seen.borrow().iter().flatten().map(|item| format!("{item:?}")).collect();
-    assert!(seen.contains("libby says 4") && !seen.contains("libby says 5") && !seen.contains("libby says 6"), "the lines past the backstop are not shown to her agent");
-    assert_eq!(rig.records()[0]["held"], json!(["$e5", "$e6"]), "they woke nothing, and are in the wake's room: the wake record holds them");
+    let cap = crate::heartbeat::MIND_RUN_BACKSTOP;
+    assert!(seen.contains(&format!("libby says {cap}")) && !seen.contains(&format!("libby says {}", cap + 1)) && !seen.contains(&format!("libby says {}", cap + 2)), "the lines past the backstop are not shown to her agent");
+    assert_eq!(rig.records()[0]["held"], json!([format!("$e{}", cap + 1), format!("$e{}", cap + 2)]), "they woke nothing, and are in the wake's room: the wake record holds them");
 }
 
 /// (b) of W1: the mouth refuses a say whose basis is not the newest event of the room, so each line a turn shows must be shown to the mouth. A say after an

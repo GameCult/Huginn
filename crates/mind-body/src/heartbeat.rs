@@ -461,7 +461,7 @@ impl Speaker {
 
 /// The backstop of the wake rule: a Mind's explicit mention wakes her only while fewer than this many Mind lines in a row
 /// came before it across her rooms (`LineFacts::mind_run`).
-pub(crate) const MIND_RUN_BACKSTOP: usize = 4;
+pub(crate) const MIND_RUN_BACKSTOP: usize = 20;
 
 /// She is in a room's exchange when she has spoken there within this many minutes before the line: others talking on does
 /// not keep her in it. A simulation plan may set another window; the live poll uses this one.

@@ -851,9 +851,16 @@ mod wake_rule {
         wakes(&bob(), line, speaker, facts)
     }
 
-    /// Four alternating Mind lines, the last of them `ago` before `at`, a minute apart.
-    fn four_minds(at: u64, ago: u64) -> Vec<ContextLine> {
-        (0..4).map(|index| said(if index % 2 == 0 { "@ann:chat" } else { "@bob:chat" }, at - ago - (4 - index) * MINUTE)).collect()
+    /// `MIND_RUN_BACKSTOP` alternating Mind lines, the last of them `ago` before `at`, a minute apart.
+    fn backstop_minds(at: u64, ago: u64) -> Vec<ContextLine> {
+        (0..MIND_RUN_BACKSTOP)
+            .map(|index| {
+                said(
+                    if index % 2 == 0 { "@ann:chat" } else { "@bob:chat" },
+                    at - ago - (MIND_RUN_BACKSTOP as u64 - index as u64) * MINUTE,
+                )
+            })
+            .collect()
     }
 
     fn tag(room: &str, at: u64, context: Vec<ContextLine>) -> ChatDelivery {
@@ -863,20 +870,20 @@ mod wake_rule {
     #[test]
     fn a_minds_tag_wakes_her_after_a_silence_in_a_room_no_human_speaks_in() {
         let now = 2 * DAY;
-        let old = four_minds(now, now - 10 * MINUTE);
-        assert_eq!(woken(&tag("#minds:chat", now, old.clone()), Speaker::Mind, &[]), Some(WakeCause::AddressedByMind), "four Mind lines two days ago are no run now");
+        let old = backstop_minds(now, now - (MIND_RUN_BACKSTOP as u64 + 10) * MINUTE);
+        assert_eq!(woken(&tag("#minds:chat", now, old.clone()), Speaker::Mind, &[]), Some(WakeCause::AddressedByMind), "Mind lines two days ago are no run now");
         let reply = ChatDelivery { basis: Some(Basis::Reply), is_direct: true, room_alias: "!dm:chat".into(), context: old, at_unix_ms: now, ..delivery(2, "@ann:chat", "a word", &[]) };
         assert_eq!(woken(&reply, Speaker::Mind, &[]), Some(WakeCause::AddressedByMind), "a Mind-to-Mind DM reply the same");
     }
 
     #[test]
-    fn the_backstop_is_four_mind_lines_in_a_row_within_the_exchange_window() {
+    fn the_backstop_is_mind_run_backstop_lines_in_a_row_within_the_exchange_window() {
         let now = 3 * DAY;
-        let three = four_minds(now, MINUTE)[1..].to_vec();
-        assert_eq!(woken(&tag("#minds:chat", now, three), Speaker::Mind, &[]), Some(WakeCause::AddressedByMind), "three before it still wake");
-        assert_eq!(woken(&tag("#minds:chat", now, four_minds(now, MINUTE)), Speaker::Mind, &[]), None, "four in a row wake no one");
-        let after = |ago: u64| woken(&tag("#minds:chat", now, four_minds(now, ago)), Speaker::Mind, &[]);
-        assert_eq!(after(29 * MINUTE), None, "the last of the four came exactly a window before: the run stands");
+        let under = backstop_minds(now, MINUTE)[1..].to_vec();
+        assert_eq!(woken(&tag("#minds:chat", now, under), Speaker::Mind, &[]), Some(WakeCause::AddressedByMind), "one under the backstop still wakes");
+        assert_eq!(woken(&tag("#minds:chat", now, backstop_minds(now, MINUTE)), Speaker::Mind, &[]), None, "MIND_RUN_BACKSTOP in a row wake no one");
+        let after = |ago: u64| woken(&tag("#minds:chat", now, backstop_minds(now, ago)), Speaker::Mind, &[]);
+        assert_eq!(after(29 * MINUTE), None, "the last of the run came exactly a window before: the run stands");
         assert_eq!(after(29 * MINUTE + 1), Some(WakeCause::AddressedByMind), "a moment longer and it is over");
     }
 
