@@ -862,13 +862,13 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
     let mut resume_failures: u32 = 0;
     let mut continuous_failures: u32 = 0;
     let mut last_self_spin: Option<SpinFingerprint> = None;
-    let mut telemetry = TelemetryTracker::startup();
+    let mut telemetry = startup_telemetry();
     let mut batch_window_started: Option<DateTime<Utc>> = None;
     let mut notice_cap_logged_day: Option<String> = None;
     let mut self_cap_logged_day: Option<String> = None;
     let mut cooldown_until: Option<DateTime<Utc>> = None;
 
-    telemetry.emit(config, &session, now_ms);
+    emit_telemetry(&telemetry, config, &session, now_ms);
 
     loop {
         if stop.load(Ordering::Acquire) {
@@ -1480,7 +1480,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                             telemetry.last_spin_sig = None;
                         }
 
-                        telemetry.emit(config, &session, end_ms);
+                        emit_telemetry(&telemetry, config, &session, end_ms);
                     }
                 }
 
@@ -1924,7 +1924,7 @@ fn maybe_flush<C: Chat>(
         clear_session_fields(session);
         discard_client_shown(organs.engine)?;
         save_session(session_path, session)?;
-        telemetry.record_flush_and_emit(config, session, organs.clock, 0, None);
+        record_flush_telemetry(telemetry, config, session, organs.clock, 0, None);
         return Ok(None);
     }
 
@@ -1932,7 +1932,7 @@ fn maybe_flush<C: Chat>(
         stop_child(child, organs.clock);
         clear_session_fields(session);
         save_session(session_path, session)?;
-        telemetry.record_flush_and_emit(config, session, organs.clock, 0, None);
+        record_flush_telemetry(telemetry, config, session, organs.clock, 0, None);
         return Ok(None);
     }
 
@@ -1949,7 +1949,7 @@ fn maybe_flush<C: Chat>(
                 }
                 save_session(session_path, session)?;
                 if cleared {
-                    telemetry.record_flush_and_emit(config, session, organs.clock, 0, None);
+                    record_flush_telemetry(telemetry, config, session, organs.clock, 0, None);
                 }
                 return Ok(None);
             }
@@ -1978,7 +1978,8 @@ fn maybe_flush<C: Chat>(
             clear_session_fields(session);
             discard_client_shown(organs.engine)?;
             save_session(session_path, session)?;
-            telemetry.record_flush_and_emit(
+            record_flush_telemetry(
+                telemetry,
                 config,
                 session,
                 organs.clock,
@@ -2000,7 +2001,7 @@ fn maybe_flush<C: Chat>(
             }
             save_session(session_path, session)?;
             if cleared {
-                telemetry.record_flush_and_emit(config, session, organs.clock, 0, None);
+                record_flush_telemetry(telemetry, config, session, organs.clock, 0, None);
             }
             Ok(None)
         }
@@ -3147,75 +3148,78 @@ struct TelemetryTracker {
     last_turn_kind: String,
 }
 
-impl TelemetryTracker {
-    fn startup() -> Self {
-        Self {
-            idle_streak: 0,
-            spin_streak: 0,
-            spin_paused_day: None,
-            last_turn_tools: 0,
-            last_turn_output_tokens: None,
-            last_spin_sig: None,
-            last_turn_kind: "startup".to_string(),
-        }
+fn startup_telemetry() -> TelemetryTracker {
+    TelemetryTracker {
+        idle_streak: 0,
+        spin_streak: 0,
+        spin_paused_day: None,
+        last_turn_tools: 0,
+        last_turn_output_tokens: None,
+        last_spin_sig: None,
+        last_turn_kind: "startup".to_string(),
     }
+}
 
-    fn record_flush_and_emit(
-        &mut self,
-        config: &Config,
-        session: &SessionState,
-        clock: &dyn Clock,
-        tools: u32,
-        output_tokens: Option<u64>,
-    ) {
-        if config.mode != Mode::Persona {
-            return;
-        }
-        let now_ms = unix_ms(clock.now());
-        let today = utc_day(now_ms);
-        if self.spin_paused_day.as_deref() != Some(today.as_str()) {
-            self.spin_paused_day = None;
-            self.last_spin_sig = None;
-        }
-        self.last_turn_kind = "flush".to_string();
-        self.last_turn_tools = tools;
-        self.last_turn_output_tokens = output_tokens;
-        self.emit(config, session, now_ms);
+fn record_flush_telemetry(
+    tracker: &mut TelemetryTracker,
+    config: &Config,
+    session: &SessionState,
+    clock: &dyn Clock,
+    tools: u32,
+    output_tokens: Option<u64>,
+) {
+    if config.mode != Mode::Persona {
+        return;
     }
+    let now_ms = unix_ms(clock.now());
+    let today = utc_day(now_ms);
+    if tracker.spin_paused_day.as_deref() != Some(today.as_str()) {
+        tracker.spin_paused_day = None;
+        tracker.last_spin_sig = None;
+    }
+    tracker.last_turn_kind = "flush".to_string();
+    tracker.last_turn_tools = tools;
+    tracker.last_turn_output_tokens = output_tokens;
+    emit_telemetry(tracker, config, session, now_ms);
+}
 
-    fn emit(&self, config: &Config, session: &SessionState, now_ms: u64) {
-        if config.mode != Mode::Persona {
-            return;
-        }
-        let Some(path) = &config.telemetry_file else {
-            return;
-        };
-        let today = utc_day(now_ms);
-        let spin_paused = self.spin_paused_day.as_deref() == Some(today.as_str());
-        let last_spin_sig = if spin_paused || self.spin_streak > 0 {
-            self.last_spin_sig.clone()
-        } else {
-            None
-        };
-        let snapshot = FaceTelemetrySnapshot {
-            instance: config.instance.0.clone(),
-            updated_at_unix_ms: now_ms,
-            utc_day: today,
-            daily_turns: daily_turns_used(session, now_ms),
-            daily_turn_cap: config.daily_turn_cap,
-            context_tokens: session.context_tokens,
-            flush_ceiling: config.flush_ceiling,
-            idle_streak: self.idle_streak,
-            spin_streak: self.spin_streak,
-            spin_paused,
-            last_turn_tools: self.last_turn_tools,
-            last_turn_output_tokens: self.last_turn_output_tokens,
-            last_spin_sig,
-            last_turn_kind: self.last_turn_kind.clone(),
-        };
-        if let Err(err) = write_telemetry_snapshot(path, &snapshot) {
-            eprintln!("mind-face: telemetry write failed: {err:#}");
-        }
+fn emit_telemetry(
+    tracker: &TelemetryTracker,
+    config: &Config,
+    session: &SessionState,
+    now_ms: u64,
+) {
+    if config.mode != Mode::Persona {
+        return;
+    }
+    let Some(path) = &config.telemetry_file else {
+        return;
+    };
+    let today = utc_day(now_ms);
+    let spin_paused = tracker.spin_paused_day.as_deref() == Some(today.as_str());
+    let last_spin_sig = if spin_paused || tracker.spin_streak > 0 {
+        tracker.last_spin_sig.clone()
+    } else {
+        None
+    };
+    let snapshot = FaceTelemetrySnapshot {
+        instance: config.instance.0.clone(),
+        updated_at_unix_ms: now_ms,
+        utc_day: today,
+        daily_turns: daily_turns_used(session, now_ms),
+        daily_turn_cap: config.daily_turn_cap,
+        context_tokens: session.context_tokens,
+        flush_ceiling: config.flush_ceiling,
+        idle_streak: tracker.idle_streak,
+        spin_streak: tracker.spin_streak,
+        spin_paused,
+        last_turn_tools: tracker.last_turn_tools,
+        last_turn_output_tokens: tracker.last_turn_output_tokens,
+        last_spin_sig,
+        last_turn_kind: tracker.last_turn_kind.clone(),
+    };
+    if let Err(err) = write_telemetry_snapshot(path, &snapshot) {
+        eprintln!("mind-face: telemetry write failed: {err:#}");
     }
 }
 

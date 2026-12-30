@@ -1935,7 +1935,7 @@ fn face_driver_resume_failure_ladder_and_flush_failure_bounds() {
     };
     let stop_never = AtomicBool::new(false);
     let mut cache_fail = None;
-    let mut telemetry = TelemetryTracker::startup();
+    let mut telemetry = startup_telemetry();
     assert!(
         maybe_flush(
             &cfg,
