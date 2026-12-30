@@ -318,6 +318,8 @@ fn test_config(dir: &Path) -> Config {
         mod_batch_size: DEFAULT_MOD_BATCH_SIZE,
         model: DEFAULT_MODEL.into(),
         oauth_file: None,
+        forge_token_file: None,
+        forge_user: None,
         flush_ceiling: DEFAULT_FLUSH_CEILING,
         idle_flush_s: DEFAULT_IDLE_FLUSH_S,
         daily_turn_cap: DEFAULT_DAILY_TURN_CAP,
@@ -1155,6 +1157,7 @@ fn face_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
         socket_path: sock_path.clone(),
         agy_program: "agy".into(),
         path_env: SANDBOX_PATH.into(),
+        has_forge_token: false,
     };
     let argv = bwrap_args(&spec);
     let pos = |needle: &str| argv.iter().position(|a| a == needle);
@@ -1914,6 +1917,7 @@ fn face_driver_resume_failure_ladder_and_flush_failure_bounds() {
             &cfg,
             &organs_fail,
             &prepared,
+            false,
             &state_file,
             &mut sess,
             &mut child_slot,
@@ -1956,6 +1960,7 @@ fn bwrap_spawner_writes_stdin_closes_eof_and_signals_process_group() {
         socket_path: dir.path().join("sock").join("gate.sock"),
         agy_program: "agy".into(),
         path_env: SANDBOX_PATH.into(),
+        has_forge_token: false,
     };
     let spawner = BwrapSpawner::new(&script);
     let mut child = spawner.spawn(&spec).unwrap();
@@ -2470,6 +2475,7 @@ fn face_driver_bwrap_args_derives_socket_name_and_dir_from_socket_path() {
         socket_path: PathBuf::from("/tmp/sock/custom.sock"),
         agy_program: "agy".into(),
         path_env: SANDBOX_PATH.into(),
+        has_forge_token: false,
     };
     let argv = bwrap_args(&custom_spec);
     assert!(
@@ -2544,6 +2550,8 @@ fn mod_test_config(dir: &Path, prompt_file: PathBuf) -> Config {
         mod_batch_size: DEFAULT_MOD_BATCH_SIZE,
         model: DEFAULT_MODEL.into(),
         oauth_file: None,
+        forge_token_file: None,
+        forge_user: None,
         flush_ceiling: 1000,
         idle_flush_s: 600,
         daily_turn_cap: 50,
@@ -2613,6 +2621,7 @@ fn mod_mode_bwrap_args_isolates_huginn_and_mounts_single_mind_chat_binary() {
         socket_path: dir.path().join("sock").join("gate.sock"),
         agy_program: "agy".into(),
         path_env: SANDBOX_MOD_PATH.into(),
+        has_forge_token: false,
     };
     let argv = bwrap_args(&spec);
     assert!(
@@ -3468,6 +3477,7 @@ fn persona_hooks_json_written_0600_and_mod_mode_omits_hooks_and_toolchains() {
         socket_path: mod_dir.path().join("gate.sock"),
         agy_program: "agy".into(),
         path_env: SANDBOX_MOD_PATH.into(),
+        has_forge_token: false,
     };
     let mod_argv = bwrap_args(&mod_spec);
     assert!(!mod_argv.iter().any(|a| {
@@ -3511,6 +3521,14 @@ fn continuous_prompt_and_operational_rules_wire_agency_and_own_self_sessions() {
     assert!(prompt.contains("your own registered Self sessions"), "{prompt}");
     assert!(
         OPERATIONAL_RULES_TAIL.contains("which of your own Self sessions are registered"),
+        "{OPERATIONAL_RULES_TAIL}"
+    );
+    assert!(
+        OPERATIONAL_RULES_TAIL.contains("MIND_FACE_FORGE_TOKEN_PATH"),
+        "{OPERATIONAL_RULES_TAIL}"
+    );
+    assert!(
+        OPERATIONAL_RULES_TAIL.contains("MIND_FACE_FORGE_API"),
         "{OPERATIONAL_RULES_TAIL}"
     );
 }
@@ -3989,7 +4007,7 @@ fn turn_idle_and_max_timeouts_reset_on_valid_json_only() {
     let prepared1 = prepare_home_and_oauth(&cfg1.state_dir, None).unwrap();
     let sp1 = cfg1.state_dir.join(SESSION_FILE);
     let mut sess1 = load_or_init_session(&sp1, &cfg1.instance, t0_ms).unwrap();
-    let mut ch1 = spawner1.spawn(&sandbox_spec(&cfg1, &prepared1, None)).unwrap();
+    let mut ch1 = spawner1.spawn(&sandbox_spec(&cfg1, &prepared1, None, false)).unwrap();
     let mut cache1 = None;
     let out1 = run_turn(&mut ch1, "hi", &cfg1, &organs1, &sp1, &mut sess1, &mut cache1, false, &stop1).unwrap();
     assert!(matches!(out1, TurnOutcome::Failed { ref reason, .. } if reason == "turn idle timed out"));
@@ -4548,4 +4566,373 @@ fn continuous_mode_applies_adaptive_idle_backoff_and_resets_on_tool_wake_or_stag
             1060, // Turn 15 (runs immediately after Turn 14 ends at 1060s)
         ]
     );
+}
+
+#[test]
+fn persona_forge_credentials_stage_validate_revoke_and_isolate_mod_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let agy_home = dir.path().join("agy-home");
+    let token_src = dir.path().join("forge-token.secret");
+    let secret = "deadbeef0123456789abcdef0123456789abcdef";
+    fs::write(&token_src, format!("  {secret}\n")).unwrap();
+
+    // 1. Happy path with default `<instance>-face` username.
+    let staged = stage_persona_forge_credentials(
+        Mode::Persona,
+        &agy_home,
+        &Slug("nibu".into()),
+        Some(&token_src),
+        None,
+    )
+    .unwrap();
+    assert!(staged);
+
+    let token_dest = agy_home.join(".config/gamecult/forge-token");
+    let gitconfig_dest = agy_home.join(".gitconfig");
+    assert_eq!(fs::read_to_string(&token_dest).unwrap(), format!("{secret}\n"));
+    let expected_default_gitconfig = format!(
+        "[user]\n\
+         \tname = Nibu (Face)\n\
+         \temail = nibu-face@minds.nibu.gamecult.org\n\
+         [url \"http://127.0.0.1:3310/\"]\n\
+         \tinsteadOf = https://eureka.gamecult.org/forge/\n\
+         [credential \"http://127.0.0.1:3310\"]\n\
+         \thelper = \"!f() {{ echo username=nibu-face; echo \\\"password=$(cat {SANDBOX_FORGE_TOKEN})\\\"; }}; f\"\n\
+         [credential \"https://eureka.gamecult.org\"]\n\
+         \thelper = \"!f() {{ echo username=nibu-face; echo \\\"password=$(cat {SANDBOX_FORGE_TOKEN})\\\"; }}; f\"\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&gitconfig_dest).unwrap(),
+        expected_default_gitconfig
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(agy_home.join(".config")).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(agy_home.join(".config/gamecult")).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&token_dest).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&gitconfig_dest).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // 2. Happy path with custom forge_user.
+    let staged_custom = stage_persona_forge_credentials(
+        Mode::Persona,
+        &agy_home,
+        &Slug("weksa".into()),
+        Some(&token_src),
+        Some("weksa.bot_01-face"),
+    )
+    .unwrap();
+    assert!(staged_custom);
+    let custom_cfg = fs::read_to_string(&gitconfig_dest).unwrap();
+    assert!(custom_cfg.contains("\tname = Weksa (Face)\n"), "{custom_cfg}");
+    assert!(custom_cfg.contains("\temail = weksa-face@minds.weksa.gamecult.org\n"), "{custom_cfg}");
+    assert!(custom_cfg.contains("echo username=weksa.bot_01-face;"), "{custom_cfg}");
+
+    // 3. Injection and invalid forge_user refusals (must not overwrite existing files on error).
+    for bad_user in [
+        "",
+        "bad\nuser",
+        "bad\ruser",
+        "bad\"user",
+        "bad'user",
+        "bad user",
+        "bad;rm -rf /",
+        "bad$USER",
+        "bad`id`",
+        "bad/slash",
+        "non_ascii_é",
+        &"a".repeat(65),
+    ] {
+        assert!(
+            validate_forge_user(bad_user).is_err(),
+            "expected validate_forge_user refusal for {bad_user:?}"
+        );
+        assert!(
+            stage_persona_forge_credentials(
+                Mode::Persona,
+                &agy_home,
+                &Slug("nibu".into()),
+                Some(&token_src),
+                Some(bad_user),
+            )
+            .is_err(),
+            "expected staging refusal for bad forge_user {bad_user:?}"
+        );
+    }
+    assert!(validate_forge_user(&"a".repeat(64)).is_ok());
+
+    // 4. Empty, control-char, or unreadable token refusal without leaking secret contents.
+    let empty_src = dir.path().join("empty.secret");
+    fs::write(&empty_src, "   \n\t\n").unwrap();
+    assert!(
+        stage_persona_forge_credentials(
+            Mode::Persona,
+            &agy_home,
+            &Slug("nibu".into()),
+            Some(&empty_src),
+            None,
+        )
+        .is_err()
+    );
+
+    let multiline_secret = "part1-secret\npart2-secret";
+    let ctrl_src = dir.path().join("ctrl.secret");
+    fs::write(&ctrl_src, multiline_secret).unwrap();
+    let ctrl_err = stage_persona_forge_credentials(
+        Mode::Persona,
+        &agy_home,
+        &Slug("nibu".into()),
+        Some(&ctrl_src),
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(!ctrl_err.contains("part1-secret"), "{ctrl_err}");
+    assert!(!ctrl_err.contains("part2-secret"), "{ctrl_err}");
+
+    let missing_src = dir.path().join("missing.secret");
+    assert!(
+        stage_persona_forge_credentials(
+            Mode::Persona,
+            &agy_home,
+            &Slug("nibu".into()),
+            Some(&missing_src),
+            None,
+        )
+        .is_err()
+    );
+
+    // 5. Revocation (`token_file: None`) removes stale staged files.
+    assert!(token_dest.exists());
+    assert!(gitconfig_dest.exists());
+    assert!(
+        !stage_persona_forge_credentials(
+            Mode::Persona,
+            &agy_home,
+            &Slug("nibu".into()),
+            None,
+            None,
+        )
+        .unwrap()
+    );
+    assert!(!token_dest.exists());
+    assert!(!gitconfig_dest.exists());
+    // Idempotent when already absent.
+    assert!(
+        !stage_persona_forge_credentials(
+            Mode::Persona,
+            &agy_home,
+            &Slug("nibu".into()),
+            None,
+            None,
+        )
+        .unwrap()
+    );
+
+    // 6. Mode::Mod always cleans stale files and refuses to stage even if token_file is Some.
+    assert!(
+        stage_persona_forge_credentials(
+            Mode::Persona,
+            &agy_home,
+            &Slug("nibu".into()),
+            Some(&token_src),
+            None,
+        )
+        .unwrap()
+    );
+    assert!(
+        !stage_persona_forge_credentials(
+            Mode::Mod,
+            &agy_home,
+            &Slug("void".into()),
+            Some(&token_src),
+            Some("void-face"),
+        )
+        .unwrap()
+    );
+    assert!(!token_dest.exists());
+    assert!(!gitconfig_dest.exists());
+}
+
+#[test]
+fn bwrap_args_and_run_wire_forge_env_for_persona_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let persona_no_tok = SandboxSpec {
+        mode: Mode::Persona,
+        instance: Slug("nibu".into()),
+        huginn_endpoint: Some("rudp://10.77.0.1:18878".into()),
+        huginn_session: Some("nibu-face".into()),
+        mind_chat_bin: None,
+        model: DEFAULT_MODEL.into(),
+        conversation_id: None,
+        agy_home: dir.path().join("agy-home"),
+        work_dir: dir.path().join("work"),
+        socket_path: dir.path().join("sock/gate.sock"),
+        agy_program: "agy".into(),
+        path_env: SANDBOX_PATH.into(),
+        has_forge_token: false,
+    };
+    let no_tok_argv = bwrap_args(&persona_no_tok);
+    assert!(
+        !no_tok_argv
+            .iter()
+            .any(|a| a == "MIND_FACE_FORGE_TOKEN_PATH" || a == "MIND_FACE_FORGE_API"),
+        "{no_tok_argv:?}"
+    );
+
+    let persona_with_tok = SandboxSpec {
+        has_forge_token: true,
+        ..persona_no_tok.clone()
+    };
+    let with_tok_argv = bwrap_args(&persona_with_tok);
+    assert!(
+        with_tok_argv
+            .windows(3)
+            .any(|w| w == ["--setenv", "MIND_FACE_FORGE_TOKEN_PATH", SANDBOX_FORGE_TOKEN]),
+        "{with_tok_argv:?}"
+    );
+    assert!(
+        with_tok_argv
+            .windows(3)
+            .any(|w| w == ["--setenv", "MIND_FACE_FORGE_API", SANDBOX_FORGE_API]),
+        "{with_tok_argv:?}"
+    );
+
+    // Even if has_forge_token is true on struct, Mode::Mod must NEVER emit MIND_FACE_FORGE_*.
+    let mod_forged_spec = SandboxSpec {
+        mode: Mode::Mod,
+        instance: Slug("void".into()),
+        path_env: SANDBOX_MOD_PATH.into(),
+        has_forge_token: true,
+        ..persona_no_tok
+    };
+    let mod_argv = bwrap_args(&mod_forged_spec);
+    assert!(
+        !mod_argv.iter().any(|a| {
+            a == "MIND_FACE_FORGE_TOKEN_PATH"
+                || a == "MIND_FACE_FORGE_API"
+                || a == SANDBOX_FORGE_TOKEN
+                || a == SANDBOX_FORGE_API
+        }),
+        "{mod_argv:?}"
+    );
+
+    // run() in Mode::Mod refuses forge_token_file / forge_user if populated on Config.
+    let prompt_file = dir.path().join("mod-prompt.md");
+    fs::write(&prompt_file, "MOD-SEED").unwrap();
+    let token_file = dir.path().join("forge-token.secret");
+    fs::write(&token_file, "secret-tok-123\n").unwrap();
+
+    let (mchat, _) = MockChat::new();
+    let mengine = Arc::new(Mutex::new(Engine::open(mod_gate_config(dir.path()), mchat, 1_000).unwrap()));
+    let mspawner = ScriptedSpawner::new();
+    let mclock = FakeClock::at(1_767_100_000);
+    let mbrake = FakeBrake::released();
+    let mseed = FakeSeed::new("MOD-SEED");
+    let mstop = AtomicBool::new(false);
+    let morgans = Organs {
+        engine: &mengine,
+        mind: None,
+        brake: &mbrake,
+        seed: &mseed,
+        spawner: &mspawner,
+        clock: &mclock,
+    };
+
+    let mut bad_mod_cfg = mod_test_config(dir.path(), prompt_file.clone());
+    bad_mod_cfg.forge_token_file = Some(token_file.clone());
+    assert!(run(&bad_mod_cfg, &morgans, &mstop).is_err());
+
+    let mut bad_mod_user_cfg = mod_test_config(dir.path(), prompt_file);
+    bad_mod_user_cfg.forge_user = Some("void-face".into());
+    assert!(run(&bad_mod_user_cfg, &morgans, &mstop).is_err());
+
+    // run() in Mode::Mod with None cleans up stale forge credentials in agy-home.
+    let mod_agy_home = dir.path().join("state/agy-home");
+    assert!(
+        stage_persona_forge_credentials(
+            Mode::Persona,
+            &mod_agy_home,
+            &Slug("nibu".into()),
+            Some(&token_file),
+            None,
+        )
+        .unwrap()
+    );
+    let clean_mod_cfg = mod_test_config(dir.path(), dir.path().join("mod-prompt.md"));
+    let stop_mod = AtomicBool::new(true);
+    assert_eq!(run(&clean_mod_cfg, &morgans, &stop_mod).unwrap(), Outcome::Stopped);
+    assert!(!mod_agy_home.join(".config/gamecult/forge-token").exists());
+    assert!(!mod_agy_home.join(".gitconfig").exists());
+
+    // run() in Mode::Persona with forge_token_file stages creds and passes has_forge_token=true.
+    let p_dir = tempfile::tempdir().unwrap();
+    let (p_chat, p_handle) = MockChat::new();
+    p_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![delivery(
+            1,
+            "#swarm:gamecult.org",
+            "$ev-forge-1",
+            "@meta:gamecult.org",
+            1_767_100_000_000,
+            "nibu check forge",
+            Some(Basis::Tag),
+        )],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    let p_stop = Arc::new(AtomicBool::new(false));
+    p_handle.stop_on_empty(Arc::clone(&p_stop), 1);
+    let p_engine = Arc::new(Mutex::new(Engine::open(gate_config(p_dir.path()), p_chat, 1_000).unwrap()));
+    let p_spawner = ScriptedSpawner::new();
+    p_spawner.push_child(ScriptedChild {
+        turns: VecDeque::from([ScriptedTurn {
+            lines: vec![
+                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-forge"}"#.into()),
+                ChildRead::Line(r#"{"event":"result","result":{"conversation_id":"cid-forge","status":"SUCCESS"}}"#.into()),
+            ],
+            on_write: None,
+        }]),
+        current: VecDeque::new(),
+        writes: Arc::new(Mutex::new(Vec::new())),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+    let p_clock = FakeClock::at(1_767_100_000);
+    let p_mind = TestMind::seeded_as("nibu");
+    let p_brake = FakeBrake::released();
+    let p_seed = FakeSeed::new("SEED");
+    let p_organs = Organs {
+        engine: &p_engine,
+        mind: Some(&p_mind),
+        brake: &p_brake,
+        seed: &p_seed,
+        spawner: &p_spawner,
+        clock: &p_clock,
+    };
+    let mut p_cfg = test_config(p_dir.path());
+    p_cfg.forge_token_file = Some(token_file);
+    p_cfg.forge_user = Some("nibu-bot".into());
+    assert_eq!(run(&p_cfg, &p_organs, &p_stop).unwrap(), Outcome::Stopped);
+    let specs = p_spawner.specs.borrow();
+    assert_eq!(specs.len(), 1);
+    assert!(specs[0].has_forge_token);
+    let staged_cfg = fs::read_to_string(p_dir.path().join("state/agy-home/.gitconfig")).unwrap();
+    assert!(staged_cfg.contains("echo username=nibu-bot;"), "{staged_cfg}");
 }

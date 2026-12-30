@@ -269,6 +269,8 @@ fn fake_agy_script_invokes_real_mind_chat_over_gate_socket() {
         mod_batch_size: DEFAULT_MOD_BATCH_SIZE,
         model: DEFAULT_MODEL.into(),
         oauth_file: None,
+        forge_token_file: None,
+        forge_user: None,
         flush_ceiling: 155_000,
         idle_flush_s: 86_400,
         daily_turn_cap: 60,

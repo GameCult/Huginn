@@ -244,6 +244,8 @@ mind_body::face_session: const HOST_FACE_PLUGIN : & str
 mind_body::face_session: const HOST_HAMR_ARENA : & str
 mind_body::face_session: const SANDBOX_CHAT_SOCKET : & str
 mind_body::face_session: const SANDBOX_FACE_PLUGIN : & str
+mind_body::face_session: const SANDBOX_FORGE_API : & str
+mind_body::face_session: const SANDBOX_FORGE_TOKEN : & str
 mind_body::face_session: const SANDBOX_HAMR : & str
 mind_body::face_session: const SANDBOX_HOME : & str
 mind_body::face_session: const SANDBOX_MOD_PATH : & str
@@ -254,6 +256,8 @@ mind_body::face_session: fn bwrap_args (spec : & SandboxSpec) -> Vec < String >
 mind_body::face_session: fn prepare_home_and_oauth (state_dir : & Path , oauth_source : Option < & Path >) -> Result < PreparedPaths >
 mind_body::face_session: fn run < C : Chat > (config : & Config , organs : & Organs < '_ , C > , stop : & AtomicBool) -> Result < Outcome >
 mind_body::face_session: fn serve_and_run < C : Chat + Send + 'static > (config : & Config , gate_config : GateConfig , chat : C , mind : Option < & dyn MindPort > , brake : & dyn BrakeCheck , seed : & dyn SeedSource , spawner : & dyn AgySpawner , clock : & dyn Clock , stop : & 'static AtomicBool ,) -> Result < Outcome >
+mind_body::face_session: fn stage_persona_forge_credentials (mode : Mode , agy_home : & Path , instance : & Slug , token_file : Option < & Path > , forge_user : Option < & str > ,) -> Result < bool >
+mind_body::face_session: fn validate_forge_user (user : & str) -> Result < () >
 mind_body::face_session: impl AgySpawner for BwrapSpawner
 mind_body::face_session: impl BrakeCheck for SystemBrakeCheck
 mind_body::face_session: impl BwrapSpawner
@@ -272,13 +276,13 @@ mind_body::face_session: pub trait BrakeCheck { fn check (& self , instance : & 
 mind_body::face_session: pub trait Clock { fn now (& self) -> DateTime < Utc > ; fn sleep (& self , duration : Duration) ; }
 mind_body::face_session: pub trait SeedSource { fn seed (& self , instance : & Slug) -> Result < String > ; }
 mind_body::face_session: struct BwrapSpawner  pub-fields[]
-mind_body::face_session: struct Config # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[mode: Mode, instance: Slug, state_dir: PathBuf, socket_path: PathBuf, huginn_endpoint: Option < String >, huginn_session: Option < String >, mind_chat_bin: Option < PathBuf >, mod_rooms: Vec < String >, mod_prompt_file: Option < PathBuf >, mod_batch_window_s: u64, mod_batch_size: usize, model: String, oauth_file: Option < PathBuf >, flush_ceiling: u64, idle_flush_s: u64, daily_turn_cap: u32, continuous: bool, continuous_cooldown_s: u64, poll_s: u64, turn_idle_timeout_s: u64, turn_max_timeout_s: u64, max_flush_failures: u32, agy_program: String, path_env: String]
+mind_body::face_session: struct Config # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[mode: Mode, instance: Slug, state_dir: PathBuf, socket_path: PathBuf, huginn_endpoint: Option < String >, huginn_session: Option < String >, mind_chat_bin: Option < PathBuf >, mod_rooms: Vec < String >, mod_prompt_file: Option < PathBuf >, mod_batch_window_s: u64, mod_batch_size: usize, model: String, oauth_file: Option < PathBuf >, forge_token_file: Option < PathBuf >, forge_user: Option < String >, flush_ceiling: u64, idle_flush_s: u64, daily_turn_cap: u32, continuous: bool, continuous_cooldown_s: u64, poll_s: u64, turn_idle_timeout_s: u64, turn_max_timeout_s: u64, max_flush_failures: u32, agy_program: String, path_env: String]
 mind_body::face_session: struct DailyTurns # [derive (Clone , Debug , Default , PartialEq , Eq , Serialize , Deserialize)] pub-fields[utc_day: String, count: u32]
 mind_body::face_session: struct FileSeedSource  pub-fields[0: PathBuf]
 mind_body::face_session: struct HuginnSeedSource  pub-fields[]
 mind_body::face_session: struct Organs< 'a , C : Chat >  pub-fields[engine: & 'a Arc < Mutex < Engine < C > > >, mind: Option < & 'a dyn MindPort >, brake: & 'a dyn BrakeCheck, seed: & 'a dyn SeedSource, spawner: & 'a dyn AgySpawner, clock: & 'a dyn Clock]
 mind_body::face_session: struct PreparedPaths # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[agy_home: PathBuf, work_dir: PathBuf]
-mind_body::face_session: struct SandboxSpec # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[mode: Mode, instance: Slug, huginn_endpoint: Option < String >, huginn_session: Option < String >, mind_chat_bin: Option < PathBuf >, model: String, conversation_id: Option < String >, agy_home: PathBuf, work_dir: PathBuf, socket_path: PathBuf, agy_program: String, path_env: String]
+mind_body::face_session: struct SandboxSpec # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[mode: Mode, instance: Slug, huginn_endpoint: Option < String >, huginn_session: Option < String >, mind_chat_bin: Option < PathBuf >, model: String, conversation_id: Option < String >, agy_home: PathBuf, work_dir: PathBuf, socket_path: PathBuf, agy_program: String, path_env: String, has_forge_token: bool]
 mind_body::face_session: struct SessionState # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[instance: String, conversation_id: Option < String >, context_tokens: u64, last_turn_at_unix_ms: Option < u64 >, needs_flush: bool, flush_failures: u32, daily_turns: DailyTurns, handled_events: Vec < String >, handled_notices: Vec < String >]
 mind_body::face_session: struct SystemBrakeCheck  pub-fields[]
 mind_body::face_session: struct SystemClock  pub-fields[]

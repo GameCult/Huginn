@@ -83,6 +83,10 @@ pub const SANDBOX_HAMR: &str = "/hamr";
 pub const HOST_FACE_PLUGIN: &str = "/opt/gamecult/eureka/face-plugin";
 /// Fixed Face doctrine plugin path visible inside `Mode::Persona` `bwrap` sandboxes.
 pub const SANDBOX_FACE_PLUGIN: &str = "/home/sandbox/.gemini/config/plugins/eureka-face";
+/// Fixed Forge token file path visible inside `Mode::Persona` `bwrap` sandboxes.
+pub const SANDBOX_FORGE_TOKEN: &str = "/home/sandbox/.config/gamecult/forge-token";
+/// Localhost Forgejo API base URL visible inside `Mode::Persona` `bwrap` sandboxes.
+pub const SANDBOX_FORGE_API: &str = "http://127.0.0.1:3310/api/v1";
 /// Default PATH inside `bwrap`.
 pub const SANDBOX_PATH: &str = "/opt/gamecult/agy/bin:/opt/gamecult/agy:/opt/gamecult/huginn/current:/usr/local/bin:/usr/bin:/bin";
 /// Default PATH inside `bwrap` in moderator mode (Huginn excluded; only mounted `mind-chat` binary added).
@@ -121,6 +125,8 @@ pub struct Config {
     pub mod_batch_size: usize,
     pub model: String,
     pub oauth_file: Option<PathBuf>,
+    pub forge_token_file: Option<PathBuf>,
+    pub forge_user: Option<String>,
     pub flush_ceiling: u64,
     pub idle_flush_s: u64,
     pub daily_turn_cap: u32,
@@ -149,6 +155,7 @@ pub struct SandboxSpec {
     pub socket_path: PathBuf,
     pub agy_program: String,
     pub path_env: String,
+    pub has_forge_token: bool,
 }
 
 /// Prepared host directories mounted into `bwrap`.
@@ -444,6 +451,16 @@ pub fn bwrap_args(spec: &SandboxSpec) -> Vec<String> {
         if let Some(session) = &spec.huginn_session {
             args.extend(["--setenv".into(), "HUGINN_SESSION".into(), session.clone()]);
         }
+        if spec.has_forge_token {
+            args.extend([
+                "--setenv".into(),
+                "MIND_FACE_FORGE_TOKEN_PATH".into(),
+                SANDBOX_FORGE_TOKEN.into(),
+                "--setenv".into(),
+                "MIND_FACE_FORGE_API".into(),
+                SANDBOX_FORGE_API.into(),
+            ]);
+        }
     }
     args.extend([
         "--setenv".into(), "MIND_CHAT_SOCKET".into(), sandbox_socket,
@@ -529,6 +546,118 @@ fn ensure_persona_hooks(agy_home: &Path) -> Result<()> {
         fs_perm::ensure_mode(&hooks_path, 0o600)?;
     }
     Ok(())
+}
+
+/// Validates a Forgejo username used in `.gitconfig` credential helpers.
+pub fn validate_forge_user(user: &str) -> Result<()> {
+    ensure!(!user.is_empty(), "forge user must not be empty");
+    ensure!(user.len() <= 64, "forge user must be at most 64 bytes");
+    ensure!(
+        user.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+        "forge user contains invalid characters (allowed: ASCII [A-Za-z0-9._-])"
+    );
+    Ok(())
+}
+
+fn title_case_slug(slug: &str) -> String {
+    slug.split('-')
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn remove_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("failed to remove {}", path.display())),
+    }
+}
+
+/// Stages or revokes Forgejo push/PR credentials inside `<agy_home>` for `Mode::Persona`.
+///
+/// Always removes any stale `forge-token` and `.gitconfig` when `mode != Mode::Persona`
+/// or `token_file` is `None`. Never logs or includes token contents in error messages.
+pub fn stage_persona_forge_credentials(
+    mode: Mode,
+    agy_home: &Path,
+    instance: &Slug,
+    token_file: Option<&Path>,
+    forge_user: Option<&str>,
+) -> Result<bool> {
+    let config_dir = agy_home.join(".config");
+    let gamecult_dir = config_dir.join("gamecult");
+    let token_path = gamecult_dir.join("forge-token");
+    let gitconfig_path = agy_home.join(".gitconfig");
+
+    if mode != Mode::Persona {
+        remove_if_exists(&token_path)?;
+        remove_if_exists(&gitconfig_path)?;
+        return Ok(false);
+    }
+
+    let Some(src) = token_file else {
+        remove_if_exists(&token_path)?;
+        remove_if_exists(&gitconfig_path)?;
+        return Ok(false);
+    };
+
+    instance
+        .validate_slug()
+        .map_err(|r| anyhow!("invalid instance slug: {r:?}"))?;
+
+    let default_user = format!("{}-face", instance.0);
+    let user = forge_user.unwrap_or(default_user.as_str());
+    validate_forge_user(user)?;
+
+    let raw = fs::read_to_string(src)
+        .map_err(|_| anyhow!("failed to read forge token file {}", src.display()))?;
+    let token = raw.trim();
+    ensure!(!token.is_empty(), "forge token file {} is empty", src.display());
+    ensure!(
+        !token.chars().any(char::is_control),
+        "forge token file {} contains invalid control characters",
+        src.display()
+    );
+
+    fs_perm::create_dir_mode(&config_dir, 0o700)?;
+    fs_perm::create_dir_mode(&gamecult_dir, 0o700)?;
+
+    let pid = std::process::id();
+    let tmp_token = gamecult_dir.join(format!(".forge-token.tmp.{pid}"));
+    let token_bytes = format!("{token}\n");
+    fs_perm::write_restricted(&tmp_token, token_bytes.as_bytes())?;
+    fs::rename(&tmp_token, &token_path).with_context(|| {
+        format!("failed to stage forge token to {}", token_path.display())
+    })?;
+
+    let title_name = title_case_slug(&instance.0);
+    let gitconfig = format!(
+        "[user]\n\
+         \tname = {title_name} (Face)\n\
+         \temail = {inst}-face@minds.{inst}.gamecult.org\n\
+         [url \"http://127.0.0.1:3310/\"]\n\
+         \tinsteadOf = https://eureka.gamecult.org/forge/\n\
+         [credential \"http://127.0.0.1:3310\"]\n\
+         \thelper = \"!f() {{ echo username={user}; echo \\\"password=$(cat {SANDBOX_FORGE_TOKEN})\\\"; }}; f\"\n\
+         [credential \"https://eureka.gamecult.org\"]\n\
+         \thelper = \"!f() {{ echo username={user}; echo \\\"password=$(cat {SANDBOX_FORGE_TOKEN})\\\"; }}; f\"\n",
+        inst = instance.0,
+    );
+    let tmp_gitconfig = agy_home.join(format!(".gitconfig.tmp.{pid}"));
+    fs_perm::write_restricted(&tmp_gitconfig, gitconfig.as_bytes())?;
+    fs::rename(&tmp_gitconfig, &gitconfig_path).with_context(|| {
+        format!("failed to stage .gitconfig to {}", gitconfig_path.display())
+    })?;
+
+    Ok(true)
 }
 
 /// Checks the instance brake, opens `Engine`, binds the `0600` Unix gate
@@ -646,6 +775,10 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
 
     if config.mode == Mode::Mod {
         ensure!(!config.continuous, "continuous mode is not supported in mod mode");
+        ensure!(
+            config.forge_token_file.is_none() && config.forge_user.is_none(),
+            "forge credentials are not supported in mod mode"
+        );
         ensure!(!config.mod_rooms.is_empty(), "mod mode requires non-empty mod_rooms");
         ensure!(config.mod_batch_window_s > 0, "mod_batch_window_s must be > 0");
         ensure!(config.mod_batch_size > 0, "mod_batch_size must be > 0");
@@ -680,6 +813,13 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
     if config.mode == Mode::Persona {
         ensure_persona_hooks(&prepared.agy_home)?;
     }
+    let has_forge_token = stage_persona_forge_credentials(
+        config.mode,
+        &prepared.agy_home,
+        &config.instance,
+        config.forge_token_file.as_deref(),
+        config.forge_user.as_deref(),
+    )?;
     let session_path = config.state_dir.join(SESSION_FILE);
     let now_ms = unix_ms(organs.clock.now());
     let mut session = load_or_init_session(&session_path, &config.instance, now_ms)?;
@@ -716,6 +856,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
             config,
             organs,
             &prepared,
+            has_forge_token,
             &session_path,
             &mut session,
             &mut child,
@@ -965,7 +1106,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
 
         let resumed_start = child.is_none() && session.conversation_id.is_some();
         if child.is_none() {
-            let spec = sandbox_spec(config, &prepared, session.conversation_id.clone());
+            let spec = sandbox_spec(config, &prepared, session.conversation_id.clone(), has_forge_token);
             match organs.spawner.spawn(&spec) {
                 Ok(spawned) => child = Some(spawned),
                 Err(err) => {
@@ -1199,6 +1340,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                     config,
                     organs,
                     &prepared,
+                    has_forge_token,
                     &session_path,
                     &mut session,
                     &mut child,
@@ -1610,6 +1752,7 @@ fn maybe_flush<C: Chat>(
     config: &Config,
     organs: &Organs<'_, C>,
     prepared: &PreparedPaths,
+    has_forge_token: bool,
     session_path: &Path,
     session: &mut SessionState,
     child: &mut Option<Box<dyn AgyChild>>,
@@ -1647,7 +1790,7 @@ fn maybe_flush<C: Chat>(
     }
 
     if child.is_none() {
-        let spec = sandbox_spec(config, prepared, session.conversation_id.clone());
+        let spec = sandbox_spec(config, prepared, session.conversation_id.clone(), has_forge_token);
         match organs.spawner.spawn(&spec) {
             Ok(spawned) => *child = Some(spawned),
             Err(err) => {
@@ -2088,7 +2231,12 @@ fn discard_client_shown<C: Chat>(engine: &Mutex<Engine<C>>) -> Result<()> {
     Ok(())
 }
 
-fn sandbox_spec(config: &Config, prepared: &PreparedPaths, conversation_id: Option<String>) -> SandboxSpec {
+fn sandbox_spec(
+    config: &Config,
+    prepared: &PreparedPaths,
+    conversation_id: Option<String>,
+    has_forge_token: bool,
+) -> SandboxSpec {
     SandboxSpec {
         mode: config.mode,
         instance: config.instance.clone(),
@@ -2102,6 +2250,7 @@ fn sandbox_spec(config: &Config, prepared: &PreparedPaths, conversation_id: Opti
         socket_path: config.socket_path.clone(),
         agy_program: config.agy_program.clone(),
         path_env: config.path_env.clone(),
+        has_forge_token: config.mode == Mode::Persona && has_forge_token,
     }
 }
 
@@ -2295,6 +2444,7 @@ const OPERATIONAL_RULES_TAIL: &str = "\
 - Mid-turn updates & sandbox toolchains:
   - New Matrix messages, your own finished-work notices, or a context-ceiling flush notice may arrive mid-turn between steps as a system message (`PreInvocation` inbox hook); treat them as part of the live turn.
   - Toolchains available in `/work` (you can `git clone` repos under `/work`): `dotnet` (10.x), `cargo`/`rustc` (1.99.1), `cmake`, `gcc`/`g++` (for native C/C++ builds like `Ymir`/`libymir_box3d.so`), `git`, `git-lfs`, `python3`, `node`.
+  - When `MIND_FACE_FORGE_TOKEN_PATH` is set, push verified work to a feature branch (e.g. `git push -u origin HEAD:refs/heads/face/<instance>/<topic>`) and open a PR via `curl -sS -X POST \"$MIND_FACE_FORGE_API/repos/<Org>/<Repo>/pulls\" -H \"Authorization: token $(cat \"$MIND_FACE_FORGE_TOKEN_PATH\")\" -H \"Content-Type: application/json\" -d '{\"title\":\"...\",\"head\":\"face/...\",\"base\":\"main\",\"body\":\"...\"}'`, then let your Self know via `huginn escalate` (or `#minds`) to Soul-check and merge. Default branches (`main`/`master`) are protected — never expect direct pushes to `main`/`master` to succeed.
   - Shared multi-Face arena at `/hamr` (writable across Mind Faces; use for live multi-Mind playtests and shared sessions): `aetherdb hamr --league duelist-1v1 --seat ...` / `--mode sandbox --players 2`, `RustToDust.ArenaBench hamr --map sion --mode competitive|coop --seat Nibu=/hamr/... --seat Weksa=/hamr/...`, `baddaysim hamr --session-dir /hamr/...`.
 Reply only through `mind-chat` when you want to speak in Matrix; your stdout turn text is not posted automatically.";
 

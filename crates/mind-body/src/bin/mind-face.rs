@@ -404,6 +404,23 @@ fn parse_args_and_env(
         .or_else(|| lookup("MIND_FACE_MODEL"))
         .unwrap_or_else(|| DEFAULT_MODEL.to_string());
     let oauth_file = oauth_file.or_else(|| lookup("MIND_FACE_OAUTH_FILE").map(PathBuf::from));
+    let (forge_token_file, forge_user) = match mode {
+        Mode::Persona => (
+            lookup("MIND_FACE_FORGE_TOKEN_FILE")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            lookup("MIND_FACE_FORGE_USER").filter(|s| !s.is_empty()),
+        ),
+        Mode::Mod => {
+            if lookup("MIND_FACE_FORGE_TOKEN_FILE").is_some_and(|s| !s.is_empty()) {
+                bail!("MIND_FACE_FORGE_TOKEN_FILE is not allowed in mod mode");
+            }
+            if lookup("MIND_FACE_FORGE_USER").is_some_and(|s| !s.is_empty()) {
+                bail!("MIND_FACE_FORGE_USER is not allowed in mod mode");
+            }
+            (None, None)
+        }
+    };
 
     let flush_ceiling = match flush_ceiling {
         Some(v) => v,
@@ -610,6 +627,8 @@ fn parse_args_and_env(
             mod_batch_size,
             model,
             oauth_file,
+            forge_token_file,
+            forge_user,
             flush_ceiling,
             idle_flush_s,
             daily_turn_cap,
@@ -774,6 +793,8 @@ mod tests {
         let parsed = parse_args_and_env(&[], &base_env).unwrap();
         assert_eq!(parsed.driver.instance.0, "nibu");
         assert_eq!(parsed.driver.model, DEFAULT_MODEL);
+        assert_eq!(parsed.driver.forge_token_file, None);
+        assert_eq!(parsed.driver.forge_user, None);
         assert_eq!(parsed.driver.flush_ceiling, DEFAULT_FLUSH_CEILING);
         assert_eq!(parsed.driver.idle_flush_s, DEFAULT_IDLE_FLUSH_S);
         assert_eq!(parsed.driver.daily_turn_cap, DEFAULT_DAILY_TURN_CAP);
@@ -800,6 +821,8 @@ mod tests {
         let custom_env = |key: &str| match key {
             "MIND_FACE_MODEL" => Some("gemini-helium-high".into()),
             "MIND_FACE_OAUTH_FILE" => Some("/run/cred/agy-oauth".into()),
+            "MIND_FACE_FORGE_TOKEN_FILE" => Some("/run/cred/forge-token".into()),
+            "MIND_FACE_FORGE_USER" => Some("nibu-face".into()),
             "MIND_FACE_FLUSH_CEILING" => Some("150000".into()),
             "MIND_FACE_IDLE_FLUSH_S" => Some("3600".into()),
             "MIND_FACE_DAILY_TURNS" => Some("45".into()),
@@ -818,6 +841,11 @@ mod tests {
             parsed.driver.oauth_file,
             Some(PathBuf::from("/run/cred/agy-oauth"))
         );
+        assert_eq!(
+            parsed.driver.forge_token_file,
+            Some(PathBuf::from("/run/cred/forge-token"))
+        );
+        assert_eq!(parsed.driver.forge_user.as_deref(), Some("nibu-face"));
         assert_eq!(parsed.driver.flush_ceiling, 150_000);
         assert_eq!(parsed.driver.idle_flush_s, 3_600);
         assert_eq!(parsed.driver.daily_turn_cap, 45);
@@ -867,6 +895,8 @@ mod tests {
         };
         let parsed = parse_args_and_env(&[], &legacy_env).unwrap();
         assert_eq!(parsed.driver.model, DEFAULT_MODEL);
+        assert_eq!(parsed.driver.forge_token_file, None);
+        assert_eq!(parsed.driver.forge_user, None);
         assert_eq!(
             parsed.driver.socket_path,
             PathBuf::from("/var/lib/mind-persona-nibu/mind-chat/gate.sock")
@@ -1066,6 +1096,8 @@ mod tests {
         assert_eq!(parsed.driver.mode, Mode::Mod);
         assert_eq!(parsed.driver.huginn_endpoint, None);
         assert_eq!(parsed.driver.huginn_session, None);
+        assert_eq!(parsed.driver.forge_token_file, None);
+        assert_eq!(parsed.driver.forge_user, None);
         assert_eq!(parsed.huginn_addr, None);
         assert_eq!(parsed.driver.mod_rooms, vec!["#public:gamecult.org", "#lounge:gamecult.org"]);
         assert_eq!(parsed.gate.mod_rooms, vec!["#public:gamecult.org", "#lounge:gamecult.org"]);
@@ -1124,5 +1156,21 @@ mod tests {
         assert!(parse_args_and_env(&["--continuous".into()], &mod_env).is_err());
         let mod_cont_env = |k: &str| if k == "MIND_FACE_CONTINUOUS" { Some("1".into()) } else { mod_env(k) };
         assert!(parse_args_and_env(&[], &mod_cont_env).is_err());
+        let mod_forge_tok_env = |k: &str| {
+            if k == "MIND_FACE_FORGE_TOKEN_FILE" {
+                Some("/run/cred/forge-token".into())
+            } else {
+                mod_env(k)
+            }
+        };
+        assert!(parse_args_and_env(&[], &mod_forge_tok_env).is_err());
+        let mod_forge_user_env = |k: &str| {
+            if k == "MIND_FACE_FORGE_USER" {
+                Some("void-face".into())
+            } else {
+                mod_env(k)
+            }
+        };
+        assert!(parse_args_and_env(&[], &mod_forge_user_env).is_err());
     }
 }
