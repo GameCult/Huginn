@@ -5308,7 +5308,7 @@ fn continuous_distinct_tool_turns_stay_at_base_cooldown_without_spin_notice() {
     let t0_s = 1_768_100_000_i64;
     let t0_ms = (t0_s as u64) * 1000;
     let (chat, chat_handle) = MockChat::new();
-    for _ in 0..7 {
+    for _ in 0..6 {
         chat_handle.push_pending(ChatPending {
             persona: "nibu".into(),
             deliveries: vec![],
@@ -5342,7 +5342,7 @@ fn continuous_distinct_tool_turns_stay_at_base_cooldown_without_spin_notice() {
         }
         fn close_input(&mut self) {}
         fn next(&mut self, _: Duration) -> ChildRead {
-            self.steps.pop_front().unwrap_or(ChildRead::Timeout)
+            self.steps.pop_front().unwrap_or(ChildRead::Eof)
         }
         fn stop(&mut self, _: ChildStop) -> bool {
             true
@@ -5455,7 +5455,7 @@ fn continuous_spin_loop_backs_off_injects_notice_trips_breaker_and_resumes_on_ex
         }
         fn close_input(&mut self) {}
         fn next(&mut self, _: Duration) -> ChildRead {
-            self.steps.pop_front().unwrap_or(ChildRead::Timeout)
+            self.steps.pop_front().unwrap_or(ChildRead::Eof)
         }
         fn stop(&mut self, _: ChildStop) -> bool {
             true
@@ -5639,7 +5639,7 @@ fn continuous_spin_fallback_matches_1tool_null_info_and_rejects_false_positives(
         }
         fn close_input(&mut self) {}
         fn next(&mut self, _: Duration) -> ChildRead {
-            self.steps.pop_front().unwrap_or(ChildRead::Timeout)
+            self.steps.pop_front().unwrap_or(ChildRead::Eof)
         }
         fn stop(&mut self, _: ChildStop) -> bool {
             true
@@ -5649,7 +5649,7 @@ fn continuous_spin_fallback_matches_1tool_null_info_and_rejects_false_positives(
     let mut c1_steps = VecDeque::new();
     c1_steps.push_back(ChildRead::Line(r#"{"event":"init","conversation_id":"cid-fb-1"}"#.into()));
     for i in 1..=5_u64 {
-        let input = 1000 + i * 50;
+        let input = i * 50 - 20;
         let line = format!(
             r#"{{"event":"step_update","step_update":{{"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":null,"usage":{{"input_tokens":{input},"cache_read_tokens":0,"output_tokens":20}}}}}}"#
         );
