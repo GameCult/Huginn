@@ -304,7 +304,20 @@ pub enum IntentionCommand {
         #[arg(long)]
         expires_in_hours: Option<u32>,
     },
-    /// Drop an existing intention by id (sets status=retired, readiness=expired).
+    /// Retire an existing intention by id (sets status=retired, readiness=expired).
+    Retire {
+        #[arg(long, value_parser = crate::faculty)]
+        faculty: Faculty,
+        /// The writing agent's name.
+        #[arg(long)]
+        agent: String,
+        /// The writing session; else HUGINN_SESSION.
+        #[arg(long)]
+        session: Option<String>,
+        /// The intention id to retire.
+        id: String,
+    },
+    /// Hard-delete one or more intentions by id from candidateActions.actions[].
     Drop {
         #[arg(long, value_parser = crate::faculty)]
         faculty: Faculty,
@@ -314,8 +327,20 @@ pub enum IntentionCommand {
         /// The writing session; else HUGINN_SESSION.
         #[arg(long)]
         session: Option<String>,
-        /// The intention id to drop.
-        id: String,
+        /// Intention id(s) to remove.
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Remove retired, resolved, or expired intentions from candidateActions.actions[].
+    Prune {
+        #[arg(long, value_parser = crate::faculty)]
+        faculty: Faculty,
+        /// The writing agent's name.
+        #[arg(long)]
+        agent: String,
+        /// The writing session; else HUGINN_SESSION.
+        #[arg(long)]
+        session: Option<String>,
     },
 }
 
@@ -445,8 +470,14 @@ pub fn run(settings: &Settings, command: PersonaCommand) -> Result<u8, Trouble> 
                 expires_in_hours,
             },
         ),
-        PersonaCommand::Intention { command: IntentionCommand::Drop { faculty, agent, session, id } } => {
-            intention_drop(settings, faculty, agent, session, id)
+        PersonaCommand::Intention { command: IntentionCommand::Retire { faculty, agent, session, id } } => {
+            intention_retire(settings, faculty, agent, session, id)
+        }
+        PersonaCommand::Intention { command: IntentionCommand::Drop { faculty, agent, session, ids } } => {
+            intention_drop(settings, faculty, agent, session, ids)
+        }
+        PersonaCommand::Intention { command: IntentionCommand::Prune { faculty, agent, session } } => {
+            intention_prune(settings, faculty, agent, session)
         }
     }
 }
@@ -472,7 +503,9 @@ fn persona_put_trouble(error: ClientError) -> Trouble {
         ClientError::TooLarge { bytes, limit } => Trouble::TooLarge {
             bytes,
             limit,
-            hint: Some("run `huginn persona memory prune` or `huginn persona memory drop <id>...` to shrink thoughtMemory"),
+            hint: Some(
+                "run `huginn persona memory prune`, `huginn persona memory drop <id>...`, `huginn persona intention prune`, or `huginn persona intention drop <id>...` to shrink the persona state",
+            ),
         },
         other => Trouble::from(other),
     }
@@ -1399,7 +1432,7 @@ fn intention_add(
     })
 }
 
-fn intention_drop(
+fn intention_retire(
     settings: &Settings,
     faculty: Faculty,
     agent: String,
@@ -1418,6 +1451,71 @@ fn intention_drop(
         action["readiness"] = json!("expired");
         action["updatedAt"] = json!(stamp);
         Ok(None)
+    })
+}
+
+fn intention_drop(
+    settings: &Settings,
+    faculty: Faculty,
+    agent: String,
+    session: Option<String>,
+    ids: Vec<String>,
+) -> Result<u8, Trouble> {
+    let mut wanted = BTreeSet::new();
+    for raw in ids {
+        wanted.insert(require_non_empty("<id>", &raw)?);
+    }
+    try_mutate_persona(settings, faculty, agent, session, |_instance, state, _stamp_dt, _stamp| {
+        let actions = array_mut(state, &["candidateActions", "actions"])?;
+        let mut found = BTreeSet::new();
+        for action in actions.iter() {
+            if is_intention(action)
+                && let Some(id) = action.get("id").and_then(Value::as_str)
+                && wanted.contains(id)
+            {
+                found.insert(id.to_owned());
+            }
+        }
+        for id in &wanted {
+            if !found.contains(id) {
+                return Err(Trouble::invalid(format!("no intention found with id `{id}`")));
+            }
+        }
+        let before = actions.len();
+        actions.retain(|action| {
+            !(is_intention(action)
+                && action
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| wanted.contains(id)))
+        });
+        let dropped = before - actions.len();
+        Ok(PersonaMutation::Commit(Some(format!("Dropped {dropped}"))))
+    })
+}
+
+fn is_prunable_intention(action: &Value) -> bool {
+    is_intention(action)
+        && (is_prunable_status(action)
+            || action.get("readiness").and_then(Value::as_str).map(str::trim) == Some("expired"))
+}
+
+fn intention_prune(
+    settings: &Settings,
+    faculty: Faculty,
+    agent: String,
+    session: Option<String>,
+) -> Result<u8, Trouble> {
+    try_mutate_persona(settings, faculty, agent, session, |_instance, state, _stamp_dt, _stamp| {
+        let actions = array_mut(state, &["candidateActions", "actions"])?;
+        let before = actions.len();
+        actions.retain(|action| !is_prunable_intention(action));
+        let pruned = before - actions.len();
+        if pruned == 0 {
+            Ok(PersonaMutation::NoOp("Pruned 0".to_owned()))
+        } else {
+            Ok(PersonaMutation::Commit(Some(format!("Pruned {pruned}"))))
+        }
     })
 }
 
@@ -2150,5 +2248,44 @@ mod tests {
         for hidden in ["HIDE-BOUNDARY-INTENTION", "HIDE-PAST-INTENTION", "HIDE-EXPIRED-READINESS"] {
             assert!(!rendered.contains(hidden), "expired `{hidden}` leaked in:\n{rendered}");
         }
+    }
+
+    #[test]
+    fn persona_put_trouble_too_large_hint_mentions_memory_and_intention_prune_and_drop() {
+        let trouble = persona_put_trouble(ClientError::TooLarge { bytes: 70_000, limit: 65_536 });
+        assert_eq!(trouble.exit(), 2);
+        let rendered = trouble.to_string();
+        for expected in [
+            "TooLarge:",
+            "huginn persona memory prune",
+            "huginn persona memory drop",
+            "huginn persona intention prune",
+            "huginn persona intention drop",
+        ] {
+            assert!(rendered.contains(expected), "missing `{expected}` in `{rendered}`");
+        }
+    }
+
+    #[test]
+    fn is_prunable_intention_matches_retired_resolved_or_expired_intentions_only() {
+        let retired = json!({ "id": "i1", "status": "retired", "actionType": "custom", "customActionType": "intention", "readiness": "ready" });
+        let resolved = json!({ "id": "i2", "status": "resolved", "actionType": "custom", "customActionType": "intention", "readiness": "waiting" });
+        let expired = json!({ "id": "i3", "status": "active", "actionType": "custom", "customActionType": "intention", "readiness": "expired" });
+        let active_ready = json!({ "id": "i4", "status": "active", "actionType": "custom", "customActionType": "intention", "readiness": "ready" });
+        let active_waiting = json!({ "id": "i5", "status": "active", "actionType": "custom", "customActionType": "intention", "readiness": "waiting" });
+        let active_draft = json!({ "id": "i6", "status": "draft", "actionType": "custom", "customActionType": "intention", "readiness": "draft" });
+        let active_blocked = json!({ "id": "i7", "status": "active", "actionType": "custom", "customActionType": "intention", "readiness": "blocked" });
+        let non_intention_retired = json!({ "id": "a1", "status": "retired", "actionType": "speak", "readiness": "expired" });
+        let non_intention_custom = json!({ "id": "a2", "status": "retired", "actionType": "custom", "customActionType": "other", "readiness": "expired" });
+
+        assert!(is_prunable_intention(&retired));
+        assert!(is_prunable_intention(&resolved));
+        assert!(is_prunable_intention(&expired));
+        assert!(!is_prunable_intention(&active_ready));
+        assert!(!is_prunable_intention(&active_waiting));
+        assert!(!is_prunable_intention(&active_draft));
+        assert!(!is_prunable_intention(&active_blocked));
+        assert!(!is_prunable_intention(&non_intention_retired));
+        assert!(!is_prunable_intention(&non_intention_custom));
     }
 }

@@ -3376,7 +3376,7 @@ fn persona_bond_mood_intention_round_trip_cas() {
     assert_eq!(valence_vec["plasticity"], 0.4);
     assert_eq!(valence_vec["currentActivation"], 1.0);
 
-    // 4. intention add + duplicate guard + drop + re-add
+    // 4. intention add + duplicate guard + retire + re-add
     let int1 = at(
         server.addr,
         &[
@@ -3405,16 +3405,16 @@ fn persona_bond_mood_intention_round_trip_cas() {
     assert_eq!(dup_int.code, 2, "{} {}", dup_int.out, dup_int.err);
     assert!(dup_int.err.starts_with("InvalidInput: "), "{}", dup_int.err);
 
-    let dropped = at(
+    let retired = at(
         server.addr,
         &[
-            "persona", "intention", "drop",
+            "persona", "intention", "retire",
             "--faculty", "Hands", "--agent", "eureka-persona", "--session", "s1",
             &int_id,
         ],
         None,
     );
-    assert_eq!(dropped.code, 0, "{} {}", dropped.out, dropped.err);
+    assert_eq!(retired.code, 0, "{} {}", retired.out, retired.err);
 
     let doc4 = fetch_persona_json(server.addr);
     let act = &doc4["candidateActions"]["actions"][0];
@@ -3426,7 +3426,7 @@ fn persona_bond_mood_intention_round_trip_cas() {
     assert_eq!(act["rationale"], "Verify peer traffic");
     assert!(act["expiresAt"].as_str().is_some());
 
-    // After drop, adding the same normalized summary succeeds with a fresh id, and a second distinct active intention also succeeds.
+    // After retire, adding the same normalized summary succeeds with a fresh id, and a second distinct active intention also succeeds.
     let readd = at(
         server.addr,
         &[
@@ -3451,7 +3451,7 @@ fn persona_bond_mood_intention_round_trip_cas() {
     let doc_int = fetch_persona_json(server.addr);
     assert!(doc_int["candidateActions"]["actions"][1].get("rationale").is_none());
 
-    // Non-intention candidateActions entries neither block intention add nor allow intention drop.
+    // Non-intention candidateActions entries neither block intention add nor allow intention retire/drop.
     let (root2, daemon2) = mind(vec![]);
     let server2 = serve(root2, daemon2);
     let mut with_other = persona(INSTANCE, "2026-10-10T10:00:00Z");
@@ -3481,12 +3481,12 @@ fn persona_bond_mood_intention_round_trip_cas() {
         assert_eq!(ok.code, 0, "{same_summary}: {} {}", ok.out, ok.err);
     }
     for non_int_id in ["act-speak", "act-custom-other", "i-nope"] {
-        let missing_drop = at(
+        let missing_retire = at(
             server2.addr,
-            &["persona", "intention", "drop", "--faculty", "Hands", "--agent", "a", "--session", "s", non_int_id],
+            &["persona", "intention", "retire", "--faculty", "Hands", "--agent", "a", "--session", "s", non_int_id],
             None,
         );
-        assert_eq!(missing_drop.code, 2, "{non_int_id}: {} {}", missing_drop.out, missing_drop.err);
+        assert_eq!(missing_retire.code, 2, "{non_int_id}: {} {}", missing_retire.out, missing_retire.err);
     }
 }
 
@@ -3679,6 +3679,7 @@ fn persona_delta_retries_stale_cas_bounded_and_preserves_identity() {
         &["persona", "bond", "update", "--faculty", "Hands", "--agent", "a", "--session", "s", "--person", "meta", "--summary", "Bond"],
         &["persona", "mood", "set", "--faculty", "Hands", "--agent", "a", "--session", "s", "--feeling", "steady", "--value", "0.6"],
         &["persona", "intention", "add", "--faculty", "Hands", "--agent", "a", "--session", "s", "--id", "i-imm", "--summary", "Stay sharp"],
+        &["persona", "intention", "retire", "--faculty", "Hands", "--agent", "a", "--session", "s", "i-imm"],
         &["persona", "intention", "drop", "--faculty", "Hands", "--agent", "a", "--session", "s", "i-imm"],
     ] {
         let ran = at(live_server.addr, args, None);
@@ -5018,4 +5019,259 @@ fn persona_memory_prune_clears_retired_resolved_trims_short_term_and_skips_noop(
     assert!(too_large.err.starts_with("TooLarge: "), "{}", too_large.err);
     assert!(too_large.err.contains("huginn persona memory prune"), "{}", too_large.err);
     assert!(too_large.err.contains("huginn persona memory drop"), "{}", too_large.err);
+    assert!(too_large.err.contains("huginn persona intention prune"), "{}", too_large.err);
+    assert!(too_large.err.contains("huginn persona intention drop"), "{}", too_large.err);
+}
+
+#[test]
+fn persona_intention_drop_removes_entries_and_refuses_missing_or_non_intention_atomically() {
+    let (root, daemon) = mind(vec![]);
+    let server = serve(root, daemon);
+    let mut doc = persona(INSTANCE, "2026-10-10T10:00:00Z");
+    doc["candidateActions"]["actions"] = json!([
+        {
+            "id": "i-1", "status": "active", "actionType": "custom", "customActionType": "intention",
+            "readiness": "ready", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+            "summary": "First intention", "createdAt": "2026-10-10T09:00:00Z", "updatedAt": "2026-10-10T09:00:00Z"
+        },
+        {
+            "id": "i-2", "status": "retired", "actionType": "custom", "customActionType": "intention",
+            "readiness": "expired", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+            "summary": "Second intention", "createdAt": "2026-10-10T09:01:00Z", "updatedAt": "2026-10-10T09:01:00Z"
+        },
+        {
+            "id": "i-3", "status": "active", "actionType": "custom", "customActionType": "intention",
+            "readiness": "waiting", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+            "summary": "Third intention", "createdAt": "2026-10-10T09:02:00Z", "updatedAt": "2026-10-10T09:02:00Z"
+        },
+        {
+            "id": "i-keep", "status": "active", "actionType": "custom", "customActionType": "intention",
+            "readiness": "draft", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+            "summary": "Keep intention", "createdAt": "2026-10-10T09:03:00Z", "updatedAt": "2026-10-10T09:03:00Z"
+        },
+        {
+            "id": "act-speak", "status": "active", "actionType": "speak",
+            "readiness": "ready", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+            "summary": "Speak action", "createdAt": "2026-10-10T09:04:00Z", "updatedAt": "2026-10-10T09:04:00Z"
+        },
+        {
+            "id": "act-other", "status": "active", "actionType": "custom", "customActionType": "other",
+            "readiness": "ready", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+            "summary": "Custom non-intention", "createdAt": "2026-10-10T09:05:00Z", "updatedAt": "2026-10-10T09:05:00Z"
+        }
+    ]);
+    seed_persona(server.addr, &doc);
+
+    // 1. Blank id fails before touching the wire.
+    let blank = at(
+        closed_port(),
+        &["persona", "intention", "drop", "--faculty", "Hands", "--agent", "a", "--session", "s", "   "],
+        None,
+    );
+    assert_eq!(blank.code, 2);
+    assert!(blank.err.starts_with("InvalidInput: "), "{}", blank.err);
+
+    // 2. Single id hard-delete removes i-1 from candidateActions.actions.
+    let single = at(
+        server.addr,
+        &["persona", "intention", "drop", "--faculty", "Hands", "--agent", "a", "--session", "s", "i-1"],
+        None,
+    );
+    assert_eq!(single.code, 0, "{} {}", single.out, single.err);
+    assert!(single.out.starts_with("Committed "), "{}", single.out);
+    assert!(single.out.contains("\nDropped 1\n"), "{}", single.out);
+
+    // 3. Atomic refusal when any requested id is missing or belongs to a non-intention action: no PersonaPut issued.
+    let current = fetch_persona_json(server.addr);
+    for bad_id in ["nope-id", "act-speak", "act-other"] {
+        let (spy, seen) = replying(
+            "persona_get",
+            HuginnMindResponse::Persona(Some(PersonaStateView {
+                value: current.clone(),
+                updated_at: "2026-10-10T10:00:05Z".into(),
+                receipt_id: "r-spy".into(),
+            })),
+        );
+        let missing = at(
+            spy.addr,
+            &["persona", "intention", "drop", "--faculty", "Hands", "--agent", "a", "--session", "s", "i-2", bad_id],
+            None,
+        );
+        assert_eq!(missing.code, 2, "{bad_id}: {} {}", missing.out, missing.err);
+        assert!(missing.err.starts_with("InvalidInput: "), "{bad_id}: {}", missing.err);
+        assert!(seen.lock().unwrap().iter().all(|req| matches!(req, HuginnMindRequest::PersonaGet { .. })));
+    }
+
+    // 4. Multi-id hard-delete removes i-2 and i-3 in one CAS write while preserving i-keep and non-intentions.
+    let multi = at(
+        server.addr,
+        &["persona", "intention", "drop", "--faculty", "Hands", "--agent", "a", "--session", "s", "i-2", "i-3"],
+        None,
+    );
+    assert_eq!(multi.code, 0, "{} {}", multi.out, multi.err);
+    assert!(multi.out.starts_with("Committed "), "{}", multi.out);
+    assert!(multi.out.contains("\nDropped 2\n"), "{}", multi.out);
+
+    let after = fetch_persona_json(server.addr);
+    let ids: Vec<&str> = after["candidateActions"]["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["i-keep", "act-speak", "act-other"]);
+}
+
+#[test]
+fn persona_intention_prune_clears_terminal_intentions_skips_noop_and_recovers_too_large() {
+    let (root, daemon) = mind(vec![]);
+    let server = serve(root, daemon);
+    let mut doc = persona(INSTANCE, "2026-10-10T10:00:00Z");
+    doc["candidateActions"]["actions"] = json!([
+        {
+            "id": "i-ready", "status": "active", "actionType": "custom", "customActionType": "intention",
+            "readiness": "ready", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+            "summary": "Keep ready", "createdAt": "2026-10-10T09:00:00Z", "updatedAt": "2026-10-10T09:00:00Z"
+        },
+        {
+            "id": "i-ret", "status": "retired", "actionType": "custom", "customActionType": "intention",
+            "readiness": "waiting", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+            "summary": "Prune retired", "createdAt": "2026-10-10T09:01:00Z", "updatedAt": "2026-10-10T09:01:00Z"
+        },
+        {
+            "id": "i-wait", "status": "active", "actionType": "custom", "customActionType": "intention",
+            "readiness": "waiting", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+            "summary": "Keep waiting", "createdAt": "2026-10-10T09:02:00Z", "updatedAt": "2026-10-10T09:02:00Z"
+        },
+        {
+            "id": "i-res", "status": "resolved", "actionType": "custom", "customActionType": "intention",
+            "readiness": "ready", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+            "summary": "Prune resolved", "createdAt": "2026-10-10T09:03:00Z", "updatedAt": "2026-10-10T09:03:00Z"
+        },
+        {
+            "id": "i-draft", "status": "draft", "actionType": "custom", "customActionType": "intention",
+            "readiness": "draft", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+            "summary": "Keep draft", "createdAt": "2026-10-10T09:04:00Z", "updatedAt": "2026-10-10T09:04:00Z"
+        },
+        {
+            "id": "i-exp", "status": "active", "actionType": "custom", "customActionType": "intention",
+            "readiness": "expired", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+            "summary": "Prune expired", "createdAt": "2026-10-10T09:05:00Z", "updatedAt": "2026-10-10T09:05:00Z"
+        },
+        {
+            "id": "i-blocked", "status": "active", "actionType": "custom", "customActionType": "intention",
+            "readiness": "blocked", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+            "summary": "Keep blocked", "createdAt": "2026-10-10T09:06:00Z", "updatedAt": "2026-10-10T09:06:00Z"
+        },
+        {
+            "id": "act-speak-ret", "status": "retired", "actionType": "speak",
+            "readiness": "expired", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+            "summary": "Keep non-intention speak", "createdAt": "2026-10-10T09:07:00Z", "updatedAt": "2026-10-10T09:07:00Z"
+        },
+        {
+            "id": "act-other-ret", "status": "retired", "actionType": "custom", "customActionType": "other",
+            "readiness": "expired", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+            "summary": "Keep non-intention custom", "createdAt": "2026-10-10T09:08:00Z", "updatedAt": "2026-10-10T09:08:00Z"
+        }
+    ]);
+    seed_persona(server.addr, &doc);
+
+    // 1. Prune removes retired, resolved, and expired intentions while keeping live intentions and non-intentions.
+    let pruned = at(
+        server.addr,
+        &["persona", "intention", "prune", "--faculty", "Hands", "--agent", "a", "--session", "s"],
+        None,
+    );
+    assert_eq!(pruned.code, 0, "{} {}", pruned.out, pruned.err);
+    assert!(pruned.out.starts_with("Committed "), "{}", pruned.out);
+    assert!(pruned.out.contains("\nPruned 3\n"), "{}", pruned.out);
+
+    let mid_doc = fetch_persona_json(server.addr);
+    let kept_ids: Vec<&str> = mid_doc["candidateActions"]["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kept_ids,
+        vec!["i-ready", "i-wait", "i-draft", "i-blocked", "act-speak-ret", "act-other-ret"]
+    );
+
+    // 2. 0-match prune is a clean no-op that skips PersonaPut.
+    let (spy, seen) = replying(
+        "persona_get",
+        HuginnMindResponse::Persona(Some(PersonaStateView {
+            value: mid_doc,
+            updated_at: "2026-10-10T10:00:05Z".into(),
+            receipt_id: "r-noop".into(),
+        })),
+    );
+    let noop = at(
+        spy.addr,
+        &["persona", "intention", "prune", "--faculty", "Hands", "--agent", "a", "--session", "s"],
+        None,
+    );
+    assert_eq!(noop.code, 0, "{} {}", noop.out, noop.err);
+    assert_eq!(noop.out, "Pruned 0\n");
+    assert!(seen.lock().unwrap().iter().all(|req| matches!(req, HuginnMindRequest::PersonaGet { .. })));
+
+    // 3. Real TooLarge recovery: a persona document near MAX_REQUEST_BYTES filled with retired intentions
+    // refuses `intention add` with TooLarge + hint, then `intention prune` shrinks it so `intention add` succeeds.
+    let (root2, daemon2) = mind(vec![]);
+    let server2 = serve(root2, daemon2);
+    let mut near_limit = persona(INSTANCE, "2026-10-10T10:00:00Z");
+    let mut actions = vec![json!({
+        "id": "i-live", "status": "active", "actionType": "custom", "customActionType": "intention",
+        "readiness": "ready", "riskLevel": "low", "target": { "kind": "self", "id": INSTANCE },
+        "summary": "Live intention", "createdAt": "2026-10-10T09:00:00Z", "updatedAt": "2026-10-10T09:00:00Z"
+    })];
+    let pad = "x".repeat(480);
+    for idx in 0..100 {
+        actions.push(json!({
+            "id": format!("i-dead-{idx:03}"),
+            "status": "retired",
+            "actionType": "custom",
+            "customActionType": "intention",
+            "readiness": "expired",
+            "riskLevel": "low",
+            "target": { "kind": "self", "id": INSTANCE },
+            "summary": format!("Dead {idx:03} {pad}"),
+            "createdAt": "2026-10-10T09:01:00Z",
+            "updatedAt": "2026-10-10T09:01:00Z"
+        }));
+    }
+    near_limit["candidateActions"]["actions"] = Value::Array(actions);
+    let before_bytes = serde_json::to_vec(&near_limit).unwrap().len();
+    seed_persona(server2.addr, &near_limit);
+
+    let big_summary = "y".repeat(2_000);
+    let blocked = at(
+        server2.addr,
+        &["persona", "intention", "add", "--faculty", "Hands", "--agent", "a", "--session", "s", "--summary", &big_summary],
+        None,
+    );
+    assert_eq!(blocked.code, 2, "{} {}", blocked.out, blocked.err);
+    assert!(blocked.err.starts_with("TooLarge: "), "{}", blocked.err);
+    assert!(blocked.err.contains("huginn persona intention prune"), "{}", blocked.err);
+    assert!(blocked.err.contains("huginn persona intention drop"), "{}", blocked.err);
+
+    let recovered = at(
+        server2.addr,
+        &["persona", "intention", "prune", "--faculty", "Hands", "--agent", "a", "--session", "s"],
+        None,
+    );
+    assert_eq!(recovered.code, 0, "{} {}", recovered.out, recovered.err);
+    assert!(recovered.out.contains("\nPruned 100\n"), "{}", recovered.out);
+
+    let shrunk = fetch_persona_json(server2.addr);
+    let after_bytes = serde_json::to_vec(&shrunk).unwrap().len();
+    assert!(after_bytes < before_bytes / 10, "before={before_bytes} after={after_bytes}");
+
+    let added = at(
+        server2.addr,
+        &["persona", "intention", "add", "--faculty", "Hands", "--agent", "a", "--session", "s", "--summary", &big_summary],
+        None,
+    );
+    assert_eq!(added.code, 0, "{} {}", added.out, added.err);
 }

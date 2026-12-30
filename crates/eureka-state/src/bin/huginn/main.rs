@@ -414,7 +414,7 @@ enum PersonaCommand {
         #[command(subcommand)]
         command: persona::MoodCommand,
     },
-    /// Add or drop an intention in candidateActions.actions.
+    /// Add, retire, drop, or prune intentions in candidateActions.actions.
     Intention {
         #[command(subcommand)]
         command: persona::IntentionCommand,
@@ -1578,4 +1578,56 @@ pub(crate) fn unexpected(answer: &HuginnMindResponse) -> Trouble {
         HuginnMindResponse::Deferred(_) => "a deferral",
     };
     Trouble::Internal(format!("the daemon answered with {name}, which this call did not ask for"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_persona_intention_retire_drop_and_prune() {
+        let retire = Cli::try_parse_from([
+            "huginn", "persona", "intention", "retire", "--faculty", "Hands", "--agent", "a", "--session", "s", "i-1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            retire.command,
+            Command::Persona {
+                command: PersonaCommand::Intention {
+                    command: persona::IntentionCommand::Retire { ref id, .. }
+                }
+            } if id == "i-1"
+        ));
+
+        let drop = Cli::try_parse_from([
+            "huginn", "persona", "intention", "drop", "--faculty", "Hands", "--agent", "a", "i-1", "i-2",
+        ])
+        .unwrap();
+        assert!(matches!(
+            drop.command,
+            Command::Persona {
+                command: PersonaCommand::Intention {
+                    command: persona::IntentionCommand::Drop { ref ids, .. }
+                }
+            } if ids == &["i-1", "i-2"]
+        ));
+
+        assert!(Cli::try_parse_from([
+            "huginn", "persona", "intention", "drop", "--faculty", "Hands", "--agent", "a",
+        ])
+        .is_err());
+
+        let prune = Cli::try_parse_from([
+            "huginn", "persona", "intention", "prune", "--faculty", "Hands", "--agent", "a",
+        ])
+        .unwrap();
+        assert!(matches!(
+            prune.command,
+            Command::Persona {
+                command: PersonaCommand::Intention {
+                    command: persona::IntentionCommand::Prune { .. }
+                }
+            }
+        ));
+    }
 }
