@@ -1590,12 +1590,13 @@ mod tests {
             "huginn", "persona", "intention", "retire", "--faculty", "Hands", "--agent", "a", "--session", "s", "i-1",
         ])
         .unwrap();
+        let Command::Persona { command: retire_cmd } = retire.command else {
+            panic!("expected Command::Persona");
+        };
         assert!(matches!(
-            retire.command,
-            Command::Persona {
-                command: PersonaCommand::Intention {
-                    command: persona::IntentionCommand::Retire { ref id, .. }
-                }
+            *retire_cmd,
+            PersonaCommand::Intention {
+                command: persona::IntentionCommand::Retire { ref id, .. }
             } if id == "i-1"
         ));
 
@@ -1603,12 +1604,13 @@ mod tests {
             "huginn", "persona", "intention", "drop", "--faculty", "Hands", "--agent", "a", "i-1", "i-2",
         ])
         .unwrap();
+        let Command::Persona { command: drop_cmd } = drop.command else {
+            panic!("expected Command::Persona");
+        };
         assert!(matches!(
-            drop.command,
-            Command::Persona {
-                command: PersonaCommand::Intention {
-                    command: persona::IntentionCommand::Drop { ref ids, .. }
-                }
+            *drop_cmd,
+            PersonaCommand::Intention {
+                command: persona::IntentionCommand::Drop { ref ids, .. }
             } if ids == &["i-1", "i-2"]
         ));
 
@@ -1621,12 +1623,13 @@ mod tests {
             "huginn", "persona", "intention", "prune", "--faculty", "Hands", "--agent", "a",
         ])
         .unwrap();
+        let Command::Persona { command: prune_cmd } = prune.command else {
+            panic!("expected Command::Persona");
+        };
         assert!(matches!(
-            prune.command,
-            Command::Persona {
-                command: PersonaCommand::Intention {
-                    command: persona::IntentionCommand::Prune { .. }
-                }
+            *prune_cmd,
+            PersonaCommand::Intention {
+                command: persona::IntentionCommand::Prune { .. }
             }
         ));
     }
