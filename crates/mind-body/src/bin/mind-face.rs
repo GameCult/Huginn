@@ -611,6 +611,18 @@ fn parse_args_and_env(
             .unwrap_or_else(|| SANDBOX_PATH.to_string()),
         Mode::Mod => SANDBOX_MOD_PATH.to_string(),
     };
+    let telemetry_file = match mode {
+        Mode::Persona => lookup("MIND_FACE_TELEMETRY_FILE")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        Mode::Mod => None,
+    };
+    let telemetry_dir = match mode {
+        Mode::Mod => lookup("MIND_MOD_TELEMETRY_DIR")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        Mode::Persona => None,
+    };
 
     Ok(ParsedSettings {
         driver: Config {
@@ -640,6 +652,8 @@ fn parse_args_and_env(
             max_flush_failures,
             agy_program,
             path_env,
+            telemetry_file,
+            telemetry_dir,
         },
         gate: GateConfig {
             instance,
@@ -809,11 +823,68 @@ mod tests {
             DEFAULT_TURN_IDLE_TIMEOUT_S
         );
         assert_eq!(parsed.driver.turn_max_timeout_s, DEFAULT_TURN_MAX_TIMEOUT_S);
+        assert_eq!(parsed.driver.telemetry_file, None);
+        assert_eq!(parsed.driver.telemetry_dir, None);
         assert_eq!(
             parsed.driver.socket_path,
             PathBuf::from("/run/mind-persona-nibu/mind-chat/gate.sock")
         );
         assert_eq!(parsed.gate.daily_cap, None);
+    }
+
+    #[test]
+    fn telemetry_env_wiring_is_mode_scoped() {
+        let persona_env = |key: &str| match key {
+            "MIND_FACE_TELEMETRY_FILE" => Some("/run/mind-telemetry/nibu/status.json".into()),
+            "MIND_MOD_TELEMETRY_DIR" => Some("/run/mind-telemetry".into()),
+            other => base_env(other),
+        };
+        let persona = parse_args_and_env(&[], &persona_env).unwrap();
+        assert_eq!(
+            persona.driver.telemetry_file,
+            Some(PathBuf::from("/run/mind-telemetry/nibu/status.json"))
+        );
+        assert_eq!(persona.driver.telemetry_dir, None);
+
+        let empty_persona_env = |key: &str| match key {
+            "MIND_FACE_TELEMETRY_FILE" => Some(String::new()),
+            other => base_env(other),
+        };
+        assert_eq!(
+            parse_args_and_env(&[], &empty_persona_env)
+                .unwrap()
+                .driver
+                .telemetry_file,
+            None
+        );
+
+        let mod_env = |key: &str| match key {
+            "EUREKA_INSTANCE" => Some("void".into()),
+            "MIND_FACE_MODE" => Some("mod".into()),
+            "MIND_MOD_ROOMS" => Some("#public:gamecult.org".into()),
+            "MIND_MOD_PROMPT_FILE" => Some("/etc/gamecult/void-mod.md".into()),
+            "MIND_FACE_TELEMETRY_FILE" => Some("/run/mind-telemetry/void/status.json".into()),
+            "MIND_MOD_TELEMETRY_DIR" => Some("/run/mind-telemetry".into()),
+            other => base_env(other),
+        };
+        let mod_parsed = parse_args_and_env(&[], &mod_env).unwrap();
+        assert_eq!(mod_parsed.driver.telemetry_file, None);
+        assert_eq!(
+            mod_parsed.driver.telemetry_dir,
+            Some(PathBuf::from("/run/mind-telemetry"))
+        );
+
+        let empty_mod_env = |key: &str| match key {
+            "MIND_MOD_TELEMETRY_DIR" => Some(String::new()),
+            other => mod_env(other),
+        };
+        assert_eq!(
+            parse_args_and_env(&[], &empty_mod_env)
+                .unwrap()
+                .driver
+                .telemetry_dir,
+            None
+        );
     }
 
     #[test]

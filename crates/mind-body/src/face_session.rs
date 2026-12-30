@@ -142,6 +142,27 @@ pub struct Config {
     pub max_flush_failures: u32,
     pub agy_program: String,
     pub path_env: String,
+    pub telemetry_file: Option<PathBuf>,
+    pub telemetry_dir: Option<PathBuf>,
+}
+
+/// Host-written operational telemetry snapshot (`<telemetry_dir>/<instance>/status.json`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FaceTelemetrySnapshot {
+    pub(crate) instance: String,
+    pub(crate) updated_at_unix_ms: u64,
+    pub(crate) utc_day: String,
+    pub(crate) daily_turns: u32,
+    pub(crate) daily_turn_cap: u32,
+    pub(crate) context_tokens: u64,
+    pub(crate) flush_ceiling: u64,
+    pub(crate) idle_streak: u32,
+    pub(crate) spin_streak: u32,
+    pub(crate) spin_paused: bool,
+    pub(crate) last_turn_tools: u32,
+    pub(crate) last_turn_output_tokens: Option<u64>,
+    pub(crate) last_spin_sig: Option<String>,
+    pub(crate) last_turn_kind: String,
 }
 
 /// Parameters describing one `bwrap` + `agy` sandbox invocation.
@@ -840,14 +861,14 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
     let mut stewardship_cache: Option<(DateTime<Utc>, Vec<Name>, Vec<OrgRepo>)> = None;
     let mut resume_failures: u32 = 0;
     let mut continuous_failures: u32 = 0;
-    let mut idle_streak: u32 = 0;
     let mut last_self_spin: Option<SpinFingerprint> = None;
-    let mut spin_streak: u32 = 0;
-    let mut spin_paused_day: Option<String> = None;
+    let mut telemetry = TelemetryTracker::startup();
     let mut batch_window_started: Option<DateTime<Utc>> = None;
     let mut notice_cap_logged_day: Option<String> = None;
     let mut self_cap_logged_day: Option<String> = None;
     let mut cooldown_until: Option<DateTime<Utc>> = None;
+
+    telemetry.emit(config, &session, now_ms);
 
     loop {
         if stop.load(Ordering::Acquire) {
@@ -877,6 +898,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
             &mut session,
             &mut child,
             &mut stewardship_cache,
+            &mut telemetry,
             false,
             false,
             stop,
@@ -996,7 +1018,13 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                     } else {
                         batch.last().expect("non-empty batch").seq
                     };
-                    let batch_text = format_mod_batch(batch);
+                    let mut batch_text = format_mod_batch(batch);
+                    if let Some(dir) = &config.telemetry_dir
+                        && let Some(snap) = format_mod_telemetry_snapshot(dir, now_ms)
+                    {
+                        batch_text.push_str("\n\n");
+                        batch_text.push_str(&snap);
+                    }
                     let watched_owned: Vec<ChatDelivery> =
                         batch.iter().map(|d| (*d).clone()).collect();
                     let ignored_owned: Vec<ChatDelivery> = ignored
@@ -1056,15 +1084,15 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
 
         if wake_batch.is_some() {
             cooldown_until = None;
-            idle_streak = 0;
+            telemetry.idle_streak = 0;
         } else if config.mode == Mode::Persona && config.continuous {
             let now = organs.clock.now();
             let now_ms = unix_ms(now);
             let today = utc_day(now_ms);
-            if spin_paused_day.as_deref() != Some(today.as_str()) {
-                spin_paused_day = None;
+            if telemetry.spin_paused_day.as_deref() != Some(today.as_str()) {
+                telemetry.spin_paused_day = None;
             }
-            if spin_paused_day.is_some() {
+            if telemetry.spin_paused_day.is_some() {
                 sleep_poll(organs.clock, config.poll_s, stop);
                 continue;
             }
@@ -1093,7 +1121,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                 sleep_ms(organs.clock, wait_ms, stop);
                 continue;
             }
-            let spin_preview = if spin_streak > 0 {
+            let spin_preview = if telemetry.spin_streak > 0 {
                 last_self_spin
                     .as_ref()
                     .map(|fp| format_spin_preview(&fp.tool_sigs))
@@ -1102,7 +1130,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
             };
             let spin_notice = spin_preview
                 .as_deref()
-                .map(|preview| (spin_streak.saturating_add(1), preview));
+                .map(|preview| (telemetry.spin_streak.saturating_add(1), preview));
             wake_batch = Some(WakeBatch::SelfDirected {
                 prompt: format_continuous_turn_prompt(&config.instance, now_ms, spin_notice),
             });
@@ -1341,14 +1369,24 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                             }
                         }
 
+                        let turn_kind = match &wake {
+                            WakeBatch::Matrix { .. } => "matrix",
+                            WakeBatch::Notices { .. } => "notices",
+                            WakeBatch::SelfDirected { .. } => "self_directed",
+                        };
+                        telemetry.last_turn_kind = turn_kind.to_string();
+                        telemetry.last_turn_tools = tool_calls;
+                        telemetry.last_turn_output_tokens = output_tokens;
+
                         if config.continuous {
                             if !matches!(wake, WakeBatch::SelfDirected { .. })
                                 || summary.had_undelivered_staged
                             {
                                 last_self_spin = None;
-                                spin_streak = 0;
-                                spin_paused_day = None;
-                                idle_streak = 0;
+                                telemetry.spin_streak = 0;
+                                telemetry.spin_paused_day = None;
+                                telemetry.idle_streak = 0;
+                                telemetry.last_spin_sig = None;
                                 cooldown_until = if summary.had_undelivered_staged {
                                     None
                                 } else {
@@ -1364,12 +1402,16 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                                 };
                             } else if tool_calls == 0 {
                                 last_self_spin = None;
-                                spin_streak = 0;
-                                idle_streak = idle_streak.saturating_add(1);
-                                let delay_s =
-                                    continuous_backoff_s(config.continuous_cooldown_s, idle_streak);
+                                telemetry.spin_streak = 0;
+                                telemetry.last_spin_sig = None;
+                                telemetry.idle_streak = telemetry.idle_streak.saturating_add(1);
+                                let delay_s = continuous_backoff_s(
+                                    config.continuous_cooldown_s,
+                                    telemetry.idle_streak,
+                                );
                                 eprintln!(
-                                    "mind-face: continuous idle turn (tools=0) idle_streak={idle_streak} next_cooldown={delay_s}s"
+                                    "mind-face: continuous idle turn (tools=0) idle_streak={} next_cooldown={delay_s}s",
+                                    telemetry.idle_streak
                                 );
                                 cooldown_until = Some(
                                     organs.clock.now()
@@ -1386,25 +1428,27 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                                 };
                                 if last_self_spin.as_ref().is_some_and(|prev| spin_matches(prev, &fp))
                                 {
-                                    spin_streak = spin_streak.saturating_add(1);
-                                    idle_streak = idle_streak.saturating_add(1);
+                                    telemetry.spin_streak = telemetry.spin_streak.saturating_add(1);
+                                    telemetry.idle_streak = telemetry.idle_streak.saturating_add(1);
                                     let preview = format_spin_preview(&fp.tool_sigs);
                                     let delay_s = continuous_backoff_s(
                                         config.continuous_cooldown_s,
-                                        idle_streak,
+                                        telemetry.idle_streak,
                                     );
                                     eprintln!(
-                                        "mind-face: continuous spin turn (tools={tool_calls} spin_streak={spin_streak} idle_streak={idle_streak} next_cooldown={delay_s}s sig={preview})"
+                                        "mind-face: continuous spin turn (tools={tool_calls} spin_streak={} idle_streak={} next_cooldown={delay_s}s sig={preview})",
+                                        telemetry.spin_streak, telemetry.idle_streak
                                     );
-                                    if spin_streak >= SPIN_BREAKER_LIMIT {
-                                        let total = spin_streak.saturating_add(1);
+                                    telemetry.last_spin_sig = Some(preview.clone());
+                                    if telemetry.spin_streak >= SPIN_BREAKER_LIMIT {
+                                        let total = telemetry.spin_streak.saturating_add(1);
                                         eprintln!(
                                             "mind-face: spin loop breaker tripped ({total} identical self-directed turns; sig={preview}); flushing session and pausing continuous turns until next external wake"
                                         );
-                                        spin_paused_day = Some(utc_day(end_ms));
+                                        telemetry.spin_paused_day = Some(utc_day(end_ms));
                                         last_self_spin = None;
-                                        spin_streak = 0;
-                                        idle_streak = 0;
+                                        telemetry.spin_streak = 0;
+                                        telemetry.idle_streak = 0;
                                         cooldown_until = None;
                                         force_flush = true;
                                     } else {
@@ -1418,8 +1462,9 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                                     }
                                 } else {
                                     last_self_spin = Some(fp);
-                                    spin_streak = 0;
-                                    idle_streak = 0;
+                                    telemetry.spin_streak = 0;
+                                    telemetry.idle_streak = 0;
+                                    telemetry.last_spin_sig = None;
                                     cooldown_until = Some(
                                         organs.clock.now()
                                             + ChronoDuration::seconds(
@@ -1431,7 +1476,11 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                                     );
                                 }
                             }
+                        } else {
+                            telemetry.last_spin_sig = None;
                         }
+
+                        telemetry.emit(config, &session, end_ms);
                     }
                 }
 
@@ -1445,6 +1494,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                     &mut session,
                     &mut child,
                     &mut stewardship_cache,
+                    &mut telemetry,
                     summary.flush_injected,
                     force_flush,
                     stop,
@@ -1477,7 +1527,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                         session_dirty = true;
                         resume_failures = 0;
                         last_self_spin = None;
-                        spin_streak = 0;
+                        telemetry.spin_streak = 0;
                     }
                 }
                 if config.continuous {
@@ -1850,6 +1900,7 @@ fn maybe_flush<C: Chat>(
     session: &mut SessionState,
     child: &mut Option<Box<dyn AgyChild>>,
     stewardship_cache: &mut Option<(DateTime<Utc>, Vec<Name>, Vec<OrgRepo>)>,
+    telemetry: &mut TelemetryTracker,
     flush_injected: bool,
     force_flush: bool,
     stop: &AtomicBool,
@@ -1873,6 +1924,7 @@ fn maybe_flush<C: Chat>(
         clear_session_fields(session);
         discard_client_shown(organs.engine)?;
         save_session(session_path, session)?;
+        telemetry.record_flush_and_emit(config, session, organs.clock, 0, None);
         return Ok(None);
     }
 
@@ -1880,6 +1932,7 @@ fn maybe_flush<C: Chat>(
         stop_child(child, organs.clock);
         clear_session_fields(session);
         save_session(session_path, session)?;
+        telemetry.record_flush_and_emit(config, session, organs.clock, 0, None);
         return Ok(None);
     }
 
@@ -1890,10 +1943,14 @@ fn maybe_flush<C: Chat>(
             Err(err) => {
                 eprintln!("mind-face: flush spawn failed: {err:#}");
                 session.flush_failures = session.flush_failures.saturating_add(1);
-                if force_flush || session.flush_failures >= config.max_flush_failures {
+                let cleared = force_flush || session.flush_failures >= config.max_flush_failures;
+                if cleared {
                     clear_session_fields(session);
                 }
                 save_session(session_path, session)?;
+                if cleared {
+                    telemetry.record_flush_and_emit(config, session, organs.clock, 0, None);
+                }
                 return Ok(None);
             }
         }
@@ -1912,11 +1969,22 @@ fn maybe_flush<C: Chat>(
     )?;
 
     match turn {
-        TurnOutcome::Success { .. } => {
+        TurnOutcome::Success {
+            tool_calls,
+            output_tokens,
+            ..
+        } => {
             stop_child(child, organs.clock);
             clear_session_fields(session);
             discard_client_shown(organs.engine)?;
             save_session(session_path, session)?;
+            telemetry.record_flush_and_emit(
+                config,
+                session,
+                organs.clock,
+                tool_calls,
+                output_tokens,
+            );
             Ok(None)
         }
         TurnOutcome::Stopped => Ok(Some(Outcome::Stopped)),
@@ -1926,10 +1994,14 @@ fn maybe_flush<C: Chat>(
             stop_child(child, organs.clock);
             discard_client_shown(organs.engine)?;
             session.flush_failures = session.flush_failures.saturating_add(1);
-            if force_flush || session.flush_failures >= config.max_flush_failures {
+            let cleared = force_flush || session.flush_failures >= config.max_flush_failures;
+            if cleared {
                 clear_session_fields(session);
             }
             save_session(session_path, session)?;
+            if cleared {
+                telemetry.record_flush_and_emit(config, session, organs.clock, 0, None);
+            }
             Ok(None)
         }
     }
@@ -3062,6 +3134,256 @@ fn utc_day(ms: u64) -> String {
         .map_or_else(|| "1970-01-01".to_string(), |dt| dt.format("%Y-%m-%d").to_string())
 }
 
+const MAX_TELEMETRY_ENTRIES: usize = 64;
+const MAX_TELEMETRY_FILE_BYTES: u64 = 8_192;
+
+struct TelemetryTracker {
+    idle_streak: u32,
+    spin_streak: u32,
+    spin_paused_day: Option<String>,
+    last_turn_tools: u32,
+    last_turn_output_tokens: Option<u64>,
+    last_spin_sig: Option<String>,
+    last_turn_kind: String,
+}
+
+impl TelemetryTracker {
+    fn startup() -> Self {
+        Self {
+            idle_streak: 0,
+            spin_streak: 0,
+            spin_paused_day: None,
+            last_turn_tools: 0,
+            last_turn_output_tokens: None,
+            last_spin_sig: None,
+            last_turn_kind: "startup".to_string(),
+        }
+    }
+
+    fn record_flush_and_emit(
+        &mut self,
+        config: &Config,
+        session: &SessionState,
+        clock: &dyn Clock,
+        tools: u32,
+        output_tokens: Option<u64>,
+    ) {
+        if config.mode != Mode::Persona {
+            return;
+        }
+        let now_ms = unix_ms(clock.now());
+        let today = utc_day(now_ms);
+        if self.spin_paused_day.as_deref() != Some(today.as_str()) {
+            self.spin_paused_day = None;
+            self.last_spin_sig = None;
+        }
+        self.last_turn_kind = "flush".to_string();
+        self.last_turn_tools = tools;
+        self.last_turn_output_tokens = output_tokens;
+        self.emit(config, session, now_ms);
+    }
+
+    fn emit(&self, config: &Config, session: &SessionState, now_ms: u64) {
+        if config.mode != Mode::Persona {
+            return;
+        }
+        let Some(path) = &config.telemetry_file else {
+            return;
+        };
+        let today = utc_day(now_ms);
+        let spin_paused = self.spin_paused_day.as_deref() == Some(today.as_str());
+        let last_spin_sig = if spin_paused || self.spin_streak > 0 {
+            self.last_spin_sig.clone()
+        } else {
+            None
+        };
+        let snapshot = FaceTelemetrySnapshot {
+            instance: config.instance.0.clone(),
+            updated_at_unix_ms: now_ms,
+            utc_day: today,
+            daily_turns: daily_turns_used(session, now_ms),
+            daily_turn_cap: config.daily_turn_cap,
+            context_tokens: session.context_tokens,
+            flush_ceiling: config.flush_ceiling,
+            idle_streak: self.idle_streak,
+            spin_streak: self.spin_streak,
+            spin_paused,
+            last_turn_tools: self.last_turn_tools,
+            last_turn_output_tokens: self.last_turn_output_tokens,
+            last_spin_sig,
+            last_turn_kind: self.last_turn_kind.clone(),
+        };
+        if let Err(err) = write_telemetry_snapshot(path, &snapshot) {
+            eprintln!("mind-face: telemetry write failed: {err:#}");
+        }
+    }
+}
+
+fn write_telemetry_snapshot(path: &Path, snapshot: &FaceTelemetrySnapshot) -> Result<()> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("telemetry path {} has no file name", path.display()))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let parent_meta = fs::symlink_metadata(parent)
+        .with_context(|| format!("failed to stat telemetry parent {}", parent.display()))?;
+    ensure!(
+        !parent_meta.file_type().is_symlink(),
+        "telemetry parent {} is a symlink",
+        parent.display()
+    );
+    ensure!(
+        parent_meta.is_dir(),
+        "telemetry parent {} is not a directory",
+        parent.display()
+    );
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink(),
+                "refusing to write telemetry to symlink {}",
+                path.display()
+            );
+            ensure!(
+                !meta.is_dir(),
+                "refusing to write telemetry to directory {}",
+                path.display()
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to stat telemetry target {}", path.display()));
+        }
+    }
+
+    let bytes = serde_json::to_vec_pretty(snapshot)?;
+    let tmp = parent.join(format!("{file_name}.tmp.{}", std::process::id()));
+    fs_perm::write_public(&tmp, &bytes)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err)
+            .with_context(|| format!("failed to rename {} to {}", tmp.display(), path.display()));
+    }
+    Ok(())
+}
+
+fn sanitize_telemetry_text(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if cleaned.chars().count() > max_chars {
+        cleaned.chars().take(max_chars).collect()
+    } else {
+        cleaned
+    }
+}
+
+pub(crate) fn format_mod_telemetry_snapshot(dir: &Path, now_ms: u64) -> Option<String> {
+    let dir_meta = fs::symlink_metadata(dir).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return None;
+    }
+
+    let entries = fs::read_dir(dir).ok()?;
+    let mut candidates: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            )
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    candidates.truncate(MAX_TELEMETRY_ENTRIES);
+
+    let today = utc_day(now_ms);
+    let mut lines = Vec::new();
+
+    for (_name, entry_path) in candidates {
+        let Ok(entry_meta) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if entry_meta.file_type().is_symlink() || !entry_meta.is_dir() {
+            continue;
+        }
+        let status_path = entry_path.join("status.json");
+        let Ok(status_meta) = fs::symlink_metadata(&status_path) else {
+            continue;
+        };
+        if status_meta.file_type().is_symlink()
+            || !status_meta.is_file()
+            || status_meta.len() > MAX_TELEMETRY_FILE_BYTES
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&status_path) else {
+            continue;
+        };
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_TELEMETRY_FILE_BYTES {
+            continue;
+        }
+        let Ok(snap) = serde_json::from_slice::<FaceTelemetrySnapshot>(&bytes) else {
+            continue;
+        };
+
+        let instance = sanitize_telemetry_text(&snap.instance, 64);
+        let kind = sanitize_telemetry_text(&snap.last_turn_kind, 32);
+        let age_s = now_ms.saturating_sub(snap.updated_at_unix_ms) / 1000;
+        let (turns_str, paused) = if snap.utc_day == today {
+            let pct = if snap.daily_turn_cap > 0 {
+                u64::from(snap.daily_turns).saturating_mul(100) / u64::from(snap.daily_turn_cap)
+            } else {
+                0
+            };
+            (
+                format!("{}/{} ({pct}%)", snap.daily_turns, snap.daily_turn_cap),
+                snap.spin_paused,
+            )
+        } else {
+            let stale_day = sanitize_telemetry_text(&snap.utc_day, 32);
+            (
+                format!("0/{} (stale_day={stale_day})", snap.daily_turn_cap),
+                false,
+            )
+        };
+        let out_str = snap
+            .last_turn_output_tokens
+            .map_or_else(|| "none".to_string(), |n| n.to_string());
+        let sig_suffix = snap
+            .last_spin_sig
+            .as_deref()
+            .map(|sig| format!(" sig=\"{}\"", sanitize_telemetry_text(sig, 120)))
+            .unwrap_or_default();
+
+        lines.push(format!(
+            "- {instance}: turns={turns_str} ctx={}/{} idle={} spin={} paused={paused} last={kind}(tools={},out={out_str}) age={age_s}s{sig_suffix}",
+            snap.context_tokens,
+            snap.flush_ceiling,
+            snap.idle_streak,
+            snap.spin_streak,
+            snap.last_turn_tools,
+        ));
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+
+    Some(format!(
+        "[Mind Activity Snapshot (read-only host telemetry; UTC {today})]\n{}",
+        lines.join("\n")
+    ))
+}
+
 #[cfg(unix)]
 mod fs_perm {
     use std::fs::{self, DirBuilder, OpenOptions, Permissions};
@@ -3088,16 +3410,37 @@ mod fs_perm {
     }
 
     pub(super) fn write_restricted(path: &Path, bytes: &[u8]) -> Result<()> {
-        let _ = fs::remove_file(path);
+        write_with_mode(path, bytes, 0o600)
+    }
+
+    pub(super) fn write_public(path: &Path, bytes: &[u8]) -> Result<()> {
+        write_with_mode(path, bytes, 0o644)
+    }
+
+    fn write_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                anyhow::ensure!(
+                    !meta.file_type().is_symlink() && !meta.is_dir(),
+                    "refusing to overwrite non-regular temp file {}",
+                    path.display()
+                );
+                let _ = fs::remove_file(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to stat {}", path.display()));
+            }
+        }
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .mode(mode)
             .open(path)
             .with_context(|| format!("failed to create {}", path.display()))?;
         file.write_all(bytes)
             .with_context(|| format!("failed to write {}", path.display()))?;
-        ensure_mode(path, 0o600)
+        ensure_mode(path, mode)
     }
 }
 
@@ -3118,6 +3461,23 @@ mod fs_perm {
     }
 
     pub(super) fn write_restricted(path: &Path, bytes: &[u8]) -> Result<()> {
+        fs::write(path, bytes).with_context(|| format!("failed to write {}", path.display()))
+    }
+
+    pub(super) fn write_public(path: &Path, bytes: &[u8]) -> Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                anyhow::ensure!(
+                    !meta.file_type().is_symlink() && !meta.is_dir(),
+                    "refusing to overwrite non-regular temp file {}",
+                    path.display()
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to stat {}", path.display()));
+            }
+        }
         fs::write(path, bytes).with_context(|| format!("failed to write {}", path.display()))
     }
 }

@@ -282,6 +282,8 @@ fn fake_agy_script_invokes_real_mind_chat_over_gate_socket() {
         max_flush_failures: 3,
         agy_program: "agy".into(),
         path_env: SANDBOX_PATH.into(),
+        telemetry_file: None,
+        telemetry_dir: None,
     };
     let gate_cfg = GateConfig {
         instance: Slug("nibu".into()),
