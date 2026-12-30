@@ -3531,6 +3531,10 @@ fn continuous_prompt_and_operational_rules_wire_agency_and_own_self_sessions() {
         OPERATIONAL_RULES_TAIL.contains("MIND_FACE_FORGE_API"),
         "{OPERATIONAL_RULES_TAIL}"
     );
+    assert!(
+        OPERATIONAL_RULES_TAIL.contains("memory drop") && OPERATIONAL_RULES_TAIL.contains("memory prune"),
+        "{OPERATIONAL_RULES_TAIL}"
+    );
 }
 
 #[test]
@@ -4935,4 +4939,143 @@ fn bwrap_args_and_run_wire_forge_env_for_persona_only() {
     assert!(specs[0].has_forge_token);
     let staged_cfg = fs::read_to_string(p_dir.path().join("state/agy-home/.gitconfig")).unwrap();
     assert!(staged_cfg.contains("echo username=nibu-bot;"), "{staged_cfg}");
+}
+
+#[test]
+fn wake_matrix_and_mid_turn_poll_inbox_reset_backstop_before_say() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.poll_s = 5;
+
+    let t0_s = 1_767_400_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+    let (chat, chat_handle) = MockChat::new();
+
+    // Queue send receipts for the two allowed `say` calls inside `run_turn`.
+    chat_handle.push_send(ChatSendReceipt {
+        request_id: "r-aeth".into(),
+        event_id: Some("$reply-aeth".into()),
+        refusal: None,
+        newer: vec![],
+    });
+    chat_handle.push_send(ChatSendReceipt {
+        request_id: "r-swarm".into(),
+        event_id: Some("$reply-swarm".into()),
+        refusal: None,
+        newer: vec![],
+    });
+
+    // Poll 1 (outer): @meta speaks in #aetheria (wakes Nibu -> WakeBatch::Matrix).
+    let wake_aeth = delivery(5, "#aetheria:gamecult.org", "$ae-human", "@meta:gamecult.org", t0_ms + 5_000, "nibu check aetheria", Some(Basis::Tag));
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![wake_aeth],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    // Poll 2 (mid-turn): @meta speaks in #swarm (staged into turn_inbox -> injected by PollInbox).
+    let mid_swarm = delivery(6, "#swarm:gamecult.org", "$sw-human", "@meta:gamecult.org", t0_ms + 10_000, "nibu check swarm", Some(Basis::Tag));
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![mid_swarm],
+        tail: None,
+        tail_gaps: vec![],
+    });
+
+    let engine = Arc::new(Mutex::new(Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap()));
+    {
+        // Pre-fill 4 consecutive Mind lines in BOTH #aetheria and #swarm.
+        let mut prior = Vec::new();
+        for i in 1..=4_u64 {
+            prior.push(delivery(i, "#aetheria:gamecult.org", &format!("$ae-m{i}"), "@eureka:gamecult.org", t0_ms + i * 1_000, "mind aeth", None));
+            prior.push(delivery(10 + i, "#swarm:gamecult.org", &format!("$sw-m{i}"), "@eureka:gamecult.org", t0_ms + i * 1_000, "mind swarm", None));
+        }
+        engine.lock().unwrap().record_deliveries(&prior, true).unwrap();
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
+    let clock = SharedClock::at(t0_s);
+    let c1 = clock.clone();
+    let eng_step2 = Arc::clone(&engine);
+    let eng_step3 = Arc::clone(&engine);
+    let writes = Arc::new(Mutex::new(Vec::new()));
+
+    let child = StepChild {
+        steps: VecDeque::from([
+            Box::new(|| ChildRead::Line(r#"{"event":"init","conversation_id":"cid-bs"}"#.into())) as Box<dyn FnMut() -> ChildRead>,
+            Box::new(move || {
+                // Initial WakeBatch::Matrix must already be recorded before run_turn started!
+                let mut guard = eng_step2.lock().unwrap();
+                let aeth_say = guard
+                    .handle(
+                        GateRequest::Say {
+                            room: "#aetheria:gamecult.org".into(),
+                            text: Some("replying in aetheria".into()),
+                            resend: None,
+                            pose: None,
+                        },
+                        t0_ms + 6_000,
+                    )
+                    .unwrap();
+                assert_eq!(aeth_say.exit, 0, "initial WakeBatch::Matrix must unblock say before run_turn finishes: {aeth_say:?}");
+
+                // #swarm still has 4 prior Mind lines and no human message yet -> refused.
+                let swarm_blocked = guard
+                    .handle(
+                        GateRequest::Say {
+                            room: "#swarm:gamecult.org".into(),
+                            text: Some("blocked before mid-turn".into()),
+                            resend: None,
+                            pose: None,
+                        },
+                        t0_ms + 6_500,
+                    )
+                    .unwrap();
+                assert_eq!(swarm_blocked.exit, 1);
+                assert!(swarm_blocked.stdout.contains("Refused mind_run_backstop"), "{swarm_blocked:?}");
+                drop(guard);
+
+                c1.advance_s(5); // triggers mid-turn poll on next loop iteration
+                ChildRead::Timeout
+            }),
+            Box::new(move || {
+                let mut guard = eng_step3.lock().unwrap();
+                let injected = guard
+                    .handle(GateRequest::PollInbox { conversation_id: Some("cid-bs".into()) }, t0_ms + 11_000)
+                    .unwrap();
+                assert_eq!(injected.exit, 0);
+                assert!(injected.stdout.contains("nibu check swarm"), "{}", injected.stdout);
+
+                // Mid-turn PollInbox human message immediately unblocks say in #swarm!
+                let swarm_say = guard
+                    .handle(
+                        GateRequest::Say {
+                            room: "#swarm:gamecult.org".into(),
+                            text: Some("replying in swarm".into()),
+                            resend: None,
+                            pose: None,
+                        },
+                        t0_ms + 11_500,
+                    )
+                    .unwrap();
+                assert_eq!(swarm_say.exit, 0, "mid-turn PollInbox must unblock say immediately: {swarm_say:?}");
+                ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())
+            }),
+        ]),
+        writes: Arc::clone(&writes),
+    };
+    struct OneChildSpawner(RefCell<Option<Box<dyn AgyChild>>>);
+    impl AgySpawner for OneChildSpawner {
+        fn spawn(&self, _: &SandboxSpec) -> Result<Box<dyn AgyChild>> {
+            Ok(self.0.borrow_mut().take().expect("one child"))
+        }
+    }
+    let spawner = OneChildSpawner(RefCell::new(Some(Box::new(child))));
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED-BS");
+    let organs = Organs { engine: &engine, mind: None, brake: &brake, seed: &seed, spawner: &spawner, clock: &clock };
+
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    assert_eq!(chat_handle.acks(), vec![6]);
 }

@@ -34,6 +34,7 @@ pub const UNSETTLED_WINDOW_S: i64 = 1800;
 const UNSETTLED_WINDOW_MS: u64 = (UNSETTLED_WINDOW_S as u64) * 1000;
 const ROOM_LINES_CAP: usize = 32;
 const MAX_MOD_REASON_BYTES: usize = 500;
+const CONTEXT_DEDUPE_SKEW_MS: u64 = 5_000;
 
 /// Host gate / engine configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -645,7 +646,10 @@ impl<C: Chat> Engine<C> {
 
         let minds = self.all_minds();
         let window_ms = u64::try_from(EXCHANGE_MINUTES * 60_000).unwrap_or(0);
-        let fact_lines = collect_delivery_fact_lines(&pending.deliveries);
+        let fact_lines: Vec<FactLine<'_>> = collect_delivery_fact_lines(&pending.deliveries)
+            .into_iter()
+            .filter(|line| !is_minds_coordination_room(line.room))
+            .collect();
         let facts = line_facts(&fact_lines, &self.config.own_sender, &minds, &[], window_ms);
         let batch_hit_backstop = facts.iter().any(|fact| fact.mind_run >= MIND_RUN_BACKSTOP);
 
@@ -693,6 +697,9 @@ impl<C: Chat> Engine<C> {
             lines.push(format!("tail_gap {gap}"));
         }
         let trailing_hit_backstop = touched_rooms.iter().any(|room_key| {
+            if is_minds_coordination_room(room_key) {
+                return false;
+            }
             let Some(room) = self.state.rooms.get(room_key) else { return false };
             let last_at = room.lines.last().map(|line| line.at_unix_ms).unwrap_or(0);
             trailing_mind_run(room, room_key, &self.config.own_sender, &minds, last_at) >= MIND_RUN_BACKSTOP
@@ -852,7 +859,7 @@ impl<C: Chat> Engine<C> {
             }
 
             let is_mod_audit = self.config.mod_audit_room.as_deref() == Some(room_key.as_str());
-            if !is_mod_audit {
+            if !is_mod_audit && !is_minds_coordination_room(&room_key) {
                 let minds = self.all_minds();
                 if let Some(room) = self.state.rooms.get(&room_key) {
                     let run = trailing_mind_run(room, &room_key, &self.config.own_sender, &minds, now_ms);
@@ -1679,17 +1686,29 @@ fn advance_seen(room: &mut RoomState, event_id: &str, at_unix_ms: u64) -> bool {
     }
 }
 
+fn is_minds_coordination_room(room_key: &str) -> bool {
+    room_key
+        .strip_prefix('#')
+        .map(|rest| rest.split_once(':').map_or(rest, |(local, _)| local))
+        .is_some_and(|local| local.eq_ignore_ascii_case("minds"))
+}
+
 fn record_line(room: &mut RoomState, line: RecordedLine, is_context: bool) {
     if is_context {
-        if room.lines.iter().any(|held| held.at_unix_ms == line.at_unix_ms && held.sender == line.sender) {
+        if room.lines.iter().any(|held| {
+            held.sender == line.sender
+                && (held.at_unix_ms == line.at_unix_ms
+                    || (!held.event_id.starts_with("ctx:")
+                        && held.at_unix_ms.abs_diff(line.at_unix_ms) <= CONTEXT_DEDUPE_SKEW_MS))
+        }) {
             return;
         }
     } else {
         room.lines.retain(|held| {
             held.event_id != line.event_id
                 && !(held.event_id.starts_with("ctx:")
-                    && held.at_unix_ms == line.at_unix_ms
-                    && held.sender == line.sender)
+                    && held.sender == line.sender
+                    && held.at_unix_ms.abs_diff(line.at_unix_ms) <= CONTEXT_DEDUPE_SKEW_MS)
         });
     }
     if !room.lines.iter().any(|held| held.event_id == line.event_id) {
@@ -1834,7 +1853,7 @@ mod tests {
     use super::*;
     use crate::chat_client::{
         Basis, ChatFetchReceipt, ChatFetchRequest, ChatKickReceipt, ChatOpenDirectReceipt,
-        ChatPending, ChatRedactReceipt, ChatSendReceipt, Form, ReplyLink,
+        ChatPending, ChatRedactReceipt, ChatSendReceipt, ContextLine, Form, ReplyLink,
     };
 
     struct MockChat {
@@ -2294,7 +2313,7 @@ mod tests {
         let shared_ctx = vec![
             ContextLine { sender: "@nibu:gamecult.org".into(), at_unix_ms: t0 + 1000, text: "c1".into() },
             ContextLine { sender: "@eureka:gamecult.org".into(), at_unix_ms: t0 + 1000, text: "c2".into() },
-            ContextLine { sender: "@meta:gamecult.org".into(), at_unix_ms: t0 + 2000, text: "c3".into() },
+            ContextLine { sender: "@meta:gamecult.org".into(), at_unix_ms: t0 + 10_000, text: "c3".into() },
         ];
         let mut d_overlap = delivery(1, "#dedupe:gamecult.org", "$d1", "@nibu:gamecult.org", t0 + 1000, "real c1");
         d_overlap.context = shared_ctx.clone();
@@ -2305,7 +2324,7 @@ mod tests {
             ContextLine { sender: "@nibu:gamecult.org".into(), at_unix_ms: t0 + 2500, text: "c4".into() },
         ];
         let mut d_after_ctx = delivery(4, "#dedupe:gamecult.org", "$d2b", "@nibu:gamecult.org", t0 + 2500, "real m3");
-        d_after_ctx.context = vec![ContextLine { sender: "@nibu:gamecult.org".into(), at_unix_ms: t0 + 3000, text: "c5".into() }];
+        d_after_ctx.context = vec![ContextLine { sender: "@nibu:gamecult.org".into(), at_unix_ms: t0 + 12_000, text: "c5".into() }];
         // Same timestamp + sender in another room + distinct sender @meta at same timestamp in #dedupe:
         let d_other_room = delivery(5, "#b:gamecult.org", "$b1", "@nibu:gamecult.org", t0 + 1000, "other room");
         let d_human_same_ts = delivery(6, "#dedupe:gamecult.org", "$h1", "@meta:gamecult.org", t0 + 2500, "human");
@@ -2322,8 +2341,8 @@ mod tests {
         let ids: Vec<&str> = dedupe_lines.iter().map(|l| l.event_id.as_str()).collect();
         assert!(ids.contains(&"$d1") && ids.contains(&"$d0") && ids.contains(&"$d2b") && ids.contains(&"$h1"), "{ids:?}");
         assert!(ids.contains(&format!("ctx:{}:@eureka:gamecult.org", t0 + 1000).as_str()), "{ids:?}");
-        assert!(ids.contains(&format!("ctx:{}:@meta:gamecult.org", t0 + 2000).as_str()), "{ids:?}");
-        assert!(ids.contains(&format!("ctx:{}:@nibu:gamecult.org", t0 + 3000).as_str()), "{ids:?}");
+        assert!(ids.contains(&format!("ctx:{}:@meta:gamecult.org", t0 + 10_000).as_str()), "{ids:?}");
+        assert!(ids.contains(&format!("ctx:{}:@nibu:gamecult.org", t0 + 12_000).as_str()), "{ids:?}");
         assert!(!ids.contains(&format!("ctx:{}:@nibu:gamecult.org", t0 + 1000).as_str()), "{ids:?}");
         assert!(!ids.contains(&format!("ctx:{}:@nibu:gamecult.org", t0 + 2500).as_str()), "{ids:?}");
 
@@ -4149,5 +4168,229 @@ mod tests {
         assert_eq!(some_json, r#"{"op":"poll_inbox","conversation_id":"abc-123"}"#);
 
         assert!(serde_json::from_str::<Request>(r#"{"op":"poll_inbox","extra":1}"#).is_err());
+    }
+
+    #[test]
+    fn record_line_dedupes_context_echo_within_skew_window() {
+        // 1. Real $event followed by ctx: echo 150ms later collapses to 1 line.
+        let mut room_a = RoomState::default();
+        record_line(
+            &mut room_a,
+            RecordedLine {
+                event_id: "$real1".into(),
+                sender: "@nibu:gamecult.org".into(),
+                at_unix_ms: 1_767_000_000_000,
+            },
+            false,
+        );
+        record_line(
+            &mut room_a,
+            RecordedLine {
+                event_id: "ctx:1767000000150:@nibu:gamecult.org".into(),
+                sender: "@nibu:gamecult.org".into(),
+                at_unix_ms: 1_767_000_000_150,
+            },
+            true,
+        );
+        assert_eq!(room_a.lines.len(), 1);
+        assert_eq!(room_a.lines[0].event_id, "$real1");
+
+        // 2. ctx: echo followed by real $event 150ms earlier collapses to the real $event (1 line).
+        let mut room_b = RoomState::default();
+        record_line(
+            &mut room_b,
+            RecordedLine {
+                event_id: "ctx:1767000000150:@nibu:gamecult.org".into(),
+                sender: "@nibu:gamecult.org".into(),
+                at_unix_ms: 1_767_000_000_150,
+            },
+            true,
+        );
+        record_line(
+            &mut room_b,
+            RecordedLine {
+                event_id: "$real1".into(),
+                sender: "@nibu:gamecult.org".into(),
+                at_unix_ms: 1_767_000_000_000,
+            },
+            false,
+        );
+        assert_eq!(room_b.lines.len(), 1);
+        assert_eq!(room_b.lines[0].event_id, "$real1");
+
+        // 3. Two distinct real $event posts 150ms apart stay 2 lines.
+        record_line(
+            &mut room_b,
+            RecordedLine {
+                event_id: "$real2".into(),
+                sender: "@nibu:gamecult.org".into(),
+                at_unix_ms: 1_767_000_000_150,
+            },
+            false,
+        );
+        assert_eq!(room_b.lines.len(), 2);
+        assert_eq!(room_b.lines[0].event_id, "$real1");
+        assert_eq!(room_b.lines[1].event_id, "$real2");
+    }
+
+    #[test]
+    fn minds_coordination_room_exempts_backstop_but_keeps_daily_cap() {
+        assert!(is_minds_coordination_room("#minds:gamecult.org"));
+        assert!(is_minds_coordination_room("#Minds:gamecult.org"));
+        assert!(is_minds_coordination_room("#minds"));
+        assert!(!is_minds_coordination_room("#minds-extra:gamecult.org"));
+        assert!(!is_minds_coordination_room("!minds:gamecult.org"));
+        assert!(!is_minds_coordination_room("#aetheria:gamecult.org"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_100_000_000_u64;
+        // Daily cap = 5 so 5th say in #minds succeeds, then 6th hits daily_cap.
+        let mut engine = Engine::open(cfg(dir.path(), Some(5)), MockChat::new(), t0).unwrap();
+
+        // 1. pending in #minds with 4+ consecutive Mind lines does NOT report MIND_RUN_BACKSTOP.
+        let mut d_minds = delivery(1, "#minds:gamecult.org", "$mm5", "@eureka:gamecult.org", t0 + 5_000, "5th mind line");
+        d_minds.context = (1..=4)
+            .map(|i| ContextLine {
+                sender: "@eureka:gamecult.org".into(),
+                text: format!("ctx {i}"),
+                at_unix_ms: t0 + i * 1_000,
+            })
+            .collect();
+        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+            persona: "nibu".into(),
+            deliveries: vec![d_minds],
+            tail: None,
+            tail_gaps: vec![],
+        }));
+        let pend_minds = engine.handle(Request::Pending { ack: false }, t0 + 6_000).unwrap();
+        assert_eq!(pend_minds.exit, 0);
+        assert!(!pend_minds.stdout.contains("MIND_RUN_BACKSTOP"), "{}", pend_minds.stdout);
+
+        // 2. 4 consecutive Mind lines in #aetheria:gamecult.org STILL refuse 5th say with mind_run_backstop.
+        let d_aeth = (1..=4)
+            .map(|i| delivery(i + 1, "#aetheria:gamecult.org", &format!("$ae{i}"), "@eureka:gamecult.org", t0 + 10_000 + i * 1_000, "mind line"))
+            .collect::<Vec<_>>();
+        engine.record_deliveries(&d_aeth, true).unwrap();
+        let aeth_refused = engine
+            .handle(
+                Request::Say {
+                    room: "#aetheria:gamecult.org".into(),
+                    text: Some("5th mind line".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 20_000,
+            )
+            .unwrap();
+        assert_eq!(aeth_refused.exit, 1);
+        assert!(aeth_refused.stdout.contains("Refused mind_run_backstop"), "{}", aeth_refused.stdout);
+
+        // 3. 5 consecutive says in #minds:gamecult.org all succeed (with SendBasis intact), then 6th hits daily_cap.
+        for i in 1..=5 {
+            engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+                request_id: format!("req-{i}"),
+                event_id: Some(format!("$ms{i}")),
+                refusal: None,
+                newer: vec![],
+            }));
+            let ok = engine
+                .handle(
+                    Request::Say {
+                        room: "#minds:gamecult.org".into(),
+                        text: Some(format!("coord {i}")),
+                        resend: None,
+                        pose: None,
+                    },
+                    t0 + 30_000 + i * 1_000,
+                )
+                .unwrap();
+            assert_eq!(ok.exit, 0, "say #{i} failed: {ok:?}");
+            assert!(engine.chat.sent.borrow().last().unwrap().basis.is_some());
+        }
+        let capped = engine
+            .handle(
+                Request::Say {
+                    room: "#minds:gamecult.org".into(),
+                    text: Some("6th hits daily cap".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 40_000,
+            )
+            .unwrap();
+        assert_eq!(capped.exit, 1);
+        assert!(capped.stdout.contains("Refused daily_cap"), "{}", capped.stdout);
+    }
+
+    #[test]
+    fn poll_inbox_human_message_immediately_resets_mind_run_backstop() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_150_000_000_u64;
+        let mut engine = Engine::open(cfg(dir.path(), Some(10)), MockChat::new(), t0).unwrap();
+
+        // 4 consecutive Mind lines in #aetheria:gamecult.org -> say refuses with mind_run_backstop.
+        let prior: Vec<ChatDelivery> = (1..=4)
+            .map(|i| delivery(i, "#aetheria:gamecult.org", &format!("$m{i}"), "@eureka:gamecult.org", t0 + i * 1_000, "mind"))
+            .collect();
+        engine.record_deliveries(&prior, true).unwrap();
+        let refused = engine
+            .handle(
+                Request::Say {
+                    room: "#aetheria:gamecult.org".into(),
+                    text: Some("blocked".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 5_000,
+            )
+            .unwrap();
+        assert_eq!(refused.exit, 1);
+        assert!(refused.stdout.contains("Refused mind_run_backstop"), "{}", refused.stdout);
+
+        // Mid-turn human message arrives via PollInbox -> immediately updates room.lines + seen_event_id and unblocks say!
+        engine.begin_turn(Some("cid-reset".into()), BTreeSet::new(), 0, BTreeSet::new());
+        engine.stage_mid_turn_matrix(vec![delivery(
+            5,
+            "#aetheria:gamecult.org",
+            "$human1",
+            "@meta:gamecult.org",
+            t0 + 6_000,
+            "hey nibu",
+        )]);
+        let injected = engine
+            .handle(Request::PollInbox { conversation_id: Some("cid-reset".into()) }, t0 + 6_500)
+            .unwrap();
+        assert_eq!(injected.exit, 0);
+        assert!(injected.stdout.contains("hey nibu"), "{}", injected.stdout);
+        assert_eq!(
+            engine.state.rooms.get("#aetheria:gamecult.org").and_then(|r| r.seen_event_id.as_deref()),
+            Some("$human1")
+        );
+
+        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+            request_id: "r-ok".into(),
+            event_id: Some("$reply1".into()),
+            refusal: None,
+            newer: vec![],
+        }));
+        let allowed = engine
+            .handle(
+                Request::Say {
+                    room: "#aetheria:gamecult.org".into(),
+                    text: Some("on it!".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 7_000,
+            )
+            .unwrap();
+        assert_eq!(allowed.exit, 0, "{allowed:?}");
+        assert_eq!(
+            engine.chat.sent.borrow().last().unwrap().basis,
+            Some(SendBasis {
+                seen_event_id: Some("$human1".into()),
+                since_unix_ms: t0,
+            })
+        );
     }
 }

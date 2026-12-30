@@ -1151,25 +1151,30 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                 );
             }
             let turn_guard = TurnFinishGuard::new(organs.engine);
-            if let WakeBatch::Notices {
-                matched_tail,
-                gapped_rooms,
-                ..
-            } = &wake
-            {
-                let tail_refs: Vec<&TailLine> = matched_tail.iter().collect();
-                let tail_res = {
+            match &wake {
+                WakeBatch::Matrix {
+                    batch_deliveries, ..
+                } => {
                     let mut guard = organs
                         .engine
                         .lock()
                         .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-                    let res = guard.record_tail_lines(&tail_refs);
-                    if res.is_ok() {
-                        guard.set_gapped_notice_rooms(gapped_rooms.clone());
-                    }
-                    res
-                };
-                tail_res?;
+                    guard.record_deliveries(batch_deliveries, true)?;
+                }
+                WakeBatch::Notices {
+                    matched_tail,
+                    gapped_rooms,
+                    ..
+                } => {
+                    let tail_refs: Vec<&TailLine> = matched_tail.iter().collect();
+                    let mut guard = organs
+                        .engine
+                        .lock()
+                        .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+                    guard.record_tail_lines(&tail_refs)?;
+                    guard.set_gapped_notice_rooms(gapped_rooms.clone());
+                }
+                WakeBatch::SelfDirected { .. } => {}
             }
             Some(turn_guard)
         } else {
@@ -1250,12 +1255,6 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                                 .engine
                                 .lock()
                                 .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-                            if let WakeBatch::Matrix {
-                                batch_deliveries, ..
-                            } = &wake
-                            {
-                                guard.record_deliveries(batch_deliveries, true)?;
-                            }
                             guard.take_client_shown()
                         };
 
@@ -2431,6 +2430,8 @@ const OPERATIONAL_RULES_TAIL: &str = "\
 - Surgical persona state deltas (`huginn persona`, pass `--faculty Member --agent mind-persona`):
   - `huginn persona memory add --faculty Member --agent mind-persona --summary \"...\" [--kind short-term|memory|incubation]`
   - `huginn persona memory retire --faculty Member --agent mind-persona [--status retired|resolved|crystallized] <id>`
+  - `huginn persona memory drop --faculty Member --agent mind-persona <id>...`
+  - `huginn persona memory prune --faculty Member --agent mind-persona [--keep-short-term <N>]`
   - `huginn persona bond update --faculty Member --agent mind-persona --person <id> [--kind ...] [--summary \"...\"] [--why \"...\"] [--trust ...] [--tension ...] [--intensity ...]`
   - `huginn persona mood set --faculty Member --agent mind-persona [--feeling <name> --value <0..1>] [--clear-feeling <name>] [--axis <name> --activation <0..1|+N|-N>]`
   - `huginn persona intention add --faculty Member --agent mind-persona --summary \"...\" [--readiness waiting|ready|draft]` / `drop <id>`
