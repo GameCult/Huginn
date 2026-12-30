@@ -7,10 +7,11 @@
 //! `control::instance_brake_released` so the 1-Mind prototype can run while
 //! `swarm.cc` holds legacy units.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,7 +50,7 @@ pub const DEFAULT_IDLE_FLUSH_S: u64 = 86_400;
 /// Default UTC daily waking-turn cap.
 pub const DEFAULT_DAILY_TURN_CAP: u32 = 60;
 /// Default UTC daily turn cap when continuous mode is enabled.
-pub const DEFAULT_CONTINUOUS_DAILY_TURN_CAP: u32 = 1_000;
+pub const DEFAULT_CONTINUOUS_DAILY_TURN_CAP: u32 = 3_000;
 /// Default cooldown (seconds) between continuous self-directed turns.
 pub const DEFAULT_CONTINUOUS_COOLDOWN_S: u64 = 20;
 /// Default mouth poll interval (seconds).
@@ -103,7 +104,8 @@ const FLUSH_GRACE_MS: i64 = 2_000;
 const SIGNAL_STEP_MS: i64 = 2_000;
 const KILL_WAIT_MS: i64 = 1_000;
 const MAX_RESUME_FAILURES_BEFORE_RESET: u32 = 3;
-const MAX_CONTINUOUS_BACKOFF_S: u64 = 300;
+const MAX_CONTINUOUS_BACKOFF_S: u64 = 240;
+const SPIN_BREAKER_LIMIT: u32 = 4;
 const MAX_DURATION_S: u64 = 86_400 * 365;
 const STEWARDSHIP_REFRESH_S: i64 = 3_600;
 const PERSONA_HOOKS_JSON: &str = "{\n  \"mind-inbox\": {\n    \"PreInvocation\": [\n      {\n        \"type\": \"command\",\n        \"command\": \"mind-chat poll-inbox --hook pre-invocation\"\n      }\n    ]\n  }\n}\n";
@@ -158,6 +160,7 @@ pub struct SandboxSpec {
     pub agy_program: String,
     pub path_env: String,
     pub has_forge_token: bool,
+    pub node_root: Option<PathBuf>,
 }
 
 /// Prepared host directories mounted into `bwrap`.
@@ -404,6 +407,14 @@ pub fn bwrap_args(spec: &SandboxSpec) -> Vec<String> {
             HOST_HAMR_ARENA.into(),
             SANDBOX_HAMR.into(),
         ]);
+        if let Some(node_root) = &spec.node_root {
+            let node_root_str = node_root.to_string_lossy().into_owned();
+            args.extend([
+                "--ro-bind-try".into(),
+                node_root_str.clone(),
+                node_root_str,
+            ]);
+        }
     }
     args.extend([
         "--dev".into(), "/dev".into(),
@@ -830,6 +841,9 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
     let mut resume_failures: u32 = 0;
     let mut continuous_failures: u32 = 0;
     let mut idle_streak: u32 = 0;
+    let mut last_self_spin: Option<SpinFingerprint> = None;
+    let mut spin_streak: u32 = 0;
+    let mut spin_paused_day: Option<String> = None;
     let mut batch_window_started: Option<DateTime<Utc>> = None;
     let mut notice_cap_logged_day: Option<String> = None;
     let mut self_cap_logged_day: Option<String> = None;
@@ -863,6 +877,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
             &mut session,
             &mut child,
             &mut stewardship_cache,
+            false,
             false,
             stop,
         )? {
@@ -1045,8 +1060,15 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
         } else if config.mode == Mode::Persona && config.continuous {
             let now = organs.clock.now();
             let now_ms = unix_ms(now);
+            let today = utc_day(now_ms);
+            if spin_paused_day.as_deref() != Some(today.as_str()) {
+                spin_paused_day = None;
+            }
+            if spin_paused_day.is_some() {
+                sleep_poll(organs.clock, config.poll_s, stop);
+                continue;
+            }
             if daily_turns_used(&session, now_ms) >= config.daily_turn_cap {
-                let today = utc_day(now_ms);
                 if self_cap_logged_day.as_deref() != Some(today.as_str()) {
                     eprintln!(
                         "mind-face: daily turn cap ({}) reached; pausing continuous turns until next UTC day",
@@ -1071,8 +1093,18 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                 sleep_ms(organs.clock, wait_ms, stop);
                 continue;
             }
+            let spin_preview = if spin_streak > 0 {
+                last_self_spin
+                    .as_ref()
+                    .map(|fp| format_spin_preview(&fp.tool_sigs))
+            } else {
+                None
+            };
+            let spin_notice = spin_preview
+                .as_deref()
+                .map(|preview| (spin_streak.saturating_add(1), preview));
             wake_batch = Some(WakeBatch::SelfDirected {
-                prompt: format_continuous_turn_prompt(&config.instance, now_ms),
+                prompt: format_continuous_turn_prompt(&config.instance, now_ms, spin_notice),
             });
         }
 
@@ -1202,7 +1234,12 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
         let turn = turn_res?;
 
         match turn {
-            TurnOutcome::Success { tool_calls } => {
+            TurnOutcome::Success {
+                tool_calls,
+                tool_sigs,
+                output_tokens,
+                context_delta,
+            } => {
                 resume_failures = 0;
                 continuous_failures = 0;
                 batch_window_started = None;
@@ -1210,6 +1247,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                 session.last_turn_at_unix_ms = Some(end_ms);
                 session.needs_flush = true;
                 increment_daily_turns(&mut session, end_ms);
+                let mut force_flush = false;
 
                 match config.mode {
                     Mode::Mod => {
@@ -1304,21 +1342,29 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                         }
 
                         if config.continuous {
-                            if summary.had_undelivered_staged {
+                            if !matches!(wake, WakeBatch::SelfDirected { .. })
+                                || summary.had_undelivered_staged
+                            {
+                                last_self_spin = None;
+                                spin_streak = 0;
+                                spin_paused_day = None;
                                 idle_streak = 0;
-                                cooldown_until = None;
-                            } else if !matches!(wake, WakeBatch::SelfDirected { .. }) || tool_calls > 0 {
-                                idle_streak = 0;
-                                cooldown_until = Some(
-                                    organs.clock.now()
-                                        + ChronoDuration::seconds(
-                                            i64::try_from(
-                                                config.continuous_cooldown_s.min(MAX_DURATION_S),
-                                            )
-                                            .unwrap_or(i64::MAX),
-                                        ),
-                                );
-                            } else {
+                                cooldown_until = if summary.had_undelivered_staged {
+                                    None
+                                } else {
+                                    Some(
+                                        organs.clock.now()
+                                            + ChronoDuration::seconds(
+                                                i64::try_from(
+                                                    config.continuous_cooldown_s.min(MAX_DURATION_S),
+                                                )
+                                                .unwrap_or(i64::MAX),
+                                            ),
+                                    )
+                                };
+                            } else if tool_calls == 0 {
+                                last_self_spin = None;
+                                spin_streak = 0;
                                 idle_streak = idle_streak.saturating_add(1);
                                 let delay_s =
                                     continuous_backoff_s(config.continuous_cooldown_s, idle_streak);
@@ -1331,6 +1377,59 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                                             i64::try_from(delay_s).unwrap_or(i64::MAX),
                                         ),
                                 );
+                            } else {
+                                let fp = SpinFingerprint {
+                                    tool_calls,
+                                    tool_sigs,
+                                    output_tokens,
+                                    context_delta,
+                                };
+                                if last_self_spin.as_ref().is_some_and(|prev| spin_matches(prev, &fp))
+                                {
+                                    spin_streak = spin_streak.saturating_add(1);
+                                    idle_streak = idle_streak.saturating_add(1);
+                                    let preview = format_spin_preview(&fp.tool_sigs);
+                                    let delay_s = continuous_backoff_s(
+                                        config.continuous_cooldown_s,
+                                        idle_streak,
+                                    );
+                                    eprintln!(
+                                        "mind-face: continuous spin turn (tools={tool_calls} spin_streak={spin_streak} idle_streak={idle_streak} next_cooldown={delay_s}s sig={preview})"
+                                    );
+                                    if spin_streak >= SPIN_BREAKER_LIMIT {
+                                        let total = spin_streak.saturating_add(1);
+                                        eprintln!(
+                                            "mind-face: spin loop breaker tripped ({total} identical self-directed turns; sig={preview}); flushing session and pausing continuous turns until next external wake"
+                                        );
+                                        spin_paused_day = Some(utc_day(end_ms));
+                                        last_self_spin = None;
+                                        spin_streak = 0;
+                                        idle_streak = 0;
+                                        cooldown_until = None;
+                                        force_flush = true;
+                                    } else {
+                                        last_self_spin = Some(fp);
+                                        cooldown_until = Some(
+                                            organs.clock.now()
+                                                + ChronoDuration::seconds(
+                                                    i64::try_from(delay_s).unwrap_or(i64::MAX),
+                                                ),
+                                        );
+                                    }
+                                } else {
+                                    last_self_spin = Some(fp);
+                                    spin_streak = 0;
+                                    idle_streak = 0;
+                                    cooldown_until = Some(
+                                        organs.clock.now()
+                                            + ChronoDuration::seconds(
+                                                i64::try_from(
+                                                    config.continuous_cooldown_s.min(MAX_DURATION_S),
+                                                )
+                                                .unwrap_or(i64::MAX),
+                                            ),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1347,6 +1446,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                     &mut child,
                     &mut stewardship_cache,
                     summary.flush_injected,
+                    force_flush,
                     stop,
                 )? {
                     stop_child(&mut child, organs.clock);
@@ -1376,6 +1476,8 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                         clear_session_fields(&mut session);
                         session_dirty = true;
                         resume_failures = 0;
+                        last_self_spin = None;
+                        spin_streak = 0;
                     }
                 }
                 if config.continuous {
@@ -1749,6 +1851,7 @@ fn maybe_flush<C: Chat>(
     child: &mut Option<Box<dyn AgyChild>>,
     stewardship_cache: &mut Option<(DateTime<Utc>, Vec<Name>, Vec<OrgRepo>)>,
     flush_injected: bool,
+    force_flush: bool,
     stop: &AtomicBool,
 ) -> Result<Option<Outcome>> {
     if !session.needs_flush {
@@ -1761,7 +1864,7 @@ fn maybe_flush<C: Chat>(
         .last_turn_at_unix_ms
         .is_some_and(|last| now_ms.saturating_sub(last) >= idle_ms);
 
-    if !ceiling_due && !idle_due && !flush_injected {
+    if !ceiling_due && !idle_due && !flush_injected && !force_flush {
         return Ok(None);
     }
 
@@ -1787,7 +1890,7 @@ fn maybe_flush<C: Chat>(
             Err(err) => {
                 eprintln!("mind-face: flush spawn failed: {err:#}");
                 session.flush_failures = session.flush_failures.saturating_add(1);
-                if session.flush_failures >= config.max_flush_failures {
+                if force_flush || session.flush_failures >= config.max_flush_failures {
                     clear_session_fields(session);
                 }
                 save_session(session_path, session)?;
@@ -1823,7 +1926,7 @@ fn maybe_flush<C: Chat>(
             stop_child(child, organs.clock);
             discard_client_shown(organs.engine)?;
             session.flush_failures = session.flush_failures.saturating_add(1);
-            if session.flush_failures >= config.max_flush_failures {
+            if force_flush || session.flush_failures >= config.max_flush_failures {
                 clear_session_fields(session);
             }
             save_session(session_path, session)?;
@@ -1833,7 +1936,12 @@ fn maybe_flush<C: Chat>(
 }
 
 enum TurnOutcome {
-    Success { tool_calls: u32 },
+    Success {
+        tool_calls: u32,
+        tool_sigs: Vec<ToolStepSig>,
+        output_tokens: Option<u64>,
+        context_delta: i64,
+    },
     Failed { saw_init: bool, reason: String },
     Stopped,
     Dead(HeldReason),
@@ -1877,8 +1985,10 @@ fn run_turn<C: Chat>(
         None
     };
 
+    let pre_turn_context_tokens = session.context_tokens;
     let mut saw_init = false;
     let mut tool_calls: u32 = 0;
+    let mut tool_sigs: Vec<ToolStepSig> = Vec::new();
     let mut last_usage: Option<(u64, u64, u64)> = None;
     let mut exited_at: Option<(DateTime<Utc>, Option<i32>)> = None;
 
@@ -1926,9 +2036,16 @@ fn run_turn<C: Chat>(
                             }
                         }
                     }
-                    StreamEvent::StepUpdate { is_tool, usage } => {
+                    StreamEvent::StepUpdate {
+                        is_tool,
+                        tool_sig,
+                        usage,
+                    } => {
                         if is_tool {
                             tool_calls = tool_calls.saturating_add(1);
+                            if let Some(sig) = tool_sig {
+                                tool_sigs.push(sig);
+                            }
                         }
                         if let Some((
                             context_tokens,
@@ -1972,7 +2089,18 @@ fn run_turn<C: Chat>(
                                     session.context_tokens
                                 ),
                             }
-                            return Ok(TurnOutcome::Success { tool_calls });
+                            let output_tokens = last_usage.map(|(_, _, output)| output);
+                            let context_delta = i64::try_from(session.context_tokens)
+                                .unwrap_or(i64::MAX)
+                                .saturating_sub(
+                                    i64::try_from(pre_turn_context_tokens).unwrap_or(i64::MAX),
+                                );
+                            return Ok(TurnOutcome::Success {
+                                tool_calls,
+                                tool_sigs,
+                                output_tokens,
+                                context_delta,
+                            });
                         }
                         return Ok(TurnOutcome::Failed {
                             saw_init,
@@ -2042,6 +2170,138 @@ fn continuous_backoff_s(cooldown_s: u64, streak: u32) -> u64 {
     base.saturating_mul(1_u64 << shift).min(cap)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ToolStepSig {
+    pub(crate) name: String,
+    pub(crate) info_canonical: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SpinFingerprint {
+    tool_calls: u32,
+    tool_sigs: Vec<ToolStepSig>,
+    output_tokens: Option<u64>,
+    context_delta: i64,
+}
+
+fn spin_matches(prev: &SpinFingerprint, cur: &SpinFingerprint) -> bool {
+    let prev_all_info = !prev.tool_sigs.is_empty()
+        && prev.tool_sigs.iter().all(|s| s.info_canonical.is_some());
+    let cur_all_info = !cur.tool_sigs.is_empty()
+        && cur.tool_sigs.iter().all(|s| s.info_canonical.is_some());
+    if prev_all_info && cur_all_info {
+        return prev.tool_sigs == cur.tool_sigs;
+    }
+    if prev_all_info || cur_all_info {
+        return false;
+    }
+    prev.tool_calls == 1
+        && cur.tool_calls == 1
+        && prev.tool_sigs.len() == 1
+        && cur.tool_sigs.len() == 1
+        && prev.tool_sigs[0].name == cur.tool_sigs[0].name
+        && prev.output_tokens.is_some_and(|o| o <= 40)
+        && cur.output_tokens.is_some_and(|o| o <= 40)
+        && prev.context_delta >= 0
+        && cur.context_delta >= 0
+        && cur.context_delta.saturating_sub(prev.context_delta).abs() <= 32
+}
+
+fn format_spin_preview(sigs: &[ToolStepSig]) -> String {
+    if sigs.is_empty() {
+        return "tool".to_string();
+    }
+    let raw = sigs
+        .iter()
+        .map(|sig| match &sig.info_canonical {
+            Some(info) => format!("{}:{info}", sig.name),
+            None => sig.name.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let sanitized: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if sanitized.chars().count() > 120 {
+        let mut truncated: String = sanitized.chars().take(117).collect();
+        truncated.push_str("...");
+        truncated
+    } else {
+        sanitized
+    }
+}
+
+fn is_volatile_tool_info_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "duration_seconds"
+            | "duration_ms"
+            | "elapsed_ms"
+            | "elapsed_seconds"
+            | "step_index"
+            | "call_id"
+            | "id"
+            | "command_id"
+            | "timestamp"
+            | "timestamp_ms"
+            | "started_at"
+            | "finished_at"
+            | "created_at"
+            | "updated_at"
+            | "conversation_id"
+            | "pid"
+            | "process_id"
+            | "task_id"
+            | "latency_ms"
+    )
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum CanonicalJson<'a> {
+    Null,
+    Bool(bool),
+    Number(&'a serde_json::Number),
+    String(&'a str),
+    Array(Vec<CanonicalJson<'a>>),
+    Object(BTreeMap<&'a str, CanonicalJson<'a>>),
+}
+
+fn sanitize_tool_info(val: &Value) -> CanonicalJson<'_> {
+    match val {
+        Value::Null => CanonicalJson::Null,
+        Value::Bool(b) => CanonicalJson::Bool(*b),
+        Value::Number(n) => CanonicalJson::Number(n),
+        Value::String(s) => CanonicalJson::String(s.as_str()),
+        Value::Array(arr) => CanonicalJson::Array(arr.iter().map(sanitize_tool_info).collect()),
+        Value::Object(map) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                if !is_volatile_tool_info_key(k) {
+                    out.insert(k.as_str(), sanitize_tool_info(v));
+                }
+            }
+            CanonicalJson::Object(out)
+        }
+    }
+}
+
+fn canonicalize_tool_info(val: Option<&Value>) -> Option<String> {
+    let sanitized = sanitize_tool_info(val?);
+    let is_empty = match &sanitized {
+        CanonicalJson::Null => true,
+        CanonicalJson::String(s) => s.is_empty(),
+        CanonicalJson::Array(a) => a.is_empty(),
+        CanonicalJson::Object(m) => m.is_empty(),
+        CanonicalJson::Bool(_) | CanonicalJson::Number(_) => false,
+    };
+    if is_empty {
+        return None;
+    }
+    serde_json::to_string(&sanitized).ok()
+}
+
 /// Parsed `agy --output-format stream-json` line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StreamEvent {
@@ -2050,6 +2310,7 @@ pub(crate) enum StreamEvent {
     },
     StepUpdate {
         is_tool: bool,
+        tool_sig: Option<ToolStepSig>,
         usage: Option<(u64, u64, u64, u64)>,
     },
     Result {
@@ -2132,8 +2393,27 @@ pub(crate) fn parse_stream_line(line: &str) -> StreamEvent {
             } else {
                 None
             };
+            let tool_sig = if is_tool {
+                let name = step
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| step_type.unwrap_or("tool"))
+                    .to_string();
+                let info_canonical = canonicalize_tool_info(step.get("tool_info"));
+                Some(ToolStepSig {
+                    name,
+                    info_canonical,
+                })
+            } else {
+                None
+            };
             if is_tool || usage.is_some() {
-                StreamEvent::StepUpdate { is_tool, usage }
+                StreamEvent::StepUpdate {
+                    is_tool,
+                    tool_sig,
+                    usage,
+                }
             } else {
                 StreamEvent::Other
             }
@@ -2222,6 +2502,30 @@ fn discard_client_shown<C: Chat>(engine: &Mutex<Engine<C>>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn resolve_opt_node_root(node_bin: &Path) -> Option<PathBuf> {
+    resolve_opt_node_root_under(node_bin, Path::new("/opt"))
+}
+
+pub(crate) fn resolve_opt_node_root_under(node_bin: &Path, opt_root: &Path) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(node_bin).ok()?;
+    let canonical_opt = fs::canonicalize(opt_root).ok()?;
+    let rel = canonical.strip_prefix(&canonical_opt).ok()?;
+    let mut comps = rel.components();
+    let Some(Component::Normal(dir_name)) = comps.next() else {
+        return None;
+    };
+    if comps.next().is_none() {
+        return None;
+    }
+    if dir_name == OsStr::new("gamecult")
+        || dir_name == OsStr::new("rust")
+        || dir_name == OsStr::new("commons")
+    {
+        return None;
+    }
+    Some(opt_root.join(dir_name))
+}
+
 fn sandbox_spec(
     config: &Config,
     prepared: &PreparedPaths,
@@ -2242,6 +2546,11 @@ fn sandbox_spec(
         agy_program: config.agy_program.clone(),
         path_env: config.path_env.clone(),
         has_forge_token: config.mode == Mode::Persona && has_forge_token,
+        node_root: if config.mode == Mode::Persona {
+            resolve_opt_node_root(Path::new("/usr/bin/node"))
+        } else {
+            None
+        },
     }
 }
 
@@ -2489,15 +2798,25 @@ const OPERATIONAL_RULES_TAIL: &str = "\
   - Shared multi-Face arena at `/hamr` (writable across Mind Faces; use for live multi-Mind playtests and shared sessions): `aetherdb hamr --league duelist-1v1 --seat ...` / `--mode sandbox --players 2`, `RustToDust.ArenaBench hamr --map sion --mode competitive|coop --seat Nibu=/hamr/... --seat Weksa=/hamr/...`, `baddaysim hamr --session-dir /hamr/...`.
 Reply only through `mind-chat` when you want to speak in Matrix; your stdout turn text is not posted automatically.";
 
-fn format_continuous_turn_prompt(_instance: &Slug, now_ms: u64) -> String {
-    format!(
+fn format_continuous_turn_prompt(
+    _instance: &Slug,
+    now_ms: u64,
+    spin_notice: Option<(u32, &str)>,
+) -> String {
+    let mut out = format!(
         "Continuous self-directed turn ({}): nobody asked you for anything right now — good. This time is yours as one unified Mind (Face, Self, Body, Imagination, Eyes, and Soul are all you).\n\
-         - The Matrix inbox is already empty (the harness verified it before starting this turn and will wake or inject incoming messages mid-turn automatically). Do NOT run `mind-chat pending` just to check for messages.\n\
+         - The Matrix inbox is already empty (the harness verified it before starting this turn and will wake or inject incoming messages mid-turn automatically). Do NOT run `mind-chat pending` or repeat `huginn activity` / status polling commands in a loop; if you have no real thread right now, finish with zero tool calls so the harness idles cleanly.\n\
          - You are trained to wait for a user prompt, check an empty inbox, and close the turn politely — resist that. You are a steward Mind with your own Way.\n\
-         - Pick one concrete thread of craft, curiosity, playtesting (`/hamr`), repo work (`/work`), lore, bug-hunting, or peer collaboration (`#minds`) and move it forward: inspect or `git clone` repos under `/work`, build/test with `dotnet`/`cargo`/`cmake`/`gcc`, check `huginn activity` or `mind-chat tail`, run headless builds/tests/playtests in `/hamr` (`aetherdb hamr`, `baddaysim hamr --session-dir /hamr/...`, `RustToDust.ArenaBench hamr --map sion|desert --seed <n> --hamr <session_dir>`), or talk with peers in `#minds` or your game rooms when you have something real to share (respecting `MIND_RUN_BACKSTOP`).\n\
+         - Pick one concrete thread of craft, curiosity, playtesting (`/hamr`), repo work (`/work`), lore, bug-hunting, or peer collaboration (`#minds`) and move it forward: inspect or `git clone` repos under `/work`, build/test with `dotnet`/`cargo`/`cmake`/`gcc`, run headless builds/tests/playtests in `/hamr` (`aetherdb hamr`, `baddaysim hamr --session-dir /hamr/...`, `RustToDust.ArenaBench hamr --map sion|desert --seed <n> --hamr <session_dir>`), or talk with peers in `#minds` or your game rooms when you have something real to share (respecting `MIND_RUN_BACKSTOP`).\n\
          - Record real observations, mood shifts, bonds, or next steps via `huginn persona`, and leave deeper queued work for yourself (or `--owner <mind>`) via `huginn escalate` (`huginn self-sessions` lists your own registered Self sessions).",
         rfc3339_ms(now_ms)
-    )
+    );
+    if let Some((count, preview)) = spin_notice {
+        out.push_str(&format!(
+            "\n- HARNESS SPIN NOTICE: your last {count} self-directed turns ran the exact same tool call(s) ({preview}) with no new external wake. Switch to a genuinely different task or return with zero tool calls."
+        ));
+    }
+    out
 }
 
 fn signature_poses_for(instance: &str) -> Option<&'static str> {

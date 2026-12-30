@@ -1010,7 +1010,7 @@ mod tests {
 
         let cont_default = parse_args_and_env(&["--continuous".into()], &base_env).unwrap();
         assert_eq!(cont_default.driver.daily_turn_cap, DEFAULT_CONTINUOUS_DAILY_TURN_CAP);
-        assert_eq!(cont_default.driver.daily_turn_cap, 1_000);
+        assert_eq!(cont_default.driver.daily_turn_cap, 3_000);
 
         let bad_cont = |k: &str| if k == "MIND_FACE_CONTINUOUS" { Some("maybe".into()) } else { base_env(k) };
         assert!(parse_args_and_env(&[], &bad_cont).is_err());

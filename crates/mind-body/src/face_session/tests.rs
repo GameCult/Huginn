@@ -634,6 +634,7 @@ fn face_driver_context_occupancy_and_flush_and_clear() {
         ),
         StreamEvent::StepUpdate {
             is_tool: false,
+            tool_sig: None,
             usage: Some((10_162, 2_139, 8_014, 9)),
         }
     );
@@ -643,6 +644,7 @@ fn face_driver_context_occupancy_and_flush_and_clear() {
         ),
         StreamEvent::StepUpdate {
             is_tool: false,
+            tool_sig: None,
             usage: Some((155_000, 100_000, 50_000, 5_000)),
         }
     );
@@ -711,6 +713,10 @@ fn face_driver_context_occupancy_and_flush_and_clear() {
         ),
         StreamEvent::StepUpdate {
             is_tool: true,
+            tool_sig: Some(ToolStepSig {
+                name: "tool".into(),
+                info_canonical: None,
+            }),
             usage: None,
         }
     );
@@ -720,6 +726,10 @@ fn face_driver_context_occupancy_and_flush_and_clear() {
         ),
         StreamEvent::StepUpdate {
             is_tool: true,
+            tool_sig: Some(ToolStepSig {
+                name: "other".into(),
+                info_canonical: Some(r#"{"cmd":"pwd"}"#.into()),
+            }),
             usage: None,
         }
     );
@@ -729,6 +739,10 @@ fn face_driver_context_occupancy_and_flush_and_clear() {
         ),
         StreamEvent::StepUpdate {
             is_tool: true,
+            tool_sig: Some(ToolStepSig {
+                name: "run_command".into(),
+                info_canonical: None,
+            }),
             usage: None,
         }
     );
@@ -739,6 +753,10 @@ fn face_driver_context_occupancy_and_flush_and_clear() {
         ),
         StreamEvent::StepUpdate {
             is_tool: true,
+            tool_sig: Some(ToolStepSig {
+                name: "run_command".into(),
+                info_canonical: Some(r#"{"cmd":"cargo test"}"#.into()),
+            }),
             usage: Some((750, 500, 200, 50)),
         }
     );
@@ -1158,6 +1176,7 @@ fn face_driver_bwrap_sandbox_and_fake_agy_gate_integration() {
         agy_program: "agy".into(),
         path_env: SANDBOX_PATH.into(),
         has_forge_token: false,
+        node_root: None,
     };
     let argv = bwrap_args(&spec);
     let pos = |needle: &str| argv.iter().position(|a| a == needle);
@@ -1925,6 +1944,7 @@ fn face_driver_resume_failure_ladder_and_flush_failure_bounds() {
             &mut child_slot,
             &mut cache_fail,
             false,
+            false,
             &stop_never
         )
         .unwrap()
@@ -1963,6 +1983,7 @@ fn bwrap_spawner_writes_stdin_closes_eof_and_signals_process_group() {
         agy_program: "agy".into(),
         path_env: SANDBOX_PATH.into(),
         has_forge_token: false,
+        node_root: None,
     };
     let spawner = BwrapSpawner::new(&script);
     let mut child = spawner.spawn(&spec).unwrap();
@@ -2478,6 +2499,7 @@ fn face_driver_bwrap_args_derives_socket_name_and_dir_from_socket_path() {
         agy_program: "agy".into(),
         path_env: SANDBOX_PATH.into(),
         has_forge_token: false,
+        node_root: None,
     };
     let argv = bwrap_args(&custom_spec);
     assert!(
@@ -2624,6 +2646,7 @@ fn mod_mode_bwrap_args_isolates_huginn_and_mounts_single_mind_chat_binary() {
         agy_program: "agy".into(),
         path_env: SANDBOX_MOD_PATH.into(),
         has_forge_token: false,
+        node_root: None,
     };
     let argv = bwrap_args(&spec);
     assert!(
@@ -3480,6 +3503,7 @@ fn persona_hooks_json_written_0600_and_mod_mode_omits_hooks_and_toolchains() {
         agy_program: "agy".into(),
         path_env: SANDBOX_MOD_PATH.into(),
         has_forge_token: false,
+        node_root: None,
     };
     let mod_argv = bwrap_args(&mod_spec);
     assert!(!mod_argv.iter().any(|a| {
@@ -3514,13 +3538,27 @@ fn persona_hooks_json_written_0600_and_mod_mode_omits_hooks_and_toolchains() {
 
 #[test]
 fn continuous_prompt_and_operational_rules_wire_agency_and_own_self_sessions() {
-    let prompt = format_continuous_turn_prompt(&Slug("nibu".into()), 1_767_100_000_000);
+    let prompt = format_continuous_turn_prompt(&Slug("nibu".into()), 1_767_100_000_000, None);
     assert!(prompt.contains("Matrix inbox is already empty"), "{prompt}");
     assert!(prompt.contains("Do NOT run `mind-chat pending`"), "{prompt}");
+    assert!(!prompt.contains("check `huginn activity` or `mind-chat tail`"), "{prompt}");
+    assert!(prompt.contains("repeat `huginn activity` / status polling commands in a loop"), "{prompt}");
+    assert!(prompt.contains("zero tool calls"), "{prompt}");
     assert!(!prompt.to_lowercase().contains("pause briefly"), "{prompt}");
     assert!(!prompt.to_lowercase().contains("backoff"), "{prompt}");
     assert!(prompt.contains("own Way"), "{prompt}");
     assert!(prompt.contains("your own registered Self sessions"), "{prompt}");
+    assert!(!prompt.contains("HARNESS SPIN NOTICE"), "{prompt}");
+
+    let noticed = format_continuous_turn_prompt(
+        &Slug("nibu".into()),
+        1_767_100_000_000,
+        Some((3, "run_command:{\"command\":\"huginn activity\"}")),
+    );
+    assert!(noticed.contains("HARNESS SPIN NOTICE"), "{noticed}");
+    assert!(noticed.contains("last 3 self-directed turns"), "{noticed}");
+    assert!(noticed.contains("run_command:{\"command\":\"huginn activity\"}"), "{noticed}");
+    assert!(noticed.contains("zero tool calls"), "{noticed}");
     assert!(
         OPERATIONAL_RULES_TAIL.contains("which of your own Self sessions are registered"),
         "{OPERATIONAL_RULES_TAIL}"
@@ -3541,7 +3579,7 @@ fn continuous_prompt_and_operational_rules_wire_agency_and_own_self_sessions() {
 
 #[test]
 fn continuous_mode_runs_self_directed_turn_respects_cooldown_and_wakes_immediately_on_matrix_or_notice() {
-    assert_eq!(DEFAULT_CONTINUOUS_DAILY_TURN_CAP, 1_000);
+    assert_eq!(DEFAULT_CONTINUOUS_DAILY_TURN_CAP, 3_000);
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config(dir.path());
     cfg.continuous = true;
@@ -4240,8 +4278,8 @@ fn continuous_mode_applies_exponential_backoff_and_daily_fuse_on_failures() {
     assert_eq!(continuous_backoff_s(20, 2), 40);
     assert_eq!(continuous_backoff_s(20, 3), 80);
     assert_eq!(continuous_backoff_s(20, 4), 160);
-    assert_eq!(continuous_backoff_s(20, 5), 300);
-    assert_eq!(continuous_backoff_s(20, 10), 300);
+    assert_eq!(continuous_backoff_s(20, 5), 240);
+    assert_eq!(continuous_backoff_s(20, 10), 240);
 
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config(dir.path());
@@ -4418,33 +4456,33 @@ fn continuous_mode_applies_adaptive_idle_backoff_and_resets_on_tool_wake_or_stag
     // Turn 2 @ 20s (1 cooldown poll + 1 start poll): zero-tool SelfDirected -> 40s cooldown.
     // Turn 3 @ 60s (2 cooldown polls + 1 start poll): zero-tool SelfDirected -> 80s cooldown.
     // Turn 4 @ 140s (4 cooldown polls + 1 start poll): zero-tool SelfDirected -> 160s cooldown.
-    // Turn 5 @ 300s (8 cooldown polls + 1 start poll): zero-tool SelfDirected -> 300s cooldown.
-    // Turn 6 @ 600s (15 cooldown polls + 1 start poll): zero-tool SelfDirected -> 300s cooldown (cap).
-    // Turn 7 @ 900s (15 cooldown polls + 1 start poll): tool-calling SelfDirected -> resets idle_streak=0 -> 20s cooldown!
-    // Turn 8 @ 920s (1 cooldown poll + 1 start poll): zero-tool SelfDirected -> 20s cooldown.
-    // Turn 9 @ 940s (1 cooldown poll + 1 start poll): zero-tool SelfDirected -> 40s cooldown.
-    // Turn 10 @ 960s (1 cooldown poll + Matrix wakeup): Matrix wakes immediately at 960s (breaking 40s backoff) -> 20s cooldown!
-    // Turn 11 @ 980s (1 cooldown poll + 1 start poll): zero-tool SelfDirected -> 20s cooldown.
-    // Turn 12 @ 1000s (1 cooldown poll + 1 start poll): zero-tool SelfDirected -> 40s cooldown.
-    // Turn 13 @ 1020s (1 cooldown poll + FaceNotice at t=1020s): FaceNotice breaks 40s backoff immediately -> 20s cooldown!
-    // Turn 14 @ 1040s (1 cooldown poll + 1 start poll): mid-turn Matrix stages $idle-staged-2 at +20s -> had_undelivered_staged=true -> 0s cooldown!
-    // Turn 15 @ 1060s (immediate start poll): consumes $idle-staged-2!
+    // Turn 5 @ 300s (8 cooldown polls + 1 start poll): zero-tool SelfDirected -> 240s cooldown.
+    // Turn 6 @ 540s (12 cooldown polls + 1 start poll): zero-tool SelfDirected -> 240s cooldown (cap).
+    // Turn 7 @ 780s (12 cooldown polls + 1 start poll): tool-calling SelfDirected -> resets idle_streak=0 -> 20s cooldown!
+    // Turn 8 @ 800s (1 cooldown poll + 1 start poll): zero-tool SelfDirected -> 20s cooldown.
+    // Turn 9 @ 820s (1 cooldown poll + 1 start poll): zero-tool SelfDirected -> 40s cooldown.
+    // Turn 10 @ 840s (1 cooldown poll + Matrix wakeup): Matrix wakes immediately at 840s (breaking 40s backoff) -> 20s cooldown!
+    // Turn 11 @ 860s (1 cooldown poll + 1 start poll): zero-tool SelfDirected -> 20s cooldown.
+    // Turn 12 @ 880s (1 cooldown poll + 1 start poll): zero-tool SelfDirected -> 40s cooldown.
+    // Turn 13 @ 900s (1 cooldown poll + FaceNotice at t=900s): FaceNotice breaks 40s backoff immediately -> 20s cooldown!
+    // Turn 14 @ 920s (1 cooldown poll + 1 start poll): mid-turn Matrix stages $idle-staged-2 at +20s -> had_undelivered_staged=true -> 0s cooldown!
+    // Turn 15 @ 940s (immediate start poll): consumes $idle-staged-2!
     let empty = || ChatPending { persona: "nibu".into(), deliveries: vec![], tail: None, tail_gaps: vec![] };
     let empty_polls_before_matrix =
-        1 + (1 + 1) + (2 + 1) + (4 + 1) + (8 + 1) + (15 + 1) + (15 + 1) + (1 + 1) + (1 + 1) + 1;
+        1 + (1 + 1) + (2 + 1) + (4 + 1) + (8 + 1) + (12 + 1) + (12 + 1) + (1 + 1) + (1 + 1) + 1;
     for _ in 0..empty_polls_before_matrix {
         chat_handle.push_pending(empty());
     }
     chat_handle.push_pending(ChatPending {
         persona: "nibu".into(),
-        deliveries: vec![delivery(1, "#swarm:gamecult.org", "$idle-wake-1", "@meta:gamecult.org", t0_ms + 960_000, "wake from idle", Some(Basis::Tag))],
+        deliveries: vec![delivery(1, "#swarm:gamecult.org", "$idle-wake-1", "@meta:gamecult.org", t0_ms + 840_000, "wake from idle", Some(Basis::Tag))],
         tail: None,
         tail_gaps: vec![],
     });
     for _ in 0..((1 + 1) + (1 + 1) + (1 + 1) + (1 + 1)) {
         chat_handle.push_pending(empty());
     }
-    let m_late = delivery(2, "#swarm:gamecult.org", "$idle-staged-2", "@meta:gamecult.org", t0_ms + 1_040_000, "staged mid-turn", Some(Basis::Tag));
+    let m_late = delivery(2, "#swarm:gamecult.org", "$idle-staged-2", "@meta:gamecult.org", t0_ms + 920_000, "staged mid-turn", Some(Basis::Tag));
     chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![m_late.clone()], tail: None, tail_gaps: vec![] });
     chat_handle.push_pending(ChatPending { persona: "nibu".into(), deliveries: vec![m_late], tail: None, tail_gaps: vec![] });
 
@@ -4530,7 +4568,7 @@ fn continuous_mode_applies_adaptive_idle_backoff_and_resets_on_tool_wake_or_stag
         fn pending_face_notices(&self) -> Result<Vec<FaceNotice>> {
             let elapsed = self.clock.now().timestamp() - self.t0_s;
             let mut sent = self.sent.lock().unwrap();
-            if elapsed == 1020 && !*sent {
+            if elapsed == 900 && !*sent {
                 *sent = true;
                 let _ = self.inner.queue_face_notice("fn-idle-break", Some("#swarm:gamecult.org"), vec![], "Notice breaks idle backoff");
             }
@@ -4559,17 +4597,17 @@ fn continuous_mode_applies_adaptive_idle_backoff_and_resets_on_tool_wake_or_stag
             20,   // Turn 2 (idle -> 40s)
             60,   // Turn 3 (idle -> 80s)
             140,  // Turn 4 (idle -> 160s)
-            300,  // Turn 5 (idle -> 300s)
-            600,  // Turn 6 (idle -> 300s cap)
-            900,  // Turn 7 (tool call -> resets idle_streak=0 -> 20s)
-            920,  // Turn 8 (idle -> 20s)
-            940,  // Turn 9 (idle -> 40s)
-            960,  // Turn 10 (Matrix wakes during 40s backoff -> resets idle_streak=0 -> 20s)
-            980,  // Turn 11 (idle -> 20s)
-            1000, // Turn 12 (idle -> 40s)
-            1020, // Turn 13 (FaceNotice wakes during 40s backoff -> resets idle_streak=0 -> 20s)
-            1040, // Turn 14 (stages $idle-staged-2 mid-turn at +20s -> 0s cooldown)
-            1060, // Turn 15 (runs immediately after Turn 14 ends at 1060s)
+            300,  // Turn 5 (idle -> 240s)
+            540,  // Turn 6 (idle -> 240s cap)
+            780,  // Turn 7 (tool call -> resets idle_streak=0 -> 20s)
+            800,  // Turn 8 (idle -> 20s)
+            820,  // Turn 9 (idle -> 40s)
+            840,  // Turn 10 (Matrix wakes during 40s backoff -> resets idle_streak=0 -> 20s)
+            860,  // Turn 11 (idle -> 20s)
+            880,  // Turn 12 (idle -> 40s)
+            900,  // Turn 13 (FaceNotice wakes during 40s backoff -> resets idle_streak=0 -> 20s)
+            920,  // Turn 14 (stages $idle-staged-2 mid-turn at +20s -> 0s cooldown)
+            940,  // Turn 15 (runs immediately after Turn 14 ends at 940s)
         ]
     );
 }
@@ -4791,6 +4829,7 @@ fn bwrap_args_and_run_wire_forge_env_for_persona_only() {
         agy_program: "agy".into(),
         path_env: SANDBOX_PATH.into(),
         has_forge_token: false,
+        node_root: None,
     };
     let no_tok_argv = bwrap_args(&persona_no_tok);
     assert!(
@@ -5191,4 +5230,570 @@ fn minds_room_allows_addressed_by_mind_wake_after_backstop_and_does_not_taint_ot
     assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
     assert_eq!(seed.calls.get(), 1);
     assert_eq!(chat_handle.acks(), vec![cap + 1]);
+}
+
+#[test]
+fn parse_stream_line_extracts_canonical_tool_sig_and_strips_volatile_keys() {
+    let line_a = r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"command":"huginn activity --after 132115","z":1,"a":2,"duration_seconds":0.42,"Call_Id":"c1","step_index":4,"meta":{"timestamp":"2026-12-30T00:00:00Z","cwd":"/work","pid":123}},"subagent_info":null,"usage":null}}"#;
+    let line_b = r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"a":2,"meta":{"cwd":"/work","latency_ms":99,"task_id":"t1"},"command":"huginn activity --after 132115","z":1,"duration_ms":420,"elapsed_ms":10,"elapsed_seconds":0.01,"id":"x","command_id":"y","timestamp_ms":1,"started_at":"s","finished_at":"f","created_at":"c","updated_at":"u","conversation_id":"cid","process_id":9},"subagent_info":null,"usage":null}}"#;
+    let line_diff = r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"command":"huginn activity --after 132116","a":2,"z":1},"subagent_info":null,"usage":null}}"#;
+
+    let ev_a = parse_stream_line(line_a);
+    let ev_b = parse_stream_line(line_b);
+    let ev_diff = parse_stream_line(line_diff);
+    assert_eq!(ev_a, ev_b);
+    assert_ne!(ev_a, ev_diff);
+    assert_eq!(
+        ev_a,
+        StreamEvent::StepUpdate {
+            is_tool: true,
+            tool_sig: Some(ToolStepSig {
+                name: "run_command".into(),
+                info_canonical: Some(
+                    r#"{"a":2,"command":"huginn activity --after 132115","meta":{"cwd":"/work"},"z":1}"#.into()
+                ),
+            }),
+            usage: None,
+        }
+    );
+
+    // Empty / all-volatile / null tool_info collapses to None; empty tool_name falls back to step_type.
+    for info_json in [
+        r#"null"#,
+        r#""""#,
+        r#"{}"#,
+        r#"[]"#,
+        r#"{"duration_ms":5,"call_id":"c1","timestamp":123}"#,
+    ] {
+        let raw = format!(
+            r#"{{"event":"step_update","step_update":{{"state":"DONE","step_type":"tool","tool_name":"","tool_info":{info_json},"subagent_info":null,"usage":null}}}}"#
+        );
+        assert_eq!(
+            parse_stream_line(&raw),
+            StreamEvent::StepUpdate {
+                is_tool: true,
+                tool_sig: Some(ToolStepSig {
+                    name: "tool".into(),
+                    info_canonical: None,
+                }),
+                usage: None,
+            },
+            "info_json={info_json}"
+        );
+    }
+}
+
+#[test]
+fn spin_preview_sanitizes_control_chars_and_truncates_on_char_boundary() {
+    let sigs = vec![ToolStepSig {
+        name: "run_command".into(),
+        info_canonical: Some(format!("line1\nline2\t\r{}", "é".repeat(130))),
+    }];
+    let preview = format_spin_preview(&sigs);
+    assert!(!preview.chars().any(|c| c.is_control()), "{preview:?}");
+    assert!(preview.contains("line1 line2  "), "{preview:?}");
+    assert!(preview.chars().count() <= 120, "len={}: {preview}", preview.chars().count());
+    assert!(preview.ends_with("..."), "{preview}");
+}
+
+#[test]
+fn continuous_distinct_tool_turns_stay_at_base_cooldown_without_spin_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.continuous = true;
+    cfg.continuous_cooldown_s = 20;
+    cfg.poll_s = 20;
+    cfg.daily_turn_cap = 10;
+
+    let t0_s = 1_768_100_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+    let (chat, chat_handle) = MockChat::new();
+    for _ in 0..7 {
+        chat_handle.push_pending(ChatPending {
+            persona: "nibu".into(),
+            deliveries: vec![],
+            tail: None,
+            tail_gaps: vec![],
+        });
+    }
+    let clock = SharedClock::at(t0_s);
+    let engine = Arc::new(Mutex::new(Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap()));
+    let stop = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
+
+    let turn_times = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    struct DistinctChild {
+        clock: SharedClock,
+        t0_s: i64,
+        times: Arc<Mutex<Vec<i64>>>,
+        prompts: Arc<Mutex<Vec<String>>>,
+        steps: VecDeque<ChildRead>,
+    }
+    impl AgyChild for DistinctChild {
+        fn write_line(&mut self, line: &str) -> Result<()> {
+            self.times.lock().unwrap().push(self.clock.now().timestamp() - self.t0_s);
+            let v: Value = serde_json::from_str(line)?;
+            self.prompts
+                .lock()
+                .unwrap()
+                .push(v["message"]["content"].as_str().unwrap().to_string());
+            Ok(())
+        }
+        fn close_input(&mut self) {}
+        fn next(&mut self, _: Duration) -> ChildRead {
+            self.steps.pop_front().unwrap_or(ChildRead::Timeout)
+        }
+        fn stop(&mut self, _: ChildStop) -> bool {
+            true
+        }
+    }
+    struct OneSpawner(RefCell<Option<Box<dyn AgyChild>>>);
+    impl AgySpawner for OneSpawner {
+        fn spawn(&self, _: &SandboxSpec) -> Result<Box<dyn AgyChild>> {
+            Ok(self.0.borrow_mut().take().expect("one child"))
+        }
+    }
+    let steps = VecDeque::from([
+        ChildRead::Line(r#"{"event":"init","conversation_id":"cid-distinct"}"#.into()),
+        ChildRead::Line(r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"command":"huginn activity --after 1"},"usage":{"input_tokens":100,"cache_read_tokens":1000,"output_tokens":15}}}"#.into()),
+        ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
+        ChildRead::Line(r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"command":"huginn activity --after 2"},"usage":{"input_tokens":120,"cache_read_tokens":1000,"output_tokens":15}}}"#.into()),
+        ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
+        ChildRead::Line(r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"command":"cargo test -p mind-body"},"usage":{"input_tokens":140,"cache_read_tokens":1000,"output_tokens":15}}}"#.into()),
+        ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
+    ]);
+    let spawner = OneSpawner(RefCell::new(Some(Box::new(DistinctChild {
+        clock: clock.clone(),
+        t0_s,
+        times: Arc::clone(&turn_times),
+        prompts: Arc::clone(&prompts),
+        steps,
+    }))));
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED-DISTINCT");
+    let organs = Organs { engine: &engine, mind: None, brake: &brake, seed: &seed, spawner: &spawner, clock: &clock };
+
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    assert_eq!(*turn_times.lock().unwrap(), vec![0, 20, 40]);
+    for p in prompts.lock().unwrap().iter() {
+        assert!(!p.contains("HARNESS SPIN NOTICE"), "{p}");
+    }
+}
+
+#[test]
+fn continuous_spin_loop_backs_off_injects_notice_trips_breaker_and_resumes_on_external_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.continuous = true;
+    cfg.continuous_cooldown_s = 20;
+    cfg.poll_s = 20;
+    cfg.daily_turn_cap = 30;
+    cfg.flush_ceiling = 155_000;
+
+    let t0_s = 1_768_200_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+    let (chat, chat_handle) = MockChat::new();
+    let empty = || ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![],
+        tail: None,
+        tail_gaps: vec![],
+    };
+    // Turn 1 @ 0s (1 poll) -> 20s cooldown
+    // Turn 2 @ 20s (1 cooldown + 1 start) -> Spin 1 -> 20s backoff
+    // Turn 3 @ 40s (1 cooldown + 1 start) -> Spin 2 -> 40s backoff
+    // Turn 4 @ 80s (2 cooldown + 1 start) -> Spin 3 -> 80s backoff
+    // Turn 5 @ 160s (4 cooldown + 1 start) -> Spin 4 (SPIN_BREAKER_LIMIT) -> FLUSH + pause!
+    // Next 3 empty polls @ 160s, 180s, 200s -> must NOT launch Turn 6!
+    for _ in 0..(1 + 2 + 2 + 3 + 5 + 3) {
+        chat_handle.push_pending(empty());
+    }
+    // External Matrix wake @ 220s breaks spin_paused_day!
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![delivery(
+            1,
+            "#swarm:gamecult.org",
+            "$spin-wake-1",
+            "@meta:gamecult.org",
+            t0_ms + 220_000,
+            "nibu wake up",
+            Some(Basis::Tag),
+        )],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    // Cooldown poll @ 220s + start poll @ 240s -> fresh SelfDirected turn resumes cleanly!
+    for _ in 0..2 {
+        chat_handle.push_pending(empty());
+    }
+
+    let clock = SharedClock::at(t0_s);
+    let engine = Arc::new(Mutex::new(Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap()));
+    let stop = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
+
+    let turn_times = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    struct SpinChild {
+        clock: SharedClock,
+        t0_s: i64,
+        times: Arc<Mutex<Vec<i64>>>,
+        prompts: Arc<Mutex<Vec<String>>>,
+        steps: VecDeque<ChildRead>,
+    }
+    impl AgyChild for SpinChild {
+        fn write_line(&mut self, line: &str) -> Result<()> {
+            self.times.lock().unwrap().push(self.clock.now().timestamp() - self.t0_s);
+            let v: Value = serde_json::from_str(line)?;
+            self.prompts
+                .lock()
+                .unwrap()
+                .push(v["message"]["content"].as_str().unwrap().to_string());
+            Ok(())
+        }
+        fn close_input(&mut self) {}
+        fn next(&mut self, _: Duration) -> ChildRead {
+            self.steps.pop_front().unwrap_or(ChildRead::Timeout)
+        }
+        fn stop(&mut self, _: ChildStop) -> bool {
+            true
+        }
+    }
+
+    // Child 1 handles Turns 1..5 + the forced FLUSH_PROMPT turn after Turn 5.
+    let mut c1_steps = VecDeque::new();
+    c1_steps.push_back(ChildRead::Line(r#"{"event":"init","conversation_id":"cid-spin-1"}"#.into()));
+    for i in 1..=5 {
+        let step_line = format!(
+            r#"{{"event":"step_update","step_update":{{"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{{"command":"huginn activity --after 132115","call_id":"call-{i}","duration_seconds":0.{i}}},"usage":{{"input_tokens":500,"cache_read_tokens":1000,"output_tokens":20}}}}}}"#
+        );
+        c1_steps.push_back(ChildRead::Line(step_line));
+        c1_steps.push_back(ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()));
+    }
+    // Forced FLUSH_PROMPT after 5th identical turn:
+    c1_steps.push_back(ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()));
+
+    // Child 2 is spawned ONLY after external Matrix wake breaks the spin pause.
+    let c2_steps = VecDeque::from([
+        ChildRead::Line(r#"{"event":"init","conversation_id":"cid-after-wake"}"#.into()),
+        ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
+        ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
+    ]);
+
+    let spawner_children = RefCell::new(VecDeque::from([
+        SpinChild {
+            clock: clock.clone(),
+            t0_s,
+            times: Arc::clone(&turn_times),
+            prompts: Arc::clone(&prompts),
+            steps: c1_steps,
+        },
+        SpinChild {
+            clock: clock.clone(),
+            t0_s,
+            times: Arc::clone(&turn_times),
+            prompts: Arc::clone(&prompts),
+            steps: c2_steps,
+        },
+    ]));
+    struct SeqSpinSpawner {
+        children: RefCell<VecDeque<SpinChild>>,
+        specs: RefCell<Vec<SandboxSpec>>,
+    }
+    impl AgySpawner for SeqSpinSpawner {
+        fn spawn(&self, spec: &SandboxSpec) -> Result<Box<dyn AgyChild>> {
+            self.specs.borrow_mut().push(spec.clone());
+            Ok(Box::new(self.children.borrow_mut().pop_front().expect("expected child")))
+        }
+    }
+    let spawner = SeqSpinSpawner {
+        children: spawner_children,
+        specs: RefCell::new(Vec::new()),
+    };
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED-SPIN");
+    let organs = Organs { engine: &engine, mind: None, brake: &brake, seed: &seed, spawner: &spawner, clock: &clock };
+
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+
+    let times = turn_times.lock().unwrap().clone();
+    // 0, 20, 40, 80, 160 (5 identical turns) + 160 (FLUSH_PROMPT) + 220 (Matrix wake) + 240 (resumed SelfDirected)
+    assert_eq!(times, vec![0, 20, 40, 80, 160, 160, 220, 240]);
+    let prompts_guard = prompts.lock().unwrap();
+    assert_eq!(prompts_guard.len(), 8);
+    assert!(!prompts_guard[0].contains("HARNESS SPIN NOTICE"));
+    assert!(!prompts_guard[1].contains("HARNESS SPIN NOTICE"));
+    assert!(prompts_guard[2].contains("last 2 self-directed turns"), "{}", prompts_guard[2]);
+    assert!(prompts_guard[2].contains("huginn activity --after 132115"), "{}", prompts_guard[2]);
+    assert!(prompts_guard[3].contains("last 3 self-directed turns"), "{}", prompts_guard[3]);
+    assert!(prompts_guard[4].contains("last 4 self-directed turns"), "{}", prompts_guard[4]);
+    assert_eq!(prompts_guard[5], FLUSH_PROMPT);
+    assert!(prompts_guard[6].contains("nibu wake up"), "{}", prompts_guard[6]);
+    assert!(!prompts_guard[7].contains("HARNESS SPIN NOTICE"), "{}", prompts_guard[7]);
+
+    // Child 2 started fresh (conversation_id == None because forced flush cleared cid-spin-1), reseeded once on Child 1 and once on Child 2.
+    let specs = spawner.specs.borrow();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0].conversation_id, None);
+    assert_eq!(specs[1].conversation_id, None);
+    assert_eq!(seed.calls.get(), 2);
+    assert_eq!(chat_handle.acks(), vec![1]);
+}
+
+#[test]
+fn continuous_spin_fallback_matches_1tool_null_info_and_rejects_false_positives() {
+    let mk_fp = |calls: u32, name: &str, info: Option<&str>, out: Option<u64>, delta: i64| SpinFingerprint {
+        tool_calls: calls,
+        tool_sigs: (0..calls)
+            .map(|_| ToolStepSig {
+                name: name.to_string(),
+                info_canonical: info.map(str::to_string),
+            })
+            .collect(),
+        output_tokens: out,
+        context_delta: delta,
+    };
+
+    // Fallback matches 1-tool null info with output <= 40 and |context_delta_diff| <= 32.
+    let base = mk_fp(1, "run_command", None, Some(25), 100);
+    assert!(spin_matches(&base, &mk_fp(1, "run_command", None, Some(40), 132)));
+    assert!(spin_matches(&base, &mk_fp(1, "run_command", None, Some(0), 68)));
+
+    // False-positive guards:
+    assert!(!spin_matches(&base, &mk_fp(1, "run_command", None, Some(41), 100)));
+    assert!(!spin_matches(&base, &mk_fp(1, "run_command", None, None, 100)));
+    assert!(!spin_matches(&base, &mk_fp(1, "run_command", None, Some(25), 133)));
+    assert!(!spin_matches(&base, &mk_fp(1, "run_command", None, Some(25), -1)));
+    assert!(!spin_matches(&base, &mk_fp(1, "read_file", None, Some(25), 100)));
+    assert!(!spin_matches(&mk_fp(2, "run_command", None, Some(25), 100), &mk_fp(2, "run_command", None, Some(25), 100)));
+
+    // Primary mismatch must NOT fall through to fallback even when output <= 40 and delta matches!
+    assert!(!spin_matches(
+        &mk_fp(1, "run_command", Some(r#"{"cmd":"ls"}"#), Some(20), 100),
+        &mk_fp(1, "run_command", Some(r#"{"cmd":"pwd"}"#), Some(20), 100),
+    ));
+    // Mixed info_canonical (Some vs None) must not match.
+    assert!(!spin_matches(
+        &mk_fp(1, "run_command", Some(r#"{"cmd":"ls"}"#), Some(20), 100),
+        &base,
+    ));
+
+    // End-to-end verification of fallback spin breaker + UTC day rollover auto-resume.
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.continuous = true;
+    cfg.continuous_cooldown_s = 20;
+    cfg.poll_s = 20;
+    cfg.daily_turn_cap = 20;
+
+    // 23:55:00 UTC on 2026-12-30
+    let t0_s = 1_798_674_900_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+    let (chat, chat_handle) = MockChat::new();
+    let empty = || ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![],
+        tail: None,
+        tail_gaps: vec![],
+    };
+    // 5 identical fallback turns (13 polls) + 2 empty paused polls (15 total).
+    // Poll 16 hits empty MockChat -> on_empty(1) jumps across UTC midnight -> Turn 6 runs!
+    // Poll 17 hits empty MockChat -> on_empty(2) stops loop.
+    for _ in 0..(1 + 2 + 2 + 3 + 5 + 2) {
+        chat_handle.push_pending(empty());
+    }
+
+    let clock = SharedClock::at(t0_s);
+    let engine = Arc::new(Mutex::new(Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let clock_for_poll = clock.clone();
+    let stop_for_poll = Arc::clone(&stop);
+    *chat_handle.on_empty.lock().unwrap() = Some(Box::new(move |n| {
+        if n == 1 {
+            clock_for_poll.advance_s(600);
+        } else if n >= 2 {
+            stop_for_poll.store(true, Ordering::Release);
+        }
+    }));
+
+    let turn_times = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    struct FallbackChild {
+        clock: SharedClock,
+        t0_s: i64,
+        times: Arc<Mutex<Vec<i64>>>,
+        prompts: Arc<Mutex<Vec<String>>>,
+        steps: VecDeque<ChildRead>,
+    }
+    impl AgyChild for FallbackChild {
+        fn write_line(&mut self, line: &str) -> Result<()> {
+            self.times.lock().unwrap().push(self.clock.now().timestamp() - self.t0_s);
+            let v: Value = serde_json::from_str(line)?;
+            self.prompts
+                .lock()
+                .unwrap()
+                .push(v["message"]["content"].as_str().unwrap().to_string());
+            Ok(())
+        }
+        fn close_input(&mut self) {}
+        fn next(&mut self, _: Duration) -> ChildRead {
+            self.steps.pop_front().unwrap_or(ChildRead::Timeout)
+        }
+        fn stop(&mut self, _: ChildStop) -> bool {
+            true
+        }
+    }
+
+    let mut c1_steps = VecDeque::new();
+    c1_steps.push_back(ChildRead::Line(r#"{"event":"init","conversation_id":"cid-fb-1"}"#.into()));
+    for i in 1..=5_u64 {
+        let input = 1000 + i * 50;
+        let line = format!(
+            r#"{{"event":"step_update","step_update":{{"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":null,"usage":{{"input_tokens":{input},"cache_read_tokens":0,"output_tokens":20}}}}}}"#
+        );
+        c1_steps.push_back(ChildRead::Line(line));
+        c1_steps.push_back(ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()));
+    }
+    c1_steps.push_back(ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()));
+
+    let c2_steps = VecDeque::from([
+        ChildRead::Line(r#"{"event":"init","conversation_id":"cid-fb-nextday"}"#.into()),
+        ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
+    ]);
+
+    struct TwoSpawner(RefCell<VecDeque<FallbackChild>>);
+    impl AgySpawner for TwoSpawner {
+        fn spawn(&self, _: &SandboxSpec) -> Result<Box<dyn AgyChild>> {
+            Ok(Box::new(self.0.borrow_mut().pop_front().expect("child")))
+        }
+    }
+    let spawner = TwoSpawner(RefCell::new(VecDeque::from([
+        FallbackChild {
+            clock: clock.clone(),
+            t0_s,
+            times: Arc::clone(&turn_times),
+            prompts: Arc::clone(&prompts),
+            steps: c1_steps,
+        },
+        FallbackChild {
+            clock: clock.clone(),
+            t0_s,
+            times: Arc::clone(&turn_times),
+            prompts: Arc::clone(&prompts),
+            steps: c2_steps,
+        },
+    ])));
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED-FB");
+    let organs = Organs { engine: &engine, mind: None, brake: &brake, seed: &seed, spawner: &spawner, clock: &clock };
+
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    // 5 identical fallback turns + FLUSH_PROMPT @ 160s + 1 resumed SelfDirected turn after UTC midnight @ 800s!
+    assert_eq!(*turn_times.lock().unwrap(), vec![0, 20, 40, 80, 160, 160, 800]);
+}
+
+#[test]
+fn resolve_opt_node_root_and_bwrap_args_mount_node_for_persona_only() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let opt = dir.path().join("opt");
+        let usr_bin = dir.path().join("usr/bin");
+        let usr_local_bin = dir.path().join("usr/local/bin");
+        let node_bin = opt.join("node-v24.14.1-linux-x64/bin/node");
+        fs::create_dir_all(node_bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(&usr_bin).unwrap();
+        fs::create_dir_all(&usr_local_bin).unwrap();
+        fs::write(&node_bin, b"").unwrap();
+
+        let link_valid = usr_bin.join("node");
+        symlink(&node_bin, &link_valid).unwrap();
+        assert_eq!(
+            resolve_opt_node_root_under(&link_valid, &opt),
+            Some(opt.join("node-v24.14.1-linux-x64"))
+        );
+
+        // Direct file at /opt/node-v24 (no component below /opt/<dir_name>) -> rejected.
+        let direct_file = opt.join("node-v24");
+        fs::write(&direct_file, b"").unwrap();
+        let link_direct = usr_bin.join("node-direct");
+        symlink(&direct_file, &link_direct).unwrap();
+        assert_eq!(resolve_opt_node_root_under(&link_direct, &opt), None);
+
+        // Already-mounted /opt/{gamecult,rust,commons} -> rejected.
+        for excluded in ["gamecult", "rust", "commons"] {
+            let bin = opt.join(excluded).join("bin/node");
+            fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            fs::write(&bin, b"").unwrap();
+            let link = usr_bin.join(format!("node-{excluded}"));
+            symlink(&bin, &link).unwrap();
+            assert_eq!(resolve_opt_node_root_under(&link, &opt), None, "{excluded}");
+        }
+
+        // Non-/opt target -> rejected.
+        let non_opt = usr_local_bin.join("node");
+        fs::write(&non_opt, b"").unwrap();
+        assert_eq!(resolve_opt_node_root_under(&non_opt, &opt), None);
+
+        // Missing binary -> None.
+        assert_eq!(resolve_opt_node_root_under(&usr_bin.join("missing"), &opt), None);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let persona_with_node = SandboxSpec {
+        mode: Mode::Persona,
+        instance: Slug("nibu".into()),
+        huginn_endpoint: None,
+        huginn_session: None,
+        mind_chat_bin: None,
+        model: DEFAULT_MODEL.into(),
+        conversation_id: None,
+        agy_home: dir.path().join("agy-home"),
+        work_dir: dir.path().join("work"),
+        socket_path: dir.path().join("sock/gate.sock"),
+        agy_program: "agy".into(),
+        path_env: SANDBOX_PATH.into(),
+        has_forge_token: false,
+        node_root: Some(PathBuf::from("/opt/node-v24.14.1-linux-x64")),
+    };
+    let persona_argv = bwrap_args(&persona_with_node);
+    assert!(
+        persona_argv.windows(3).any(|w| {
+            w == [
+                "--ro-bind-try",
+                "/opt/node-v24.14.1-linux-x64",
+                "/opt/node-v24.14.1-linux-x64",
+            ]
+        }),
+        "{persona_argv:?}"
+    );
+
+    let persona_without_node = SandboxSpec {
+        node_root: None,
+        ..persona_with_node.clone()
+    };
+    let no_node_argv = bwrap_args(&persona_without_node);
+    assert!(
+        !no_node_argv
+            .iter()
+            .any(|a| a.contains("node-v24.14.1-linux-x64")),
+        "{no_node_argv:?}"
+    );
+
+    // Even if node_root is Some(...) on the struct, Mode::Mod must NEVER emit it.
+    let mod_with_node = SandboxSpec {
+        mode: Mode::Mod,
+        instance: Slug("void".into()),
+        path_env: SANDBOX_MOD_PATH.into(),
+        ..persona_with_node
+    };
+    let mod_argv = bwrap_args(&mod_with_node);
+    assert!(
+        !mod_argv.iter().any(|a| a.contains("node-v24.14.1-linux-x64")),
+        "{mod_argv:?}"
+    );
 }
