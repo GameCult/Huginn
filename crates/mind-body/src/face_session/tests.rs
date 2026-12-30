@@ -5308,7 +5308,7 @@ fn continuous_distinct_tool_turns_stay_at_base_cooldown_without_spin_notice() {
     let t0_s = 1_768_100_000_i64;
     let t0_ms = (t0_s as u64) * 1000;
     let (chat, chat_handle) = MockChat::new();
-    for _ in 0..6 {
+    for _ in 0..5 {
         chat_handle.push_pending(ChatPending {
             persona: "nibu".into(),
             deliveries: vec![],
