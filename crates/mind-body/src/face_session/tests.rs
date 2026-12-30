@@ -6796,7 +6796,8 @@ fn telemetry_emits_on_failed_continuous_turn_rollover_and_rejects_fifo() {
     let pre_turn6_snaps = Arc::new(Mutex::new(Vec::<FaceTelemetrySnapshot>::new()));
     let pre_turn6_cb = Arc::clone(&pre_turn6_snaps);
     let telem_turn6 = telem_path2.clone();
-    struct RollChild(VecDeque<ChildRead>, Option<Box<dyn FnMut(&str)>>);
+    type RollWriteCb = Box<dyn FnMut(&str)>;
+    struct RollChild(VecDeque<ChildRead>, Option<RollWriteCb>);
     impl AgyChild for RollChild {
         fn write_line(&mut self, line: &str) -> Result<()> {
             if let Some(cb) = &mut self.1 {
