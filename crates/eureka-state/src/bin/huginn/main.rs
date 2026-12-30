@@ -399,7 +399,7 @@ enum PersonaCommand {
     },
     /// Render the privacy-stripped public-Matrix session bootstrap prompt; `absent` (exit 1) until the first put.
     Seed,
-    /// Add or retire/resolve/crystallize an anchored thought in thoughtMemory.
+    /// Add, retire/resolve/crystallize, drop, or prune anchored thoughts in thoughtMemory.
     Memory {
         #[command(subcommand)]
         command: persona::MemoryCommand,

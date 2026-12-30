@@ -4846,3 +4846,176 @@ fn huginn_face_inbox_cli_filters_and_json() {
     assert!(inbox_human.out.contains("esc-cross-4") && inbox_human.out.contains("owner=eureka"), "{}", inbox_human.out);
     assert!(!inbox_human.out.contains("esc-closed-2") && !inbox_human.out.contains("self-authored") && !inbox_human.out.contains("hands-owned"), "{}", inbox_human.out);
 }
+
+#[test]
+fn persona_memory_drop_removes_across_pools_and_refuses_missing_atomically() {
+    let (root, daemon) = mind(vec![]);
+    let server = serve(root, daemon);
+    let mut doc = persona(INSTANCE, "2026-10-10T10:00:00Z");
+    doc["thoughtMemory"] = json!({
+        "shortTerm": [
+            { "id": "st-1", "status": "active", "target": { "kind": "self", "id": INSTANCE }, "summary": "ST 1", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T09:00:00Z", "updatedAt": "2026-10-10T09:00:00Z" },
+            { "id": "st-2", "status": "retired", "target": { "kind": "self", "id": INSTANCE }, "summary": "ST 2", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T09:01:00Z", "updatedAt": "2026-10-10T09:01:00Z" }
+        ],
+        "incubation": [
+            { "id": "w-1", "status": "active", "target": { "kind": "self", "id": INSTANCE }, "summary": "W 1", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T09:02:00Z", "updatedAt": "2026-10-10T09:02:00Z" }
+        ],
+        "memories": [
+            { "id": "m-1", "status": "crystallized", "target": { "kind": "self", "id": INSTANCE }, "summary": "M 1", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T09:03:00Z", "updatedAt": "2026-10-10T09:03:00Z" },
+            { "id": "m-2", "status": "crystallized", "target": { "kind": "self", "id": INSTANCE }, "summary": "M 2", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T09:04:00Z", "updatedAt": "2026-10-10T09:04:00Z" }
+        ]
+    });
+    seed_persona(server.addr, &doc);
+
+    // 1. Blank id fails before touching the wire.
+    let blank = at(
+        closed_port(),
+        &["persona", "memory", "drop", "--faculty", "Hands", "--agent", "a", "--session", "s", "   "],
+        None,
+    );
+    assert_eq!(blank.code, 2);
+    assert!(blank.err.starts_with("InvalidInput: "), "{}", blank.err);
+
+    // 2. Single id drop from shortTerm.
+    let single = at(
+        server.addr,
+        &["persona", "memory", "drop", "--faculty", "Hands", "--agent", "a", "--session", "s", "st-1"],
+        None,
+    );
+    assert_eq!(single.code, 0, "{} {}", single.out, single.err);
+    assert!(single.out.starts_with("Committed "), "{}", single.out);
+    assert!(single.out.contains("\nDropped 1\n"), "{}", single.out);
+
+    // 3. Atomic refusal when any requested id is missing: no PersonaPut issued and existing ids stay intact.
+    let current = fetch_persona_json(server.addr);
+    let (spy, seen) = replying(
+        "persona_get",
+        HuginnMindResponse::Persona(Some(PersonaStateView {
+            value: current,
+            updated_at: "2026-10-10T10:00:05Z".into(),
+            receipt_id: "r-spy".into(),
+        })),
+    );
+    let missing = at(
+        spy.addr,
+        &["persona", "memory", "drop", "--faculty", "Hands", "--agent", "a", "--session", "s", "st-2", "nope-id"],
+        None,
+    );
+    assert_eq!(missing.code, 2, "{} {}", missing.out, missing.err);
+    assert!(missing.err.starts_with("InvalidInput: "), "{}", missing.err);
+    assert!(seen.lock().unwrap().iter().all(|req| matches!(req, HuginnMindRequest::PersonaGet { .. })));
+
+    // 4. Multi-id drop across shortTerm, incubation, and memories in one CAS write.
+    let multi = at(
+        server.addr,
+        &["persona", "memory", "drop", "--faculty", "Hands", "--agent", "a", "--session", "s", "st-2", "w-1", "m-1"],
+        None,
+    );
+    assert_eq!(multi.code, 0, "{} {}", multi.out, multi.err);
+    assert!(multi.out.starts_with("Committed "), "{}", multi.out);
+    assert!(multi.out.contains("\nDropped 3\n"), "{}", multi.out);
+
+    let after = fetch_persona_json(server.addr);
+    assert!(after["thoughtMemory"]["shortTerm"].as_array().unwrap().is_empty());
+    assert!(after["thoughtMemory"]["incubation"].as_array().unwrap().is_empty());
+    let mems = after["thoughtMemory"]["memories"].as_array().unwrap();
+    assert_eq!(mems.len(), 1);
+    assert_eq!(mems[0]["id"], "m-2");
+}
+
+#[test]
+fn persona_memory_prune_clears_retired_resolved_trims_short_term_and_skips_noop() {
+    let (root, daemon) = mind(vec![]);
+    let server = serve(root, daemon);
+    let mut doc = persona(INSTANCE, "2026-10-10T10:00:00Z");
+    doc["thoughtMemory"] = json!({
+        "shortTerm": [
+            { "id": "st-new", "status": "active", "target": { "kind": "self", "id": INSTANCE }, "summary": "Newest", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T09:00:00Z", "updatedAt": "2026-10-10T09:30:00Z" },
+            { "id": "st-ret", "status": "retired", "target": { "kind": "self", "id": INSTANCE }, "summary": "Retired", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T09:05:00Z", "updatedAt": "2026-10-10T09:05:00Z" },
+            { "id": "st-old", "status": "active", "target": { "kind": "self", "id": INSTANCE }, "summary": "Oldest", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T09:01:00Z", "updatedAt": "2026-10-10T09:10:00Z" },
+            { "id": "st-res", "status": "resolved", "target": { "kind": "self", "id": INSTANCE }, "summary": "Resolved", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T09:06:00Z", "updatedAt": "2026-10-10T09:06:00Z" },
+            { "id": "st-mid", "status": "active", "target": { "kind": "self", "id": INSTANCE }, "summary": "Middle", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T09:20:00Z", "updatedAt": "2026-10-10T09:20:00Z" }
+        ],
+        "incubation": [
+            { "id": "w-act", "status": "active", "target": { "kind": "self", "id": INSTANCE }, "summary": "W active", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T09:00:00Z", "updatedAt": "2026-10-10T09:00:00Z" },
+            { "id": "w-ret", "status": "retired", "target": { "kind": "self", "id": INSTANCE }, "summary": "W retired", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T09:01:00Z", "updatedAt": "2026-10-10T09:01:00Z" },
+            { "id": "w-res", "status": "resolved", "target": { "kind": "self", "id": INSTANCE }, "summary": "W resolved", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T09:02:00Z", "updatedAt": "2026-10-10T09:02:00Z" }
+        ],
+        "memories": [
+            { "id": "m-cryst", "status": "crystallized", "target": { "kind": "self", "id": INSTANCE }, "summary": "Long-term", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T09:00:00Z", "updatedAt": "2026-10-10T09:00:00Z" },
+            { "id": "m-res", "status": "resolved", "target": { "kind": "self", "id": INSTANCE }, "summary": "Keep memories", "tension": "", "actionImplication": "", "createdAt": "2026-10-10T09:01:00Z", "updatedAt": "2026-10-10T09:01:00Z" }
+        ]
+    });
+    seed_persona(server.addr, &doc);
+
+    // 1. Prune removes retired + resolved from shortTerm & incubation, leaving active + all memories untouched.
+    let pruned = at(
+        server.addr,
+        &["persona", "memory", "prune", "--faculty", "Hands", "--agent", "a", "--session", "s"],
+        None,
+    );
+    assert_eq!(pruned.code, 0, "{} {}", pruned.out, pruned.err);
+    assert!(pruned.out.starts_with("Committed "), "{}", pruned.out);
+    assert!(pruned.out.contains("\nPruned 4 (shortTerm=2, incubation=2)\n"), "{}", pruned.out);
+
+    let mid_doc = fetch_persona_json(server.addr);
+    let st_ids: Vec<&str> = mid_doc["thoughtMemory"]["shortTerm"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
+    assert_eq!(st_ids, vec!["st-new", "st-old", "st-mid"]);
+    let inc_ids: Vec<&str> = mid_doc["thoughtMemory"]["incubation"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
+    assert_eq!(inc_ids, vec!["w-act"]);
+    let mem_ids: Vec<&str> = mid_doc["thoughtMemory"]["memories"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
+    assert_eq!(mem_ids, vec!["m-cryst", "m-res"]);
+
+    // 2. 0-match prune is a clean no-op that skips PersonaPut.
+    let (spy, seen) = replying(
+        "persona_get",
+        HuginnMindResponse::Persona(Some(PersonaStateView {
+            value: mid_doc,
+            updated_at: "2026-10-10T10:00:05Z".into(),
+            receipt_id: "r-noop".into(),
+        })),
+    );
+    let noop = at(
+        spy.addr,
+        &["persona", "memory", "prune", "--faculty", "Hands", "--agent", "a", "--session", "s"],
+        None,
+    );
+    assert_eq!(noop.code, 0, "{} {}", noop.out, noop.err);
+    assert_eq!(noop.out, "Pruned 0\n");
+    assert!(seen.lock().unwrap().iter().all(|req| matches!(req, HuginnMindRequest::PersonaGet { .. })));
+
+    // 3. --keep-short-term 2 trims oldest (st-old) and preserves order of kept entries (st-new, st-mid).
+    let capped = at(
+        server.addr,
+        &["persona", "memory", "prune", "--faculty", "Hands", "--agent", "a", "--session", "s", "--keep-short-term", "2"],
+        None,
+    );
+    assert_eq!(capped.code, 0, "{} {}", capped.out, capped.err);
+    assert!(capped.out.starts_with("Committed "), "{}", capped.out);
+    assert!(capped.out.contains("\nPruned 1 (shortTerm=1, incubation=0)\n"), "{}", capped.out);
+
+    let after = fetch_persona_json(server.addr);
+    let kept_ids: Vec<&str> = after["thoughtMemory"]["shortTerm"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
+    assert_eq!(kept_ids, vec!["st-new", "st-mid"]);
+
+    // 4. PersonaPut TooLarge error includes memory prune/drop recovery hint.
+    let mut huge_doc = after;
+    huge_doc["publicDescription"] = json!("x".repeat(70_000));
+    let (spy_large, _) = replying(
+        "persona_get",
+        HuginnMindResponse::Persona(Some(PersonaStateView {
+            value: huge_doc,
+            updated_at: "2026-10-10T10:00:10Z".into(),
+            receipt_id: "r-large".into(),
+        })),
+    );
+    let too_large = at(
+        spy_large.addr,
+        &["persona", "memory", "add", "--faculty", "Hands", "--agent", "a", "--session", "s", "--summary", "overflow"],
+        None,
+    );
+    assert_eq!(too_large.code, 2, "{} {}", too_large.out, too_large.err);
+    assert!(too_large.err.starts_with("TooLarge: "), "{}", too_large.err);
+    assert!(too_large.err.contains("huginn persona memory prune"), "{}", too_large.err);
+    assert!(too_large.err.contains("huginn persona memory drop"), "{}", too_large.err);
+}

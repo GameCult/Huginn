@@ -11,6 +11,7 @@ use huginn_mind::persona::validate_document;
 use huginn_mind::{
     Faculty, HuginnMindResponse, MindRefusal, PersonaPutOutcome, PipelineProvenance,
 };
+use eureka_state::ClientError;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -79,6 +80,34 @@ pub enum MemoryCommand {
         status: RetireStatus,
         /// The entry id to update.
         id: String,
+    },
+    /// Hard-delete one or more thoughtMemory entries by id across shortTerm, memories, and incubation.
+    Drop {
+        #[arg(long, value_parser = crate::faculty)]
+        faculty: Faculty,
+        /// The writing agent's name.
+        #[arg(long)]
+        agent: String,
+        /// The writing session; else HUGINN_SESSION.
+        #[arg(long)]
+        session: Option<String>,
+        /// Entry id(s) to remove.
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Remove retired/resolved entries from thoughtMemory.{shortTerm,incubation} and optionally cap shortTerm.
+    Prune {
+        #[arg(long, value_parser = crate::faculty)]
+        faculty: Faculty,
+        /// The writing agent's name.
+        #[arg(long)]
+        agent: String,
+        /// The writing session; else HUGINN_SESSION.
+        #[arg(long)]
+        session: Option<String>,
+        /// Keep at most N newest entries in thoughtMemory.shortTerm after removing retired/resolved entries.
+        #[arg(long)]
+        keep_short_term: Option<usize>,
     },
 }
 
@@ -338,6 +367,12 @@ pub fn run(settings: &Settings, command: PersonaCommand) -> Result<u8, Trouble> 
         PersonaCommand::Memory { command: MemoryCommand::Retire { faculty, agent, session, status, id } } => {
             memory_retire(settings, faculty, agent, session, status, id)
         }
+        PersonaCommand::Memory { command: MemoryCommand::Drop { faculty, agent, session, ids } } => {
+            memory_drop(settings, faculty, agent, session, ids)
+        }
+        PersonaCommand::Memory { command: MemoryCommand::Prune { faculty, agent, session, keep_short_term } } => {
+            memory_prune(settings, faculty, agent, session, keep_short_term)
+        }
         PersonaCommand::Bond { command: BondCommand::Update {
             faculty,
             agent,
@@ -432,6 +467,17 @@ fn persona_get(settings: &Settings) -> Result<u8, Trouble> {
     }
 }
 
+fn persona_put_trouble(error: ClientError) -> Trouble {
+    match error {
+        ClientError::TooLarge { bytes, limit } => Trouble::TooLarge {
+            bytes,
+            limit,
+            hint: Some("run `huginn persona memory prune` or `huginn persona memory drop <id>...` to shrink thoughtMemory"),
+        },
+        other => Trouble::from(other),
+    }
+}
+
 fn persona_put(
     settings: &Settings,
     faculty: Faculty,
@@ -448,7 +494,7 @@ fn persona_put(
         return Err(Trouble::invalid("the persona document is one JSON object, the whole gamecult.persona_state.v0"));
     }
     let provenance = PipelineProvenance { faculty, agent: Short(agent), session: Short(session), tool: Short(TOOL.to_string()), imported_from: None };
-    match settings.client()?.persona_put(provenance, state, expected_updated_at).map_err(Trouble::from)? {
+    match settings.client()?.persona_put(provenance, state, expected_updated_at).map_err(persona_put_trouble)? {
         HuginnMindResponse::PersonaPut(PersonaPutOutcome::Committed { receipt_id }) => {
             say(format_args!("Committed {receipt_id}"));
             Ok(0)
@@ -467,12 +513,30 @@ fn stamp_after(now: DateTime<Utc>, stored: Option<&str>) -> DateTime<Utc> {
     floor.map_or(now, |floor| now.max(floor))
 }
 
+enum PersonaMutation {
+    Commit(Option<String>),
+    NoOp(String),
+}
+
 fn mutate_persona(
     settings: &Settings,
     faculty: Faculty,
     agent: String,
     session: Option<String>,
     mut mutator: impl FnMut(&Slug, &mut Value, DateTime<Utc>, &str) -> Result<Option<String>, Trouble>,
+) -> Result<u8, Trouble> {
+    try_mutate_persona(settings, faculty, agent, session, |instance, state, stamp_dt, stamp| {
+        let item_id = mutator(instance, state, stamp_dt, stamp)?;
+        Ok(PersonaMutation::Commit(item_id.map(|id| format!("id {id}"))))
+    })
+}
+
+fn try_mutate_persona(
+    settings: &Settings,
+    faculty: Faculty,
+    agent: String,
+    session: Option<String>,
+    mut mutator: impl FnMut(&Slug, &mut Value, DateTime<Utc>, &str) -> Result<PersonaMutation, Trouble>,
 ) -> Result<u8, Trouble> {
     let session = settings.session(session)?;
     let client = settings.client()?;
@@ -490,7 +554,13 @@ fn mutate_persona(
         let stamp_dt = stamp_after(Utc::now(), Some(&view.updated_at));
         let stamp = stamp_dt.to_rfc3339();
         let mut next = view.value;
-        let item_id = mutator(&instance, &mut next, stamp_dt, &stamp)?;
+        let extra_line = match mutator(&instance, &mut next, stamp_dt, &stamp)? {
+            PersonaMutation::NoOp(message) => {
+                say(message);
+                return Ok(0);
+            }
+            PersonaMutation::Commit(extra_line) => extra_line,
+        };
         next["updatedAt"] = json!(stamp);
         validate_document(&instance, &next)
             .map_err(|refusal| Trouble::invalid(format!("the persona document fails schema validation: {refusal:?}")))?;
@@ -501,11 +571,11 @@ fn mutate_persona(
             tool: Short(TOOL.to_string()),
             imported_from: None,
         };
-        match client.persona_put(provenance, next, Some(view.updated_at)).map_err(Trouble::from)? {
+        match client.persona_put(provenance, next, Some(view.updated_at)).map_err(persona_put_trouble)? {
             HuginnMindResponse::PersonaPut(PersonaPutOutcome::Committed { receipt_id }) => {
                 say(format_args!("Committed {receipt_id}"));
-                if let Some(id) = item_id {
-                    say(format_args!("id {id}"));
+                if let Some(line) = extra_line {
+                    say(line);
                 }
                 return Ok(0);
             }
@@ -811,6 +881,116 @@ fn memory_retire(
             }
         }
         Err(Trouble::invalid(format!("no thoughtMemory entry found with id `{id}`")))
+    })
+}
+
+fn memory_drop(
+    settings: &Settings,
+    faculty: Faculty,
+    agent: String,
+    session: Option<String>,
+    ids: Vec<String>,
+) -> Result<u8, Trouble> {
+    let mut wanted = BTreeSet::new();
+    for raw in ids {
+        wanted.insert(require_non_empty("<id>", &raw)?);
+    }
+    try_mutate_persona(settings, faculty, agent, session, |_instance, state, _stamp_dt, _stamp| {
+        let mut found = BTreeSet::new();
+        for pool in ["shortTerm", "memories", "incubation"] {
+            for entry in array_mut(state, &["thoughtMemory", pool])?.iter() {
+                if let Some(id) = entry.get("id").and_then(Value::as_str)
+                    && wanted.contains(id)
+                {
+                    found.insert(id.to_owned());
+                }
+            }
+        }
+        for id in &wanted {
+            if !found.contains(id) {
+                return Err(Trouble::invalid(format!("no thoughtMemory entry found with id `{id}`")));
+            }
+        }
+        let mut dropped = 0usize;
+        for pool in ["shortTerm", "memories", "incubation"] {
+            let list = array_mut(state, &["thoughtMemory", pool])?;
+            let before = list.len();
+            list.retain(|entry| {
+                !entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| wanted.contains(id))
+            });
+            dropped += before - list.len();
+        }
+        Ok(PersonaMutation::Commit(Some(format!("Dropped {dropped}"))))
+    })
+}
+
+fn is_prunable_status(entry: &Value) -> bool {
+    matches!(
+        entry.get("status").and_then(Value::as_str).map(str::trim),
+        Some("retired" | "resolved")
+    )
+}
+
+fn entry_timestamp(entry: &Value) -> Option<DateTime<Utc>> {
+    for field in ["updatedAt", "createdAt"] {
+        let raw = str_at(entry, &[field]);
+        if !raw.is_empty()
+            && let Ok(dt) = DateTime::parse_from_rfc3339(raw)
+        {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
+    None
+}
+
+fn memory_prune(
+    settings: &Settings,
+    faculty: Faculty,
+    agent: String,
+    session: Option<String>,
+    keep_short_term: Option<usize>,
+) -> Result<u8, Trouble> {
+    try_mutate_persona(settings, faculty, agent, session, |_instance, state, _stamp_dt, _stamp| {
+        let st_removed = {
+            let short_term = array_mut(state, &["thoughtMemory", "shortTerm"])?;
+            let before = short_term.len();
+            short_term.retain(|entry| !is_prunable_status(entry));
+            if let Some(keep) = keep_short_term
+                && short_term.len() > keep
+            {
+                let excess = short_term.len() - keep;
+                let mut order: Vec<(Option<DateTime<Utc>>, usize)> = (0..short_term.len())
+                    .map(|idx| (entry_timestamp(&short_term[idx]), idx))
+                    .collect();
+                order.sort();
+                let drop_indices: BTreeSet<usize> =
+                    order.into_iter().take(excess).map(|(_, idx)| idx).collect();
+                let mut idx = 0usize;
+                short_term.retain(|_| {
+                    let keep_entry = !drop_indices.contains(&idx);
+                    idx += 1;
+                    keep_entry
+                });
+            }
+            before - short_term.len()
+        };
+        let inc_removed = {
+            let incubation = array_mut(state, &["thoughtMemory", "incubation"])?;
+            let before = incubation.len();
+            incubation.retain(|entry| !is_prunable_status(entry));
+            before - incubation.len()
+        };
+        let total = st_removed + inc_removed;
+        if total == 0 {
+            Ok(PersonaMutation::NoOp("Pruned 0".to_owned()))
+        } else {
+            Ok(PersonaMutation::Commit(Some(format!(
+                "Pruned {total} (shortTerm={st_removed}, incubation={inc_removed})"
+            ))))
+        }
     })
 }
 

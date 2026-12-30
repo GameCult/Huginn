@@ -15,7 +15,7 @@ use eureka_state::door::Refusal;
 pub enum Trouble {
     Misconfigured(String),
     InvalidInput(String),
-    TooLarge { bytes: usize, limit: usize },
+    TooLarge { bytes: usize, limit: usize, hint: Option<&'static str> },
     Unavailable(String),
     Rejected(String),
     Unencodable(String),
@@ -66,8 +66,12 @@ impl fmt::Display for Trouble {
             | Self::Internal(detail)
             | Self::Integrity(detail)
             | Self::ReadBackDiffers(detail) => f.write_str(detail),
-            Self::TooLarge { bytes, limit } => {
-                write!(f, "the request encodes to {bytes} bytes and one send carries at most {limit}")
+            Self::TooLarge { bytes, limit, hint } => {
+                write!(f, "the request encodes to {bytes} bytes and one send carries at most {limit}")?;
+                if let Some(hint) = hint {
+                    write!(f, " ({hint})")?;
+                }
+                Ok(())
             }
         }
     }
@@ -78,7 +82,7 @@ impl From<ClientError> for Trouble {
         match error {
             ClientError::Unavailable { endpoint, detail } => Self::Unavailable(format!("rudp://{endpoint}: {detail}")),
             ClientError::Rejected { endpoint, code, detail } => Self::Rejected(format!("rudp://{endpoint}: {code}: {detail}")),
-            ClientError::TooLarge { bytes, limit } => Self::TooLarge { bytes, limit },
+            ClientError::TooLarge { bytes, limit } => Self::TooLarge { bytes, limit, hint: None },
             ClientError::Unencodable { detail } => Self::Unencodable(detail),
         }
     }
