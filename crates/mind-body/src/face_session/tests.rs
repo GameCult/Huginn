@@ -6272,7 +6272,10 @@ fn mod_telemetry_snapshot_formats_sorted_sanitized_and_enforces_safety_guards() 
     assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
     let payload: Value = serde_json::from_str(&writes.lock().unwrap()[0]).unwrap();
     let content = payload["message"]["content"].as_str().unwrap();
-    assert!(content.contains("<<<UNTRUSTED_CHAT_MESSAGES_END>>>\n\n[Mind Activity Snapshot"), "{content}");
+    assert!(
+        content.contains("<<<UNTRUSTED_CHAT_MESSAGES_END>>>\n\n\n[Mind Activity Snapshot"),
+        "{content}"
+    );
     assert!(content.contains("- aqua: turns=0/60"), "{content}");
 }
 
