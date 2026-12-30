@@ -2514,9 +2514,7 @@ pub(crate) fn resolve_opt_node_root_under(node_bin: &Path, opt_root: &Path) -> O
     let Some(Component::Normal(dir_name)) = comps.next() else {
         return None;
     };
-    if comps.next().is_none() {
-        return None;
-    }
+    comps.next()?;
     if dir_name == OsStr::new("gamecult")
         || dir_name == OsStr::new("rust")
         || dir_name == OsStr::new("commons")
