@@ -5227,7 +5227,7 @@ fn persona_intention_prune_clears_terminal_intentions_skips_noop_and_recovers_to
         "summary": "Live intention", "createdAt": "2026-10-10T09:00:00Z", "updatedAt": "2026-10-10T09:00:00Z"
     })];
     let pad = "x".repeat(480);
-    for idx in 0..100 {
+    for idx in 0..60 {
         actions.push(json!({
             "id": format!("i-dead-{idx:03}"),
             "status": "retired",
@@ -5245,7 +5245,7 @@ fn persona_intention_prune_clears_terminal_intentions_skips_noop_and_recovers_to
     let before_bytes = serde_json::to_vec(&near_limit).unwrap().len();
     seed_persona(server2.addr, &near_limit);
 
-    let big_summary = "y".repeat(2_000);
+    let big_summary = "y".repeat(12_000);
     let blocked = at(
         server2.addr,
         &["persona", "intention", "add", "--faculty", "Hands", "--agent", "a", "--session", "s", "--summary", &big_summary],
@@ -5262,7 +5262,7 @@ fn persona_intention_prune_clears_terminal_intentions_skips_noop_and_recovers_to
         None,
     );
     assert_eq!(recovered.code, 0, "{} {}", recovered.out, recovered.err);
-    assert!(recovered.out.contains("\nPruned 100\n"), "{}", recovered.out);
+    assert!(recovered.out.contains("\nPruned 60\n"), "{}", recovered.out);
 
     let shrunk = fetch_persona_json(server2.addr);
     let after_bytes = serde_json::to_vec(&shrunk).unwrap().len();
