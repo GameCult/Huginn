@@ -8,7 +8,6 @@
 //! `swarm.cc` holds legacy units.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -764,6 +763,7 @@ enum WakeBatch {
     },
     SelfDirected {
         prompt: String,
+        injected_notice_bytes: usize,
     },
 }
 
@@ -1022,7 +1022,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                     if let Some(dir) = &config.telemetry_dir
                         && let Some(snap) = format_mod_telemetry_snapshot(dir, now_ms)
                     {
-                        batch_text.push_str("\n\n");
+                        batch_text.push('\n');
                         batch_text.push_str(&snap);
                     }
                     let watched_owned: Vec<ChatDelivery> =
@@ -1084,13 +1084,16 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
 
         if wake_batch.is_some() {
             cooldown_until = None;
-            telemetry.idle_streak = 0;
         } else if config.mode == Mode::Persona && config.continuous {
             let now = organs.clock.now();
             let now_ms = unix_ms(now);
             let today = utc_day(now_ms);
-            if telemetry.spin_paused_day.as_deref() != Some(today.as_str()) {
+            if telemetry.spin_paused_day.as_deref() != Some(today.as_str())
+                && telemetry.spin_paused_day.is_some()
+            {
                 telemetry.spin_paused_day = None;
+                telemetry.last_spin_sig = None;
+                emit_telemetry(&telemetry, config, &session, now_ms);
             }
             if telemetry.spin_paused_day.is_some() {
                 sleep_poll(organs.clock, config.poll_s, stop);
@@ -1131,8 +1134,12 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
             let spin_notice = spin_preview
                 .as_deref()
                 .map(|preview| (telemetry.spin_streak.saturating_add(1), preview));
+            let injected_notice_bytes = spin_notice
+                .map(|(count, preview)| format_spin_notice(count, preview).len())
+                .unwrap_or(0);
             wake_batch = Some(WakeBatch::SelfDirected {
                 prompt: format_continuous_turn_prompt(&config.instance, now_ms, spin_notice),
+                injected_notice_bytes,
             });
         }
 
@@ -1144,7 +1151,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
         let batch_text_ref = match &wake {
             WakeBatch::Matrix { batch_text, .. }
             | WakeBatch::Notices { batch_text, .. }
-            | WakeBatch::SelfDirected { prompt: batch_text } => batch_text.as_str(),
+            | WakeBatch::SelfDirected { prompt: batch_text, .. } => batch_text.as_str(),
         };
 
         let is_fresh = session.conversation_id.is_none();
@@ -1369,10 +1376,13 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                             }
                         }
 
-                        let turn_kind = match &wake {
-                            WakeBatch::Matrix { .. } => "matrix",
-                            WakeBatch::Notices { .. } => "notices",
-                            WakeBatch::SelfDirected { .. } => "self_directed",
+                        let (turn_kind, injected_notice_bytes) = match &wake {
+                            WakeBatch::Matrix { .. } => ("matrix", 0),
+                            WakeBatch::Notices { .. } => ("notices", 0),
+                            WakeBatch::SelfDirected {
+                                injected_notice_bytes,
+                                ..
+                            } => ("self_directed", *injected_notice_bytes),
                         };
                         telemetry.last_turn_kind = turn_kind.to_string();
                         telemetry.last_turn_tools = tool_calls;
@@ -1424,10 +1434,11 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                                     tool_calls,
                                     tool_sigs,
                                     output_tokens,
-                                    context_delta,
+                                    baseline_context_delta: context_delta,
                                 };
-                                if last_self_spin.as_ref().is_some_and(|prev| spin_matches(prev, &fp))
-                                {
+                                if last_self_spin.as_ref().is_some_and(|prev| {
+                                    spin_matches(prev, &fp, injected_notice_bytes)
+                                }) {
                                     telemetry.spin_streak = telemetry.spin_streak.saturating_add(1);
                                     telemetry.idle_streak = telemetry.idle_streak.saturating_add(1);
                                     let preview = format_spin_preview(&fp.tool_sigs);
@@ -1452,7 +1463,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                                         cooldown_until = None;
                                         force_flush = true;
                                     } else {
-                                        last_self_spin = Some(fp);
+                                        // Keep last_self_spin anchored to Turn 1's baseline_context_delta.
                                         cooldown_until = Some(
                                             organs.clock.now()
                                                 + ChronoDuration::seconds(
@@ -1516,6 +1527,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                 stop_child(&mut child, organs.clock);
                 discard_client_shown(organs.engine)?;
                 let mut session_dirty = false;
+                let mut telemetry_dirty = false;
                 if summary.flush_injected && session.conversation_id.is_some() {
                     session.needs_flush = true;
                     session_dirty = true;
@@ -1525,9 +1537,11 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                     if resume_failures >= MAX_RESUME_FAILURES_BEFORE_RESET {
                         clear_session_fields(&mut session);
                         session_dirty = true;
+                        telemetry_dirty = true;
                         resume_failures = 0;
                         last_self_spin = None;
                         telemetry.spin_streak = 0;
+                        telemetry.last_spin_sig = None;
                     }
                 }
                 if config.continuous {
@@ -1535,6 +1549,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                     let now = organs.clock.now();
                     increment_daily_turns(&mut session, unix_ms(now));
                     session_dirty = true;
+                    telemetry_dirty = true;
                     let backoff_s = continuous_backoff_s(
                         config.continuous_cooldown_s,
                         continuous_failures,
@@ -1549,6 +1564,9 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                 }
                 if session_dirty {
                     save_session(&session_path, &session)?;
+                }
+                if telemetry_dirty {
+                    emit_telemetry(&telemetry, config, &session, unix_ms(organs.clock.now()));
                 }
             }
         }
@@ -2063,6 +2081,8 @@ fn run_turn<C: Chat>(
     let mut tool_calls: u32 = 0;
     let mut tool_sigs: Vec<ToolStepSig> = Vec::new();
     let mut last_usage: Option<(u64, u64, u64)> = None;
+    let mut total_output_tokens: u64 = 0;
+    let mut saw_usage = false;
     let mut exited_at: Option<(DateTime<Utc>, Option<i32>)> = None;
 
     loop {
@@ -2129,6 +2149,8 @@ fn run_turn<C: Chat>(
                         {
                             session.context_tokens = context_tokens;
                             last_usage = Some((input_tokens, cache_read_tokens, output_tokens));
+                            total_output_tokens = total_output_tokens.saturating_add(output_tokens);
+                            saw_usage = true;
                             save_session(session_path, session)?;
                             if enable_mid_turn && context_tokens >= config.flush_ceiling {
                                 let mut guard = organs
@@ -2152,17 +2174,17 @@ fn run_turn<C: Chat>(
                             save_session(session_path, session)?;
                         }
                         if success {
-                            match last_usage {
-                                Some((input, cache_read, output)) => eprintln!(
+                            let output_tokens = saw_usage.then_some(total_output_tokens);
+                            match (last_usage, output_tokens) {
+                                (Some((input, cache_read, _)), Some(output)) => eprintln!(
                                     "mind-face: turn ok context={} input={input} cache_read={cache_read} output={output} tools={tool_calls}",
                                     session.context_tokens
                                 ),
-                                None => eprintln!(
+                                _ => eprintln!(
                                     "mind-face: turn ok context={} step_usage=none tools={tool_calls}",
                                     session.context_tokens
                                 ),
                             }
-                            let output_tokens = last_usage.map(|(_, _, output)| output);
                             let context_delta = i64::try_from(session.context_tokens)
                                 .unwrap_or(i64::MAX)
                                 .saturating_sub(
@@ -2254,10 +2276,14 @@ struct SpinFingerprint {
     tool_calls: u32,
     tool_sigs: Vec<ToolStepSig>,
     output_tokens: Option<u64>,
-    context_delta: i64,
+    baseline_context_delta: i64,
 }
 
-fn spin_matches(prev: &SpinFingerprint, cur: &SpinFingerprint) -> bool {
+fn spin_matches(
+    prev: &SpinFingerprint,
+    cur: &SpinFingerprint,
+    injected_notice_bytes: usize,
+) -> bool {
     let prev_all_info = !prev.tool_sigs.is_empty()
         && prev.tool_sigs.iter().all(|s| s.info_canonical.is_some());
     let cur_all_info = !cur.tool_sigs.is_empty()
@@ -2268,6 +2294,12 @@ fn spin_matches(prev: &SpinFingerprint, cur: &SpinFingerprint) -> bool {
     if prev_all_info || cur_all_info {
         return false;
     }
+    let notice_slack = if injected_notice_bytes > 0 {
+        i64::try_from(injected_notice_bytes / 2).unwrap_or(128).max(64)
+    } else {
+        0
+    };
+    let baseline = prev.baseline_context_delta;
     prev.tool_calls == 1
         && cur.tool_calls == 1
         && prev.tool_sigs.len() == 1
@@ -2275,9 +2307,11 @@ fn spin_matches(prev: &SpinFingerprint, cur: &SpinFingerprint) -> bool {
         && prev.tool_sigs[0].name == cur.tool_sigs[0].name
         && prev.output_tokens.is_some_and(|o| o <= 40)
         && cur.output_tokens.is_some_and(|o| o <= 40)
-        && prev.context_delta >= 0
-        && cur.context_delta >= 0
-        && cur.context_delta.saturating_sub(prev.context_delta).abs() <= 32
+        && baseline >= 0
+        && cur.baseline_context_delta >= 0
+        && cur.baseline_context_delta >= baseline.saturating_sub(32)
+        && cur.baseline_context_delta
+            <= baseline.saturating_add(32).saturating_add(notice_slack)
 }
 
 fn format_spin_preview(sigs: &[ToolStepSig]) -> String {
@@ -2292,10 +2326,7 @@ fn format_spin_preview(sigs: &[ToolStepSig]) -> String {
         })
         .collect::<Vec<_>>()
         .join("; ");
-    let sanitized: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
+    let sanitized = sanitize_telemetry_chars(&raw);
     if sanitized.chars().count() > 120 {
         let mut truncated: String = sanitized.chars().take(117).collect();
         truncated.push_str("...");
@@ -2314,8 +2345,6 @@ fn is_volatile_tool_info_key(key: &str) -> bool {
             | "elapsed_seconds"
             | "step_index"
             | "call_id"
-            | "id"
-            | "command_id"
             | "timestamp"
             | "timestamp_ms"
             | "started_at"
@@ -2325,7 +2354,6 @@ fn is_volatile_tool_info_key(key: &str) -> bool {
             | "conversation_id"
             | "pid"
             | "process_id"
-            | "task_id"
             | "latency_ms"
     )
 }
@@ -2588,13 +2616,15 @@ pub(crate) fn resolve_opt_node_root_under(node_bin: &Path, opt_root: &Path) -> O
         return None;
     };
     comps.next()?;
-    if dir_name == OsStr::new("gamecult")
-        || dir_name == OsStr::new("rust")
-        || dir_name == OsStr::new("commons")
-    {
+    let name = dir_name.to_str()?;
+    let is_node_dir = name == "node"
+        || name.starts_with("node-")
+        || name == "nodejs"
+        || name.starts_with("nodejs-");
+    if !is_node_dir {
         return None;
     }
-    Some(opt_root.join(dir_name))
+    Some(canonical_opt.join(dir_name))
 }
 
 fn sandbox_spec(
@@ -2869,6 +2899,12 @@ const OPERATIONAL_RULES_TAIL: &str = "\
   - Shared multi-Face arena at `/hamr` (writable across Mind Faces; use for live multi-Mind playtests and shared sessions): `aetherdb hamr --league duelist-1v1 --seat ...` / `--mode sandbox --players 2`, `RustToDust.ArenaBench hamr --map sion --mode competitive|coop --seat Nibu=/hamr/... --seat Weksa=/hamr/...`, `baddaysim hamr --session-dir /hamr/...`.
 Reply only through `mind-chat` when you want to speak in Matrix; your stdout turn text is not posted automatically.";
 
+fn format_spin_notice(count: u32, preview: &str) -> String {
+    format!(
+        "\n- HARNESS SPIN NOTICE: your last {count} self-directed turns ran the exact same tool call(s) ({preview}) with no new external wake. Switch to a genuinely different task or return with zero tool calls."
+    )
+}
+
 fn format_continuous_turn_prompt(
     _instance: &Slug,
     now_ms: u64,
@@ -2883,9 +2919,7 @@ fn format_continuous_turn_prompt(
         rfc3339_ms(now_ms)
     );
     if let Some((count, preview)) = spin_notice {
-        out.push_str(&format!(
-            "\n- HARNESS SPIN NOTICE: your last {count} self-directed turns ran the exact same tool call(s) ({preview}) with no new external wake. Switch to a genuinely different task or return with zero tool calls."
-        ));
+        out.push_str(&format_spin_notice(count, preview));
     }
     out
 }
@@ -3250,13 +3284,8 @@ fn write_telemetry_snapshot(path: &Path, snapshot: &FaceTelemetrySnapshot) -> Re
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             ensure!(
-                !meta.file_type().is_symlink(),
-                "refusing to write telemetry to symlink {}",
-                path.display()
-            );
-            ensure!(
-                !meta.is_dir(),
-                "refusing to write telemetry to directory {}",
+                meta.is_file(),
+                "refusing to write telemetry to non-regular target {}",
                 path.display()
             );
         }
@@ -3278,11 +3307,41 @@ fn write_telemetry_snapshot(path: &Path, snapshot: &FaceTelemetrySnapshot) -> Re
     Ok(())
 }
 
-fn sanitize_telemetry_text(raw: &str, max_chars: usize) -> String {
-    let cleaned: String = raw
+fn sanitize_telemetry_chars(raw: &str) -> String {
+    let mut cleaned: String = raw
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{061C}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+            {
+                ' '
+            } else if c == '"' {
+                '\''
+            } else {
+                c
+            }
+        })
         .collect();
+    while cleaned.contains("<<<") {
+        cleaned = cleaned.replace("<<<", "< < <");
+    }
+    while cleaned.contains(">>>") {
+        cleaned = cleaned.replace(">>>", "> > >");
+    }
+    cleaned
+}
+
+fn sanitize_telemetry_text(raw: &str, max_chars: usize) -> String {
+    let cleaned = sanitize_telemetry_chars(raw);
     if cleaned.chars().count() > max_chars {
         cleaned.chars().take(max_chars).collect()
     } else {
@@ -3290,7 +3349,92 @@ fn sanitize_telemetry_text(raw: &str, max_chars: usize) -> String {
     }
 }
 
-pub(crate) fn format_mod_telemetry_snapshot(dir: &Path, now_ms: u64) -> Option<String> {
+#[cfg(unix)]
+fn read_mod_telemetry_entries(dir: &Path) -> Option<Vec<(String, Vec<u8>)>> {
+    use std::io::Read;
+
+    use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, fstat, openat, statat};
+
+    let dir_fd = openat(
+        CWD,
+        dir,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::DIRECTORY,
+        Mode::empty(),
+    )
+    .ok()?;
+    let dir_iter = Dir::read_from(&dir_fd).ok()?;
+    let mut entry_names = Vec::new();
+    for entry in dir_iter.flatten() {
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if name == "." || name == ".." {
+            continue;
+        }
+        let is_dir = match entry.file_type() {
+            FileType::Directory => true,
+            FileType::Unknown => statat(&dir_fd, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Directory),
+            _ => false,
+        };
+        if is_dir {
+            entry_names.push(name.to_owned());
+        }
+    }
+    entry_names.sort();
+    entry_names.truncate(MAX_TELEMETRY_ENTRIES);
+
+    let mut out = Vec::new();
+    for name in entry_names {
+        let Ok(entry_fd) = openat(
+            &dir_fd,
+            name.as_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::DIRECTORY,
+            Mode::empty(),
+        ) else {
+            continue;
+        };
+        let Ok(status_fd) = openat(
+            &entry_fd,
+            "status.json",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) else {
+            continue;
+        };
+        let Ok(st) = fstat(&status_fd) else {
+            continue;
+        };
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            continue;
+        }
+        let Ok(size) = u64::try_from(st.st_size) else {
+            continue;
+        };
+        if size > MAX_TELEMETRY_FILE_BYTES {
+            continue;
+        }
+        let file = fs::File::from(status_fd);
+        let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        if file
+            .take(MAX_TELEMETRY_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            continue;
+        }
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_TELEMETRY_FILE_BYTES {
+            continue;
+        }
+        out.push((name, bytes));
+    }
+    Some(out)
+}
+
+#[cfg(not(unix))]
+fn read_mod_telemetry_entries(dir: &Path) -> Option<Vec<(String, Vec<u8>)>> {
+    use std::io::Read;
+
     let dir_meta = fs::symlink_metadata(dir).ok()?;
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return None;
@@ -3299,6 +3443,7 @@ pub(crate) fn format_mod_telemetry_snapshot(dir: &Path, now_ms: u64) -> Option<S
     let entries = fs::read_dir(dir).ok()?;
     let mut candidates: Vec<(String, PathBuf)> = entries
         .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_dir()))
         .map(|entry| {
             (
                 entry.file_name().to_string_lossy().into_owned(),
@@ -3309,10 +3454,8 @@ pub(crate) fn format_mod_telemetry_snapshot(dir: &Path, now_ms: u64) -> Option<S
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
     candidates.truncate(MAX_TELEMETRY_ENTRIES);
 
-    let today = utc_day(now_ms);
-    let mut lines = Vec::new();
-
-    for (_name, entry_path) in candidates {
+    let mut out = Vec::new();
+    for (name, entry_path) in candidates {
         let Ok(entry_meta) = fs::symlink_metadata(&entry_path) else {
             continue;
         };
@@ -3323,57 +3466,86 @@ pub(crate) fn format_mod_telemetry_snapshot(dir: &Path, now_ms: u64) -> Option<S
         let Ok(status_meta) = fs::symlink_metadata(&status_path) else {
             continue;
         };
-        if status_meta.file_type().is_symlink()
-            || !status_meta.is_file()
-            || status_meta.len() > MAX_TELEMETRY_FILE_BYTES
+        if !status_meta.is_file() || status_meta.len() > MAX_TELEMETRY_FILE_BYTES {
+            continue;
+        }
+        let Ok(file) = fs::File::open(&status_path) else {
+            continue;
+        };
+        let Ok(file_meta) = file.metadata() else {
+            continue;
+        };
+        if !file_meta.is_file() || file_meta.len() > MAX_TELEMETRY_FILE_BYTES {
+            continue;
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(file_meta.len()).unwrap_or(0));
+        if file
+            .take(MAX_TELEMETRY_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .is_err()
         {
             continue;
         }
-        let Ok(bytes) = fs::read(&status_path) else {
-            continue;
-        };
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_TELEMETRY_FILE_BYTES {
             continue;
         }
+        out.push((name, bytes));
+    }
+    Some(out)
+}
+
+pub(crate) fn format_mod_telemetry_snapshot(dir: &Path, now_ms: u64) -> Option<String> {
+    let entries = read_mod_telemetry_entries(dir)?;
+    let today = utc_day(now_ms);
+    let mut lines = Vec::new();
+
+    for (entry_name, bytes) in entries {
         let Ok(snap) = serde_json::from_slice::<FaceTelemetrySnapshot>(&bytes) else {
             continue;
         };
+        if snap.instance != entry_name {
+            continue;
+        }
 
         let instance = sanitize_telemetry_text(&snap.instance, 64);
         let kind = sanitize_telemetry_text(&snap.last_turn_kind, 32);
         let age_s = now_ms.saturating_sub(snap.updated_at_unix_ms) / 1000;
-        let (turns_str, paused) = if snap.utc_day == today {
+        let (turns_str, idle, spin, paused, sig_suffix) = if snap.utc_day == today {
             let pct = if snap.daily_turn_cap > 0 {
                 u64::from(snap.daily_turns).saturating_mul(100) / u64::from(snap.daily_turn_cap)
             } else {
                 0
             };
+            let sig_suffix = snap
+                .last_spin_sig
+                .as_deref()
+                .map(|sig| format!(" sig=\"{}\"", sanitize_telemetry_text(sig, 120)))
+                .unwrap_or_default();
             (
                 format!("{}/{} ({pct}%)", snap.daily_turns, snap.daily_turn_cap),
+                snap.idle_streak,
+                snap.spin_streak,
                 snap.spin_paused,
+                sig_suffix,
             )
         } else {
             let stale_day = sanitize_telemetry_text(&snap.utc_day, 32);
             (
                 format!("0/{} (stale_day={stale_day})", snap.daily_turn_cap),
+                0,
+                0,
                 false,
+                String::new(),
             )
         };
         let out_str = snap
             .last_turn_output_tokens
             .map_or_else(|| "none".to_string(), |n| n.to_string());
-        let sig_suffix = snap
-            .last_spin_sig
-            .as_deref()
-            .map(|sig| format!(" sig=\"{}\"", sanitize_telemetry_text(sig, 120)))
-            .unwrap_or_default();
 
         lines.push(format!(
-            "- {instance}: turns={turns_str} ctx={}/{} idle={} spin={} paused={paused} last={kind}(tools={},out={out_str}) age={age_s}s{sig_suffix}",
+            "- {instance}: turns={turns_str} ctx={}/{} idle={idle} spin={spin} paused={paused} last={kind}(tools={},out={out_str}) age={age_s}s{sig_suffix}",
             snap.context_tokens,
             snap.flush_ceiling,
-            snap.idle_streak,
-            snap.spin_streak,
             snap.last_turn_tools,
         ));
     }
@@ -3425,7 +3597,7 @@ mod fs_perm {
         match fs::symlink_metadata(path) {
             Ok(meta) => {
                 anyhow::ensure!(
-                    !meta.file_type().is_symlink() && !meta.is_dir(),
+                    meta.is_file(),
                     "refusing to overwrite non-regular temp file {}",
                     path.display()
                 );
@@ -3440,11 +3612,22 @@ mod fs_perm {
             .write(true)
             .create_new(true)
             .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .with_context(|| format!("failed to create {}", path.display()))?;
-        file.write_all(bytes)
-            .with_context(|| format!("failed to write {}", path.display()))?;
-        ensure_mode(path, mode)
+        let write_res = (|| -> Result<()> {
+            file.write_all(bytes)
+                .with_context(|| format!("failed to write {}", path.display()))?;
+            file.set_permissions(Permissions::from_mode(mode))
+                .with_context(|| format!("failed to fchmod {:o} on {}", mode, path.display()))?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(path);
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -3472,7 +3655,7 @@ mod fs_perm {
         match fs::symlink_metadata(path) {
             Ok(meta) => {
                 anyhow::ensure!(
-                    !meta.file_type().is_symlink() && !meta.is_dir(),
+                    meta.is_file(),
                     "refusing to overwrite non-regular temp file {}",
                     path.display()
                 );
