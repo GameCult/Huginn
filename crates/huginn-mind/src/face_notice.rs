@@ -5,10 +5,11 @@
 //! (`NotifyFace`); Face polls pending notices (`PendingFaceNotices`) and
 //! acknowledges them (`AckFaceNotices`) over the persona door.
 //!
-//! Each notice carries a resolved Matrix target (room alias or DM room id).
-//! When `answers` cites escalated `FollowUp` records, target resolution binds
-//! the notice to those follow-ups' stored `MemoryOrigin` so a reply to a DM
-//! escalation cannot accidentally leak into a public room.
+//! Each notice resolves to either a Matrix destination (room alias or DM room
+//! id) or `FaceNoticeTarget::Internal` for a private, roomless Self -> Face
+//! note. When `answers` cites escalated `FollowUp` records, target resolution
+//! binds the notice to those follow-ups' stored `MemoryOrigin` so a reply to
+//! a DM escalation cannot accidentally leak into a public room.
 
 use std::collections::BTreeSet;
 
@@ -40,7 +41,7 @@ pub enum FaceNoticeStatus {
     Acked,
 }
 
-/// Resolved Matrix destination for a Self -> Face notice.
+/// Destination for a Self -> Face notice (a Matrix room/DM or a private internal note).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum FaceNoticeTarget {
     Room {
@@ -53,13 +54,15 @@ pub enum FaceNoticeTarget {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         with: Vec<Short>,
     },
+    Internal,
 }
 
 impl FaceNoticeTarget {
-    /// The Matrix room alias (`#...`) or room id (`!...`) to speak in.
-    pub fn room(&self) -> &str {
+    /// The Matrix room alias (`#...`) or room id (`!...`) to speak in, if any.
+    pub fn room(&self) -> Option<&str> {
         match self {
-            Self::Room { room, .. } | Self::Direct { room, .. } => room.0.as_str(),
+            Self::Room { room, .. } | Self::Direct { room, .. } => Some(room.0.as_str()),
+            Self::Internal => None,
         }
     }
 }
@@ -297,15 +300,10 @@ pub fn resolve_target<S: MindStore>(
         return Ok((target, strong_reads));
     }
 
-    let Some(explicit) = explicit_room else {
-        return Err(invalid(
-            "room",
-            None,
-            "pass --room when no answered follow-up carries a room or DM origin",
-        ));
-    };
-    let target = validate_room_target(&explicit.0)?;
-    Ok((target, strong_reads))
+    match explicit_room {
+        Some(explicit) => Ok((validate_room_target(&explicit.0)?, strong_reads)),
+        None => Ok((FaceNoticeTarget::Internal, strong_reads)),
+    }
 }
 
 impl<S: MindStore> Mind<S> {
@@ -871,20 +869,20 @@ mod tests {
             } if room.0 == "#dev:gamecult.org" && heard_from == &[Short("@dave:gamecult.org".into())]
         ));
 
-        // Follow-up without conversation origin requires explicit --room.
+        // Follow-up without conversation origin and no explicit --room resolves to Internal.
         let no_room = mind.notify_face(
             &inst,
             provenance(Faculty::SelfFaculty),
             Label("fn-wake-no-room".into()),
             None,
             vec![wake_fu.clone()],
-            Para("Need room.".into()),
+            Para("Internal note.".into()),
             now(),
         );
-        assert!(matches!(
-            no_room,
-            NotifyFaceOutcome::Refused(MindRefusal::SelectionInvalid { ref field, .. }) if field == "room"
-        ));
+        assert!(
+            matches!(no_room, NotifyFaceOutcome::Queued { target: FaceNoticeTarget::Internal, .. }),
+            "{no_room:?}"
+        );
         let with_room = mind.notify_face(
             &inst,
             provenance(Faculty::SelfFaculty),
@@ -894,7 +892,10 @@ mod tests {
             Para("Explicit room.".into()),
             now(),
         );
-        assert!(matches!(with_room, NotifyFaceOutcome::Queued { .. }));
+        assert!(
+            matches!(with_room, NotifyFaceOutcome::Queued { target: FaceNoticeTarget::Room { .. }, .. }),
+            "{with_room:?}"
+        );
 
         // Foreign instance and missing reference checks.
         let foreign = mind.notify_face(
@@ -921,6 +922,139 @@ mod tests {
             missing,
             NotifyFaceOutcome::Refused(MindRefusal::MissingReference { kind: PipelineKind::FollowUp, .. })
         ));
+    }
+
+    #[test]
+    fn notify_face_internal_replay_conflict_ack_and_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let inst = slug(INSTANCE);
+        let t1 = now();
+        let t2 = t1 + Duration::seconds(5);
+        let t3 = t1 + Duration::seconds(10);
+        {
+            let mut mind = Mind::open(root.path(), &inst).unwrap();
+            seed(&mut mind);
+
+            let out = mind.notify_face(
+                &inst,
+                provenance(Faculty::SelfFaculty),
+                Label("fn-int-1".into()),
+                None,
+                vec![],
+                Para("Private Self->Face note.".into()),
+                t1,
+            );
+            assert!(
+                matches!(out, NotifyFaceOutcome::Queued { target: FaceNoticeTarget::Internal, .. }),
+                "{out:?}"
+            );
+
+            // Idempotent replay reports AlreadyQueued with Internal target.
+            let replay = mind.notify_face(
+                &inst,
+                provenance(Faculty::Hands),
+                Label("fn-int-1".into()),
+                None,
+                vec![],
+                Para("Private Self->Face note.".into()),
+                t2,
+            );
+            assert_eq!(
+                replay,
+                NotifyFaceOutcome::AlreadyQueued {
+                    id: Label("fn-int-1".into()),
+                    target: FaceNoticeTarget::Internal,
+                    status: FaceNoticeStatus::Pending,
+                }
+            );
+
+            // Conflicting content (including changing target or text) under the same id is refused.
+            let conflict_text = mind.notify_face(
+                &inst,
+                provenance(Faculty::SelfFaculty),
+                Label("fn-int-1".into()),
+                None,
+                vec![],
+                Para("Different text.".into()),
+                t2,
+            );
+            assert!(matches!(
+                conflict_text,
+                NotifyFaceOutcome::Refused(MindRefusal::SelectionInvalid { ref field, .. }) if field == "id"
+            ));
+            let conflict_target = mind.notify_face(
+                &inst,
+                provenance(Faculty::SelfFaculty),
+                Label("fn-int-1".into()),
+                Some(Short("#swarm:gamecult.org".into())),
+                vec![],
+                Para("Private Self->Face note.".into()),
+                t2,
+            );
+            assert!(matches!(
+                conflict_target,
+                NotifyFaceOutcome::Refused(MindRefusal::SelectionInvalid { ref field, .. }) if field == "id"
+            ));
+
+            // pending_face_notices returns the Internal notice with target.room() == None.
+            let pending = mind.pending_face_notices().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id.0, "fn-int-1");
+            assert_eq!(pending[0].target, FaceNoticeTarget::Internal);
+            assert_eq!(pending[0].target.room(), None);
+
+            // Second pending Internal notice stays queued across reopen.
+            let second = mind.notify_face(
+                &inst,
+                provenance(Faculty::SelfFaculty),
+                Label("fn-int-2".into()),
+                None,
+                vec![],
+                Para("Second private note.".into()),
+                t2,
+            );
+            assert!(matches!(
+                second,
+                NotifyFaceOutcome::Queued { target: FaceNoticeTarget::Internal, .. }
+            ));
+
+            // Ack only the first Internal notice.
+            let ack = mind.ack_face_notices(
+                &inst,
+                provenance(Faculty::Member),
+                vec![Label("fn-int-1".into())],
+                t3,
+            );
+            assert!(matches!(
+                ack,
+                AckFaceNoticesOutcome::Acked { acked: 1, already_acked: 0, receipt_id: Some(_) }
+            ));
+        }
+
+        // Reopen from disk: fn-int-2 remains pending with Internal target; fn-int-1 replays as Acked.
+        let mut reopened = Mind::open(root.path(), &inst).unwrap();
+        let pending = reopened.pending_face_notices().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id.0, "fn-int-2");
+        assert_eq!(pending[0].target, FaceNoticeTarget::Internal);
+
+        let replay_acked = reopened.notify_face(
+            &inst,
+            provenance(Faculty::SelfFaculty),
+            Label("fn-int-1".into()),
+            None,
+            vec![],
+            Para("Private Self->Face note.".into()),
+            t3 + Duration::seconds(1),
+        );
+        assert_eq!(
+            replay_acked,
+            NotifyFaceOutcome::AlreadyQueued {
+                id: Label("fn-int-1".into()),
+                target: FaceNoticeTarget::Internal,
+                status: FaceNoticeStatus::Acked,
+            }
+        );
     }
 
     #[test]

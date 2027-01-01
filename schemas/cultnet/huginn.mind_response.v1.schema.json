@@ -956,8 +956,14 @@
       ]
     },
     "FaceNoticeTarget": {
-      "description": "Resolved Matrix destination for a Self -> Face notice.",
+      "description": "Destination for a Self -> Face notice (a Matrix room/DM or a private internal note).",
       "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "Internal"
+          ]
+        },
         {
           "type": "object",
           "properties": {

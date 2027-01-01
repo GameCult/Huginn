@@ -4531,28 +4531,69 @@ fn huginn_notify_face_and_face_notices_cli_round_trip() {
     assert_eq!(leak_attempt.code, 1, "{} {}", leak_attempt.out, leak_attempt.err);
     assert!(leak_attempt.out.contains("SelectionInvalid"), "{}", leak_attempt.out);
 
-    // face-notices lists both pending notices on Door::Persona (human and --json).
+    // Internal notify-face (no --room, no --answers) succeeds on Door::Full and replays idempotently.
+    let internal = at(
+        server.addr,
+        &[
+            "notify-face",
+            "--id",
+            "fn-internal-1",
+            "--text",
+            "Private Self->Face note.",
+            "--session",
+            "self-run-1",
+        ],
+        None,
+    );
+    assert_eq!(internal.code, 0, "{} {}", internal.out, internal.err);
+    assert!(internal.out.starts_with("Queued fn-internal-1 internal receipt="), "{}", internal.out);
+
+    let internal_replay = at(
+        server.addr,
+        &[
+            "notify-face",
+            "--id",
+            "fn-internal-1",
+            "--text",
+            "Private Self->Face note.",
+            "--session",
+            "self-run-2",
+        ],
+        None,
+    );
+    assert_eq!(internal_replay.code, 0, "{} {}", internal_replay.out, internal_replay.err);
+    assert!(
+        internal_replay.out.starts_with("AlreadyQueued fn-internal-1 internal Pending"),
+        "{}",
+        internal_replay.out
+    );
+
+    // face-notices lists all three pending notices on Door::Persona (human and --json).
     let listed = at(persona_addr, &["face-notices"], None);
     assert_eq!(listed.code, 0, "{} {}", listed.out, listed.err);
     assert!(listed.out.contains("fn-proactive-1 room=#swarm:gamecult.org"), "{}", listed.out);
     assert!(listed.out.contains("Deployed the fix to staging."), "{}", listed.out);
     assert!(listed.out.contains("fn-dm-reply-1 dm=!dm-private:gamecult.org"), "{}", listed.out);
     assert!(listed.out.contains(&format!("answers={dm_fu_id}")), "{}", listed.out);
+    assert!(listed.out.contains("fn-internal-1 internal at="), "{}", listed.out);
+    assert!(listed.out.contains("Private Self->Face note."), "{}", listed.out);
 
     let listed_json = at(persona_addr, &["face-notices", "--json"], None);
     assert_eq!(listed_json.code, 0, "{} {}", listed_json.out, listed_json.err);
     let notices: Vec<huginn_mind::FaceNotice> =
         serde_json::from_str(&listed_json.out).expect("face-notices --json parses as Vec<FaceNotice>");
-    assert_eq!(notices.len(), 2);
+    assert_eq!(notices.len(), 3);
     assert_eq!(notices[0].id.0, "fn-proactive-1");
     assert_eq!(notices[1].id.0, "fn-dm-reply-1");
+    assert_eq!(notices[2].id.0, "fn-internal-1");
+    assert_eq!(notices[2].target, huginn_mind::FaceNoticeTarget::Internal);
 
     // Client-side validation rejects bad inputs with exit 2.
     let oversized = "x".repeat(huginn_mind::FACE_NOTICE_TEXT_MAX + 1);
     for bad in [
         vec!["notify-face", "--room", "#swarm:gamecult.org", "--text", "   ", "--session", "s"],
         vec!["notify-face", "--room", "#swarm:gamecult.org", "--text", &oversized, "--session", "s"],
-        vec!["notify-face", "--text", "No target.", "--session", "s"],
+        vec!["notify-face", "--room", "   ", "--text", "Blank room.", "--session", "s"],
         vec!["notify-face", "--answers", &format!("{CAMPAIGN}:ruling:R1"), "--text", "Wrong kind.", "--session", "s"],
         vec!["notify-face", "--answers", "not-a-pipeline-id", "--text", "Bad ref.", "--session", "s"],
         vec!["notify-face", "--id", "bad id!", "--room", "#swarm:gamecult.org", "--text", "Bad id.", "--session", "s"],

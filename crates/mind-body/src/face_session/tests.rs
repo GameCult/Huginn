@@ -3357,6 +3357,213 @@ fn face_notices_already_handled_retries_ack_without_rewaking_and_error_is_rollin
     assert_eq!(run(&cfg, &organs, &stop2).unwrap(), Outcome::Stopped);
 }
 
+#[test]
+fn internal_notice_stage_skips_room_tail_and_gaps_and_formats_pure_and_mixed_batches() {
+    use huginn_mind::{FaceNotice, FaceNoticeStatus, FaceNoticeTarget};
+
+    let t0_ms = 1_766_600_000_000_u64;
+    let internal = FaceNotice {
+        id: Label("fn-int-1".into()),
+        target: FaceNoticeTarget::Internal,
+        answers: vec![],
+        text: eureka_pipeline::Para("Check the forge PR before next sync.".into()),
+        status: FaceNoticeStatus::Pending,
+        created_at: "2026-10-10T10:00:00Z".into(),
+        created_at_ms: t0_ms,
+        sender_agent: "self".into(),
+        sender_session: "self-dev".into(),
+        acked_at: None,
+    };
+    let room = FaceNotice {
+        id: Label("fn-room-1".into()),
+        target: FaceNoticeTarget::Room {
+            room: "#swarm:gamecult.org".into(),
+            heard_from: vec!["@meta:gamecult.org".into()],
+        },
+        answers: vec![],
+        text: eureka_pipeline::Para("Build is green.".into()),
+        status: FaceNoticeStatus::Pending,
+        created_at: "2026-10-10T10:00:01Z".into(),
+        created_at_ms: t0_ms + 1000,
+        sender_agent: "self".into(),
+        sender_session: "self-dev".into(),
+        acked_at: None,
+    };
+
+    let pending = ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![],
+        tail: Some(vec![
+            TailLine {
+                room: "#swarm:gamecult.org".into(),
+                event_id: "$t1".into(),
+                at_unix_ms: t0_ms + 100,
+                sender: "@meta:gamecult.org".into(),
+                form: Form::Message,
+                basis: None,
+                body: "swarm status?".into(),
+                reply_to: ReplyLink::Absent,
+            },
+            TailLine {
+                room: "#other:gamecult.org".into(),
+                event_id: "$t2".into(),
+                at_unix_ms: t0_ms + 200,
+                sender: "@alice:gamecult.org".into(),
+                form: Form::Message,
+                basis: None,
+                body: "unrelated".into(),
+                reply_to: ReplyLink::Absent,
+            },
+        ]),
+        tail_gaps: vec!["#swarm:gamecult.org".into(), "#gapped:gamecult.org".into()],
+    };
+
+    // 1. Pure Internal notice: empty matched_tail, empty gapped_rooms, no Recent room context.
+    let (matched_pure, gapped_pure, batch_pure, ids_pure) =
+        build_notice_stage(std::slice::from_ref(&internal), &pending);
+    assert!(matched_pure.is_empty(), "{matched_pure:?}");
+    assert!(gapped_pure.is_empty(), "{gapped_pure:?}");
+    assert_eq!(ids_pure, vec![Label("fn-int-1".into())]);
+    assert!(
+        batch_pure.contains(
+            "--- notice id=fn-int-1 target=internal [private Self->Face note; no Matrix post required] at=2026-10-10T10:00:00Z from=self/self-dev\n"
+        ),
+        "{batch_pure}"
+    );
+    assert!(!batch_pure.contains("heard_from="), "{batch_pure}");
+    assert!(!batch_pure.contains("with="), "{batch_pure}");
+    assert!(!batch_pure.contains("Recent room context"), "{batch_pure}");
+
+    // 2. Mixed batch (Internal + Room): only fetches tail for the Room target and formats both cleanly.
+    let (matched_mixed, gapped_mixed, batch_mixed, ids_mixed) =
+        build_notice_stage(&[internal.clone(), room], &pending);
+    assert_eq!(matched_mixed.len(), 1);
+    assert_eq!(matched_mixed[0].room, "#swarm:gamecult.org");
+    assert!(gapped_mixed.is_empty(), "{gapped_mixed:?}");
+    assert_eq!(ids_mixed, vec![Label("fn-int-1".into()), Label("fn-room-1".into())]);
+    assert!(
+        batch_mixed.contains("target=internal [private Self->Face note; no Matrix post required]"),
+        "{batch_mixed}"
+    );
+    assert!(
+        batch_mixed.contains("target=#swarm:gamecult.org at=2026-10-10T10:00:01Z from=self/self-dev heard_from=@meta:gamecult.org"),
+        "{batch_mixed}"
+    );
+    assert!(batch_mixed.contains("Recent room context (already recorded as seen):"), "{batch_mixed}");
+    assert!(!batch_mixed.contains("#other:gamecult.org"), "{batch_mixed}");
+    assert!(OPERATIONAL_RULES_TAIL.contains("target=internal"), "{OPERATIONAL_RULES_TAIL}");
+
+    // 2b. Mixed batch with a gapped Room target only tracks the Room in gapped_rooms.
+    let gapped_room = FaceNotice {
+        id: Label("fn-room-gap".into()),
+        target: FaceNoticeTarget::Room {
+            room: "#gapped:gamecult.org".into(),
+            heard_from: vec![],
+        },
+        answers: vec![],
+        text: eureka_pipeline::Para("Gap check.".into()),
+        status: FaceNoticeStatus::Pending,
+        created_at: "2026-10-10T10:00:02Z".into(),
+        created_at_ms: t0_ms + 2000,
+        sender_agent: "self".into(),
+        sender_session: "self-dev".into(),
+        acked_at: None,
+    };
+    let (matched_gap, gapped_only_room, _, _) =
+        build_notice_stage(&[internal, gapped_room], &pending);
+    assert!(matched_gap.is_empty(), "{matched_gap:?}");
+    assert_eq!(gapped_only_room, BTreeSet::from(["#gapped:gamecult.org".to_string()]));
+}
+
+#[test]
+fn mind_face_wake_delivers_and_acks_internal_notice_without_matrix_send_or_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let t0_s = 1_766_700_000_i64;
+    let t0_ms = (t0_s as u64) * 1000;
+
+    let mind = TestMind::seeded_as("nibu");
+    let queued = mind.queue_face_notice(
+        "fn-int-wake",
+        None,
+        vec![],
+        "Private note: double-check the next run's build budget.",
+    );
+    assert!(
+        matches!(
+            queued,
+            huginn_mind::NotifyFaceOutcome::Queued {
+                target: huginn_mind::FaceNoticeTarget::Internal,
+                ..
+            }
+        ),
+        "{queued:?}"
+    );
+
+    let (chat, chat_handle) = MockChat::new();
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![],
+        tail: None,
+        tail_gaps: vec!["#swarm:gamecult.org".into()],
+    });
+
+    let engine = Arc::new(Mutex::new(Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap()));
+    let clock = FakeClock::at(t0_s);
+    let spawner = ScriptedSpawner::new();
+    let seed = FakeSeed::new("PERSONA SEED");
+    let brake = FakeBrake::released();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    spawner.push_child(ScriptedChild {
+        turns: VecDeque::from([ScriptedTurn {
+            lines: vec![
+                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-int"}"#.into()),
+                ChildRead::Line(r#"{"event":"result","result":{"conversation_id":"cid-int","status":"SUCCESS"}}"#.into()),
+            ],
+            on_write: None,
+        }]),
+        current: VecDeque::new(),
+        writes: Arc::clone(&writes),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
+
+    let organs = Organs {
+        engine: &engine,
+        mind: Some(&mind),
+        brake: &brake,
+        seed: &seed,
+        spawner: &spawner,
+        clock: &clock,
+    };
+
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    assert!(mind.pending_face_notices().unwrap().is_empty());
+
+    let raw_prompt = &writes.lock().unwrap()[0];
+    let parsed: Value = serde_json::from_str(raw_prompt).unwrap();
+    let content = parsed["message"]["content"].as_str().unwrap();
+    assert!(
+        content.contains("target=internal [private Self->Face note; no Matrix post required]"),
+        "{content}"
+    );
+    assert!(
+        content.contains("Private note: double-check the next run's build budget."),
+        "{content}"
+    );
+    assert!(!content.contains("Recent room context"), "{content}");
+
+    let persisted: SessionState =
+        serde_json::from_str(&fs::read_to_string(cfg.state_dir.join(SESSION_FILE)).unwrap()).unwrap();
+    assert_eq!(persisted.handled_notices, vec!["fn-int-wake".to_string()]);
+    assert_eq!(persisted.daily_turns.count, 1);
+}
+
 #[derive(Clone)]
 struct SharedClock(Arc<Mutex<DateTime<Utc>>>);
 

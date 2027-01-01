@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
-use eureka_pipeline::{Label, OrgRepo, Slug};
+use eureka_pipeline::{Label, OrgRepo, Short, Slug};
 use huginn_mind::{AckFaceNoticesOutcome, FaceNotice, FaceNoticeTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1880,7 +1880,7 @@ fn build_notice_stage(
     fresh: &[FaceNotice],
     pending: &crate::chat_client::ChatPending,
 ) -> (Vec<TailLine>, BTreeSet<String>, String, Vec<Label>) {
-    let target_rooms: BTreeSet<&str> = fresh.iter().map(|n| n.target.room()).collect();
+    let target_rooms: BTreeSet<&str> = fresh.iter().filter_map(|n| n.target.room()).collect();
     let matched_tail: Vec<TailLine> = pending
         .tail
         .as_deref()
@@ -2889,9 +2889,9 @@ const OPERATIONAL_RULES_TAIL: &str = "\
 - Deeper work queue (one unified Mind — Face, Self, Body, Imagination, Eyes, and Soul are all faculties of you, not separate entities):
   - `huginn escalate --campaign <slug> --repo <Org/Repo> [--owner <mind>] --item \"...\" --why-it-can-wait \"...\" [--room <room> | --dm <room_id>] [--heard-from <sender>]` leaves a reminder/task for yourself (or another Mind's Self when `--owner <mind>` is passed, e.g. `--owner eureka`) to pick up in deeper work, not a ticket filed with an outsider. Check `huginn self-sessions` to see which of your own Self sessions are registered.
   - Outside `#minds`, speak in your own first-person voice (\"I'll put that on my list\", \"I'm looking into it\"); never narrate internal plumbing, campaign slugs, or third-person routing (\"queued it for the X Self\").
-- Your own finished work updates and reminders to share in chat (`<<<SELF_TO_FACE_NOTICES_BEGIN>>>` ... `<<<SELF_TO_FACE_NOTICES_END>>>`):
-  - Speak naturally in your own first-person voice via `mind-chat say --room <target> --text \"...\"` (e.g., \"I just dropped the new build...\", never \"my Self told me to announce...\"); never echo internal notice IDs, follow-up IDs, or metadata verbatim.
-  - Keep `[DM]` notices strictly inside that DM room; never repeat DM contents in a public room.
+- Your own Self -> Face notices (`<<<SELF_TO_FACE_NOTICES_BEGIN>>>` ... `<<<SELF_TO_FACE_NOTICES_END>>>`):
+  - `target=internal`: direct private note from your own deeper-work session to you — do NOT post it to Matrix/Ratatoskr unless you genuinely decide something belongs in chat; act on it, update persona state, or use `huginn escalate` if deeper work is needed.
+  - `target=#room` / `target=!dm [DM]`: speak naturally in your own first-person voice via `mind-chat say --room <target> --text \"...\"` (e.g., \"I just dropped the new build...\", never \"my Self told me to announce...\"); keep `[DM]` notices strictly inside that DM room, and never echo internal notice IDs, follow-up IDs, or metadata verbatim.
 - Mid-turn updates & sandbox toolchains:
   - New Matrix messages, your own finished-work notices, or a context-ceiling flush notice may arrive mid-turn between steps as a system message (`PreInvocation` inbox hook); treat them as part of the live turn.
   - Toolchains available in `/work` (you can `git clone` repos under `/work`): `dotnet` (10.x), `cargo`/`rustc` (1.99.1), `cmake`, `gcc`/`g++` (for native C/C++ builds like `Ymir`/`libymir_box3d.so`), `git`, `git-lfs`, `python3`, `node`.
@@ -3057,15 +3057,26 @@ fn sanitize_notice_field(raw: &str, single_line: bool) -> String {
 fn format_notice_batch(notices: &[FaceNotice], matched_tail: &[TailLine]) -> String {
     let mut out = String::from("<<<SELF_TO_FACE_NOTICES_BEGIN>>>\n");
     for notice in notices {
-        let (target_room, dm_tag, people_label, people) = match &notice.target {
-            FaceNoticeTarget::Room { room, heard_from } => (room.0.as_str(), "", "heard_from", heard_from),
-            FaceNoticeTarget::Direct { room, with } => (room.0.as_str(), " [DM]", "with", with),
-        };
+        let (target_label, tag, people_label, people): (&str, &str, &str, &[Short]) =
+            match &notice.target {
+                FaceNoticeTarget::Room { room, heard_from } => {
+                    (room.0.as_str(), "", "heard_from", heard_from)
+                }
+                FaceNoticeTarget::Direct { room, with } => {
+                    (room.0.as_str(), " [DM]", "with", with)
+                }
+                FaceNoticeTarget::Internal => (
+                    "internal",
+                    " [private Self->Face note; no Matrix post required]",
+                    "",
+                    &[],
+                ),
+            };
         out.push_str(&format!(
             "--- notice id={} target={}{} at={} from={}/{}",
             sanitize_notice_field(&notice.id.0, true),
-            sanitize_notice_field(target_room, true),
-            dm_tag,
+            sanitize_notice_field(target_label, true),
+            tag,
             sanitize_notice_field(&notice.created_at, true),
             sanitize_notice_field(&notice.sender_agent.0, true),
             sanitize_notice_field(&notice.sender_session.0, true),

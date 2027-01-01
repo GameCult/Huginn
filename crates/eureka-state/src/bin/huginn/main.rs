@@ -275,15 +275,15 @@ enum Command {
         #[arg(long)]
         session: Option<String>,
     },
-    /// Queue a Self -> Face announcement or escalation reply (full door only).
+    /// Queue a Self -> Face message (internal by default; pass `--room` or room/DM `--answers` for Matrix).
     NotifyFace {
-        /// Matrix room alias (`#room:server`) or DM room id (`!id:server`).
+        /// Matrix room alias (`#room:server`) or DM room id (`!id:server`); omit for a private Self -> Face note.
         #[arg(long)]
         room: Option<String>,
         /// Follow-up id(s) this notice answers (repeatable).
         #[arg(long = "answers")]
         answers: Vec<String>,
-        /// What Face should tell the room or DM (in her own voice).
+        /// Message body for Face (private note when internal, or what Face should tell the room/DM in her own voice).
         #[arg(long)]
         text: String,
         /// Stable notice id; generated from the timestamp if omitted.
@@ -1068,9 +1068,6 @@ fn notify_face(
             "--text exceeds {FACE_NOTICE_TEXT_MAX} bytes"
         )));
     }
-    if room.is_none() && answers.is_empty() {
-        return Err(Trouble::invalid("pass --room or at least one --answers follow-up id"));
-    }
     if let Some(ref r) = room
         && r.trim().is_empty()
     {
@@ -1118,15 +1115,22 @@ fn notify_face(
         text,
     })? {
         HuginnMindResponse::NotifyFace(NotifyFaceOutcome::Queued { id, target, receipt_id }) => {
-            let kind = match target {
-                FaceNoticeTarget::Room { .. } => "room",
-                FaceNoticeTarget::Direct { .. } => "dm",
-            };
-            say(format_args!("Queued {} {kind}={} receipt={receipt_id}", id.0, target.room()));
+            match target {
+                FaceNoticeTarget::Room { room, .. } => {
+                    say(format_args!("Queued {} room={} receipt={receipt_id}", id.0, room.0));
+                }
+                FaceNoticeTarget::Direct { room, .. } => {
+                    say(format_args!("Queued {} dm={} receipt={receipt_id}", id.0, room.0));
+                }
+                FaceNoticeTarget::Internal => {
+                    say(format_args!("Queued {} internal receipt={receipt_id}", id.0));
+                }
+            }
             Ok(0)
         }
         HuginnMindResponse::NotifyFace(NotifyFaceOutcome::AlreadyQueued { id, target, status }) => {
-            say(format_args!("AlreadyQueued {} {} {status:?}", id.0, target.room()));
+            let dest = target.room().unwrap_or("internal");
+            say(format_args!("AlreadyQueued {} {dest} {status:?}", id.0));
             Ok(0)
         }
         HuginnMindResponse::NotifyFace(NotifyFaceOutcome::Refused(refusal))
@@ -1149,14 +1153,14 @@ fn face_notices(settings: &Settings, json: bool) -> Result<u8, Trouble> {
                 return Ok(0);
             }
             for notice in notices {
-                let kind = match &notice.target {
-                    FaceNoticeTarget::Room { .. } => "room",
-                    FaceNoticeTarget::Direct { .. } => "dm",
+                let dest = match &notice.target {
+                    FaceNoticeTarget::Room { room, .. } => format!("room={}", room.0),
+                    FaceNoticeTarget::Direct { room, .. } => format!("dm={}", room.0),
+                    FaceNoticeTarget::Internal => "internal".to_string(),
                 };
                 let mut header = format!(
-                    "{} {kind}={} at={} from={}/{}",
+                    "{} {dest} at={} from={}/{}",
                     notice.id.0,
-                    notice.target.room(),
                     notice.created_at,
                     notice.sender_agent.0,
                     notice.sender_session.0

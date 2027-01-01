@@ -838,6 +838,11 @@ mod tests {
                 },
                 receipt_id: "mind-commit-3".into(),
             }),
+            HuginnMindResponse::NotifyFace(NotifyFaceOutcome::Queued {
+                id: Label("fn-internal".into()),
+                target: crate::face_notice::FaceNoticeTarget::Internal,
+                receipt_id: "mind-commit-3b".into(),
+            }),
             HuginnMindResponse::NotifyFace(NotifyFaceOutcome::AlreadyQueued {
                 id: Label("fn-1".into()),
                 target: crate::face_notice::FaceNoticeTarget::Room {
@@ -847,21 +852,35 @@ mod tests {
                 status: crate::face_notice::FaceNoticeStatus::Pending,
             }),
             HuginnMindResponse::NotifyFace(NotifyFaceOutcome::Refused(MindRefusal::MissingIdentity)),
-            HuginnMindResponse::FaceNotices(vec![FaceNotice {
-                id: Label("fn-1".into()),
-                target: crate::face_notice::FaceNoticeTarget::Direct {
-                    room: Short("!dm:gamecult.org".into()),
-                    with: vec![Short("@alice:gamecult.org".into())],
+            HuginnMindResponse::FaceNotices(vec![
+                FaceNotice {
+                    id: Label("fn-1".into()),
+                    target: crate::face_notice::FaceNoticeTarget::Direct {
+                        room: Short("!dm:gamecult.org".into()),
+                        with: vec![Short("@alice:gamecult.org".into())],
+                    },
+                    answers: vec![],
+                    text: Para("Done.".into()),
+                    status: crate::face_notice::FaceNoticeStatus::Pending,
+                    created_at: "2026-10-10T10:00:00Z".into(),
+                    created_at_ms: 1_791_626_400_000,
+                    sender_agent: Short("self".into()),
+                    sender_session: Short("s1".into()),
+                    acked_at: None,
                 },
-                answers: vec![],
-                text: Para("Done.".into()),
-                status: crate::face_notice::FaceNoticeStatus::Pending,
-                created_at: "2026-10-10T10:00:00Z".into(),
-                created_at_ms: 1_791_626_400_000,
-                sender_agent: Short("self".into()),
-                sender_session: Short("s1".into()),
-                acked_at: None,
-            }]),
+                FaceNotice {
+                    id: Label("fn-internal".into()),
+                    target: crate::face_notice::FaceNoticeTarget::Internal,
+                    answers: vec![],
+                    text: Para("Private Self->Face note.".into()),
+                    status: crate::face_notice::FaceNoticeStatus::Pending,
+                    created_at: "2026-10-10T10:00:01Z".into(),
+                    created_at_ms: 1_791_626_401_000,
+                    sender_agent: Short("self".into()),
+                    sender_session: Short("s1".into()),
+                    acked_at: None,
+                },
+            ]),
             HuginnMindResponse::AckFaceNotices(AckFaceNoticesOutcome::Acked {
                 acked: 1,
                 already_acked: 0,
