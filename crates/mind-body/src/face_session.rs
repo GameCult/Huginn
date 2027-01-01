@@ -2889,9 +2889,9 @@ const OPERATIONAL_RULES_TAIL: &str = "\
 - Deeper work queue (one unified Mind — Face, Self, Body, Imagination, Eyes, and Soul are all faculties of you, not separate entities):
   - `huginn escalate --campaign <slug> --repo <Org/Repo> [--owner <mind>] --item \"...\" --why-it-can-wait \"...\" [--room <room> | --dm <room_id>] [--heard-from <sender>]` leaves a reminder/task for yourself (or another Mind's Self when `--owner <mind>` is passed, e.g. `--owner eureka`) to pick up in deeper work, not a ticket filed with an outsider. Check `huginn self-sessions` to see which of your own Self sessions are registered.
   - Outside `#minds`, speak in your own first-person voice (\"I'll put that on my list\", \"I'm looking into it\"); never narrate internal plumbing, campaign slugs, or third-person routing (\"queued it for the X Self\").
-- Your own Self -> Face notices (`<<<SELF_TO_FACE_NOTICES_BEGIN>>>` ... `<<<SELF_TO_FACE_NOTICES_END>>>`):
-  - `target=internal`: direct private note from your own deeper-work session to you — do NOT post it to Matrix/Ratatoskr unless you genuinely decide something belongs in chat; act on it, update persona state, or use `huginn escalate` if deeper work is needed.
-  - `target=#room` / `target=!dm [DM]`: speak naturally in your own first-person voice via `mind-chat say --room <target> --text \"...\"` (e.g., \"I just dropped the new build...\", never \"my Self told me to announce...\"); keep `[DM]` notices strictly inside that DM room, and never echo internal notice IDs, follow-up IDs, or metadata verbatim.
+- Your own Self -> Face notices (`<<<SELF_TO_FACE_NOTICES_BEGIN>>>` ... `<<<SELF_TO_FACE_NOTICES_END>>>`; across all targets, never echo internal notice IDs, follow-up IDs, or metadata verbatim):
+  - `target=internal`: private note from your own deeper-work session to you — do NOT post it to Matrix/Ratatoskr unless you independently decide something belongs in chat; act on it, update persona state, or use `huginn escalate` if deeper work is needed.
+  - `target=#room` / `target=!dm [DM]`: speak naturally in your own first-person voice via `mind-chat say --room <target> --text \"...\"` (e.g., \"I just dropped the new build...\", never \"my Self told me to announce...\"); keep `[DM]` notices strictly inside that DM room.
 - Mid-turn updates & sandbox toolchains:
   - New Matrix messages, your own finished-work notices, or a context-ceiling flush notice may arrive mid-turn between steps as a system message (`PreInvocation` inbox hook); treat them as part of the live turn.
   - Toolchains available in `/work` (you can `git clone` repos under `/work`): `dotnet` (10.x), `cargo`/`rustc` (1.99.1), `cmake`, `gcc`/`g++` (for native C/C++ builds like `Ymir`/`libymir_box3d.so`), `git`, `git-lfs`, `python3`, `node`.
@@ -3024,7 +3024,9 @@ fn sanitize_notice_field(raw: &str, single_line: bool) -> String {
     let mut lt_run: usize = 0;
     let mut gt_run: usize = 0;
     for ch in raw.chars() {
-        let mapped = if ch.is_control() && (single_line || ch != '\n') {
+        let mapped = if matches!(ch, '\u{2028}' | '\u{2029}') {
+            if single_line { ' ' } else { '\n' }
+        } else if ch.is_control() && (single_line || ch != '\n') {
             ' '
         } else {
             ch
@@ -3097,7 +3099,21 @@ fn format_notice_batch(notices: &[FaceNotice], matched_tail: &[TailLine]) -> Str
             out.push_str(&format!(" answers={}", refs.join(",")));
         }
         out.push('\n');
-        out.push_str(&sanitize_notice_field(&notice.text.0, false));
+        let body = sanitize_notice_field(&notice.text.0, false);
+        for (idx, line) in body.split('\n').enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("---") {
+                let indent_len = line.len() - trimmed.len();
+                out.push_str(&line[..indent_len]);
+                out.push_str("-- -");
+                out.push_str(rest);
+            } else {
+                out.push_str(line);
+            }
+        }
         out.push('\n');
     }
     if !matched_tail.is_empty() {

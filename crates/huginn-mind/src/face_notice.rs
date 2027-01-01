@@ -213,6 +213,17 @@ pub fn resolve_target<S: MindStore>(
 
         let candidate = match &follow_up.origin {
             Some(MemoryOrigin::Direct { room, with }) => {
+                if room.0.trim().is_empty() {
+                    return Err(invalid(
+                        "answers",
+                        None,
+                        "follow-up direct origin has no valid room target",
+                    ));
+                }
+                validate_room_target(&room.0).map_err(|err| match err {
+                    MindRefusal::SelectionInvalid { message, .. } => invalid("answers", None, message),
+                    other => other,
+                })?;
                 if let Some(explicit) = explicit_room
                     && explicit.0 != room.0
                 {
@@ -230,8 +241,23 @@ pub fn resolve_target<S: MindStore>(
                         listed.push(part);
                     }
                 }
+                if listed.is_empty() {
+                    return Err(invalid(
+                        "answers",
+                        None,
+                        "follow-up room origin has no valid room target",
+                    ));
+                }
+                for &part in &listed {
+                    validate_room_target(part).map_err(|err| match err {
+                        MindRefusal::SelectionInvalid { message, .. } => {
+                            invalid("answers", None, message)
+                        }
+                        other => other,
+                    })?;
+                }
                 match listed.len() {
-                    0 => None,
+                    0 => unreachable!("checked above"),
                     1 => {
                         let only = listed[0];
                         if let Some(explicit) = explicit_room
@@ -1055,6 +1081,71 @@ mod tests {
                 status: FaceNoticeStatus::Acked,
             }
         );
+    }
+
+    #[test]
+    fn resolve_target_refuses_blank_or_malformed_room_and_direct_origins() {
+        let store = MemoryStore::new();
+        let mut mind = seeded_over(&store);
+        let inst = slug(INSTANCE);
+
+        let blank_room_fu = admit_fu(
+            &mut mind,
+            "blank-room",
+            Some(MemoryOrigin::Room {
+                rooms: Short(" , ".into()),
+                heard_from: vec![],
+            }),
+        );
+        let blank_dm_fu = admit_fu(
+            &mut mind,
+            "blank-dm",
+            Some(MemoryOrigin::Direct {
+                room: Short("   ".into()),
+                with: vec![Short("@alice:gamecult.org".into())],
+            }),
+        );
+        let bad_room_fu = admit_fu(
+            &mut mind,
+            "bad-room",
+            Some(MemoryOrigin::Room {
+                rooms: Short("not-a-room".into()),
+                heard_from: vec![],
+            }),
+        );
+        let bad_dm_fu = admit_fu(
+            &mut mind,
+            "bad-dm",
+            Some(MemoryOrigin::Direct {
+                room: Short("not-a-dm".into()),
+                with: vec![Short("@alice:gamecult.org".into())],
+            }),
+        );
+
+        for (label, fu) in [
+            ("fn-blank-room", blank_room_fu),
+            ("fn-blank-dm", blank_dm_fu),
+            ("fn-bad-room", bad_room_fu),
+            ("fn-bad-dm", bad_dm_fu),
+        ] {
+            let outcome = mind.notify_face(
+                &inst,
+                provenance(Faculty::SelfFaculty),
+                Label(label.into()),
+                None,
+                vec![fu],
+                Para("Must refuse, never downgrade to Internal.".into()),
+                now(),
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    NotifyFaceOutcome::Refused(MindRefusal::SelectionInvalid { ref field, .. })
+                        if field == "answers"
+                ),
+                "{label}: {outcome:?}"
+            );
+        }
     }
 
     #[test]
