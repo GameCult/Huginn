@@ -202,7 +202,9 @@ mod unsafe_installs {
 
     fn refusal(instance: &Path) -> UnsafeStore {
         let path = instance.join("control.cc");
-        let error = ControlWriter::open(&path).unwrap().set_brake(true, at(0), "op").expect_err("an unsafe install must be refused");
+        let error = ControlWriter::open(&path)
+            .and_then(|mut writer| writer.set_brake(true, at(0), "op"))
+            .expect_err("an unsafe install must be refused");
         error.downcast::<UnsafeStore>().expect("the refusal is the typed UnsafeStore error")
     }
 
