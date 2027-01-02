@@ -53,11 +53,14 @@
           "type": "object",
           "properties": {
             "cursor": {
-              "type": [
-                "string",
-                "null"
-              ],
-              "pattern": "^c[1-9][0-9]*$"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ForkCursor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "deciders": {
               "type": "array",
@@ -75,14 +78,9 @@
               "$ref": "#/$defs/Slug"
             },
             "status": {
-              "description": "Which forks a list asks for; absent is both. `recorded` is a closed card.",
               "anyOf": [
                 {
-                  "type": "string",
-                  "enum": [
-                    "open",
-                    "recorded"
-                  ]
+                  "$ref": "#/$defs/ListStatus"
                 },
                 {
                   "type": "null"
@@ -164,6 +162,29 @@
         "Member"
       ]
     },
+    "ForkAnswer": {
+      "description": "The person's words: a choice, a note, or both.",
+      "type": "object",
+      "properties": {
+        "choice": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "choice",
+        "note"
+      ]
+    },
     "ForkAnswerRequest": {
       "description": "`gamecult.fork.answer_request.v0`: closed, her field order. The wire types hold text; the\nshape step of `Mind::answer_desk` judges it. The subject and the authority are the\ndoor's context and are no field here.",
       "type": "object",
@@ -171,27 +192,7 @@
         "answer": {
           "anyOf": [
             {
-              "description": "The person's words: a choice, a note, or both.",
-              "type": "object",
-              "properties": {
-                "choice": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "note": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              },
-              "additionalProperties": false,
-              "required": [
-                "choice",
-                "note"
-              ]
+              "$ref": "#/$defs/ForkAnswer"
             },
             {
               "type": "null"
@@ -235,10 +236,22 @@
         "request_id"
       ]
     },
+    "ForkCursor": {
+      "type": "string",
+      "pattern": "^c[1-9][0-9]*$"
+    },
     "ForkLimit": {
       "type": "integer",
       "maximum": 50,
       "minimum": 0
+    },
+    "ListStatus": {
+      "description": "Which forks a list asks for; absent is both. `recorded` is a closed card.",
+      "type": "string",
+      "enum": [
+        "open",
+        "recorded"
+      ]
     },
     "RequestSchema": {
       "description": "The request document's schema id; any other value fails to decode.",
