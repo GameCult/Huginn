@@ -564,7 +564,7 @@ fn parse_args_and_env(
             bail!("--mod-batch-size must be greater than 0");
         }
         if let Some(ref audit) = mod_audit_room
-            && mod_rooms.iter().any(|r| r == audit)
+            && mod_rooms.iter().any(|r| r.eq_ignore_ascii_case(audit))
         {
             bail!("mod audit room {audit} must not overlap --mod-rooms / MIND_MOD_ROOMS");
         }
@@ -1230,6 +1230,8 @@ mod tests {
         );
         let overlap = |k: &str| if k == "MIND_MOD_AUDIT_ROOM" { Some("#public:gamecult.org".into()) } else { mod_env(k) };
         assert!(parse_args_and_env(&[], &overlap).is_err());
+        let overlap_case = |k: &str| if k == "MIND_MOD_AUDIT_ROOM" { Some("#PUBLIC:GAMECULT.ORG".into()) } else { mod_env(k) };
+        assert!(parse_args_and_env(&[], &overlap_case).is_err());
         assert!(parse_args_and_env(&["--mode".into(), "bogus".into()], &mod_env).is_err());
         assert!(parse_args_and_env(&["--continuous".into()], &mod_env).is_err());
         let mod_cont_env = |k: &str| if k == "MIND_FACE_CONTINUOUS" { Some("1".into()) } else { mod_env(k) };

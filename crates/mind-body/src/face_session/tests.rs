@@ -7507,6 +7507,55 @@ fn w1a_validate_socket_dir_and_agy_home_symlink_safety() {
     assert!(host_secret.exists(), "must never unlink through symlinked .config");
     fs::remove_file(agy_home.join(".config")).unwrap();
 
+    // Revoking forge creds must NOT traverse a symlinked ancestor above agy_home.
+    let victim_d = dir.path().join("victim-d");
+    let victim_d_home = victim_d.join("agy-home");
+    fs::create_dir_all(victim_d_home.join(".config").join("gamecult")).unwrap();
+    let victim_d_token = victim_d_home.join(".config").join("gamecult").join("forge-token");
+    let victim_d_gitconfig = victim_d_home.join(".gitconfig");
+    fs::write(&victim_d_token, b"keep-token").unwrap();
+    fs::write(&victim_d_gitconfig, b"keep-gitconfig").unwrap();
+    let link_d = dir.path().join("link-d");
+    std::os::unix::fs::symlink(&victim_d, &link_d).unwrap();
+    assert!(
+        stage_persona_forge_credentials(
+            Mode::Mod,
+            &link_d.join("agy-home"),
+            &Slug("nibu".into()),
+            None,
+            None,
+        )
+        .is_err()
+    );
+    assert!(victim_d_token.exists(), "must never unlink token through symlink ancestor");
+    assert!(victim_d_gitconfig.exists(), "must never unlink gitconfig through symlink ancestor");
+
+    // Trailing-slash symlink leaf must be refused without chmodding target directory.
+    use std::os::unix::fs::PermissionsExt;
+    let victim_c = dir.path().join("victim-c");
+    fs::create_dir_all(&victim_c).unwrap();
+    fs::set_permissions(&victim_c, fs::Permissions::from_mode(0o755)).unwrap();
+    let link_c = dir.path().join("link-c");
+    std::os::unix::fs::symlink(&victim_c, &link_c).unwrap();
+    let link_c_trailing = PathBuf::from(format!("{}/", link_c.display()));
+    let tok_src = dir.path().join("forge-tok-src");
+    fs::write(&tok_src, b"secret-token\n").unwrap();
+    assert!(
+        stage_persona_forge_credentials(
+            Mode::Persona,
+            &link_c_trailing,
+            &Slug("nibu".into()),
+            Some(&tok_src),
+            None,
+        )
+        .is_err()
+    );
+    assert_eq!(
+        fs::metadata(&victim_c).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "must never fchmod victim dir through trailing-slash symlink leaf"
+    );
+
     // Symlinked oauth destination must be rejected.
     let oauth_src = dir.path().join("oauth-src");
     fs::write(&oauth_src, b"tok").unwrap();

@@ -1073,7 +1073,11 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                         .iter()
                         .copied()
                         .partition(|d| {
-                            config.mod_rooms.contains(&d.room_alias) && d.sender != own_sender
+                            config
+                                .mod_rooms
+                                .iter()
+                                .any(|r| r.eq_ignore_ascii_case(&d.room_alias))
+                                && !d.sender.eq_ignore_ascii_case(&own_sender)
                         });
 
                     if watched.is_empty() {
@@ -3842,14 +3846,22 @@ mod fs_perm {
     use std::fs::{self, DirBuilder, OpenOptions, Permissions};
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use anyhow::{Context, Result, ensure};
     use rustix::fs::{CWD, FileType, Mode, OFlags, fchmod, fstat, openat};
 
+    /// Strip trailing slashes and redundant `.` components so Linux `lstat`/`openat(..., O_NOFOLLOW)`
+    /// cannot follow a trailing-slash symlink leaf (e.g. `link_c/`).
+    fn normalize_path(path: &Path) -> PathBuf {
+        path.components().collect()
+    }
+
     pub(super) fn read_regular_no_symlink(path: &Path) -> Result<Option<Vec<u8>>> {
         use std::io::Read;
 
+        let norm = normalize_path(path);
+        let path = norm.as_path();
         let fd = match openat(
             CWD,
             path,
@@ -3886,6 +3898,9 @@ mod fs_perm {
     }
 
     pub(super) fn ensure_dir_no_symlink(path: &Path) -> Result<()> {
+        let norm = normalize_path(path);
+        let path = norm.as_path();
+        reject_symlink_ancestors(path)?;
         let meta = fs::symlink_metadata(path)
             .with_context(|| format!("failed to stat directory {}", path.display()))?;
         ensure!(
@@ -3902,6 +3917,9 @@ mod fs_perm {
     }
 
     pub(super) fn existing_dir_no_symlink(path: &Path) -> Result<bool> {
+        let norm = normalize_path(path);
+        let path = norm.as_path();
+        reject_symlink_ancestors(path)?;
         match fs::symlink_metadata(path) {
             Ok(meta) => {
                 ensure!(
@@ -3922,6 +3940,9 @@ mod fs_perm {
     }
 
     pub(super) fn ensure_absent_or_regular(path: &Path) -> Result<()> {
+        let norm = normalize_path(path);
+        let path = norm.as_path();
+        reject_symlink_ancestors(path)?;
         match fs::symlink_metadata(path) {
             Ok(meta) => {
                 ensure!(
@@ -3937,7 +3958,8 @@ mod fs_perm {
     }
 
     fn reject_symlink_ancestors(path: &Path) -> Result<()> {
-        for ancestor in path.ancestors().skip(1) {
+        let norm = normalize_path(path);
+        for ancestor in norm.ancestors().skip(1) {
             if ancestor.as_os_str().is_empty() || ancestor == Path::new("/") {
                 continue;
             }
@@ -3966,6 +3988,8 @@ mod fs_perm {
     }
 
     pub(super) fn create_dir_mode(path: &Path, mode: u32) -> Result<()> {
+        let norm = normalize_path(path);
+        let path = norm.as_path();
         // Check EVERY ancestor up to '/' unconditionally (whether `path` already
         // exists or not, never stopping at the first existing directory).
         reject_symlink_ancestors(path)?;
@@ -3997,6 +4021,9 @@ mod fs_perm {
     }
 
     pub(super) fn ensure_mode(path: &Path, mode: u32) -> Result<()> {
+        let norm = normalize_path(path);
+        let path = norm.as_path();
+        reject_symlink_ancestors(path)?;
         let meta = fs::symlink_metadata(path)
             .with_context(|| format!("failed to stat {}", path.display()))?;
         ensure!(
@@ -4044,6 +4071,9 @@ mod fs_perm {
     }
 
     fn write_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+        let norm = normalize_path(path);
+        let path = norm.as_path();
+        reject_symlink_ancestors(path)?;
         match fs::symlink_metadata(path) {
             Ok(meta) => {
                 ensure!(
