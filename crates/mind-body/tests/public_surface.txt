@@ -258,6 +258,7 @@ mind_body::face_session: fn run < C : Chat > (config : & Config , organs : & Org
 mind_body::face_session: fn serve_and_run < C : Chat + Send + 'static > (config : & Config , gate_config : GateConfig , chat : C , mind : Option < & dyn MindPort > , brake : & dyn BrakeCheck , seed : & dyn SeedSource , spawner : & dyn AgySpawner , clock : & dyn Clock , stop : & 'static AtomicBool ,) -> Result < Outcome >
 mind_body::face_session: fn stage_persona_forge_credentials (mode : Mode , agy_home : & Path , instance : & Slug , token_file : Option < & Path > , forge_user : Option < & str > ,) -> Result < bool >
 mind_body::face_session: fn validate_forge_user (user : & str) -> Result < () >
+mind_body::face_session: fn validate_socket_dir (socket_path : & Path , state_dir : & Path) -> Result < () >
 mind_body::face_session: impl AgySpawner for BwrapSpawner
 mind_body::face_session: impl BrakeCheck for SystemBrakeCheck
 mind_body::face_session: impl BwrapSpawner

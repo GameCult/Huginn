@@ -25,7 +25,7 @@ use mind_body::face_session::{
     DEFAULT_MOD_BATCH_WINDOW_S, DEFAULT_MOD_DAILY_CAP, DEFAULT_MOD_DAILY_TURN_CAP,
     DEFAULT_MODEL, DEFAULT_POLL_S, DEFAULT_TURN_IDLE_TIMEOUT_S, DEFAULT_TURN_MAX_TIMEOUT_S,
     FileSeedSource, HuginnSeedSource, Mode, Outcome, SANDBOX_MOD_PATH, SANDBOX_PATH,
-    SystemBrakeCheck, SystemClock, serve_and_run,
+    SystemBrakeCheck, SystemClock, serve_and_run, validate_socket_dir,
 };
 use mind_body::queue::HuginnMind;
 
@@ -387,6 +387,7 @@ fn parse_args_and_env(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| anyhow!("chat gate socket path must have a parent directory"))?;
+    validate_socket_dir(&socket_path, &state_dir)?;
 
     let minds = minds
         .or_else(|| lookup("MIND_PERSONA_MINDS").map(|s| split_csv(&s)))
@@ -1243,5 +1244,42 @@ mod tests {
             }
         };
         assert!(parse_args_and_env(&[], &mod_forge_user_env).is_err());
+    }
+
+    #[test]
+    fn rejects_socket_dir_equal_to_or_ancestor_of_state_dir() {
+        for bad_sock in [
+            "/var/lib/mind-persona-nibu/gate.sock",
+            "/var/lib/gate.sock",
+            "/gate.sock",
+            "/var/lib/mind-persona-nibu/sub/../gate.sock",
+        ] {
+            let err = parse_args_and_env(
+                &["--socket".into(), bad_sock.into()],
+                &base_env,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("must not equal or be an ancestor"),
+                "socket={bad_sock}: {err}"
+            );
+        }
+
+        // Subdirectory under state_dir (default fallback) and sibling directory remain valid.
+        assert!(
+            parse_args_and_env(
+                &["--socket".into(), "/var/lib/mind-persona-nibu/mind-chat/gate.sock".into()],
+                &base_env,
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_args_and_env(
+                &["--socket".into(), "/run/mind-persona-nibu/mind-chat/gate.sock".into()],
+                &base_env,
+            )
+            .is_ok()
+        );
     }
 }
