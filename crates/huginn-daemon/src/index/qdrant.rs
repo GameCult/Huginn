@@ -28,6 +28,18 @@ pub struct QdrantIndex {
 /// The ids fetched per scroll page.
 const SCROLL_PAGE: u64 = 1000;
 
+/// The payload indexes required for source and chat filtering on `huginn_sources`.
+pub const SOURCE_PAYLOAD_INDEXES: [(&str, &str); 8] = [
+    ("repo", "keyword"),
+    ("path", "keyword"),
+    ("corpus", "keyword"),
+    ("room_id", "keyword"),
+    ("room_alias", "keyword"),
+    ("event_ids", "keyword"),
+    ("ts_start_ms", "integer"),
+    ("ts_end_ms", "integer"),
+];
+
 impl QdrantIndex {
     pub fn new(base_url: &str) -> Self {
         Self { http: Http::new(base_url, INDEX_CALL_TIMEOUT), sources: COLLECTION.to_owned() }
@@ -47,8 +59,21 @@ impl QdrantIndex {
         let text = body.map(Value::to_string);
         let (status, answer) = http.request(method, path, text.as_deref())?;
         ensure!(ok.contains(&status), "Qdrant answered {status} to {path}: {}", answer.chars().take(300).collect::<String>());
-        let parsed = if answer.is_empty() { Value::Null } else { serde_json::from_str(&answer).unwrap_or(Value::Null) };
+        let parsed = if answer.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&answer).with_context(|| {
+                format!("Qdrant returned invalid JSON for {status} {path}: {}", answer.chars().take(300).collect::<String>())
+            })?
+        };
         Ok((status, parsed))
+    }
+
+    fn put_source_index(&self, field: &str, schema: &str) -> Result<()> {
+        let collection = &self.sources;
+        let index = json!({ "field_name": field, "field_schema": schema });
+        self.ask(Method::Put, &format!("/collections/{collection}/index?wait=true"), Some(&index), &[200])?;
+        Ok(())
     }
 }
 
@@ -357,18 +382,24 @@ impl SourceIndex for QdrantIndex {
             },
         });
         self.ask(Method::Put, &format!("{path}?wait=true"), Some(&body), &[200])?;
-        for (field, schema) in [
-            ("repo", "keyword"),
-            ("path", "keyword"),
-            ("corpus", "keyword"),
-            ("room_id", "keyword"),
-            ("room_alias", "keyword"),
-            ("event_ids", "keyword"),
-            ("ts_start_ms", "integer"),
-            ("ts_end_ms", "integer"),
-        ] {
-            let index = json!({ "field_name": field, "field_schema": schema });
-            self.ask(Method::Put, &format!("{path}/index?wait=true"), Some(&index), &[200])?;
+        for (field, schema) in SOURCE_PAYLOAD_INDEXES {
+            self.put_source_index(field, schema)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_source_indexes(&mut self) -> Result<()> {
+        let collection = self.sources.clone();
+        let (_, answer) = self.ask(Method::Get, &format!("/collections/{collection}"), None, &[200])?;
+        let payload_schema = answer["result"]["payload_schema"].as_object();
+        for (field, schema) in SOURCE_PAYLOAD_INDEXES {
+            let present = payload_schema
+                .and_then(|map| map.get(field))
+                .and_then(|entry| entry["data_type"].as_str())
+                .is_some_and(|data_type| data_type.eq_ignore_ascii_case(schema));
+            if !present {
+                self.put_source_index(field, schema)?;
+            }
         }
         Ok(())
     }

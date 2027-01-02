@@ -50,10 +50,23 @@ impl Rig {
     }
 
     fn go<H: RoomHistory>(&mut self, history: Option<&mut H>) -> Out {
+        self.go_with_retire(history, false)
+    }
+
+    fn go_with_retire<H: RoomHistory>(&mut self, history: Option<&mut H>, retire_chat_explicit: bool) -> Out {
         let (mut said, mut complained) = (Vec::new(), Vec::new());
         let estate = estate();
         let chat = history.map(|history| Chat { history, estate: &estate });
-        let status = run(&mut self.embedder, &mut self.index, &mut self.forge, self.root.path(), chat, &mut |line| said.push(line), &mut |line| complained.push(line));
+        let status = run(
+            &mut self.embedder,
+            &mut self.index,
+            &mut self.forge,
+            self.root.path(),
+            chat,
+            retire_chat_explicit,
+            &mut |line| said.push(line),
+            &mut |line| complained.push(line),
+        );
         Out { said, complained, status }
     }
 
@@ -157,7 +170,14 @@ fn no_chat_flags_purge_the_corpus_and_make_no_matrix_call() {
 
     let (hung, asked) = forge_of(|_| None::<String>);
     drop(hung);
-    let out = rig.go::<HttpMatrix>(None);
+    let refused = rig.go::<HttpMatrix>(None);
+    assert_eq!(refused.status, 1, "{:?}", refused.complained);
+    assert!(refused.complained.iter().any(|line| line.contains("--retire-chat")), "{:?}", refused.complained);
+    assert!(!rig.chat_bodies().is_empty() && !rig.chat_rooms().is_empty(), "refusal must leave chat corpus untouched");
+    assert!(rig.index.cursors().keys().any(|key| key.starts_with("chat:")), "cursors must stay untouched on refusal");
+    assert!(asked.seen().is_empty());
+
+    let out = rig.go_with_retire::<HttpMatrix>(None, true);
     assert_eq!(out.status, 0, "{:?}", out.complained);
     assert!(rig.chat_bodies().is_empty() && rig.chat_rooms().is_empty());
     assert!(rig.index.cursors().keys().any(|key| key.starts_with(CHAT_PURGE_PREFIX)), "tombstones stay");
@@ -213,7 +233,7 @@ fn exit_status_is_clean_only_when_forge_and_chat_both_are() {
     assert!(out.complained.iter().any(|line| line.contains("synapse is down")));
     let (mut said, mut complained) = (Vec::new(), Vec::new());
     let (estate, mut ok) = (estate(), HttpMatrix::new(&base, TOKEN));
-    let status = run(&mut rig.embedder, &mut rig.index, &mut BrokenForge, rig.root.path(), Some(Chat { history: &mut ok, estate: &estate }), &mut |l| said.push(l), &mut |l| complained.push(l));
+    let status = run(&mut rig.embedder, &mut rig.index, &mut BrokenForge, rig.root.path(), Some(Chat { history: &mut ok, estate: &estate }), false, &mut |l| said.push(l), &mut |l| complained.push(l));
     assert_eq!(status, 1);
     assert!(complained.iter().any(|line| line.contains("the forge is down")), "{complained:?}");
     assert!(said.iter().any(|line| line.contains("(!swarm:s)")), "chat ran after the forge failed: {said:?}");

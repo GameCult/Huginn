@@ -235,6 +235,12 @@ pub trait SourceIndex {
     /// `room_id`, `room_alias` and `event_ids`, and integer indexes on
     /// `ts_start_ms` and `ts_end_ms`.
     fn recreate_sources(&mut self, meta: &SourcesMeta) -> Result<()>;
+    /// Ensures the 8 payload indexes required for source and chat filtering exist.
+    /// Idempotent; called during refresh when reusing an existing collection so a
+    /// prior interrupted `recreate_sources` cannot leave indexes missing forever.
+    fn ensure_source_indexes(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Replaces the cursors object whole.
     fn set_cursors(&mut self, cursors: &BTreeMap<String, String>) -> Result<()>;
     /// Deletes a repo's chunks: those at `paths`, or all of them when `None`;
@@ -378,10 +384,20 @@ pub fn refresh<E: Embedder, S: SourceIndex, F: Forge>(
         DescribedSources::Unlabelled => {
             bail!("collection {COLLECTION} exists and carries no Huginn metadata; it is not this job's to rewrite")
         }
-        DescribedSources::Labelled { meta, cursors } if meta == wanted => cursors,
-        DescribedSources::Labelled { .. } => {
+        DescribedSources::Labelled { meta, cursors } if meta == wanted => {
+            index.ensure_source_indexes().context("ensuring source payload indexes")?;
+            cursors
+        }
+        DescribedSources::Labelled { cursors: old_cursors, .. } => {
+            let tombstones: BTreeMap<String, String> = old_cursors
+                .into_iter()
+                .filter(|(key, _)| key.starts_with(chat::CHAT_PURGE_PREFIX))
+                .collect();
             index.recreate_sources(&wanted).context("rebuilding the source collection")?;
-            BTreeMap::new()
+            if !tombstones.is_empty() {
+                index.set_cursors(&tombstones).context("restoring chat purge tombstones after rebuild")?;
+            }
+            tombstones
         }
     };
 

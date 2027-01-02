@@ -11,7 +11,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 
-use super::chat::{Entry, RoomHistory, refresh_chat, retire_chat};
+use super::chat::{CHAT_CURSOR_PREFIX, Entry, RoomHistory, refresh_chat, retire_chat};
 use super::chat_purge::{PurgeWindow, parse_windows, purge_key, request_purge};
 use super::room_scope::Estate;
 use super::{DescribedSources, Forge, SourceIndex, refresh};
@@ -23,19 +23,40 @@ pub struct Chat<'a, H> {
     pub estate: &'a Estate,
 }
 
-/// One run: the forge refresh, then chat (`Some`) or the retirement of every chat point (`None`).
+/// One run: the forge refresh, then chat (`Some`) or, when `retire_chat_explicit` is true,
+/// the retirement of every chat point (`None`). When `chat` is `None` and `retire_chat_explicit`
+/// is false, an existing collection carrying `chat:` cursors is refused untouched.
 /// `say` takes the journal's report lines (stdout), `complain` the failures, refusals and scrub hits (stderr).
 /// A forge failure never skips the chat run and a chat failure never hides a forge one.
 /// Returns the exit status: 0 only when both were clean.
+#[allow(clippy::too_many_arguments)]
 pub fn run<E: Embedder, S: SourceIndex, F: Forge, H: RoomHistory>(
     embedder: &mut E,
     index: &mut S,
     forge: &mut F,
     state_root: &Path,
     chat: Option<Chat<'_, H>>,
+    retire_chat_explicit: bool,
     say: &mut dyn FnMut(String),
     complain: &mut dyn FnMut(String),
 ) -> u8 {
+    if chat.is_none() && !retire_chat_explicit {
+        match index.describe_sources(INDEX_CALL_TIMEOUT) {
+            Ok(DescribedSources::Labelled { cursors, .. })
+                if cursors.keys().any(|key| key.starts_with(CHAT_CURSOR_PREFIX)) =>
+            {
+                complain(
+                    "huginn-sources: chat: refusing to wipe existing chat corpus without --retire-chat (chat flags were omitted while chat: cursors exist)".to_owned(),
+                );
+                return 1;
+            }
+            Err(error) => {
+                complain(format!("huginn-sources: {error:#}"));
+                return 1;
+            }
+            _ => {}
+        }
+    }
     let mut clean = true;
     match refresh(embedder, index, forge, state_root, &mut |report| say(report.to_string())) {
         Ok(refreshed) if refreshed.is_clean() => {}

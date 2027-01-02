@@ -7,8 +7,7 @@
 //! applies it at its next run. The code does not authenticate the steward: whoever
 //! can run the job as the unit's user (the host admin) may ask, and the request
 //! carries a ref in the job's journal for a trace. Tombstones live in the
-//! collection, so a full collection rebuild forgets them; re-issue them from
-//! their refs.
+//! collection's cursors and are preserved across rebuilds by `sources::refresh`.
 
 use anyhow::{Context, Result, bail};
 

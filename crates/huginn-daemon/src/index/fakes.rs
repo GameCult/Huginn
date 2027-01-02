@@ -474,6 +474,9 @@ impl SourceIndex for FakeIndex {
     fn recreate_sources(&mut self, meta: &SourcesMeta) -> Result<()> {
         self.sources.recreate_sources(meta)
     }
+    fn ensure_source_indexes(&mut self) -> Result<()> {
+        self.sources.ensure_source_indexes()
+    }
     fn set_cursors(&mut self, cursors: &BTreeMap<String, String>) -> Result<()> {
         self.sources.set_cursors(cursors)
     }

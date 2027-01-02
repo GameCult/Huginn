@@ -1176,3 +1176,30 @@ fn chat_cursor_and_purge_tombstone_keys_survive_the_forge_retire() {
     assert!(rig.index.state.lock().unwrap().deletes.iter().all(|(repo, _)| !repo.starts_with("chat")));
     assert_eq!(rig.index.state.lock().unwrap().chat.len(), 1);
 }
+
+/// A model/digest/chunker rebuild drops derived chunks and chat cursors, yet
+/// captures and restores `chat-purge:*` tombstones into the recreated
+/// collection BEFORE `refresh_chat` runs so purged windows are never re-ingested.
+#[test]
+fn chat_purge_tombstones_survive_collection_rebuild() {
+    let keep = Remote::new();
+    keep.commit(&[("a.rs", b"a\n")], &[]);
+    let mut rig = Rig::new();
+    rig.converged(&mut FakeForge::of(&[("Keep", &keep)]));
+    let mut cursors = rig.index.cursors();
+    cursors.insert("chat:!r:s".into(), "1:$e".into());
+    cursors.insert("chat-purge:!r:s".into(), "100..200,300..400".into());
+    rig.index.set_cursors(&cursors).unwrap();
+    let before_recreates = rig.index.state.lock().unwrap().recreated;
+
+    // Trigger rebuild by changing embedder digest.
+    rig.embedder = FakeEmbedder::new("d2");
+    rig.converged(&mut FakeForge::of(&[("Keep", &keep)]));
+
+    let after_recreates = rig.index.state.lock().unwrap().recreated;
+    assert_eq!(after_recreates, before_recreates + 1, "digest change must rebuild the collection");
+    let after = rig.index.cursors();
+    assert_eq!(after.get("chat-purge:!r:s").map(String::as_str), Some("100..200,300..400"), "tombstone must survive rebuild");
+    assert!(!after.contains_key("chat:!r:s"), "chat cursor is reset on rebuild");
+    assert!(after.contains_key("Keep"), "forge cursor is rewritten after rebuild");
+}

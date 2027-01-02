@@ -43,6 +43,7 @@ struct Options {
     embedding_model: String,
     forge_url: String,
     chat: Option<ChatOptions>,
+    retire_chat: bool,
     /// Every run takes it: the cursors object is replaced whole, with or without chat.
     lock_file: PathBuf,
 }
@@ -58,17 +59,26 @@ enum Stop {
     Locked,
 }
 
-/// The single-valued options and the repeated ones, by name.
-type Collected = (BTreeMap<String, String>, BTreeMap<String, Vec<String>>);
+/// The single-valued options, the repeated ones, and the boolean flags, by name.
+type Collected = (BTreeMap<String, String>, BTreeMap<String, Vec<String>>, BTreeSet<String>);
 
-/// The options named, each once, except those in `repeated`, which keep every value.
-fn collect(args: impl Iterator<Item = String>, once: &[&str], repeated: &[&str]) -> Result<Collected> {
+/// The options named, each once, except those in `repeated`, which keep every value,
+/// and those in `flags`, which take no value.
+fn collect(args: impl Iterator<Item = String>, once: &[&str], repeated: &[&str], flags: &[&str]) -> Result<Collected> {
     let mut args = args;
     let mut singles = BTreeMap::new();
     let mut many: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut seen_flags = BTreeSet::new();
     while let Some(name) = args.next() {
         let name = name.strip_prefix("--").with_context(|| format!("expected --option, got {name:?}"))?;
-        ensure!(once.contains(&name) || repeated.contains(&name), "unsupported huginn-sources option --{name}");
+        ensure!(
+            once.contains(&name) || repeated.contains(&name) || flags.contains(&name),
+            "unsupported huginn-sources option --{name}"
+        );
+        if flags.contains(&name) {
+            ensure!(seen_flags.insert(name.to_owned()), "duplicate option --{name}");
+            continue;
+        }
         let value = args.next().with_context(|| format!("missing value for --{name}"))?;
         if repeated.contains(&name) {
             many.entry(name.to_owned()).or_default().push(value);
@@ -76,7 +86,7 @@ fn collect(args: impl Iterator<Item = String>, once: &[&str], repeated: &[&str])
             ensure!(singles.insert(name.to_owned(), value).is_none(), "duplicate option --{name}");
         }
     }
-    Ok((singles, many))
+    Ok((singles, many, seen_flags))
 }
 
 fn http(name: &str, value: String) -> Result<String> {
@@ -121,7 +131,11 @@ fn chat_options(singles: &BTreeMap<String, String>, excluded: Vec<String>) -> Re
     ensure!(ids.len() == ESTATE_ALIASES.len(), "--chat-exclude-room must be given exactly {} times (the ids of {})", ESTATE_ALIASES.len(), ESTATE_ALIASES.join(", "));
     ensure!(ids.iter().all(|id| id.starts_with('!')), "--chat-exclude-room takes room ids beginning with !, not aliases");
     let path = absolute("matrix-token-file", &singles["matrix-token-file"])?;
-    let token = std::fs::read_to_string(&path).with_context(|| format!("reading --matrix-token-file {}", path.display()))?.trim().to_owned();
+    let token = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading --matrix-token-file {}", path.display()))?
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .to_owned();
     ensure!(!token.is_empty(), "--matrix-token-file {} is empty", path.display());
     Ok(Some(ChatOptions { matrix_url: loopback_http("matrix-url", singles["matrix-url"].clone())?, token, estate: Estate::new(ids)? }))
 }
@@ -130,7 +144,7 @@ fn parse(mut args: impl Iterator<Item = String>, now: DateTime<Utc>) -> Result<C
     let mut rest: Vec<String> = Vec::new();
     let first = args.next();
     if first.as_deref() == Some("chat-purge") {
-        let (singles, _) = collect(args, &["qdrant-url", "room", "from", "to", "request", "lock-file"], &[])?;
+        let (singles, _, _) = collect(args, &["qdrant-url", "room", "from", "to", "request", "lock-file"], &[], &[])?;
         let take = |name: &str| singles.get(name).cloned().with_context(|| format!("--{name} is required"));
         return Ok(Command::Purge {
             qdrant_url: http("qdrant-url", take("qdrant-url")?)?,
@@ -139,10 +153,11 @@ fn parse(mut args: impl Iterator<Item = String>, now: DateTime<Utc>) -> Result<C
         });
     }
     rest.extend(first);
-    let (mut singles, mut many) = collect(
+    let (mut singles, mut many, flags) = collect(
         rest.into_iter().chain(args),
         &["state-root", "qdrant-url", "embedding-model", "forge-url", "matrix-url", "matrix-token-file", "lock-file"],
         &["ollama-url", "reserve-ollama-url", "chat-exclude-room"],
+        &["retire-chat"],
     )?;
     let mut hosts = |name: &str| -> Result<Vec<String>> { many.remove(name).unwrap_or_default().into_iter().map(|url| http(name, url)).collect() };
     let ollama_urls = hosts("ollama-url")?;
@@ -154,6 +169,8 @@ fn parse(mut args: impl Iterator<Item = String>, now: DateTime<Utc>) -> Result<C
     ensure!(!embedding_model.is_empty(), "--embedding-model must name a model");
     ensure!(!ollama_urls.is_empty(), "at least one --ollama-url is required; repeat it for each GPU host");
     let chat = chat_options(&singles, excluded)?;
+    let retire_chat = flags.contains("retire-chat");
+    ensure!(!(retire_chat && chat.is_some()), "--retire-chat cannot be combined with the chat flags");
     let lock_file = absolute("lock-file", &take(&mut singles, "lock-file")?)?;
     Ok(Command::Run(Options {
         state_root,
@@ -163,6 +180,7 @@ fn parse(mut args: impl Iterator<Item = String>, now: DateTime<Utc>) -> Result<C
         embedding_model,
         forge_url: http("forge-url", singles.remove("forge-url").unwrap_or_else(|| DEFAULT_FORGE_URL.to_owned()))?,
         chat,
+        retire_chat,
         lock_file,
     }))
 }
@@ -201,7 +219,7 @@ fn execute(command: Command) -> Result<u8, Stop> {
             let mut forge = HttpForge::new(&options.forge_url);
             let mut matrix = options.chat.as_ref().map(|chat| HttpMatrix::new(&chat.matrix_url, &chat.token));
             let chat = matrix.as_mut().zip(options.chat.as_ref()).map(|(history, chat)| Chat { history, estate: &chat.estate });
-            Ok(job::run(&mut embedder, &mut index, &mut forge, &options.state_root, chat, &mut |line| println!("{line}"), &mut |line| eprintln!("{line}")))
+            Ok(job::run(&mut embedder, &mut index, &mut forge, &options.state_root, chat, options.retire_chat, &mut |line| println!("{line}"), &mut |line| eprintln!("{line}")))
         }
     }
 }
@@ -372,5 +390,21 @@ mod tests {
         assert!(matches!(take_lock(&path), Err(Stop::Locked)));
         drop(held);
         assert!(take_lock(&path).is_ok());
+    }
+
+    #[test]
+    fn retire_chat_flag_and_bom_stripped_token() {
+        let (_dir, bom_token) = with_token("\u{feff}sekret-token\r\n");
+        let full = format!("{BASE} --matrix-url http://localhost --matrix-token-file {bom_token} {IDS} --lock-file /l");
+        let Ok(Command::Run(options)) = parse(args(&full), now()) else { panic!("BOM token must parse") };
+        assert_eq!(options.chat.as_ref().unwrap().token, "sekret-token");
+        assert!(!options.retire_chat);
+
+        let Ok(Command::Run(retire)) = parse(args(&format!("{BASE} --retire-chat --lock-file /l")), now()) else {
+            panic!("--retire-chat without chat flags must parse")
+        };
+        assert!(retire.retire_chat && retire.chat.is_none());
+        assert!(error(&format!("{BASE} --retire-chat --retire-chat --lock-file /l")).contains("duplicate option --retire-chat"));
+        assert!(error(&format!("{full} --retire-chat")).contains("--retire-chat cannot be combined"));
     }
 }

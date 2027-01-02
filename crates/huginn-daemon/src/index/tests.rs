@@ -2214,3 +2214,29 @@ fn qdrant_recreate_sources_creates_the_corpus_and_time_indexes() {
     assert!(has("corpus", "keyword"), "{indexed:?}");
     assert!(has("ts_start_ms", "integer") && has("ts_end_ms", "integer"), "{indexed:?}");
 }
+
+#[test]
+fn qdrant_fails_closed_on_invalid_json_200_response() {
+    let broken = stub(&[("GET /collections/", 200, "not-json{")]);
+    let err = QdrantIndex::new(&broken.url).describe("huginn_sources", Duration::from_secs(2)).unwrap_err();
+    assert!(format!("{err:#}").contains("invalid JSON"), "{err:#}");
+}
+
+#[test]
+fn qdrant_ensure_source_indexes_repairs_only_missing_or_mismatched_indexes() {
+    use crate::sources::SourceIndex;
+    let body = r#"{"result":{"payload_schema":{"repo":{"data_type":"keyword"},"path":{"data_type":"keyword"},"corpus":{"data_type":"keyword"},"room_id":{"data_type":"keyword"},"room_alias":{"data_type":"keyword"},"ts_start_ms":{"data_type":"keyword"}}}}"#;
+    let server = stub(&[("GET /collections/", 200, body), ("PUT /collections/", 200, r#"{"result":true}"#)]);
+    QdrantIndex::new(&server.url).ensure_source_indexes().unwrap();
+    let seen = server.seen.lock().unwrap();
+    let mut created: Vec<String> = seen
+        .iter()
+        .filter(|(method, path, _)| method == "PUT" && path.contains("/index"))
+        .map(|(_, _, body)| {
+            let v: serde_json::Value = serde_json::from_str(body).unwrap();
+            format!("{}:{}", v["field_name"].as_str().unwrap(), v["field_schema"].as_str().unwrap())
+        })
+        .collect();
+    created.sort();
+    assert_eq!(created, vec!["event_ids:keyword", "ts_end_ms:integer", "ts_start_ms:integer"]);
+}
