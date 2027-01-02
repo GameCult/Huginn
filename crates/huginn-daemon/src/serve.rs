@@ -1752,7 +1752,7 @@ mod tests {
     #[test]
     fn bind_caps_inbound_payload_bytes() {
         assert_eq!(MAX_INBOUND_PAYLOAD_BYTES, 256 * 1024);
-        assert!(MAX_INBOUND_PAYLOAD_BYTES > 65_465, "must remain above client MAX_REQUEST_BYTES");
+        const { assert!(MAX_INBOUND_PAYLOAD_BYTES > 65_465) };
         let mut hub = bind("127.0.0.1:0".parse().unwrap(), "huginn-cap-test").unwrap();
         let addr = hub.local_addr().unwrap();
         let mut client = CultMesh::create_rudp_client_for_endpoint(
