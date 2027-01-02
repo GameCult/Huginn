@@ -2197,10 +2197,8 @@ mod tests {
         let forge_base = format!("http://{}", listener.local_addr().unwrap());
         let _hung_forge = std::thread::spawn(move || {
             let mut held = Vec::new();
-            for stream in listener.incoming() {
-                if let Ok(s) = stream {
-                    held.push(s);
-                }
+            for s in listener.incoming().flatten() {
+                held.push(s);
             }
         });
 
