@@ -19,8 +19,9 @@ use eureka_pipeline::{Label, Slug};
 use serde::{Deserialize, Serialize};
 
 use crate::chat_client::{
-    Chat, ChatDelivery, ChatKickRequest, ChatOpenDirectRequest, ChatPending, ChatRead,
-    ChatRedactRequest, ChatSendRequest, DirectOutcome, KickOutcome, MouthRefused, Reading,
+    Chat, ChatDelivery, ChatKickReceipt, ChatKickRequest, ChatOpenDirectReceipt,
+    ChatOpenDirectRequest, ChatPending, ChatRead, ChatRedactReceipt, ChatRedactRequest,
+    ChatSendReceipt, ChatSendRequest, DirectOutcome, KickOutcome, MouthRefused, Reading,
     RedactOutcome, Refusal, SendBasis, TailLine, event_id_shape, matrix_user_id, normalize_pose,
     reply_warnings,
 };
@@ -28,10 +29,13 @@ use crate::heartbeat::{EXCHANGE_MINUTES, FactLine, MIND_RUN_BACKSTOP, line_facts
 
 /// Canonical state file inside `state_dir`.
 pub const STATE_FILE: &str = "chat-gate.json";
+/// Advisory exclusive instance lock file inside `state_dir`.
+pub const INSTANCE_LOCK_FILE: &str = ".instance.lock";
 /// How long an unsettled send stays open for `--resend` (seconds).
 pub const UNSETTLED_WINDOW_S: i64 = 1800;
 
 const UNSETTLED_WINDOW_MS: u64 = (UNSETTLED_WINDOW_S as u64) * 1000;
+const FETCH_PENDING_MAX_PAGES: usize = 16;
 const ROOM_LINES_CAP: usize = 32;
 const EVENT_AUTHORS_CAP: usize = 512;
 const MAX_MOD_REASON_BYTES: usize = 500;
@@ -200,10 +204,60 @@ pub(crate) struct TurnSummary {
     pub(crate) had_undelivered_staged: bool,
 }
 
+/// Exclusive non-blocking advisory lock over `<state_dir>/.instance.lock`.
+///
+/// Held for the lifetime of an instance process (`mind-face`, `mind-chat gate`,
+/// or direct-mode `mind-chat`). Released automatically when dropped or when the
+/// process exits; the lock file itself is intentionally never unlinked to avoid
+/// inode replacement races.
+pub struct InstanceLock {
+    #[cfg(unix)]
+    _file: fs::File,
+}
+
+/// Acquires an exclusive non-blocking advisory lock (`flock(LOCK_EX | LOCK_NB)`)
+/// on `<state_dir>/.instance.lock`, failing fast if another instance holds it.
+pub fn acquire_instance_lock(state_dir: &Path) -> Result<InstanceLock> {
+    fs::create_dir_all(state_dir)
+        .with_context(|| format!("failed to create state dir {}", state_dir.display()))?;
+    let lock_path = state_dir.join(INSTANCE_LOCK_FILE);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open instance lock {}", lock_path.display()))?;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(InstanceLock { _file: file }),
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                bail!(
+                    "another instance already holds lock {} (refusing split-brain startup)",
+                    lock_path.display()
+                );
+            }
+            Err(err) => Err(err).with_context(|| {
+                format!("failed to acquire exclusive lock on {}", lock_path.display())
+            }),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = lock_path;
+        Ok(InstanceLock {})
+    }
+}
+
 /// Stateful host gate engine driving a `Chat` mouth.
 pub struct Engine<C: Chat> {
     config: Config,
-    chat: C,
+    chat_link: Arc<Mutex<C>>,
     state_path: PathBuf,
     state: GateState,
     warned_replies: BTreeSet<String>,
@@ -255,7 +309,7 @@ impl<C: Chat> Engine<C> {
         };
         Ok(Self {
             config,
-            chat,
+            chat_link: Arc::new(Mutex::new(chat)),
             state_path,
             state,
             warned_replies: BTreeSet::new(),
@@ -266,6 +320,11 @@ impl<C: Chat> Engine<C> {
         })
     }
 
+    #[cfg(test)]
+    fn chat(&self) -> std::sync::MutexGuard<'_, C> {
+        self.chat_link.lock().unwrap()
+    }
+
     pub(crate) fn set_host_owns_ack(&mut self, host_owns_ack: bool) {
         self.host_owns_ack = host_owns_ack;
     }
@@ -274,17 +333,15 @@ impl<C: Chat> Engine<C> {
         &self.config
     }
 
-    /// Reads pending deliveries from the mouth at the persisted `after_seq` cursor.
+    /// Reads pending deliveries from the mouth starting at the persisted `after_seq`
+    /// cursor, paginating up to `FETCH_PENDING_MAX_PAGES` pages.
+    #[cfg(test)]
     pub(crate) fn fetch_pending(&self) -> Result<ChatPending> {
-        let pending = self.chat.pending(self.state.after_seq)?;
-        if pending.persona != self.config.instance.0 {
-            bail!(
-                "Refused PersonaMismatch: mouth answered for {}, expected {}",
-                pending.persona,
-                self.config.instance.0
-            );
-        }
-        Ok(pending)
+        let chat = self
+            .chat_link
+            .lock()
+            .map_err(|_| anyhow!("chat link lock poisoned"))?;
+        fetch_pending_pages(&*chat, self.state.after_seq, &self.config.instance.0)
     }
 
     /// Records `deliveries` into room history (for `MIND_RUN_BACKSTOP` and aliases)
@@ -304,11 +361,18 @@ impl<C: Chat> Engine<C> {
     }
 
     /// Advances and persists the mouth ack cursor through `through`.
+    #[cfg(test)]
     pub(crate) fn ack_through(&mut self, through: u64) -> Result<()> {
         if through <= self.state.after_seq {
             return Ok(());
         }
-        self.chat.ack(through)?;
+        {
+            let chat = self
+                .chat_link
+                .lock()
+                .map_err(|_| anyhow!("chat link lock poisoned"))?;
+            chat.ack(through)?;
+        }
         self.state.after_seq = through;
         write_state_atomic(&self.state_path, &self.state)
     }
@@ -594,17 +658,48 @@ impl<C: Chat> Engine<C> {
 
     /// Executes one gate request against the mouth and updates state atomically.
     pub fn handle(&mut self, request: Request, now_ms: u64) -> Result<Answer> {
+        let plan = self.prepare_request(request, now_ms)?;
+        if let GateIoPlan::Done(answer) = plan {
+            return Ok(answer);
+        }
+        let chat = Arc::clone(&self.chat_link);
+        let io_res = execute_gate_io(&chat, plan)?;
+        self.commit_io_result(io_res)
+    }
+
+    fn prepare_request(&mut self, request: Request, now_ms: u64) -> Result<GateIoPlan> {
         match request {
-            Request::Pending { ack } => self.pending(ack),
-            Request::Tail { room } => self.tail(room),
-            Request::Say { room, text, resend, pose } => self.say(room, text, resend, pose, now_ms),
-            Request::Ack { through } => self.ack(through),
-            Request::MarkRead { room, event, at_unix_ms } => self.mark_read(room, event, at_unix_ms),
-            Request::OpenDirect { user, text, pose } => self.open_direct(user, text, pose, now_ms),
-            Request::Redact { room, event, reason } => self.redact(room, event, reason, now_ms),
-            Request::Kick { room, user, reason } => self.kick(room, user, reason, now_ms),
-            Request::PollInbox { conversation_id } => self.poll_inbox(conversation_id),
-            Request::Status {} => Ok(Answer::ok(self.render_status(now_ms))),
+            Request::Pending { ack } => Ok(self.prepare_pending(ack)),
+            Request::Tail { room } => Ok(self.prepare_tail(room)),
+            Request::Say { room, text, resend, pose } => self.prepare_say(room, text, resend, pose, now_ms),
+            Request::Ack { through } => Ok(self.prepare_ack(through)),
+            Request::MarkRead { room, event, at_unix_ms } => Ok(self.prepare_mark_read(room, event, at_unix_ms)),
+            Request::OpenDirect { user, text, pose } => self.prepare_open_direct(user, text, pose, now_ms),
+            Request::Redact { room, event, reason } => self.prepare_redact(room, event, reason, now_ms),
+            Request::Kick { room, user, reason } => self.prepare_kick(room, user, reason, now_ms),
+            Request::PollInbox { conversation_id } => Ok(GateIoPlan::Done(self.poll_inbox(conversation_id)?)),
+            Request::Status {} => Ok(GateIoPlan::Done(Answer::ok(self.render_status(now_ms)))),
+        }
+    }
+
+    fn commit_io_result(&mut self, result: GateIoResult) -> Result<Answer> {
+        match result {
+            GateIoResult::Done(answer) => Ok(answer),
+            GateIoResult::Pending { pending, acked_seq, ack_err } => {
+                self.commit_pending(pending, acked_seq, ack_err)
+            }
+            GateIoResult::Tail { room_filter, pending } => self.commit_tail(room_filter, pending),
+            GateIoResult::Say { room_key, req_id, is_resend, now_ms, res } => {
+                self.commit_say(&room_key, &req_id, is_resend, now_ms, res)
+            }
+            GateIoResult::Ack { through, res } => self.commit_ack(through, res),
+            GateIoResult::MarkRead { room, event, res } => match res {
+                Ok(()) => Ok(Answer::ok(format!("Read {room} {event}"))),
+                Err(err) => Ok(mouth_error_answer(&err)),
+            },
+            GateIoResult::OpenDirect { now_ms, res } => self.commit_open_direct(now_ms, res),
+            GateIoResult::Redact { now_ms, res } => self.commit_redact(now_ms, res),
+            GateIoResult::Kick { user, now_ms, res } => self.commit_kick(&user, now_ms, res),
         }
     }
 
@@ -620,11 +715,24 @@ impl<C: Chat> Engine<C> {
         self.state.aliases.get(room).cloned().unwrap_or_else(|| room.to_string())
     }
 
-    fn pending(&mut self, ack: bool) -> Result<Answer> {
+    fn prepare_pending(&self, ack: bool) -> GateIoPlan {
         if ack && (self.host_owns_ack || self.turn_inbox.is_some()) {
-            return Ok(Answer::refused("Refused host_owns_ack"));
+            return GateIoPlan::Done(Answer::refused("Refused host_owns_ack"));
         }
-        let mut pending = match self.chat.pending(self.state.after_seq) {
+        GateIoPlan::Pending {
+            ack,
+            after_seq: self.state.after_seq,
+            instance: self.config.instance.0.clone(),
+        }
+    }
+
+    fn commit_pending(
+        &mut self,
+        pending_res: Result<ChatPending>,
+        acked_seq: Option<u64>,
+        ack_err: Option<anyhow::Error>,
+    ) -> Result<Answer> {
+        let mut pending = match pending_res {
             Ok(pending) => pending,
             Err(err) => return Ok(mouth_error_answer(&err)),
         };
@@ -633,6 +741,9 @@ impl<C: Chat> Engine<C> {
                 "Refused PersonaMismatch: mouth answered for {}, expected {}",
                 pending.persona, self.config.instance.0
             )));
+        }
+        if let Some(err) = ack_err {
+            return Ok(mouth_error_answer(&err));
         }
 
         if let Some(turn) = &self.turn_inbox {
@@ -644,19 +755,6 @@ impl<C: Chat> Engine<C> {
                 .collect();
             pending.deliveries.retain(|d| !suppress.contains(d.event_id.as_str()));
         }
-
-        let max_seq = pending
-            .deliveries
-            .iter()
-            .fold(self.state.after_seq, |acc, delivery| acc.max(delivery.seq));
-        let acked = if ack && max_seq > self.state.after_seq {
-            if let Err(err) = self.chat.ack(max_seq) {
-                return Ok(mouth_error_answer(&err));
-            }
-            true
-        } else {
-            false
-        };
 
         let mut lines = Vec::new();
         for warning in reply_warnings(&pending, &mut self.warned_replies) {
@@ -729,8 +827,8 @@ impl<C: Chat> Engine<C> {
             lines.push(format!("backstop: MIND_RUN_BACKSTOP ({MIND_RUN_BACKSTOP}) reached"));
         }
 
-        if acked {
-            self.state.after_seq = max_seq;
+        if let Some(max_seq) = acked_seq {
+            self.state.after_seq = self.state.after_seq.max(max_seq);
             lines.push(format!("acked {max_seq}"));
         }
         write_state_atomic(&self.state_path, &self.state)?;
@@ -738,13 +836,17 @@ impl<C: Chat> Engine<C> {
         Ok(Answer::ok(lines.join("\n")))
     }
 
-    fn tail(&mut self, room_filter: Option<String>) -> Result<Answer> {
+    fn prepare_tail(&self, room_filter: Option<String>) -> GateIoPlan {
         if let Some(ref room) = room_filter
             && room.trim().is_empty()
         {
-            return Ok(Answer::invalid("InvalidInput: --room must not be blank"));
+            return GateIoPlan::Done(Answer::invalid("InvalidInput: --room must not be blank"));
         }
-        let pending = match self.chat.pending(self.state.after_seq) {
+        GateIoPlan::Tail { room_filter, after_seq: self.state.after_seq }
+    }
+
+    fn commit_tail(&mut self, room_filter: Option<String>, pending_res: Result<ChatPending>) -> Result<Answer> {
+        let pending = match pending_res {
             Ok(pending) => pending,
             Err(err) => return Ok(mouth_error_answer(&err)),
         };
@@ -804,21 +906,21 @@ impl<C: Chat> Engine<C> {
         Ok(Answer::ok(lines.join("\n")))
     }
 
-    fn say(&mut self, room_arg: String, text: Option<String>, resend: Option<String>, pose: Option<String>, now_ms: u64) -> Result<Answer> {
+    fn prepare_say(&mut self, room_arg: String, text: Option<String>, resend: Option<String>, pose: Option<String>, now_ms: u64) -> Result<GateIoPlan> {
         let room_arg = room_arg.trim().to_string();
         if room_arg.is_empty() {
-            return Ok(Answer::invalid("InvalidInput: --room must not be blank"));
+            return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --room must not be blank")));
         }
         if text.is_some() == resend.is_some() {
-            return Ok(Answer::invalid("InvalidInput: pass exactly one of --text or --resend"));
+            return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: pass exactly one of --text or --resend")));
         }
         if resend.is_some() && pose.is_some() {
-            return Ok(Answer::invalid("InvalidInput: --pose cannot be combined with --resend"));
+            return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --pose cannot be combined with --resend")));
         }
         let normalized_pose = match pose {
             Some(raw) => match normalize_pose(&raw) {
                 Some(slug) => Some(slug),
-                None => return Ok(Answer::invalid("InvalidInput: --pose must be a lowercase pose slug (e.g. happy, thinking, hood-smug)")),
+                None => return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --pose must be a lowercase pose slug (e.g. happy, thinking, hood-smug)"))),
             },
             None => None,
         };
@@ -829,25 +931,25 @@ impl<C: Chat> Engine<C> {
             let pending = match self.state.rooms.get(&room_key).and_then(|r| r.pending_send.clone()) {
                 Some(pending) => pending,
                 None => {
-                    return Ok(Answer::refused(format!(
+                    return Ok(GateIoPlan::Done(Answer::refused(format!(
                         "Refused ResendUnknown: no unsettled pending send for {room_arg}"
-                    )));
+                    ))));
                 }
             };
             if pending.request_id != resend_id {
-                return Ok(Answer::refused(format!(
+                return Ok(GateIoPlan::Done(Answer::refused(format!(
                     "Refused ResendUnknown: unsettled pending send is {} not {resend_id}",
                     pending.request_id
-                )));
+                ))));
             }
             if now_ms.saturating_sub(pending.started_unix_ms) >= UNSETTLED_WINDOW_MS {
                 if let Some(room) = self.state.rooms.get_mut(&room_key) {
                     room.pending_send = None;
                 }
                 write_state_atomic(&self.state_path, &self.state)?;
-                return Ok(Answer::refused(format!(
+                return Ok(GateIoPlan::Done(Answer::refused(format!(
                     "Refused ResendUnknown: pending send {resend_id} exceeded {UNSETTLED_WINDOW_S}s window"
-                )));
+                ))));
             }
             ChatSendRequest {
                 request_id: pending.request_id,
@@ -861,14 +963,14 @@ impl<C: Chat> Engine<C> {
         } else {
             let text = text.unwrap_or_default();
             if text.trim().is_empty() {
-                return Ok(Answer::invalid("InvalidInput: --text must not be blank"));
+                return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --text must not be blank")));
             }
             if let Some(existing) = self.state.rooms.get(&room_key).and_then(|r| r.pending_send.clone()) {
                 if now_ms.saturating_sub(existing.started_unix_ms) < UNSETTLED_WINDOW_MS {
-                    return Ok(Answer::refused(format!(
+                    return Ok(GateIoPlan::Done(Answer::refused(format!(
                         "Refused room_unsettled: pending send {} is unsettled for {room_arg}; retry with --resend {}",
                         existing.request_id, existing.request_id
-                    )));
+                    ))));
                 }
                 if let Some(room) = self.state.rooms.get_mut(&room_key) {
                     room.pending_send = None;
@@ -877,7 +979,7 @@ impl<C: Chat> Engine<C> {
             }
 
             if let Some(refused) = self.check_daily_cap(now_ms) {
-                return Ok(refused);
+                return Ok(GateIoPlan::Done(refused));
             }
 
             let is_mod_audit = self.config.mod_audit_room.as_deref() == Some(room_key.as_str());
@@ -886,9 +988,9 @@ impl<C: Chat> Engine<C> {
                 if let Some(room) = self.state.rooms.get(&room_key) {
                     let run = trailing_mind_run(room, &room_key, &self.config.own_sender, &minds, now_ms);
                     if run >= MIND_RUN_BACKSTOP {
-                        return Ok(Answer::refused(format!(
+                        return Ok(GateIoPlan::Done(Answer::refused(format!(
                             "Refused mind_run_backstop: {run} consecutive Mind lines in {room_arg} within {EXCHANGE_MINUTES}m"
-                        )));
+                        ))));
                     }
                 }
             }
@@ -922,13 +1024,25 @@ impl<C: Chat> Engine<C> {
             }
         };
 
-        let req_id = send_request.request_id.clone();
-        match self.chat.send(&send_request) {
+        Ok(GateIoPlan::Say { room_key, is_resend, request: send_request, now_ms })
+    }
+
+    fn commit_say(
+        &mut self,
+        room_key: &str,
+        req_id: &str,
+        is_resend: bool,
+        now_ms: u64,
+        res: Result<ChatSendReceipt>,
+    ) -> Result<Answer> {
+        match res {
             Ok(receipt) => match (receipt.event_id, receipt.refusal) {
-                (_, Some(refusal)) => self.settle_send_refusal(&room_key, &req_id, is_resend, refusal, &receipt.newer),
+                (_, Some(refusal)) => self.settle_send_refusal(room_key, req_id, is_resend, refusal, &receipt.newer),
                 (Some(event_id), None) => {
-                    let room = self.state.rooms.entry(room_key).or_default();
-                    room.pending_send = None;
+                    let room = self.state.rooms.entry(room_key.to_string()).or_default();
+                    if room.pending_send.as_ref().is_some_and(|p| p.request_id == req_id) {
+                        room.pending_send = None;
+                    }
                     record_line(
                         room,
                         RecordedLine {
@@ -944,7 +1058,9 @@ impl<C: Chat> Engine<C> {
                     Ok(Answer::ok(format!("Posted {event_id} request_id={req_id}")))
                 }
                 (None, None) => {
-                    if let Some(room) = self.state.rooms.get_mut(&room_key) {
+                    if let Some(room) = self.state.rooms.get_mut(room_key)
+                        && room.pending_send.as_ref().is_some_and(|p| p.request_id == req_id)
+                    {
                         room.pending_send = None;
                     }
                     write_state_atomic(&self.state_path, &self.state)?;
@@ -954,7 +1070,7 @@ impl<C: Chat> Engine<C> {
             },
             Err(err) => {
                 if let Some(MouthRefused(refusal)) = err.downcast_ref::<MouthRefused>() {
-                    self.settle_send_refusal(&room_key, &req_id, is_resend, *refusal, &[])
+                    self.settle_send_refusal(room_key, req_id, is_resend, *refusal, &[])
                 } else {
                     Ok(Answer::unavailable(format!(
                         "Unavailable: {err:#}; retry with --resend {req_id}"
@@ -978,7 +1094,9 @@ impl<C: Chat> Engine<C> {
                 refusal.name()
             ))),
             (Reading::NotSent, false) | (Reading::Unknown | Reading::Declined, _) => {
-                if let Some(room) = self.state.rooms.get_mut(room_key) {
+                if let Some(room) = self.state.rooms.get_mut(room_key)
+                    && room.pending_send.as_ref().is_some_and(|p| p.request_id == req_id)
+                {
                     room.pending_send = None;
                 }
                 write_state_atomic(&self.state_path, &self.state)?;
@@ -992,11 +1110,15 @@ impl<C: Chat> Engine<C> {
         }
     }
 
-    fn ack(&mut self, through: u64) -> Result<Answer> {
+    fn prepare_ack(&self, through: u64) -> GateIoPlan {
         if self.host_owns_ack || self.turn_inbox.is_some() {
-            return Ok(Answer::refused("Refused host_owns_ack"));
+            return GateIoPlan::Done(Answer::refused("Refused host_owns_ack"));
         }
-        if let Err(err) = self.chat.ack(through) {
+        GateIoPlan::Ack { through }
+    }
+
+    fn commit_ack(&mut self, through: u64, res: Result<()>) -> Result<Answer> {
+        if let Err(err) = res {
             return Ok(mouth_error_answer(&err));
         }
         self.state.after_seq = self.state.after_seq.max(through);
@@ -1016,11 +1138,19 @@ impl<C: Chat> Engine<C> {
         let Some(turn) = self.turn_inbox.as_ref() else {
             return PollInboxPrep { answer: Answer::ok(""), commit: PollInboxCommit::None };
         };
-        if let Some(expected) = turn.conversation_id.as_deref() {
-            match conversation_id.as_deref() {
-                Some(actual) if !actual.is_empty() && actual == expected => {}
-                _ => return PollInboxPrep { answer: Answer::ok(""), commit: PollInboxCommit::None },
+        let normalized_cid = conversation_id.as_deref().filter(|s| !s.is_empty());
+        match (turn.conversation_id.as_deref(), normalized_cid) {
+            (Some(expected), Some(actual)) if actual == expected => {}
+            (Some(_), _) => {
+                return PollInboxPrep { answer: Answer::ok(""), commit: PollInboxCommit::None };
             }
+            // Before `StreamEvent::Init` establishes the root turn's `conversation_id`, buffer
+            // any hook caller carrying a non-empty `conversationId` so a concurrent subagent
+            // cannot steal parent `staged_matrix` / `staged_notices` / flush prompts.
+            (None, Some(_)) => {
+                return PollInboxPrep { answer: Answer::ok(""), commit: PollInboxCommit::None };
+            }
+            (None, None) => {}
         }
         if turn.flush_injected {
             return PollInboxPrep { answer: Answer::ok(""), commit: PollInboxCommit::None };
@@ -1189,11 +1319,11 @@ impl<C: Chat> Engine<C> {
         }
     }
 
-    fn mark_read(&mut self, room: String, event: String, at_unix_ms: u64) -> Result<Answer> {
+    fn prepare_mark_read(&self, room: String, event: String, at_unix_ms: u64) -> GateIoPlan {
         let room = room.trim().to_string();
         let event = event.trim().to_string();
         if room.is_empty() || event.is_empty() {
-            return Ok(Answer::invalid("InvalidInput: --room and --event must not be blank"));
+            return GateIoPlan::Done(Answer::invalid("InvalidInput: --room and --event must not be blank"));
         }
         let read = ChatRead {
             persona: self.config.instance.0.clone(),
@@ -1201,26 +1331,23 @@ impl<C: Chat> Engine<C> {
             event_id: event.clone(),
             at_unix_ms,
         };
-        if let Err(err) = self.chat.read(&read) {
-            return Ok(mouth_error_answer(&err));
-        }
-        Ok(Answer::ok(format!("Read {room} {event}")))
+        GateIoPlan::MarkRead { room, event, read }
     }
 
-    fn open_direct(&mut self, user: String, text: String, pose: Option<String>, now_ms: u64) -> Result<Answer> {
+    fn prepare_open_direct(&mut self, user: String, text: String, pose: Option<String>, now_ms: u64) -> Result<GateIoPlan> {
         let user = user.trim().to_string();
         if user.is_empty() || text.trim().is_empty() {
-            return Ok(Answer::invalid("InvalidInput: --user and --text must not be blank"));
+            return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --user and --text must not be blank")));
         }
         let normalized_pose = match pose {
             Some(raw) => match normalize_pose(&raw) {
                 Some(slug) => Some(slug),
-                None => return Ok(Answer::invalid("InvalidInput: --pose must be a lowercase pose slug (e.g. happy, thinking, hood-smug)")),
+                None => return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --pose must be a lowercase pose slug (e.g. happy, thinking, hood-smug)"))),
             },
             None => None,
         };
         if let Some(refused) = self.check_daily_cap(now_ms) {
-            return Ok(refused);
+            return Ok(GateIoPlan::Done(refused));
         }
         let request_id = format!("od-{now_ms}-{}", self.state.next_send_seq);
         self.state.next_send_seq += 1;
@@ -1233,7 +1360,11 @@ impl<C: Chat> Engine<C> {
             text,
             pose: normalized_pose,
         };
-        let receipt = match self.chat.open_direct(&request) {
+        Ok(GateIoPlan::OpenDirect { request, now_ms })
+    }
+
+    fn commit_open_direct(&mut self, now_ms: u64, res: Result<ChatOpenDirectReceipt>) -> Result<Answer> {
+        let receipt = match res {
             Ok(receipt) => receipt,
             Err(err) => return Ok(mouth_error_answer(&err)),
         };
@@ -1268,23 +1399,23 @@ impl<C: Chat> Engine<C> {
             || self.config.minds.iter().any(|u| u == user)
     }
 
-    fn redact(&mut self, room: String, event: String, reason: String, now_ms: u64) -> Result<Answer> {
+    fn prepare_redact(&mut self, room: String, event: String, reason: String, now_ms: u64) -> Result<GateIoPlan> {
         let room = room.trim().to_string();
         let event = event.trim().to_string();
         if room.is_empty() {
-            return Ok(Answer::invalid("InvalidInput: --room must not be blank"));
+            return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --room must not be blank")));
         }
         if !event_id_shape(&event) {
-            return Ok(Answer::invalid("InvalidInput: --event must be a valid Matrix event id ($...)"));
+            return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --event must be a valid Matrix event id ($...)")));
         }
         let reason = match validate_mod_reason(reason) {
             Ok(reason) => reason,
-            Err(invalid) => return Ok(invalid),
+            Err(invalid) => return Ok(GateIoPlan::Done(invalid)),
         };
 
         let room_key = self.canonical_room(&room);
         if !self.is_allowed_mod_room(&room_key) {
-            return Ok(Answer::refused("Refused RoomNotAllowed"));
+            return Ok(GateIoPlan::Done(Answer::refused("Refused RoomNotAllowed")));
         }
         let known_sender = self.state.rooms.get(&room_key).and_then(|r| {
             r.lines
@@ -1301,15 +1432,15 @@ impl<C: Chat> Engine<C> {
         });
         match known_sender {
             Some(sender) if self.is_protected_user(sender) => {
-                return Ok(Answer::refused("Refused ProtectedUser"));
+                return Ok(GateIoPlan::Done(Answer::refused("Refused ProtectedUser")));
             }
             None => {
-                return Ok(Answer::refused("Refused EventAuthorUnknown"));
+                return Ok(GateIoPlan::Done(Answer::refused("Refused EventAuthorUnknown")));
             }
             Some(_) => {}
         }
         if let Some(refused) = self.check_daily_mod_cap(now_ms) {
-            return Ok(refused);
+            return Ok(GateIoPlan::Done(refused));
         }
 
         let request_id = format!("rd-{now_ms}-{}", self.state.next_send_seq);
@@ -1323,7 +1454,11 @@ impl<C: Chat> Engine<C> {
             event_id: event,
             reason,
         };
-        let receipt = match self.chat.redact(&request) {
+        Ok(GateIoPlan::Redact { request, now_ms })
+    }
+
+    fn commit_redact(&mut self, now_ms: u64, res: Result<ChatRedactReceipt>) -> Result<Answer> {
+        let receipt = match res {
             Ok(receipt) => receipt,
             Err(err) => return Ok(mouth_error_answer(&err)),
         };
@@ -1348,29 +1483,29 @@ impl<C: Chat> Engine<C> {
         }
     }
 
-    fn kick(&mut self, room: String, user: String, reason: String, now_ms: u64) -> Result<Answer> {
+    fn prepare_kick(&mut self, room: String, user: String, reason: String, now_ms: u64) -> Result<GateIoPlan> {
         let room = room.trim().to_string();
         let user = user.trim().to_string();
         if room.is_empty() {
-            return Ok(Answer::invalid("InvalidInput: --room must not be blank"));
+            return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --room must not be blank")));
         }
         if !matrix_user_id(&user) {
-            return Ok(Answer::invalid("InvalidInput: --user must be a valid Matrix user id (@localpart:server)"));
+            return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --user must be a valid Matrix user id (@localpart:server)")));
         }
         let reason = match validate_mod_reason(reason) {
             Ok(reason) => reason,
-            Err(invalid) => return Ok(invalid),
+            Err(invalid) => return Ok(GateIoPlan::Done(invalid)),
         };
 
         let room_key = self.canonical_room(&room);
         if !self.is_allowed_mod_room(&room_key) {
-            return Ok(Answer::refused("Refused RoomNotAllowed"));
+            return Ok(GateIoPlan::Done(Answer::refused("Refused RoomNotAllowed")));
         }
         if self.is_protected_user(&user) {
-            return Ok(Answer::refused("Refused ProtectedUser"));
+            return Ok(GateIoPlan::Done(Answer::refused("Refused ProtectedUser")));
         }
         if let Some(refused) = self.check_daily_mod_cap(now_ms) {
-            return Ok(refused);
+            return Ok(GateIoPlan::Done(refused));
         }
 
         let request_id = format!("kk-{now_ms}-{}", self.state.next_send_seq);
@@ -1384,7 +1519,11 @@ impl<C: Chat> Engine<C> {
             user_id: user.clone(),
             reason,
         };
-        let receipt = match self.chat.kick(&request) {
+        Ok(GateIoPlan::Kick { user, request, now_ms })
+    }
+
+    fn commit_kick(&mut self, user: &str, now_ms: u64, res: Result<ChatKickReceipt>) -> Result<Answer> {
+        let receipt = match res {
             Ok(receipt) => receipt,
             Err(err) => return Ok(mouth_error_answer(&err)),
         };
@@ -1472,30 +1611,298 @@ impl<C: Chat> Engine<C> {
     }
 }
 
+enum GateIoPlan {
+    Done(Answer),
+    Pending {
+        ack: bool,
+        after_seq: u64,
+        instance: String,
+    },
+    Tail {
+        room_filter: Option<String>,
+        after_seq: u64,
+    },
+    Say {
+        room_key: String,
+        is_resend: bool,
+        request: ChatSendRequest,
+        now_ms: u64,
+    },
+    Ack {
+        through: u64,
+    },
+    MarkRead {
+        room: String,
+        event: String,
+        read: ChatRead,
+    },
+    OpenDirect {
+        request: ChatOpenDirectRequest,
+        now_ms: u64,
+    },
+    Redact {
+        request: ChatRedactRequest,
+        now_ms: u64,
+    },
+    Kick {
+        user: String,
+        request: ChatKickRequest,
+        now_ms: u64,
+    },
+}
+
+enum GateIoResult {
+    Done(Answer),
+    Pending {
+        pending: Result<ChatPending>,
+        acked_seq: Option<u64>,
+        ack_err: Option<anyhow::Error>,
+    },
+    Tail {
+        room_filter: Option<String>,
+        pending: Result<ChatPending>,
+    },
+    Say {
+        room_key: String,
+        req_id: String,
+        is_resend: bool,
+        now_ms: u64,
+        res: Result<ChatSendReceipt>,
+    },
+    Ack {
+        through: u64,
+        res: Result<()>,
+    },
+    MarkRead {
+        room: String,
+        event: String,
+        res: Result<()>,
+    },
+    OpenDirect {
+        now_ms: u64,
+        res: Result<ChatOpenDirectReceipt>,
+    },
+    Redact {
+        now_ms: u64,
+        res: Result<ChatRedactReceipt>,
+    },
+    Kick {
+        user: String,
+        now_ms: u64,
+        res: Result<ChatKickReceipt>,
+    },
+}
+
+fn execute_gate_io<C: Chat>(chat: &Mutex<C>, plan: GateIoPlan) -> Result<GateIoResult> {
+    match plan {
+        GateIoPlan::Done(answer) => Ok(GateIoResult::Done(answer)),
+        GateIoPlan::Pending { ack, after_seq, instance } => {
+            let guard = chat.lock().map_err(|_| anyhow!("chat link lock poisoned"))?;
+            let pending = guard.pending(after_seq);
+            let mut acked_seq = None;
+            let mut ack_err = None;
+            if ack
+                && let Ok(ref p) = pending
+                && p.persona == instance
+            {
+                let max_seq = p.deliveries.iter().fold(after_seq, |acc, d| acc.max(d.seq));
+                if max_seq > after_seq {
+                    match guard.ack(max_seq) {
+                        Ok(()) => acked_seq = Some(max_seq),
+                        Err(err) => ack_err = Some(err),
+                    }
+                }
+            }
+            Ok(GateIoResult::Pending { pending, acked_seq, ack_err })
+        }
+        GateIoPlan::Tail { room_filter, after_seq } => {
+            let guard = chat.lock().map_err(|_| anyhow!("chat link lock poisoned"))?;
+            let pending = guard.pending(after_seq);
+            Ok(GateIoResult::Tail { room_filter, pending })
+        }
+        GateIoPlan::Say { room_key, is_resend, request, now_ms } => {
+            let req_id = request.request_id.clone();
+            let guard = chat.lock().map_err(|_| anyhow!("chat link lock poisoned"))?;
+            let res = guard.send(&request);
+            Ok(GateIoResult::Say { room_key, req_id, is_resend, now_ms, res })
+        }
+        GateIoPlan::Ack { through } => {
+            let guard = chat.lock().map_err(|_| anyhow!("chat link lock poisoned"))?;
+            let res = guard.ack(through);
+            Ok(GateIoResult::Ack { through, res })
+        }
+        GateIoPlan::MarkRead { room, event, read } => {
+            let guard = chat.lock().map_err(|_| anyhow!("chat link lock poisoned"))?;
+            let res = guard.read(&read);
+            Ok(GateIoResult::MarkRead { room, event, res })
+        }
+        GateIoPlan::OpenDirect { request, now_ms } => {
+            let guard = chat.lock().map_err(|_| anyhow!("chat link lock poisoned"))?;
+            let res = guard.open_direct(&request);
+            Ok(GateIoResult::OpenDirect { now_ms, res })
+        }
+        GateIoPlan::Redact { request, now_ms } => {
+            let guard = chat.lock().map_err(|_| anyhow!("chat link lock poisoned"))?;
+            let res = guard.redact(&request);
+            Ok(GateIoResult::Redact { now_ms, res })
+        }
+        GateIoPlan::Kick { user, request, now_ms } => {
+            let guard = chat.lock().map_err(|_| anyhow!("chat link lock poisoned"))?;
+            let res = guard.kick(&request);
+            Ok(GateIoResult::Kick { user, now_ms, res })
+        }
+    }
+}
+
+fn fetch_pending_pages<C: Chat>(
+    chat: &C,
+    initial_after_seq: u64,
+    expected_persona: &str,
+) -> Result<ChatPending> {
+    let mut all = chat.pending(initial_after_seq)?;
+    if all.persona != expected_persona {
+        bail!(
+            "Refused PersonaMismatch: mouth answered for {}, expected {}",
+            all.persona,
+            expected_persona
+        );
+    }
+    let mut after = all
+        .deliveries
+        .iter()
+        .map(|delivery| delivery.seq)
+        .max()
+        .unwrap_or(initial_after_seq);
+    if after <= initial_after_seq {
+        return Ok(all);
+    }
+    for _ in 1..FETCH_PENDING_MAX_PAGES {
+        let mut page = chat.pending(after)?;
+        if page.persona != expected_persona {
+            bail!(
+                "Refused PersonaMismatch: mouth answered for {}, expected {}",
+                page.persona,
+                expected_persona
+            );
+        }
+        let Some(top) = page.deliveries.iter().map(|delivery| delivery.seq).max() else {
+            break;
+        };
+        if top <= after {
+            break;
+        }
+        after = top;
+        all.deliveries.append(&mut page.deliveries);
+    }
+    Ok(all)
+}
+
+/// Executes a paginated `fetch_pending` without holding the `Engine` mutex across blocking RUDP I/O.
+pub(crate) fn fetch_pending_shared<C: Chat>(engine: &Arc<Mutex<Engine<C>>>) -> Result<ChatPending> {
+    let (chat, after_seq, instance) = {
+        let guard = engine
+            .lock()
+            .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+        (
+            Arc::clone(&guard.chat_link),
+            guard.state.after_seq,
+            guard.config.instance.0.clone(),
+        )
+    };
+    let chat_guard = chat.lock().map_err(|_| anyhow!("chat link lock poisoned"))?;
+    fetch_pending_pages(&*chat_guard, after_seq, &instance)
+}
+
+/// Advances and persists the mouth ack cursor without holding the `Engine` mutex across blocking RUDP I/O.
+pub(crate) fn ack_through_shared<C: Chat>(engine: &Arc<Mutex<Engine<C>>>, through: u64) -> Result<()> {
+    let chat = {
+        let guard = engine
+            .lock()
+            .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+        if through <= guard.state.after_seq {
+            return Ok(());
+        }
+        Arc::clone(&guard.chat_link)
+    };
+    {
+        let chat_guard = chat.lock().map_err(|_| anyhow!("chat link lock poisoned"))?;
+        chat_guard.ack(through)?;
+    }
+    let mut guard = engine
+        .lock()
+        .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+    if through > guard.state.after_seq {
+        guard.state.after_seq = through;
+        write_state_atomic(&guard.state_path, &guard.state)?;
+    }
+    Ok(())
+}
+
+/// Executes one gate request over a shared `Arc<Mutex<Engine<C>>>`, dropping the
+/// `Engine` mutex across any blocking `Chat` (RUDP) I/O.
+pub(crate) fn handle_shared<C: Chat>(
+    engine: &Arc<Mutex<Engine<C>>>,
+    request: Request,
+    now_ms: u64,
+) -> Result<Answer> {
+    let (plan, chat) = {
+        let mut guard = engine
+            .lock()
+            .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+        let plan = guard.prepare_request(request, now_ms)?;
+        if let GateIoPlan::Done(answer) = plan {
+            return Ok(answer);
+        }
+        (plan, Arc::clone(&guard.chat_link))
+    };
+    let io_res = execute_gate_io(&chat, plan)?;
+    let mut guard = engine
+        .lock()
+        .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+    guard.commit_io_result(io_res)
+}
+
 /// Bound `0600` Unix gate socket ready to accept client requests.
-pub(crate) struct GateListener(socket::InnerListener);
+/// Best-effort unlinks its socket path on clean drop.
+pub(crate) struct GateListener {
+    inner: socket::InnerListener,
+    path: PathBuf,
+}
+
+impl Drop for GateListener {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 /// Binds the `0600` Unix gate socket without starting the accept loop.
 pub(crate) fn bind_gate(socket: &Path) -> Result<GateListener> {
-    socket::bind(socket).map(GateListener)
+    let inner = socket::bind(socket)?;
+    Ok(GateListener { inner, path: socket.to_path_buf() })
 }
 
 /// Runs the non-blocking accept loop over a shared `Arc<Mutex<Engine<C>>>` until `stop` is raised.
-pub(crate) fn serve_bound<C: Chat>(
+/// Accepted connections are handled concurrently so `PollInbox` never starves behind slow RUDP calls.
+pub(crate) fn serve_bound<C: Chat + Send>(
     listener: GateListener,
     engine: &Arc<Mutex<Engine<C>>>,
     stop: &AtomicBool,
-    now_ms: impl Fn() -> u64,
+    now_ms: impl Fn() -> u64 + Sync,
 ) -> Result<()> {
-    socket::serve_bound(listener.0, engine, stop, now_ms)
+    let res = socket::serve_bound(&listener.inner, engine, stop, &now_ms);
+    drop(listener);
+    res
 }
 
 /// Runs the host gate on a `0600` Unix socket until stopped or an I/O error occurs.
 pub fn serve_gate(config: Config, chat: impl Chat, socket: &Path, now_ms: impl Fn() -> u64) -> Result<()> {
+    let _instance_lock = acquire_instance_lock(&config.state_dir)?;
     let engine = Arc::new(Mutex::new(Engine::open(config, chat, now_ms())?));
     let listener = bind_gate(socket)?;
     let stop = AtomicBool::new(false);
-    serve_bound(listener, &engine, &stop, now_ms)
+    let res = socket::serve_bound_inline(&listener.inner, &engine, &stop, &now_ms);
+    drop(listener);
+    res
 }
 
 /// Sends one `Request` to a running `mind-chat gate` Unix socket.
@@ -1510,7 +1917,7 @@ mod socket {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -1518,14 +1925,23 @@ mod socket {
 
     #[cfg(test)]
     use super::Config;
-    use super::{Answer, Engine, MAX_LINE_BYTES, Request};
+    use super::{Answer, Engine, MAX_LINE_BYTES, Request, handle_shared};
     use crate::chat_client::Chat;
 
     const IO_TIMEOUT: Duration = Duration::from_secs(30);
     const ACCEPT_POLL: Duration = Duration::from_millis(25);
+    const MAX_CONCURRENT_CONNS: usize = 16;
     static BIND_SEQ: AtomicU64 = AtomicU64::new(0);
 
     pub(super) struct InnerListener(UnixListener);
+
+    struct ConnSlot<'a>(&'a AtomicUsize);
+
+    impl Drop for ConnSlot<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 
     fn bind_restricted(socket: &Path) -> Result<UnixListener> {
         let parent = socket.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
@@ -1562,11 +1978,99 @@ mod socket {
         Ok(InnerListener(listener))
     }
 
-    pub(super) fn serve_bound<C: Chat>(
-        listener: InnerListener,
+    fn handle_connection<C: Chat>(
+        mut stream: UnixStream,
+        engine: &Arc<Mutex<Engine<C>>>,
+        expected_uid: u32,
+        now_ms: &(dyn Fn() -> u64 + Sync),
+    ) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+        match read_request(&stream, expected_uid) {
+            Ok(Request::PollInbox { conversation_id }) => match engine.lock() {
+                Ok(mut guard) => {
+                    let prep = guard.prepare_poll_inbox(conversation_id);
+                    if let Ok(encoded) = serde_json::to_string(&prep.answer) {
+                        if writeln!(stream, "{encoded}")
+                            .and_then(|()| stream.flush())
+                            .is_ok()
+                        {
+                            if let Err(err) = guard.commit_poll_inbox(prep.commit) {
+                                eprintln!("mind-chat gate: poll_inbox commit failed: {err:#}");
+                            }
+                        } else {
+                            drop(prep.commit);
+                        }
+                    } else {
+                        drop(prep.commit);
+                    }
+                }
+                Err(_) => {
+                    if let Ok(encoded) = serde_json::to_string(&Answer::unavailable(
+                        "Unavailable: chat gate engine lock poisoned",
+                    )) {
+                        let _ = writeln!(stream, "{encoded}").and_then(|()| stream.flush());
+                    }
+                }
+            },
+            Ok(request) => {
+                let answer = match handle_shared(engine, request, now_ms()) {
+                    Ok(answer) => answer,
+                    Err(err) => Answer::unavailable(format!("Unavailable: {err:#}")),
+                };
+                if let Ok(encoded) = serde_json::to_string(&answer) {
+                    let _ = writeln!(stream, "{encoded}").and_then(|()| stream.flush());
+                }
+            }
+            Err(answer) => {
+                if let Ok(encoded) = serde_json::to_string(&answer) {
+                    let _ = writeln!(stream, "{encoded}").and_then(|()| stream.flush());
+                }
+            }
+        }
+    }
+
+    pub(super) fn serve_bound<C: Chat + Send>(
+        listener: &InnerListener,
         engine: &Arc<Mutex<Engine<C>>>,
         stop: &AtomicBool,
-        now_ms: impl Fn() -> u64,
+        now_ms: &(dyn Fn() -> u64 + Sync),
+    ) -> Result<()> {
+        let expected_uid = rustix::process::geteuid().as_raw();
+        let active = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            while !stop.load(Ordering::Acquire) {
+                match listener.0.accept() {
+                    Ok((stream, _)) => {
+                        let prev = active.fetch_add(1, Ordering::AcqRel);
+                        if prev < MAX_CONCURRENT_CONNS {
+                            let slot = ConnSlot(&active);
+                            scope.spawn(move || {
+                                let _slot = slot;
+                                handle_connection(stream, engine, expected_uid, now_ms);
+                            });
+                        } else {
+                            active.fetch_sub(1, Ordering::AcqRel);
+                            handle_connection(stream, engine, expected_uid, now_ms);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(ACCEPT_POLL);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(err) => return Err(err).context("accept failed on chat gate socket"),
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn serve_bound_inline<C: Chat>(
+        listener: &InnerListener,
+        engine: &Arc<Mutex<Engine<C>>>,
+        stop: &AtomicBool,
+        now_ms: &dyn Fn() -> u64,
     ) -> Result<()> {
         let expected_uid = rustix::process::geteuid().as_raw();
         serve_bound_with_uid(listener, engine, expected_uid, stop, now_ms, None)
@@ -1582,17 +2086,19 @@ mod socket {
     ) -> Result<()> {
         let expected_uid = rustix::process::geteuid().as_raw();
         let engine = Arc::new(Mutex::new(Engine::open(config, chat, now_ms())?));
-        let listener = bind(socket)?;
+        let listener = super::bind_gate(socket)?;
         let stop = AtomicBool::new(false);
-        serve_bound_with_uid(listener, &engine, expected_uid, &stop, now_ms, max_requests)
+        let res = serve_bound_with_uid(&listener.inner, &engine, expected_uid, &stop, &now_ms, max_requests);
+        drop(listener);
+        res
     }
 
     fn serve_bound_with_uid<C: Chat>(
-        listener: InnerListener,
+        listener: &InnerListener,
         engine: &Arc<Mutex<Engine<C>>>,
         expected_uid: u32,
         stop: &AtomicBool,
-        now_ms: impl Fn() -> u64,
+        now_ms: &dyn Fn() -> u64,
         max_requests: Option<usize>,
     ) -> Result<()> {
         let mut served = 0usize;
@@ -1626,12 +2132,9 @@ mod socket {
                             }
                         },
                         Ok(request) => {
-                            let answer = match engine.lock() {
-                                Ok(mut guard) => match guard.handle(request, now_ms()) {
-                                    Ok(answer) => answer,
-                                    Err(err) => Answer::unavailable(format!("Unavailable: {err:#}")),
-                                },
-                                Err(_) => Answer::unavailable("Unavailable: chat gate engine lock poisoned"),
+                            let answer = match handle_shared(engine, request, now_ms()) {
+                                Ok(answer) => answer,
+                                Err(err) => Answer::unavailable(format!("Unavailable: {err:#}")),
                             };
                             let encoded = serde_json::to_string(&answer)?;
                             let _ = writeln!(stream, "{encoded}").and_then(|()| stream.flush());
@@ -1751,11 +2254,20 @@ mod socket {
         bail!("mind-chat Unix socket gate is only supported on Unix")
     }
 
-    pub(super) fn serve_bound<C: Chat>(
-        _listener: InnerListener,
+    pub(super) fn serve_bound<C: Chat + Send>(
+        _listener: &InnerListener,
         _engine: &Arc<Mutex<Engine<C>>>,
         _stop: &AtomicBool,
-        _now_ms: impl Fn() -> u64,
+        _now_ms: &(dyn Fn() -> u64 + Sync),
+    ) -> Result<()> {
+        bail!("mind-chat Unix socket gate is only supported on Unix")
+    }
+
+    pub(super) fn serve_bound_inline<C: Chat>(
+        _listener: &InnerListener,
+        _engine: &Arc<Mutex<Engine<C>>>,
+        _stop: &AtomicBool,
+        _now_ms: &dyn Fn() -> u64,
     ) -> Result<()> {
         bail!("mind-chat Unix socket gate is only supported on Unix")
     }
@@ -2183,6 +2695,30 @@ fn write_state_atomic(path: &Path, state: &GateState) -> Result<()> {
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     write_restricted_file(&tmp, json.as_bytes())?;
     fs::rename(&tmp, path).with_context(|| format!("failed to rename {} to {}", tmp.display(), path.display()))?;
+    sync_parent_dir(path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn sync_parent_dir(path: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(parent)
+        .with_context(|| format!("failed to open parent dir {} for fsync", parent.display()))?;
+    dir.sync_all()
+        .with_context(|| format!("failed to fsync parent dir {}", parent.display()))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_parent_dir(_path: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -2199,10 +2735,18 @@ fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<()> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .with_context(|| format!("failed to create {}", path.display()))?;
-    file.write_all(bytes).with_context(|| format!("failed to write {}", path.display()))?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to chmod 0600 {}", path.display()))?;
-    file.sync_all().with_context(|| format!("failed to fsync {}", path.display()))?;
+    let write_res = (|| -> Result<()> {
+        file.write_all(bytes).with_context(|| format!("failed to write {}", path.display()))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to chmod 0600 {}", path.display()))?;
+        file.sync_all().with_context(|| format!("failed to fsync {}", path.display()))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -2355,7 +2899,7 @@ mod tests {
         let p = engine.handle(Request::Pending { ack: true }, t0 + 1000).unwrap();
         assert_eq!(p.exit, 0);
         assert!(p.stdout.contains("$ev1") && !p.stdout.contains("backstop"), "{}", p.stdout);
-        assert_eq!(engine.chat.acks.borrow().as_slice(), &[1]);
+        assert_eq!(engine.chat().acks.borrow().as_slice(), &[1]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2364,7 +2908,7 @@ mod tests {
         }
 
         // Empty pending with ack=true must not re-ack; unacked pending must not ack at all.
-        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        engine.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: vec![],
             tail: None,
@@ -2373,9 +2917,9 @@ mod tests {
         let empty_ack = engine.handle(Request::Pending { ack: true }, t0 + 1100).unwrap();
         assert_eq!(empty_ack.exit, 0);
         assert!(!empty_ack.stdout.contains("acked"), "{}", empty_ack.stdout);
-        assert_eq!(engine.chat.acks.borrow().as_slice(), &[1]);
+        assert_eq!(engine.chat().acks.borrow().as_slice(), &[1]);
 
-        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        engine.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: vec![delivery(2, "#swarm:gamecult.org", "$ev1b", "@meta:gamecult.org", t0 + 1200, "h2")],
             tail: None,
@@ -2384,11 +2928,11 @@ mod tests {
         let no_ack = engine.handle(Request::Pending { ack: false }, t0 + 1200).unwrap();
         assert_eq!(no_ack.exit, 0);
         assert!(!no_ack.stdout.contains("acked"), "{}", no_ack.stdout);
-        assert_eq!(engine.chat.acks.borrow().as_slice(), &[1]);
+        assert_eq!(engine.chat().acks.borrow().as_slice(), &[1]);
         assert_eq!(engine.state.after_seq, 1);
 
         // RoomMoved using room_id alias proves alias mapping was recorded on pending, refuses say exit 1 with newer IDs, and does NOT advance seen_event_id.
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "x".into(),
             event_id: None,
             refusal: Some(Refusal::RoomMoved),
@@ -2402,9 +2946,9 @@ mod tests {
             .unwrap();
         assert_eq!(moved.exit, 1);
         assert!(moved.stdout.contains("RoomMoved") && moved.stdout.contains("$ev2,$ev3"), "{}", moved.stdout);
-        assert_eq!(engine.chat.sent.borrow().last().unwrap().request_id, format!("mc-{}-1", t0 + 2000));
+        assert_eq!(engine.chat().sent.borrow().last().unwrap().request_id, format!("mc-{}-1", t0 + 2000));
         assert_eq!(
-            engine.chat.sent.borrow().last().unwrap().basis,
+            engine.chat().sent.borrow().last().unwrap().basis,
             Some(SendBasis { seen_event_id: Some("$ev1b".into()), since_unix_ms: t0 })
         );
         assert_eq!(
@@ -2413,7 +2957,7 @@ mod tests {
         );
 
         // tail filters out other rooms and formats lines, newlines, timestamps, and matching tail_gaps.
-        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        engine.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: vec![],
             tail: Some(vec![
@@ -2459,7 +3003,7 @@ mod tests {
         assert_eq!(engine.state.rooms.get("#other:gamecult.org").and_then(|r| r.seen_event_id.as_deref()), None);
 
         // 3. NoAnswer leaves unsettled 1800s pending_send blocking second say until --resend.
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "x".into(),
             event_id: None,
             refusal: Some(Refusal::SendFailed),
@@ -2495,7 +3039,7 @@ mod tests {
         }
 
         // --resend settles it and increments daily_says (1/2).
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: pending_id.clone(),
             event_id: Some("$ev4".into()),
             refusal: None,
@@ -2509,7 +3053,7 @@ mod tests {
             .unwrap();
         assert_eq!(resent.exit, 0);
         assert!(resent.stdout.contains("$ev4"), "{}", resent.stdout);
-        assert!(engine.chat.sent.borrow().last().unwrap().resend);
+        assert!(engine.chat().sent.borrow().last().unwrap().resend);
 
         // 4. MIND_RUN_BACKSTOP consecutive Mind lines within 30m EXCHANGE_MINUTES trigger MIND_RUN_BACKSTOP.
         // $ev4 from @nibu is at t0+5000 (1 Mind line). Add (MIND_RUN_BACKSTOP - 1) more Mind lines spaced 10_000ms apart.
@@ -2526,7 +3070,7 @@ mod tests {
                 )
             })
             .collect();
-        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        engine.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: extra_minds,
             tail: None,
@@ -2545,7 +3089,7 @@ mod tests {
 
         // 5. UTC daily cap (2/2) blocks both say (in another room) and open-direct;
         //    next_send_seq advances past 2 (to 3) on open-direct and 4 on next say.
-        engine.chat.open_replies.borrow_mut().push_back(Ok(ChatOpenDirectReceipt {
+        engine.chat().open_replies.borrow_mut().push_back(Ok(ChatOpenDirectReceipt {
             request_id: "od".into(),
             outcome: DirectOutcome::Opened,
             room_id: Some("!dm:gamecult.org".into()),
@@ -2558,7 +3102,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(dm_ok.exit, 0);
-        assert_eq!(engine.chat.opened.borrow().last().unwrap().request_id, format!("od-{}-3", t0 + 370_000));
+        assert_eq!(engine.chat().opened.borrow().last().unwrap().request_id, format!("od-{}-3", t0 + 370_000));
 
         let say_capped = engine
             .handle(
@@ -2596,7 +3140,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rd.exit, 0);
-        assert_eq!(engine.chat.reads.borrow().last().unwrap().persona, "nibu");
+        assert_eq!(engine.chat().reads.borrow().last().unwrap().persona, "nibu");
 
         let ak = engine.handle(Request::Ack { through: 5 }, t0 + 372_200).unwrap();
         assert_eq!(ak.exit, 0);
@@ -2629,10 +3173,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(after_silence.exit, 0, "{}", after_silence.stdout);
-        assert_eq!(reloaded.chat.sent.borrow().last().unwrap().request_id, format!("mc-{t_next_day}-4"));
+        assert_eq!(reloaded.chat().sent.borrow().last().unwrap().request_id, format!("mc-{t_next_day}-4"));
 
         // 8. Unsettled pending_send expires past 1800s allowing fresh say, while --resend refuses.
-        reloaded.chat.send_replies.borrow_mut().push_back(Err(anyhow!("socket timeout")));
+        reloaded.chat().send_replies.borrow_mut().push_back(Err(anyhow!("socket timeout")));
         let timed_out = reloaded
             .handle(
                 Request::Say { room: "#exp:gamecult.org".into(), text: Some("lost".into()), resend: None, pose: None },
@@ -2659,7 +3203,7 @@ mod tests {
         assert!(late_resend.stdout.contains("ResendUnknown"), "{}", late_resend.stdout);
 
         // Fresh say at EXACT UNSETTLED_WINDOW_MS boundary succeeds even while pending_send is still stored.
-        reloaded.chat.send_replies.borrow_mut().push_back(Err(anyhow!("socket timeout")));
+        reloaded.chat().send_replies.borrow_mut().push_back(Err(anyhow!("socket timeout")));
         let timed_out_exact = reloaded
             .handle(
                 Request::Say { room: "#exp2:gamecult.org".into(), text: Some("lost2".into()), resend: None, pose: None },
@@ -2667,7 +3211,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(timed_out_exact.exit, 3);
-        reloaded.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        reloaded.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "x".into(),
             event_id: Some("$ev9".into()),
             refusal: None,
@@ -2714,7 +3258,7 @@ mod tests {
         // Same timestamp + sender in another room + distinct sender @meta at same timestamp in #dedupe:
         let d_other_room = delivery(5, "#b:gamecult.org", "$b1", "@nibu:gamecult.org", t0 + 1000, "other room");
         let d_human_same_ts = delivery(6, "#dedupe:gamecult.org", "$h1", "@meta:gamecult.org", t0 + 2500, "human");
-        eng.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        eng.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: vec![d_overlap, d_human_ctx, d_third, d_after_ctx, d_other_room, d_human_same_ts],
             tail: None,
@@ -2760,7 +3304,7 @@ mod tests {
             t0 + 380_000,
             "human break",
         ));
-        eng.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        eng.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: batch_deliveries,
             tail: None,
@@ -2794,7 +3338,7 @@ mod tests {
         hbreak_deliveries.push(delivery(seq, "#hbreak:gamecult.org", "$hb_post2", "@eureka:gamecult.org", t0 + 425_000, "m_post2"));
         seq += 1;
         hbreak_deliveries.push(delivery(seq, "#hbreak:gamecult.org", "$hb_final", "@meta:gamecult.org", t0 + 430_000, "final human"));
-        eng.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        eng.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: hbreak_deliveries,
             tail: None,
@@ -2807,7 +3351,7 @@ mod tests {
         let many: Vec<ChatDelivery> = (0..35_u64)
             .map(|i| delivery(seq + 1 + i, "#cap:gamecult.org", &format!("$c{i}"), "@meta:gamecult.org", t0 + 500_000 + i * 1000, "x"))
             .collect();
-        eng.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        eng.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: many,
             tail: None,
@@ -2922,13 +3466,13 @@ mod tests {
 
         let mut deliv = delivery(7, "#swarm:gamecult.org", "$ev_unshown", "@meta:gamecult.org", t0 + 1000, "secret");
         deliv.context.push(ContextLine { sender: "@meta:gamecult.org".into(), at_unix_ms: t0 + 500, text: "ctx".into() });
-        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        engine.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: vec![deliv.clone()],
             tail: None,
             tail_gaps: vec![],
         }));
-        engine.chat.ack_replies.borrow_mut().push_back(Err(anyhow!("simulated rudp ack timeout")));
+        engine.chat().ack_replies.borrow_mut().push_back(Err(anyhow!("simulated rudp ack timeout")));
 
         let failed = engine.handle(Request::Pending { ack: true }, t0 + 1000).unwrap();
         assert_eq!(failed.exit, 3);
@@ -2940,7 +3484,7 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.path().join(STATE_FILE)).unwrap(), state_before);
 
         // Follow-on say must NOT carry $ev_unshown in SendBasis.
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "x".into(),
             event_id: Some("$sent_clean".into()),
             refusal: None,
@@ -2951,12 +3495,12 @@ mod tests {
             .unwrap();
         assert_eq!(clean_say.exit, 0);
         assert_eq!(
-            engine.chat.sent.borrow().last().unwrap().basis,
+            engine.chat().sent.borrow().last().unwrap().basis,
             Some(SendBasis { seen_event_id: None, since_unix_ms: t0 })
         );
 
         // Once ack succeeds, the delivery IS displayed, recorded, and acked.
-        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        engine.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: vec![deliv],
             tail: None,
@@ -2982,7 +3526,7 @@ mod tests {
         let mut engine = Engine::open(cfg(dir.path(), None), MockChat::new(), t0).unwrap();
 
         // 1. Initial say gets SendFailed -> pending_send stays unsettled.
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "x".into(),
             event_id: None,
             refusal: Some(Refusal::SendFailed),
@@ -2995,7 +3539,7 @@ mod tests {
         let req_id = format!("mc-{}-1", t0 + 1000);
 
         // 2. --resend returning Refusal::NotSent (both via receipt and via MouthRefused) must NOT clear pending_send.
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: req_id.clone(),
             event_id: None,
             refusal: Some(Refusal::NotSent),
@@ -3012,9 +3556,9 @@ mod tests {
             .unwrap();
         assert_eq!(fresh_blocked.exit, 1, "{}", fresh_blocked.stdout);
         assert!(fresh_blocked.stdout.contains("room_unsettled"), "{}", fresh_blocked.stdout);
-        assert_eq!(engine.chat.sent.borrow().len(), 2);
+        assert_eq!(engine.chat().sent.borrow().len(), 2);
 
-        engine.chat.send_replies.borrow_mut().push_back(Err(anyhow::Error::from(MouthRefused(Refusal::NotSent))));
+        engine.chat().send_replies.borrow_mut().push_back(Err(anyhow::Error::from(MouthRefused(Refusal::NotSent))));
         let resend_err = engine
             .handle(Request::Say { room: "#swarm:gamecult.org".into(), text: None, resend: Some(req_id.clone()), pose: None }, t0 + 4000)
             .unwrap();
@@ -3030,7 +3574,7 @@ mod tests {
         assert!(still_blocked.stdout.contains("room_unsettled"), "{}", still_blocked.stdout);
 
         // Resend succeeds -> settles pending_send.
-        reloaded.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        reloaded.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: req_id.clone(),
             event_id: Some("$ev_ok".into()),
             refusal: None,
@@ -3043,7 +3587,7 @@ mod tests {
         assert!(reloaded.state.rooms.get("#swarm:gamecult.org").unwrap().pending_send.is_none());
 
         // Non-resend say returning Refusal::NotSent DOES clear pending_send so a fresh say works.
-        reloaded.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        reloaded.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "x".into(),
             event_id: None,
             refusal: Some(Refusal::NotSent),
@@ -3124,7 +3668,7 @@ mod tests {
         let mut engine = Engine::open(cfg(dir.path(), None), MockChat::new(), t0).unwrap();
 
         // 1. fetch_pending checks PersonaMismatch.
-        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        engine.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "eureka".into(),
             deliveries: vec![],
             tail: None,
@@ -3150,33 +3694,33 @@ mod tests {
 
         // 4. ack_through skips <= after_seq and persists > after_seq.
         engine.ack_through(0).unwrap();
-        assert!(engine.chat.acks.borrow().is_empty());
+        assert!(engine.chat().acks.borrow().is_empty());
         engine.ack_through(4).unwrap();
-        assert_eq!(*engine.chat.acks.borrow(), vec![4]);
+        assert_eq!(*engine.chat().acks.borrow(), vec![4]);
         assert_eq!(engine.state.after_seq, 4);
         engine.ack_through(4).unwrap();
-        assert_eq!(engine.chat.acks.borrow().len(), 1);
+        assert_eq!(engine.chat().acks.borrow().len(), 1);
 
         // 5. Pending ack failure does NOT populate client_shown.
-        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        engine.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: vec![delivery(5, "#swarm:gamecult.org", "$ev_fail", "@meta:gamecult.org", t0 + 3000, "x")],
             tail: None,
             tail_gaps: vec![],
         }));
-        engine.chat.ack_replies.borrow_mut().push_back(Err(anyhow!("ack fail")));
+        engine.chat().ack_replies.borrow_mut().push_back(Err(anyhow!("ack fail")));
         assert_eq!(engine.handle(Request::Pending { ack: true }, t0 + 3000).unwrap().exit, 3);
         assert!(engine.take_client_shown().is_empty());
 
         // 6. Request::Pending and Request::Tail populate client_shown, drained by take_client_shown.
-        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        engine.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: vec![delivery(5, "#swarm:gamecult.org", "$ev_p1", "@meta:gamecult.org", t0 + 3000, "p1")],
             tail: None,
             tail_gaps: vec![],
         }));
         assert_eq!(engine.handle(Request::Pending { ack: false }, t0 + 3000).unwrap().exit, 0);
-        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        engine.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: vec![],
             tail: Some(vec![
@@ -3275,11 +3819,11 @@ mod tests {
             .unwrap();
         assert_eq!(resend_plus_pose.exit, 2);
         assert!(resend_plus_pose.stderr.contains("--pose cannot be combined with --resend"), "{}", resend_plus_pose.stderr);
-        assert!(engine.chat.sent.borrow().is_empty());
-        assert!(engine.chat.opened.borrow().is_empty());
+        assert!(engine.chat().sent.borrow().is_empty());
+        assert!(engine.chat().opened.borrow().is_empty());
 
         // 3. Explicit pose on say normalizes, persists into PendingSend, and survives --resend after reload.
-        engine.chat.send_replies.borrow_mut().push_back(Err(anyhow!("socket timeout")));
+        engine.chat().send_replies.borrow_mut().push_back(Err(anyhow!("socket timeout")));
         let first = engine
             .handle(
                 Request::Say { room: "#swarm:gamecult.org".into(), text: Some("hi".into()), resend: None, pose: Some(" Hood-Smug ".into()) },
@@ -3287,7 +3831,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(first.exit, 3);
-        assert_eq!(engine.chat.sent.borrow().last().unwrap().pose.as_deref(), Some("hood-smug"));
+        assert_eq!(engine.chat().sent.borrow().last().unwrap().pose.as_deref(), Some("hood-smug"));
         let req_id = engine
             .state
             .rooms
@@ -3313,13 +3857,14 @@ mod tests {
             .unwrap();
         assert_eq!(resent.exit, 0);
         {
-            let resent_req = reloaded.chat.sent.borrow();
+            let chat = reloaded.chat();
+            let resent_req = chat.sent.borrow();
             assert!(resent_req[0].resend);
             assert_eq!(resent_req[0].pose.as_deref(), Some("hood-smug"));
         }
 
         // 4. Explicit pose on open_direct normalizes and forwards.
-        reloaded.chat.open_replies.borrow_mut().push_back(Ok(ChatOpenDirectReceipt {
+        reloaded.chat().open_replies.borrow_mut().push_back(Ok(ChatOpenDirectReceipt {
             request_id: "od".into(),
             outcome: DirectOutcome::Opened,
             room_id: Some("!dm:x".into()),
@@ -3332,7 +3877,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(dm.exit, 0);
-        assert_eq!(reloaded.chat.opened.borrow()[0].pose.as_deref(), Some("thinking"));
+        assert_eq!(reloaded.chat().opened.borrow()[0].pose.as_deref(), Some("thinking"));
     }
 
     #[test]
@@ -3475,11 +4020,11 @@ mod tests {
             .unwrap();
         assert_eq!(prot_redact.exit, 1);
         assert_eq!(prot_redact.stdout, "Refused ProtectedUser");
-        assert!(engine.chat.redacted.borrow().is_empty());
-        assert!(engine.chat.kicked.borrow().is_empty());
+        assert!(engine.chat().redacted.borrow().is_empty());
+        assert!(engine.chat().kicked.borrow().is_empty());
 
         // 5. AlreadyRedacted succeeds (exit 0) and does NOT consume daily_mod_actions.
-        engine.chat.redact_replies.borrow_mut().push_back(Ok(ChatRedactReceipt {
+        engine.chat().redact_replies.borrow_mut().push_back(Ok(ChatRedactReceipt {
             request_id: "x".into(),
             outcome: RedactOutcome::AlreadyRedacted,
             room_id: Some("!pub:gamecult.org".into()),
@@ -3494,11 +4039,11 @@ mod tests {
             .unwrap();
         assert_eq!(already.exit, 0);
         assert!(already.stdout.contains("AlreadyRedacted"), "{}", already.stdout);
-        assert_eq!(engine.chat.redacted.borrow().last().unwrap().reason, "spam");
-        assert_eq!(engine.chat.redacted.borrow().last().unwrap().room, "#public:gamecult.org");
+        assert_eq!(engine.chat().redacted.borrow().last().unwrap().reason, "spam");
+        assert_eq!(engine.chat().redacted.borrow().last().unwrap().room, "#public:gamecult.org");
 
         // 6. RedactFailed / KickFailed map to exit 3 (Unavailable); other mouth refusals map to exit 1.
-        engine.chat.redact_replies.borrow_mut().push_back(Ok(ChatRedactReceipt {
+        engine.chat().redact_replies.borrow_mut().push_back(Ok(ChatRedactReceipt {
             request_id: "x".into(),
             outcome: RedactOutcome::RedactFailed,
             room_id: None,
@@ -3514,7 +4059,7 @@ mod tests {
         assert_eq!(r_fail.exit, 3);
         assert!(r_fail.stderr.contains("RedactFailed"), "{}", r_fail.stderr);
 
-        engine.chat.kick_replies.borrow_mut().push_back(Ok(ChatKickReceipt {
+        engine.chat().kick_replies.borrow_mut().push_back(Ok(ChatKickReceipt {
             request_id: "x".into(),
             outcome: KickOutcome::KickFailed,
             room_id: None,
@@ -3540,7 +4085,7 @@ mod tests {
         assert_eq!(r_unknown.stdout, "Refused EventAuthorUnknown");
 
         // Observed non-protected event still maps mouth refusal EventNotFound to exit 1.
-        engine.chat.redact_replies.borrow_mut().push_back(Ok(ChatRedactReceipt {
+        engine.chat().redact_replies.borrow_mut().push_back(Ok(ChatRedactReceipt {
             request_id: "x".into(),
             outcome: RedactOutcome::EventNotFound,
             room_id: None,
@@ -3557,7 +4102,7 @@ mod tests {
         assert_eq!(r_not_found.stdout, "Refused EventNotFound");
 
         // 7. Successful redact (1/2) + kick (2/2) hit daily_mod_cap and persist across reload.
-        engine.chat.redact_replies.borrow_mut().push_back(Ok(ChatRedactReceipt {
+        engine.chat().redact_replies.borrow_mut().push_back(Ok(ChatRedactReceipt {
             request_id: "x".into(),
             outcome: RedactOutcome::Redacted,
             room_id: Some("!pub:gamecult.org".into()),
@@ -3573,7 +4118,7 @@ mod tests {
         assert_eq!(r_ok.exit, 0);
         assert!(r_ok.stdout.contains("Redacted") && r_ok.stdout.contains("$audit1"), "{}", r_ok.stdout);
 
-        engine.chat.kick_replies.borrow_mut().push_back(Ok(ChatKickReceipt {
+        engine.chat().kick_replies.borrow_mut().push_back(Ok(ChatKickReceipt {
             request_id: "x".into(),
             outcome: KickOutcome::Kicked,
             room_id: Some("!pub:gamecult.org".into()),
@@ -3621,7 +4166,7 @@ mod tests {
             });
         }
         room.seen_event_id = Some("$op0".into());
-        reloaded.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        reloaded.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "x".into(),
             event_id: Some("$esc1".into()),
             refusal: None,
@@ -3639,7 +4184,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(audit_say.exit, 0, "{audit_say:?}");
-        assert_eq!(reloaded.chat.sent.borrow().last().unwrap().basis, None);
+        assert_eq!(reloaded.chat().sent.borrow().last().unwrap().basis, None);
     }
 
     #[test]
@@ -3674,7 +4219,7 @@ mod tests {
         engine.record_tail_lines(&[&tail]).unwrap();
         assert!(engine.take_client_shown().is_empty());
 
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "x".into(),
             event_id: Some("$sent1".into()),
             refusal: None,
@@ -3693,7 +4238,7 @@ mod tests {
             .unwrap();
         assert_eq!(ok.exit, 0, "{ok:?}");
         assert_eq!(
-            engine.chat.sent.borrow().last().unwrap().basis,
+            engine.chat().sent.borrow().last().unwrap().basis,
             Some(SendBasis {
                 seen_event_id: Some("$tail42".into()),
                 since_unix_ms: t0,
@@ -3702,7 +4247,7 @@ mod tests {
 
         // 2. set_gapped_notice_rooms omits basis only for the named room, and clear restores it.
         engine.set_gapped_notice_rooms(BTreeSet::from(["!dm-gap:gamecult.org".to_string()]));
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "x".into(),
             event_id: Some("$sent2".into()),
             refusal: None,
@@ -3720,10 +4265,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(gapped_say.exit, 0, "{gapped_say:?}");
-        assert_eq!(engine.chat.sent.borrow().last().unwrap().basis, None);
+        assert_eq!(engine.chat().sent.borrow().last().unwrap().basis, None);
 
         engine.clear_gapped_notice_rooms();
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "x".into(),
             event_id: Some("$sent3".into()),
             refusal: None,
@@ -3741,7 +4286,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(after_clear.exit, 0, "{after_clear:?}");
-        assert!(engine.chat.sent.borrow().last().unwrap().basis.is_some());
+        assert!(engine.chat().sent.borrow().last().unwrap().basis.is_some());
     }
 
     #[test]
@@ -3930,7 +4475,7 @@ mod tests {
         engine.stage_mid_turn_matrix(vec![m2.clone()]);
 
         // Model calls `mind-chat pending` before PreInvocation -> sees $m2 (not $m1).
-        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        engine.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: vec![m1.clone(), m2.clone()],
             tail: None,
@@ -3950,7 +4495,7 @@ mod tests {
         let hook2 = engine.handle(Request::PollInbox { conversation_id: Some("cid-1".into()) }, t0 + 310).unwrap();
         assert!(hook2.stdout.contains("via hook"), "{}", hook2.stdout);
 
-        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        engine.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: vec![m1, m2, m3],
             tail: None,
@@ -3980,7 +4525,7 @@ mod tests {
         assert_eq!(direct_ack.exit, 1);
         assert_eq!(direct_ack.stdout, "Refused host_owns_ack");
 
-        assert!(engine.chat.acks.borrow().is_empty(), "zero chat.ack calls allowed while turn active");
+        assert!(engine.chat().acks.borrow().is_empty(), "zero chat.ack calls allowed while turn active");
     }
 
     #[test]
@@ -4084,7 +4629,7 @@ mod tests {
 
         // Both !dm1 and !dm2 omit SendBasis during the turn.
         for (idx, room) in ["!dm1:gamecult.org", "!dm2:gamecult.org"].iter().enumerate() {
-            engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+            engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
                 request_id: format!("r{idx}"),
                 event_id: Some(format!("$s{idx}")),
                 refusal: None,
@@ -4102,14 +4647,14 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(say.exit, 0, "{say:?}");
-            assert_eq!(engine.chat.sent.borrow().last().unwrap().basis, None);
+            assert_eq!(engine.chat().sent.borrow().last().unwrap().basis, None);
         }
 
         // finish_turn clears both !dm1 and !dm2 so subsequent Say restores SendBasis.
         let summary = engine.finish_turn();
         assert_eq!(summary.delivered_notice_ids, vec![Label("n2".into())]);
 
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "r_after".into(),
             event_id: Some("$s_after".into()),
             refusal: None,
@@ -4127,7 +4672,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(after.exit, 0);
-        assert!(engine.chat.sent.borrow().last().unwrap().basis.is_some());
+        assert!(engine.chat().sent.borrow().last().unwrap().basis.is_some());
     }
 
     #[test]
@@ -4162,7 +4707,7 @@ mod tests {
         assert!(ans.stdout.contains("NOTICE-MIX"));
 
         // Say on #swarm MUST include SendBasis (because seen_event_id just updated to $m1)!
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "r1".into(),
             event_id: Some("$s1".into()),
             refusal: None,
@@ -4181,7 +4726,7 @@ mod tests {
             .unwrap();
         assert_eq!(say_swarm.exit, 0, "{say_swarm:?}");
         assert_eq!(
-            engine.chat.sent.borrow().last().unwrap().basis,
+            engine.chat().sent.borrow().last().unwrap().basis,
             Some(SendBasis {
                 seen_event_id: Some("$m1".into()),
                 since_unix_ms: t0,
@@ -4189,7 +4734,7 @@ mod tests {
         );
 
         // Say on !dm_only (which received no Matrix delivery) still omits SendBasis.
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "r2".into(),
             event_id: Some("$s2".into()),
             refusal: None,
@@ -4207,7 +4752,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(say_dm.exit, 0, "{say_dm:?}");
-        assert_eq!(engine.chat.sent.borrow().last().unwrap().basis, None);
+        assert_eq!(engine.chat().sent.borrow().last().unwrap().basis, None);
     }
 
     #[test]
@@ -4228,7 +4773,7 @@ mod tests {
             "NOTICE-1A".into(),
         );
 
-        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        engine.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: vec![m1.clone()],
             tail: None,
@@ -4245,7 +4790,7 @@ mod tests {
         assert!(!poll_a.stdout.contains("fresh via pending"), "{}", poll_a.stdout);
         assert!(poll_a.stdout.contains("NOTICE-1A"), "{}", poll_a.stdout);
 
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "r1".into(),
             event_id: Some("$s1".into()),
             refusal: None,
@@ -4264,7 +4809,7 @@ mod tests {
             .unwrap();
         assert_eq!(say_r.exit, 0, "{say_r:?}");
         assert_eq!(
-            engine.chat.sent.borrow().last().unwrap().basis,
+            engine.chat().sent.borrow().last().unwrap().basis,
             Some(SendBasis {
                 seen_event_id: Some("$m1".into()),
                 since_unix_ms: t0,
@@ -4272,7 +4817,7 @@ mod tests {
         );
 
         // !dm had no Matrix delivery or tail, so it still omits SendBasis.
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "r2".into(),
             event_id: Some("$s2".into()),
             refusal: None,
@@ -4290,13 +4835,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(say_dm.exit, 0, "{say_dm:?}");
-        assert_eq!(engine.chat.sent.borrow().last().unwrap().basis, None);
+        assert_eq!(engine.chat().sent.borrow().last().unwrap().basis, None);
 
         // Case B: early-return poll_inbox (to_inject empty, staged_notices None, already_shown non-empty)
         // must also prune both raw room_id and canonical room name from gapped_notice_rooms.
         let m2 = delivery(2, "#r2:gamecult.org", "$m2", "@meta:x", t0 + 350, "already shown 2");
         engine.stage_mid_turn_matrix(vec![m2.clone()]);
-        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        engine.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: vec![m2],
             tail: None,
@@ -4321,7 +4866,7 @@ mod tests {
         assert!(!engine.gapped_notice_rooms.contains("#r2:gamecult.org"));
         assert!(!engine.gapped_notice_rooms.contains("!#r2:gamecult.org:gamecult.org"));
 
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "r3".into(),
             event_id: Some("$s3".into()),
             refusal: None,
@@ -4340,7 +4885,7 @@ mod tests {
             .unwrap();
         assert_eq!(say_r2.exit, 0, "{say_r2:?}");
         assert_eq!(
-            engine.chat.sent.borrow().last().unwrap().basis,
+            engine.chat().sent.borrow().last().unwrap().basis,
             Some(SendBasis {
                 seen_event_id: Some("$m2".into()),
                 since_unix_ms: t0,
@@ -4391,7 +4936,7 @@ mod tests {
         assert!(!engine.gapped_notice_rooms.contains("#r:gamecult.org"));
         assert!(engine.gapped_notice_rooms.contains("!dm_only:gamecult.org"));
 
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "r1".into(),
             event_id: Some("$s1".into()),
             refusal: None,
@@ -4410,7 +4955,7 @@ mod tests {
             .unwrap();
         assert_eq!(say_r.exit, 0, "{say_r:?}");
         assert_eq!(
-            engine.chat.sent.borrow().last().unwrap().basis,
+            engine.chat().sent.borrow().last().unwrap().basis,
             Some(SendBasis {
                 seen_event_id: Some("$tail1".into()),
                 since_unix_ms: t0,
@@ -4452,7 +4997,7 @@ mod tests {
         assert_eq!(ok_poll.exit, 0);
         assert!(!engine.gapped_notice_rooms.contains("!dm_only:gamecult.org"));
 
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "r2".into(),
             event_id: Some("$s2".into()),
             refusal: None,
@@ -4471,7 +5016,7 @@ mod tests {
             .unwrap();
         assert_eq!(say_dm.exit, 0, "{say_dm:?}");
         assert_eq!(
-            engine.chat.sent.borrow().last().unwrap().basis,
+            engine.chat().sent.borrow().last().unwrap().basis,
             Some(SendBasis {
                 seen_event_id: Some("$tail_dm".into()),
                 since_unix_ms: t0,
@@ -4492,7 +5037,7 @@ mod tests {
         ]));
 
         // Model runs `tail --room #r` advancing seen_event_id -> say --room #r sends Some(SendBasis).
-        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        engine.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: vec![],
             tail: Some(vec![TailLine {
@@ -4513,7 +5058,7 @@ mod tests {
         assert_eq!(tail_ans.exit, 0);
         assert!(!engine.gapped_notice_rooms.contains("#r:gamecult.org"));
 
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "r1".into(),
             event_id: Some("$s1".into()),
             refusal: None,
@@ -4532,7 +5077,7 @@ mod tests {
             .unwrap();
         assert_eq!(say_r.exit, 0, "{say_r:?}");
         assert_eq!(
-            engine.chat.sent.borrow().last().unwrap().basis,
+            engine.chat().sent.borrow().last().unwrap().basis,
             Some(SendBasis {
                 seen_event_id: Some("$t1".into()),
                 since_unix_ms: t0,
@@ -4541,7 +5086,7 @@ mod tests {
 
         // Model runs `pending(ack=false)` for #r_alias when stale raw room_id was in gapped_notice_rooms:
         // state.aliases learns !#r_alias -> #r_alias and both raw + canonical are pruned.
-        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        engine.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: vec![delivery(
                 1,
@@ -4559,7 +5104,7 @@ mod tests {
         assert!(!engine.gapped_notice_rooms.contains("!#r_alias:gamecult.org:gamecult.org"));
         assert!(!engine.gapped_notice_rooms.contains("#r_alias:gamecult.org"));
 
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "r2".into(),
             event_id: Some("$s2".into()),
             refusal: None,
@@ -4578,7 +5123,7 @@ mod tests {
             .unwrap();
         assert_eq!(say_alias.exit, 0, "{say_alias:?}");
         assert_eq!(
-            engine.chat.sent.borrow().last().unwrap().basis,
+            engine.chat().sent.borrow().last().unwrap().basis,
             Some(SendBasis {
                 seen_event_id: Some("$p1".into()),
                 since_unix_ms: t0,
@@ -4839,7 +5384,7 @@ mod tests {
                 at_unix_ms: t0 + i * 1_000,
             })
             .collect();
-        engine.chat.pending_replies.borrow_mut().push_back(Ok(ChatPending {
+        engine.chat().pending_replies.borrow_mut().push_back(Ok(ChatPending {
             persona: "nibu".into(),
             deliveries: vec![d_minds],
             tail: None,
@@ -4874,7 +5419,7 @@ mod tests {
         // 3. (MIND_RUN_BACKSTOP + 1) consecutive says in #minds:gamecult.org + 1 say via !minds_id:gamecult.org (resolved via state.aliases) all succeed,
         //    then next hits daily_cap.
         for i in 1..=(MIND_RUN_BACKSTOP as u64 + 1) {
-            engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+            engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
                 request_id: format!("req-{i}"),
                 event_id: Some(format!("$ms{i}")),
                 refusal: None,
@@ -4892,9 +5437,9 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(ok.exit, 0, "say #{i} failed: {ok:?}");
-            assert!(engine.chat.sent.borrow().last().unwrap().basis.is_some());
+            assert!(engine.chat().sent.borrow().last().unwrap().basis.is_some());
         }
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "req-alias".into(),
             event_id: Some("$ms_alias".into()),
             refusal: None,
@@ -4973,7 +5518,7 @@ mod tests {
             Some("$human1")
         );
 
-        engine.chat.send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
+        engine.chat().send_replies.borrow_mut().push_back(Ok(ChatSendReceipt {
             request_id: "r-ok".into(),
             event_id: Some("$reply1".into()),
             refusal: None,
@@ -4992,7 +5537,7 @@ mod tests {
             .unwrap();
         assert_eq!(allowed.exit, 0, "{allowed:?}");
         assert_eq!(
-            engine.chat.sent.borrow().last().unwrap().basis,
+            engine.chat().sent.borrow().last().unwrap().basis,
             Some(SendBasis {
                 seen_event_id: Some("$human1".into()),
                 since_unix_ms: t0,
@@ -5009,7 +5554,7 @@ mod tests {
         // Standalone default (host_owns_ack == false) still permits ack outside a turn.
         let allowed = engine.handle(Request::Ack { through: 2 }, t0 + 100).unwrap();
         assert_eq!(allowed.exit, 0);
-        assert_eq!(*engine.chat.acks.borrow(), vec![2]);
+        assert_eq!(*engine.chat().acks.borrow(), vec![2]);
 
         // Once daemon enables host_owns_ack, ack and pending --ack are ALWAYS refused
         // even with turn_inbox == None.
@@ -5021,7 +5566,7 @@ mod tests {
         let direct_ack = engine.handle(Request::Ack { through: 5 }, t0 + 300).unwrap();
         assert_eq!(direct_ack.exit, 1);
         assert_eq!(direct_ack.stdout, "Refused host_owns_ack");
-        assert_eq!(*engine.chat.acks.borrow(), vec![2], "no mouth ack calls after host_owns_ack");
+        assert_eq!(*engine.chat().acks.borrow(), vec![2], "no mouth ack calls after host_owns_ack");
     }
 
     #[test]
@@ -5079,10 +5624,10 @@ mod tests {
             .unwrap();
         assert_eq!(prot_refused.exit, 1);
         assert_eq!(prot_refused.stdout, "Refused ProtectedUser");
-        assert!(engine.chat.redacted.borrow().is_empty());
+        assert!(engine.chat().redacted.borrow().is_empty());
 
         // Non-protected event still remembered in event_authors is allowed.
-        engine.chat.redact_replies.borrow_mut().push_back(Ok(ChatRedactReceipt {
+        engine.chat().redact_replies.borrow_mut().push_back(Ok(ChatRedactReceipt {
             request_id: "x".into(),
             outcome: RedactOutcome::Redacted,
             room_id: Some("!pub:gamecult.org".into()),
@@ -5127,7 +5672,7 @@ mod tests {
             .unwrap();
         assert_eq!(evicted.exit, 1);
         assert_eq!(evicted.stdout, "Refused EventAuthorUnknown");
-        assert_eq!(engine.chat.redacted.borrow().len(), 1, "evicted event must not hit mouth");
+        assert_eq!(engine.chat().redacted.borrow().len(), 1, "evicted event must not hit mouth");
     }
 
     #[test]
@@ -5278,5 +5823,350 @@ mod tests {
             engine.state.rooms.get("#swarm:gamecult.org").and_then(|r| r.seen_event_id.as_deref()),
             Some("$sock1")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn poll_inbox_and_status_stay_responsive_while_rudp_io_blocks() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct BlockingChat {
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            release_rx: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl Chat for BlockingChat {
+            fn pending(&self, after_seq: u64) -> Result<ChatPending> {
+                if after_seq == 0 {
+                    if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = self.release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                }
+                Ok(ChatPending {
+                    persona: "nibu".into(),
+                    deliveries: vec![],
+                    tail: None,
+                    tail_gaps: vec![],
+                })
+            }
+            fn send(&self, request: &ChatSendRequest) -> Result<ChatSendReceipt> {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = self.release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                Ok(ChatSendReceipt {
+                    request_id: request.request_id.clone(),
+                    event_id: Some("$sent-blocked".into()),
+                    refusal: None,
+                    newer: vec![],
+                })
+            }
+            fn open_direct(&self, _: &ChatOpenDirectRequest) -> Result<ChatOpenDirectReceipt> {
+                anyhow::bail!("unused")
+            }
+            fn fetch(&self, _: &ChatFetchRequest) -> Result<ChatFetchReceipt> {
+                anyhow::bail!("unused")
+            }
+            fn redact(&self, _: &ChatRedactRequest) -> Result<ChatRedactReceipt> {
+                anyhow::bail!("unused")
+            }
+            fn kick(&self, _: &ChatKickRequest) -> Result<ChatKickReceipt> {
+                anyhow::bail!("unused")
+            }
+            fn ack(&self, _: u64) -> Result<()> {
+                Ok(())
+            }
+            fn read(&self, _: &ChatRead) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("gate.sock");
+        let t0 = 1_767_240_000_000_u64;
+
+        // Part A: host `fetch_pending_shared` blocks inside RUDP -> `PollInbox` over Unix socket responds immediately.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let chat = BlockingChat {
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(release_rx),
+        };
+        let engine = Arc::new(Mutex::new(Engine::open(cfg(dir.path(), Some(10)), chat, t0).unwrap()));
+        {
+            let mut g = engine.lock().unwrap();
+            g.begin_turn(Some("cid-fast".into()), BTreeSet::new(), 0, BTreeSet::new());
+            g.stage_mid_turn_matrix(vec![delivery(
+                1,
+                "#swarm:gamecult.org",
+                "$fast1",
+                "@meta:x",
+                t0 + 100,
+                "urgent mid-turn msg",
+            )]);
+        }
+
+        let listener = bind_gate(&sock).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let eng_srv = Arc::clone(&engine);
+        let srv_handle = std::thread::spawn(move || serve_bound(listener, &eng_srv, &stop_srv, || t0));
+
+        let eng_poll = Arc::clone(&engine);
+        let fetch_handle = std::thread::spawn(move || fetch_pending_shared(&eng_poll));
+        entered_rx.recv_timeout(Duration::from_secs(2)).expect("fetch_pending did not enter Chat::pending");
+
+        let started = Instant::now();
+        let poll_ans = call_socket(
+            &sock,
+            &Request::PollInbox { conversation_id: Some("cid-fast".into()) },
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "PollInbox starved behind blocking fetch_pending: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(poll_ans.exit, 0);
+        assert!(poll_ans.stdout.contains("urgent mid-turn msg"), "{}", poll_ans.stdout);
+
+        let _ = release_tx.send(());
+        fetch_handle.join().unwrap().unwrap();
+
+        // Part B: client `Say` blocks inside RUDP on the gate socket -> concurrent `Status` & `PollInbox` respond immediately!
+        let (entered_say_tx, entered_say_rx) = mpsc::channel();
+        let (release_say_tx, release_say_rx) = mpsc::channel();
+        {
+            let g = engine.lock().unwrap();
+            let chat_guard = g.chat_link.lock().unwrap();
+            *chat_guard.entered_tx.lock().unwrap() = Some(entered_say_tx);
+            *chat_guard.release_rx.lock().unwrap() = release_say_rx;
+        }
+        let sock_say = sock.clone();
+        let say_handle = std::thread::spawn(move || {
+            call_socket(
+                &sock_say,
+                &Request::Say {
+                    room: "#swarm:gamecult.org".into(),
+                    text: Some("slow say".into()),
+                    resend: None,
+                    pose: None,
+                },
+            )
+        });
+        entered_say_rx.recv_timeout(Duration::from_secs(2)).expect("Say did not enter Chat::send");
+
+        let started_status = Instant::now();
+        let status_ans = call_socket(&sock, &Request::Status {}).unwrap();
+        assert!(
+            started_status.elapsed() < Duration::from_secs(1),
+            "Status starved behind blocking Say: {:?}",
+            started_status.elapsed()
+        );
+        assert_eq!(status_ans.exit, 0);
+        assert!(status_ans.stdout.contains("instance nibu"), "{}", status_ans.stdout);
+
+        let _ = release_say_tx.send(());
+        let say_ans = say_handle.join().unwrap().unwrap();
+        assert_eq!(say_ans.exit, 0);
+        assert!(say_ans.stdout.contains("Posted $sent-blocked"), "{}", say_ans.stdout);
+
+        stop.store(true, Ordering::Release);
+        srv_handle.join().unwrap().unwrap();
+        // GateListener::Drop unlinked gate.sock on clean shutdown!
+        assert!(!sock.exists(), "GateListener::Drop must unlink gate.sock on clean shutdown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn instance_lock_rejects_double_instance_and_protects_gate_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let sock = dir.path().join("sock").join("gate.sock");
+        fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        fs::write(&sock, b"live-sentinel").unwrap();
+
+        let lock1 = acquire_instance_lock(&state_dir).unwrap();
+        let err = acquire_instance_lock(&state_dir).err().expect("second lock on same state_dir must fail");
+        assert!(
+            format!("{err:#}").contains("already holds lock"),
+            "unexpected error: {err:#}"
+        );
+
+        // `serve_gate` must fail fast BEFORE touching `gate.sock`.
+        let gate_err = serve_gate(cfg(&state_dir, None), MockChat::new(), &sock, || 1_767_250_000_000)
+            .expect_err("serve_gate must refuse startup when instance lock is held");
+        assert!(
+            format!("{gate_err:#}").contains("already holds lock"),
+            "unexpected serve_gate error: {gate_err:#}"
+        );
+        assert_eq!(
+            fs::read(&sock).unwrap(),
+            b"live-sentinel",
+            "failed startup must not clobber live gate.sock"
+        );
+
+        drop(lock1);
+        let _lock2 = acquire_instance_lock(&state_dir).expect("lock must succeed after first holder drops");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gate_listener_drop_unlinks_socket_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("gate.sock");
+        let listener = bind_gate(&sock).unwrap();
+        assert!(sock.exists());
+        drop(listener);
+        assert!(!sock.exists(), "GateListener::Drop must remove gate.sock");
+    }
+
+    #[test]
+    fn poll_inbox_blocks_subagent_cid_before_init_and_delivers_to_root_after_init() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_260_000_000_u64;
+        let mut engine = Engine::open(cfg(dir.path(), Some(10)), MockChat::new(), t0).unwrap();
+
+        // Fresh turn: conversation_id is None until StreamEvent::Init arrives.
+        engine.begin_turn(None, BTreeSet::new(), 0, BTreeSet::new());
+        engine.stage_mid_turn_matrix(vec![delivery(
+            1,
+            "#swarm:gamecult.org",
+            "$parent1",
+            "@meta:x",
+            t0 + 100,
+            "parent-only message",
+        )]);
+        engine.stage_mid_turn_notices(
+            vec![Label("n-parent".into())],
+            vec![],
+            BTreeSet::new(),
+            "PARENT-NOTICE".into(),
+        );
+
+        // Subagent firing PreInvocation with a distinct conversationId before Init must NOT steal staged work!
+        let sub_pre = engine
+            .handle(
+                Request::PollInbox { conversation_id: Some("cid-subagent".into()) },
+                t0 + 120,
+            )
+            .unwrap();
+        assert_eq!(sub_pre.exit, 0);
+        assert_eq!(sub_pre.stdout, "", "subagent must not steal parent inbox before Init");
+
+        // Init establishes the root session's conversation_id.
+        engine.set_turn_conversation_id("cid-root".into());
+
+        // Subagent is still blocked after Init.
+        let sub_post = engine
+            .handle(
+                Request::PollInbox { conversation_id: Some("cid-subagent".into()) },
+                t0 + 130,
+            )
+            .unwrap();
+        assert_eq!(sub_post.exit, 0);
+        assert_eq!(sub_post.stdout, "");
+
+        // Root session receives all buffered staged matrix + notices intact!
+        let root = engine
+            .handle(
+                Request::PollInbox { conversation_id: Some("cid-root".into()) },
+                t0 + 140,
+            )
+            .unwrap();
+        assert_eq!(root.exit, 0);
+        assert!(root.stdout.contains("parent-only message"), "{}", root.stdout);
+        assert!(root.stdout.contains("PARENT-NOTICE"), "{}", root.stdout);
+    }
+
+    #[test]
+    fn fetch_pending_paginates_multi_page_and_caps_at_page_limit() {
+        struct PagedChat {
+            all: Vec<ChatDelivery>,
+            page_size: usize,
+            tail: Vec<TailLine>,
+            tail_gaps: Vec<String>,
+            calls: Mutex<Vec<u64>>,
+        }
+
+        impl Chat for PagedChat {
+            fn pending(&self, after_seq: u64) -> Result<ChatPending> {
+                self.calls.lock().unwrap().push(after_seq);
+                let page: Vec<ChatDelivery> = self
+                    .all
+                    .iter()
+                    .filter(|d| d.seq > after_seq)
+                    .take(self.page_size)
+                    .cloned()
+                    .collect();
+                let is_first = self.calls.lock().unwrap().len() == 1;
+                Ok(ChatPending {
+                    persona: "nibu".into(),
+                    deliveries: page,
+                    tail: is_first.then(|| self.tail.clone()),
+                    tail_gaps: if is_first { self.tail_gaps.clone() } else { vec![] },
+                })
+            }
+            fn send(&self, _: &ChatSendRequest) -> Result<ChatSendReceipt> { anyhow::bail!("unused") }
+            fn open_direct(&self, _: &ChatOpenDirectRequest) -> Result<ChatOpenDirectReceipt> { anyhow::bail!("unused") }
+            fn fetch(&self, _: &ChatFetchRequest) -> Result<ChatFetchReceipt> { anyhow::bail!("unused") }
+            fn redact(&self, _: &ChatRedactRequest) -> Result<ChatRedactReceipt> { anyhow::bail!("unused") }
+            fn kick(&self, _: &ChatKickRequest) -> Result<ChatKickReceipt> { anyhow::bail!("unused") }
+            fn ack(&self, _: u64) -> Result<()> { Ok(()) }
+            fn read(&self, _: &ChatRead) -> Result<()> { Ok(()) }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_270_000_000_u64;
+        let deliveries: Vec<ChatDelivery> = (1..=5_u64)
+            .map(|seq| delivery(seq, "#swarm:gamecult.org", &format!("$pg{seq}"), "@meta:x", t0 + seq, "hi"))
+            .collect();
+        let tail_line = TailLine {
+            room: "#swarm:gamecult.org".into(),
+            event_id: "$t1".into(),
+            at_unix_ms: t0,
+            sender: "@meta:x".into(),
+            form: Form::Message,
+            basis: None,
+            body: "tail".into(),
+            reply_to: ReplyLink::Absent,
+        };
+        let chat = PagedChat {
+            all: deliveries,
+            page_size: 2,
+            tail: vec![tail_line.clone()],
+            tail_gaps: vec!["#gap:gamecult.org".into()],
+            calls: Mutex::new(Vec::new()),
+        };
+        let engine = Arc::new(Mutex::new(Engine::open(cfg(dir.path(), None), chat, t0).unwrap()));
+        let combined = fetch_pending_shared(&engine).unwrap();
+        let seqs: Vec<u64> = combined.deliveries.iter().map(|d| d.seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3, 4, 5]);
+        assert_eq!(combined.tail, Some(vec![tail_line]));
+        assert_eq!(combined.tail_gaps, vec!["#gap:gamecult.org".to_string()]);
+        assert_eq!(
+            *engine.lock().unwrap().chat().calls.lock().unwrap(),
+            vec![0, 2, 4, 5],
+            "expected paginated cursor progression until empty page"
+        );
+
+        // Bounded at FETCH_PENDING_MAX_PAGES (16) even if the mouth keeps returning new pages.
+        let dir2 = tempfile::tempdir().unwrap();
+        let many: Vec<ChatDelivery> = (1..=50_u64)
+            .map(|seq| delivery(seq, "#swarm:gamecult.org", &format!("$m{seq}"), "@meta:x", t0 + seq, "hi"))
+            .collect();
+        let chat2 = PagedChat {
+            all: many,
+            page_size: 2,
+            tail: vec![],
+            tail_gaps: vec![],
+            calls: Mutex::new(Vec::new()),
+        };
+        let engine2 = Engine::open(cfg(dir2.path(), None), chat2, t0).unwrap();
+        let capped = engine2.fetch_pending().unwrap();
+        assert_eq!(engine2.chat().calls.lock().unwrap().len(), FETCH_PENDING_MAX_PAGES);
+        assert_eq!(capped.deliveries.len(), FETCH_PENDING_MAX_PAGES * 2);
     }
 }

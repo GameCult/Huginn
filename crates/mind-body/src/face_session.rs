@@ -14,10 +14,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use eureka_pipeline::{Label, OrgRepo, Short, Slug};
 use huginn_mind::{AckFaceNoticesOutcome, FaceNotice, FaceNoticeTarget};
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,8 @@ use serde_json::{Value, json};
 use crate::address::{Addressee, Name, localpart};
 use crate::chat_client::{Chat, ChatDelivery, ReplyLink, TailLine};
 use crate::chat_gate::{
-    Config as GateConfig, Engine, bind_gate, is_minds_coordination_room, serve_bound,
+    Config as GateConfig, Engine, ack_through_shared, acquire_instance_lock, bind_gate,
+    fetch_pending_shared, is_minds_coordination_room, serve_bound, sync_parent_dir,
 };
 use crate::control::{HeldReason, instance_brake_released};
 use crate::heartbeat::{EXCHANGE_MINUTES, LineFacts, Speaker, own_rooms, pending_facts, stewardships_of, wakes};
@@ -98,6 +99,7 @@ const DEFAULT_MOD_MIND_CHAT_BIN: &str = "/opt/gamecult/huginn/current/mind-chat"
 
 const HANDLED_EVENTS_CAP: usize = 512;
 const HANDLED_NOTICES_CAP: usize = 512;
+const FACE_NOTICE_ACK_BATCH_MAX: usize = 64;
 const CHILD_READ_SLICE: Duration = Duration::from_millis(100);
 const FLUSH_GRACE_MS: i64 = 2_000;
 const SIGNAL_STEP_MS: i64 = 2_000;
@@ -106,7 +108,7 @@ const MAX_RESUME_FAILURES_BEFORE_RESET: u32 = 3;
 const MAX_CONTINUOUS_BACKOFF_S: u64 = 240;
 const SPIN_BREAKER_LIMIT: u32 = 4;
 const MAX_DURATION_S: u64 = 86_400 * 365;
-const STEWARDSHIP_REFRESH_S: i64 = 3_600;
+const STEWARDSHIP_REFRESH_S: u64 = 3_600;
 const PERSONA_HOOKS_JSON: &str = "{\n  \"mind-inbox\": {\n    \"PreInvocation\": [\n      {\n        \"type\": \"command\",\n        \"command\": \"mind-chat poll-inbox --hook pre-invocation\"\n      }\n    ]\n  }\n}\n";
 
 pub(crate) const MID_TURN_FLUSH_PROMPT: &str = "\
@@ -257,6 +259,11 @@ pub trait SeedSource {
 pub trait Clock {
     fn now(&self) -> DateTime<Utc>;
     fn sleep(&self, duration: Duration);
+    /// Monotonic clock for in-process timeouts, deadlines, and intervals,
+    /// decoupling timer progress from wall-clock NTP steps.
+    fn monotonic(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 /// Real instance-only brake checker (`<CONTROL_ROOT>/<instance>/control.cc`).
@@ -799,6 +806,7 @@ pub fn serve_and_run<C: Chat + Send + 'static>(
         return Ok(Outcome::Dead(reason));
     }
 
+    let _instance_lock = acquire_instance_lock(&config.state_dir)?;
     let mut opened_engine = Engine::open(gate_config, chat, unix_ms(clock.now()))?;
     opened_engine.set_host_owns_ack(true);
     let engine = Arc::new(Mutex::new(opened_engine));
@@ -823,6 +831,7 @@ pub fn serve_and_run<C: Chat + Send + 'static>(
     let gate_res = gate_thread
         .join()
         .map_err(|_| anyhow!("chat gate thread panicked"))?;
+    drop(_instance_lock);
     let outcome = outcome?;
     gate_res?;
     Ok(outcome)
@@ -947,15 +956,16 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
     let now_ms = unix_ms(organs.clock.now());
     let mut session = load_or_init_session(&session_path, &config.instance, now_ms)?;
     let mut child: Option<Box<dyn AgyChild>> = None;
-    let mut stewardship_cache: Option<(DateTime<Utc>, Vec<Name>, Vec<OrgRepo>)> = None;
+    let mut stewardship_cache: Option<(Instant, Vec<Name>, Vec<OrgRepo>)> = None;
     let mut resume_failures: u32 = 0;
     let mut continuous_failures: u32 = 0;
     let mut last_self_spin: Option<SpinFingerprint> = None;
     let mut telemetry = startup_telemetry();
-    let mut batch_window_started: Option<DateTime<Utc>> = None;
+    let mut batch_window_started: Option<Instant> = None;
     let mut notice_cap_logged_day: Option<String> = None;
     let mut self_cap_logged_day: Option<String> = None;
-    let mut cooldown_until: Option<DateTime<Utc>> = None;
+    let mut cooldown_until: Option<Instant> = None;
+    let mut last_turn_mono: Option<Instant> = None;
 
     emit_telemetry(&telemetry, config, &session, now_ms);
 
@@ -985,6 +995,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
             has_forge_token,
             &session_path,
             &mut session,
+            &mut last_turn_mono,
             &mut child,
             &mut stewardship_cache,
             &mut telemetry,
@@ -1002,13 +1013,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
         match config.mode {
             Mode::Mod => {
                 // Poll mouth without draining client_shown; only a successful waking turn marks shown events handled.
-                let pending_res = {
-                    let guard = organs
-                        .engine
-                        .lock()
-                        .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-                    guard.fetch_pending()
-                };
+                let pending_res = fetch_pending_shared(organs.engine);
 
                 let pending = match pending_res {
                     Ok(pending) => pending,
@@ -1031,14 +1036,10 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
 
                 if unhandled.is_empty() {
                     batch_window_started = None;
-                    if max_seq > 0 {
-                        let mut guard = organs
-                            .engine
-                            .lock()
-                            .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-                        if let Err(err) = guard.ack_through(max_seq) {
-                            eprintln!("mind-face: ack_through({max_seq}) failed: {err:#}");
-                        }
+                    if max_seq > 0
+                        && let Err(err) = ack_through_shared(organs.engine, max_seq)
+                    {
+                        eprintln!("mind-face: ack_through({max_seq}) failed: {err:#}");
                     }
                 } else {
                     let own_sender = {
@@ -1059,15 +1060,14 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                         batch_window_started = None;
                         let owned: Vec<ChatDelivery> = ignored.iter().map(|d| (*d).clone()).collect();
                         let ids: Vec<String> = owned.iter().map(|d| d.event_id.clone()).collect();
-                        let ack_ok = {
+                        {
                             let mut guard = organs
                                 .engine
                                 .lock()
                                 .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
                             guard.record_deliveries(&owned, false)?;
-                            guard.ack_through(max_seq)
-                        };
-                        match ack_ok {
+                        }
+                        match ack_through_shared(organs.engine, max_seq) {
                             Ok(()) => {
                                 if add_handled_events(&mut session, ids) {
                                     save_session(&session_path, &session)?;
@@ -1081,9 +1081,10 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                         continue;
                     }
 
-                    let started = *batch_window_started.get_or_insert_with(|| organs.clock.now());
+                    let now_mono = organs.clock.monotonic();
+                    let started = *batch_window_started.get_or_insert(now_mono);
                     let elapsed_ms =
-                        u64::try_from((organs.clock.now() - started).num_milliseconds().max(0))
+                        u64::try_from(now_mono.saturating_duration_since(started).as_millis())
                             .unwrap_or(u64::MAX);
                     let window_ms = config.mod_batch_window_s.saturating_mul(1000);
                     if watched.len() < config.mod_batch_size && elapsed_ms < window_ms {
@@ -1154,25 +1155,28 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
 
         if let Some(until) = cooldown_until
             && continuous_failures > 0
-            && organs.clock.now() < until
         {
-            let now = organs.clock.now();
-            let remaining_ms =
-                u64::try_from((until - now).num_milliseconds().max(0)).unwrap_or(0);
-            let poll_ms = config.poll_s.saturating_mul(1000);
-            let wait_ms = if poll_ms > 0 {
-                remaining_ms.min(poll_ms)
-            } else {
-                remaining_ms
-            };
-            sleep_ms(organs.clock, wait_ms, stop);
-            continue;
+            let now_mono = organs.clock.monotonic();
+            if now_mono < until {
+                let remaining_ms =
+                    u64::try_from(until.saturating_duration_since(now_mono).as_millis())
+                        .unwrap_or(u64::MAX);
+                let poll_ms = config.poll_s.saturating_mul(1000);
+                let wait_ms = if poll_ms > 0 {
+                    remaining_ms.min(poll_ms)
+                } else {
+                    remaining_ms
+                };
+                sleep_ms(organs.clock, wait_ms, stop);
+                continue;
+            }
         }
 
         if wake_batch.is_some() {
             cooldown_until = None;
         } else if config.mode == Mode::Persona && config.continuous {
             let now = organs.clock.now();
+            let now_mono = organs.clock.monotonic();
             let now_ms = unix_ms(now);
             let today = utc_day(now_ms);
             if telemetry.spin_paused_day.as_deref() != Some(today.as_str())
@@ -1198,10 +1202,11 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                 continue;
             }
             if let Some(until) = cooldown_until
-                && now < until
+                && now_mono < until
             {
                 let remaining_ms =
-                    u64::try_from((until - now).num_milliseconds().max(0)).unwrap_or(0);
+                    u64::try_from(until.saturating_duration_since(now_mono).as_millis())
+                        .unwrap_or(u64::MAX);
                 let poll_ms = config.poll_s.saturating_mul(1000);
                 let wait_ms = if poll_ms > 0 {
                     remaining_ms.min(poll_ms)
@@ -1379,6 +1384,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                 continuous_failures = 0;
                 batch_window_started = None;
                 let end_ms = unix_ms(organs.clock.now());
+                last_turn_mono = Some(organs.clock.monotonic());
                 session.last_turn_at_unix_ms = Some(end_ms);
                 session.needs_flush = true;
                 increment_daily_turns(&mut session, end_ms);
@@ -1407,16 +1413,10 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                             add_handled_events(&mut session, batch_ids);
                             save_session(&session_path, &session)?;
 
-                            {
-                                let mut guard = organs
-                                    .engine
-                                    .lock()
-                                    .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-                                if let Err(err) = guard.ack_through(batch_max_seq) {
-                                    eprintln!(
-                                        "mind-face: ack_through({batch_max_seq}) failed: {err:#}"
-                                    );
-                                }
+                            if let Err(err) = ack_through_shared(organs.engine, batch_max_seq) {
+                                eprintln!(
+                                    "mind-face: ack_through({batch_max_seq}) failed: {err:#}"
+                                );
                             }
                         }
                     }
@@ -1448,32 +1448,26 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                         );
                         save_session(&session_path, &session)?;
 
-                        if summary.safe_ack_seq > 0 {
-                            let mut guard = organs
-                                .engine
-                                .lock()
-                                .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-                            if let Err(err) = guard.ack_through(summary.safe_ack_seq) {
-                                eprintln!(
-                                    "mind-face: ack_through({}) failed: {err:#}",
-                                    summary.safe_ack_seq
-                                );
-                            }
+                        if summary.safe_ack_seq > 0
+                            && let Err(err) =
+                                ack_through_shared(organs.engine, summary.safe_ack_seq)
+                        {
+                            eprintln!(
+                                "mind-face: ack_through({}) failed: {err:#}",
+                                summary.safe_ack_seq
+                            );
                         }
 
                         if !all_notice_ids.is_empty()
                             && let Some(mind) = organs.mind
                         {
                             let session_label = notice_ack_session(config);
-                            match mind.ack_face_notices(&all_notice_ids, session_label) {
-                                Ok(AckFaceNoticesOutcome::Acked { .. }) => {}
-                                Ok(AckFaceNoticesOutcome::Refused(refusal)) => {
-                                    eprintln!("mind-face: ack_face_notices refused: {refusal:?}");
-                                }
-                                Err(err) => {
-                                    eprintln!("mind-face: ack_face_notices failed: {err:#}");
-                                }
-                            }
+                            ack_face_notices_chunked(
+                                mind,
+                                &all_notice_ids,
+                                session_label,
+                                "ack_face_notices",
+                            );
                         }
 
                         let (turn_kind, injected_notice_bytes) = match &wake {
@@ -1501,12 +1495,9 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                                     None
                                 } else {
                                     Some(
-                                        organs.clock.now()
-                                            + ChronoDuration::seconds(
-                                                i64::try_from(
-                                                    config.continuous_cooldown_s.min(MAX_DURATION_S),
-                                                )
-                                                .unwrap_or(i64::MAX),
+                                        organs.clock.monotonic()
+                                            + Duration::from_secs(
+                                                config.continuous_cooldown_s.min(MAX_DURATION_S),
                                             ),
                                     )
                                 };
@@ -1523,12 +1514,8 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                                     "mind-face: continuous idle turn (tools=0) idle_streak={} next_cooldown={delay_s}s",
                                     telemetry.idle_streak
                                 );
-                                cooldown_until = Some(
-                                    organs.clock.now()
-                                        + ChronoDuration::seconds(
-                                            i64::try_from(delay_s).unwrap_or(i64::MAX),
-                                        ),
-                                );
+                                cooldown_until =
+                                    Some(organs.clock.monotonic() + Duration::from_secs(delay_s));
                             } else {
                                 let fp = SpinFingerprint {
                                     tool_calls,
@@ -1565,10 +1552,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                                     } else {
                                         // Keep last_self_spin anchored to Turn 1's baseline_context_delta.
                                         cooldown_until = Some(
-                                            organs.clock.now()
-                                                + ChronoDuration::seconds(
-                                                    i64::try_from(delay_s).unwrap_or(i64::MAX),
-                                                ),
+                                            organs.clock.monotonic() + Duration::from_secs(delay_s),
                                         );
                                     }
                                 } else {
@@ -1577,12 +1561,9 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                                     telemetry.idle_streak = 0;
                                     telemetry.last_spin_sig = None;
                                     cooldown_until = Some(
-                                        organs.clock.now()
-                                            + ChronoDuration::seconds(
-                                                i64::try_from(
-                                                    config.continuous_cooldown_s.min(MAX_DURATION_S),
-                                                )
-                                                .unwrap_or(i64::MAX),
+                                        organs.clock.monotonic()
+                                            + Duration::from_secs(
+                                                config.continuous_cooldown_s.min(MAX_DURATION_S),
                                             ),
                                     );
                                 }
@@ -1603,6 +1584,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                     has_forge_token,
                     &session_path,
                     &mut session,
+                    &mut last_turn_mono,
                     &mut child,
                     &mut stewardship_cache,
                     &mut telemetry,
@@ -1636,6 +1618,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                     resume_failures = resume_failures.saturating_add(1);
                     if resume_failures >= MAX_RESUME_FAILURES_BEFORE_RESET {
                         clear_session_fields(&mut session);
+                        last_turn_mono = None;
                         session_dirty = true;
                         telemetry_dirty = true;
                         resume_failures = 0;
@@ -1654,11 +1637,7 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
                         config.continuous_cooldown_s,
                         continuous_failures,
                     );
-                    cooldown_until = Some(
-                        now + ChronoDuration::seconds(
-                            i64::try_from(backoff_s).unwrap_or(i64::MAX),
-                        ),
-                    );
+                    cooldown_until = Some(organs.clock.monotonic() + Duration::from_secs(backoff_s));
                 } else {
                     sleep_poll(organs.clock, config.poll_s, stop);
                 }
@@ -1680,21 +1659,29 @@ enum OuterPoll {
     Quiet,
 }
 
+fn ack_face_notices_chunked(mind: &dyn MindPort, ids: &[Label], session: &str, label: &str) {
+    for chunk in ids.chunks(FACE_NOTICE_ACK_BATCH_MAX) {
+        match mind.ack_face_notices(chunk, session) {
+            Ok(AckFaceNoticesOutcome::Acked { .. }) => {}
+            Ok(AckFaceNoticesOutcome::Refused(refusal)) => {
+                eprintln!("mind-face: {label} refused: {refusal:?}");
+            }
+            Err(err) => {
+                eprintln!("mind-face: {label} failed: {err:#}");
+            }
+        }
+    }
+}
+
 fn poll_matrix_and_notices_outer<C: Chat>(
     config: &Config,
     organs: &Organs<'_, C>,
     session_path: &Path,
     session: &mut SessionState,
-    stewardship_cache: &mut Option<(DateTime<Utc>, Vec<Name>, Vec<OrgRepo>)>,
+    stewardship_cache: &mut Option<(Instant, Vec<Name>, Vec<OrgRepo>)>,
     notice_cap_logged_day: &mut Option<String>,
 ) -> Result<OuterPoll> {
-    let pending_res = {
-        let guard = organs
-            .engine
-            .lock()
-            .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-        guard.fetch_pending()
-    };
+    let pending_res = fetch_pending_shared(organs.engine);
 
     let pending = match pending_res {
         Ok(pending) => pending,
@@ -1714,14 +1701,10 @@ fn poll_matrix_and_notices_outer<C: Chat>(
         .collect();
 
     if unhandled.is_empty() {
-        if max_seq > 0 {
-            let mut guard = organs
-                .engine
-                .lock()
-                .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-            if let Err(err) = guard.ack_through(max_seq) {
-                eprintln!("mind-face: ack_through({max_seq}) failed: {err:#}");
-            }
+        if max_seq > 0
+            && let Err(err) = ack_through_shared(organs.engine, max_seq)
+        {
+            eprintln!("mind-face: ack_through({max_seq}) failed: {err:#}");
         }
     } else {
         let (minds, operators, own_sender) = {
@@ -1738,7 +1721,7 @@ fn poll_matrix_and_notices_outer<C: Chat>(
         };
 
         let (names, repos) =
-            match resolve_stewardships(organs.mind, stewardship_cache, organs.clock.now()) {
+            match resolve_stewardships(organs.mind, stewardship_cache, organs.clock.monotonic()) {
                 Ok(pair) => pair,
                 Err(err) => {
                     eprintln!("mind-face: stewardships_of failed: {err:#}");
@@ -1759,15 +1742,14 @@ fn poll_matrix_and_notices_outer<C: Chat>(
         if !any_waking {
             let owned: Vec<ChatDelivery> = unhandled.iter().map(|d| (*d).clone()).collect();
             let ids: Vec<String> = owned.iter().map(|d| d.event_id.clone()).collect();
-            let ack_ok = {
+            {
                 let mut guard = organs
                     .engine
                     .lock()
                     .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
                 guard.record_deliveries(&owned, false)?;
-                guard.ack_through(max_seq)
-            };
-            match ack_ok {
+            }
+            match ack_through_shared(organs.engine, max_seq) {
                 Ok(()) => {
                     if add_handled_events(session, ids) {
                         save_session(session_path, session)?;
@@ -1805,15 +1787,12 @@ fn poll_matrix_and_notices_outer<C: Chat>(
                 if !already_handled.is_empty() {
                     let ids: Vec<Label> = already_handled.into_iter().map(|n| n.id).collect();
                     let session_label = notice_ack_session(config);
-                    match mind.ack_face_notices(&ids, session_label) {
-                        Ok(AckFaceNoticesOutcome::Acked { .. }) => {}
-                        Ok(AckFaceNoticesOutcome::Refused(refusal)) => {
-                            eprintln!("mind-face: retry ack_face_notices refused: {refusal:?}");
-                        }
-                        Err(err) => {
-                            eprintln!("mind-face: retry ack_face_notices failed: {err:#}");
-                        }
-                    }
+                    ack_face_notices_chunked(
+                        mind,
+                        &ids,
+                        session_label,
+                        "retry ack_face_notices",
+                    );
                 }
 
                 if !fresh.is_empty() {
@@ -1855,9 +1834,9 @@ fn poll_mid_turn<C: Chat>(
     config: &Config,
     organs: &Organs<'_, C>,
     session: &SessionState,
-    stewardship_cache: &mut Option<(DateTime<Utc>, Vec<Name>, Vec<OrgRepo>)>,
+    stewardship_cache: &mut Option<(Instant, Vec<Name>, Vec<OrgRepo>)>,
 ) -> Result<()> {
-    let (pending_res, in_flight_matrix, in_flight_notices, minds, operators, own_sender) = {
+    let (in_flight_matrix, in_flight_notices, minds, operators, own_sender) = {
         let guard = organs
             .engine
             .lock()
@@ -1868,7 +1847,6 @@ fn poll_mid_turn<C: Chat>(
             all_minds.push(cfg.own_sender.clone());
         }
         (
-            guard.fetch_pending(),
             guard.in_flight_matrix_ids(),
             guard.in_flight_notice_ids(),
             all_minds,
@@ -1876,6 +1854,7 @@ fn poll_mid_turn<C: Chat>(
             cfg.own_sender.clone(),
         )
     };
+    let pending_res = fetch_pending_shared(organs.engine);
 
     let pending = match pending_res {
         Ok(pending) => pending,
@@ -1896,7 +1875,7 @@ fn poll_mid_turn<C: Chat>(
         .collect();
 
     if !unhandled.is_empty() {
-        match resolve_stewardships(organs.mind, stewardship_cache, organs.clock.now()) {
+        match resolve_stewardships(organs.mind, stewardship_cache, organs.clock.monotonic()) {
             Ok((names, repos)) => {
                 let any_waking = any_waking_delivery(
                     &config.instance,
@@ -1936,15 +1915,12 @@ fn poll_mid_turn<C: Chat>(
                 if !already_handled.is_empty() {
                     let ids: Vec<Label> = already_handled.into_iter().map(|n| n.id).collect();
                     let session_label = notice_ack_session(config);
-                    match mind.ack_face_notices(&ids, session_label) {
-                        Ok(AckFaceNoticesOutcome::Acked { .. }) => {}
-                        Ok(AckFaceNoticesOutcome::Refused(refusal)) => {
-                            eprintln!("mind-face: retry ack_face_notices refused: {refusal:?}");
-                        }
-                        Err(err) => {
-                            eprintln!("mind-face: retry ack_face_notices failed: {err:#}");
-                        }
-                    }
+                    ack_face_notices_chunked(
+                        mind,
+                        &ids,
+                        session_label,
+                        "retry ack_face_notices",
+                    );
                 }
 
                 let fresh: Vec<FaceNotice> = candidates
@@ -2016,8 +1992,9 @@ fn maybe_flush<C: Chat>(
     has_forge_token: bool,
     session_path: &Path,
     session: &mut SessionState,
+    last_turn_mono: &mut Option<Instant>,
     child: &mut Option<Box<dyn AgyChild>>,
-    stewardship_cache: &mut Option<(DateTime<Utc>, Vec<Name>, Vec<OrgRepo>)>,
+    stewardship_cache: &mut Option<(Instant, Vec<Name>, Vec<OrgRepo>)>,
     telemetry: &mut TelemetryTracker,
     flush_injected: bool,
     force_flush: bool,
@@ -2026,12 +2003,17 @@ fn maybe_flush<C: Chat>(
     if !session.needs_flush {
         return Ok(None);
     }
-    let now_ms = unix_ms(organs.clock.now());
     let ceiling_due = session.context_tokens >= config.flush_ceiling;
-    let idle_ms = config.idle_flush_s.saturating_mul(1000);
-    let idle_due = session
-        .last_turn_at_unix_ms
-        .is_some_and(|last| now_ms.saturating_sub(last) >= idle_ms);
+    let idle_due = if let Some(last_mono) = *last_turn_mono {
+        organs.clock.monotonic().saturating_duration_since(last_mono)
+            >= Duration::from_secs(config.idle_flush_s)
+    } else {
+        let now_ms = unix_ms(organs.clock.now());
+        let idle_ms = config.idle_flush_s.saturating_mul(1000);
+        session
+            .last_turn_at_unix_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) >= idle_ms)
+    };
 
     if !ceiling_due && !idle_due && !flush_injected && !force_flush {
         return Ok(None);
@@ -2040,6 +2022,7 @@ fn maybe_flush<C: Chat>(
     if config.mode == Mode::Mod || flush_injected {
         stop_child(child, organs.clock);
         clear_session_fields(session);
+        *last_turn_mono = None;
         discard_client_shown(organs.engine)?;
         save_session(session_path, session)?;
         record_flush_telemetry(telemetry, config, session, organs.clock, 0, None);
@@ -2049,6 +2032,7 @@ fn maybe_flush<C: Chat>(
     if session.flush_failures >= config.max_flush_failures {
         stop_child(child, organs.clock);
         clear_session_fields(session);
+        *last_turn_mono = None;
         save_session(session_path, session)?;
         record_flush_telemetry(telemetry, config, session, organs.clock, 0, None);
         return Ok(None);
@@ -2064,6 +2048,7 @@ fn maybe_flush<C: Chat>(
                 let cleared = force_flush || session.flush_failures >= config.max_flush_failures;
                 if cleared {
                     clear_session_fields(session);
+                    *last_turn_mono = None;
                 }
                 save_session(session_path, session)?;
                 if cleared {
@@ -2094,6 +2079,7 @@ fn maybe_flush<C: Chat>(
         } => {
             stop_child(child, organs.clock);
             clear_session_fields(session);
+            *last_turn_mono = None;
             discard_client_shown(organs.engine)?;
             save_session(session_path, session)?;
             record_flush_telemetry(
@@ -2116,6 +2102,7 @@ fn maybe_flush<C: Chat>(
             let cleared = force_flush || session.flush_failures >= config.max_flush_failures;
             if cleared {
                 clear_session_fields(session);
+                *last_turn_mono = None;
             }
             save_session(session_path, session)?;
             if cleared {
@@ -2146,7 +2133,7 @@ fn run_turn<C: Chat>(
     organs: &Organs<'_, C>,
     session_path: &Path,
     session: &mut SessionState,
-    stewardship_cache: &mut Option<(DateTime<Utc>, Vec<Name>, Vec<OrgRepo>)>,
+    stewardship_cache: &mut Option<(Instant, Vec<Name>, Vec<OrgRepo>)>,
     enable_mid_turn: bool,
     stop: &AtomicBool,
 ) -> Result<TurnOutcome> {
@@ -2161,15 +2148,12 @@ fn run_turn<C: Chat>(
         });
     }
 
-    let start = organs.clock.now();
-    let idle_timeout_s =
-        i64::try_from(config.turn_idle_timeout_s.min(MAX_DURATION_S)).unwrap_or(i64::MAX);
-    let max_timeout_s =
-        i64::try_from(config.turn_max_timeout_s.min(MAX_DURATION_S)).unwrap_or(i64::MAX);
-    let poll_s = i64::try_from(config.poll_s.min(MAX_DURATION_S)).unwrap_or(i64::MAX);
-    let mut idle_deadline = start + ChronoDuration::seconds(idle_timeout_s);
-    let max_deadline = start + ChronoDuration::seconds(max_timeout_s);
-    let poll_interval = ChronoDuration::seconds(poll_s);
+    let start = organs.clock.monotonic();
+    let idle_timeout = Duration::from_secs(config.turn_idle_timeout_s.min(MAX_DURATION_S));
+    let max_timeout = Duration::from_secs(config.turn_max_timeout_s.min(MAX_DURATION_S));
+    let poll_interval = Duration::from_secs(config.poll_s.min(MAX_DURATION_S));
+    let mut idle_deadline = start + idle_timeout;
+    let max_deadline = start + max_timeout;
     let mut next_poll_at = if enable_mid_turn && config.mode == Mode::Persona && config.poll_s > 0 {
         Some(start + poll_interval)
     } else {
@@ -2183,7 +2167,7 @@ fn run_turn<C: Chat>(
     let mut last_usage: Option<(u64, u64, u64)> = None;
     let mut total_output_tokens: u64 = 0;
     let mut saw_usage = false;
-    let mut exited_at: Option<(DateTime<Utc>, Option<i32>)> = None;
+    let mut exited_at: Option<(Instant, Option<i32>)> = None;
 
     loop {
         if stop.load(Ordering::Acquire) {
@@ -2192,17 +2176,21 @@ fn run_turn<C: Chat>(
         if let Err(reason) = organs.brake.check(&config.instance) {
             return Ok(TurnOutcome::Dead(reason));
         }
-        if let Some(outcome) =
-            check_turn_deadlines(organs.clock.now(), exited_at, max_deadline, idle_deadline, saw_init)
-        {
+        if let Some(outcome) = check_turn_deadlines(
+            organs.clock.monotonic(),
+            exited_at,
+            max_deadline,
+            idle_deadline,
+            saw_init,
+        ) {
             return Ok(outcome);
         }
 
         if let Some(poll_at) = next_poll_at {
-            let now = organs.clock.now();
-            if now >= poll_at {
+            let now_mono = organs.clock.monotonic();
+            if now_mono >= poll_at {
                 poll_mid_turn(config, organs, session, stewardship_cache)?;
-                next_poll_at = Some(organs.clock.now() + poll_interval);
+                next_poll_at = Some(organs.clock.monotonic() + poll_interval);
             }
         }
 
@@ -2210,7 +2198,7 @@ fn run_turn<C: Chat>(
             ChildRead::Line(line) => {
                 let event = parse_stream_line(&line);
                 if !matches!(event, StreamEvent::Blank | StreamEvent::Unreadable) {
-                    idle_deadline = organs.clock.now() + ChronoDuration::seconds(idle_timeout_s);
+                    idle_deadline = organs.clock.monotonic() + idle_timeout;
                 }
                 match event {
                     StreamEvent::Init { conversation_id } => {
@@ -2315,28 +2303,33 @@ fn run_turn<C: Chat>(
             }
             ChildRead::Exited(code) => {
                 if exited_at.is_none() {
-                    exited_at = Some((organs.clock.now(), code));
+                    exited_at = Some((organs.clock.monotonic(), code));
                 }
             }
         }
 
-        if let Some(outcome) =
-            check_turn_deadlines(organs.clock.now(), exited_at, max_deadline, idle_deadline, saw_init)
-        {
+        if let Some(outcome) = check_turn_deadlines(
+            organs.clock.monotonic(),
+            exited_at,
+            max_deadline,
+            idle_deadline,
+            saw_init,
+        ) {
             return Ok(outcome);
         }
     }
 }
 
 fn check_turn_deadlines(
-    now: DateTime<Utc>,
-    exited_at: Option<(DateTime<Utc>, Option<i32>)>,
-    max_deadline: DateTime<Utc>,
-    idle_deadline: DateTime<Utc>,
+    now: Instant,
+    exited_at: Option<(Instant, Option<i32>)>,
+    max_deadline: Instant,
+    idle_deadline: Instant,
     saw_init: bool,
 ) -> Option<TurnOutcome> {
+    let flush_grace = Duration::from_millis(u64::try_from(FLUSH_GRACE_MS.max(0)).unwrap_or(0));
     if let Some((at, code)) = exited_at
-        && (now - at).num_milliseconds() >= FLUSH_GRACE_MS
+        && now.saturating_duration_since(at) >= flush_grace
     {
         return Some(TurnOutcome::Failed {
             saw_init,
@@ -2691,13 +2684,13 @@ fn sleep_ms(clock: &dyn Clock, wait_ms: u64, stop: &AtomicBool) {
     if wait_ms == 0 || stop.load(Ordering::Acquire) {
         return;
     }
-    let deadline = clock.now() + ChronoDuration::milliseconds(i64::try_from(wait_ms).unwrap_or(i64::MAX));
+    let deadline = clock.monotonic() + Duration::from_millis(wait_ms);
     let mut remaining_ms = wait_ms;
     while remaining_ms > 0 && !stop.load(Ordering::Acquire) {
         let step_ms = remaining_ms.min(250);
         clock.sleep(Duration::from_millis(step_ms));
         remaining_ms = remaining_ms.saturating_sub(step_ms);
-        if clock.now() >= deadline {
+        if clock.monotonic() >= deadline {
             break;
         }
     }
@@ -2801,7 +2794,8 @@ fn save_session(path: &Path, state: &SessionState) -> Result<()> {
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     fs_perm::write_restricted(&tmp, json.as_bytes())?;
     fs::rename(&tmp, path)
-        .with_context(|| format!("failed to rename {} to {}", tmp.display(), path.display()))
+        .with_context(|| format!("failed to rename {} to {}", tmp.display(), path.display()))?;
+    sync_parent_dir(path)
 }
 
 fn clear_session_fields(session: &mut SessionState) {
@@ -2872,14 +2866,14 @@ fn increment_daily_turns(session: &mut SessionState, now_ms: u64) {
 
 fn resolve_stewardships(
     mind: Option<&dyn MindPort>,
-    cache: &mut Option<(DateTime<Utc>, Vec<Name>, Vec<OrgRepo>)>,
-    now: DateTime<Utc>,
+    cache: &mut Option<(Instant, Vec<Name>, Vec<OrgRepo>)>,
+    now: Instant,
 ) -> Result<(Vec<Name>, Vec<OrgRepo>)> {
     let Some(mind) = mind else {
         return Ok((Vec::new(), Vec::new()));
     };
     if let Some((fetched_at, names, repos)) = cache
-        && (now - *fetched_at).num_seconds() < STEWARDSHIP_REFRESH_S
+        && now.saturating_duration_since(*fetched_at) < Duration::from_secs(STEWARDSHIP_REFRESH_S)
     {
         return Ok((names.clone(), repos.clone()));
     }

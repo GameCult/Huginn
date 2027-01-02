@@ -127,17 +127,22 @@ mind_body::chat_client: struct ReplyTo # [derive (Clone , Debug , PartialEq , Eq
 mind_body::chat_client: struct SendBasis # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[seen_event_id: Option < String >, since_unix_ms: u64]
 mind_body::chat_client: struct TailLine # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[room: String, event_id: String, at_unix_ms: u64, sender: String, form: Form, basis: Option < Basis >, body: String, reply_to: ReplyLink]
 mind_body::chat_gate: # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] # [serde (tag = "op" , rename_all = "snake_case" , deny_unknown_fields)] pub enum Request { Pending { ack : bool } , Tail { room : Option < String > } , Say { room : String , text : Option < String > , resend : Option < String > , # [serde (default , skip_serializing_if = "Option::is_none")] pose : Option < String > , } , Ack { through : u64 } , MarkRead { room : String , event : String , at_unix_ms : u64 } , OpenDirect { user : String , text : String , # [serde (default , skip_serializing_if = "Option::is_none")] pose : Option < String > , } , Redact { room : String , event : String , reason : String } , Kick { room : String , user : String , reason : String } , PollInbox { # [serde (default , skip_serializing_if = "Option::is_none")] conversation_id : Option < String > , } , Status { } , }
+mind_body::chat_gate: const INSTANCE_LOCK_FILE : & str
 mind_body::chat_gate: const STATE_FILE : & str
 mind_body::chat_gate: const UNSETTLED_WINDOW_S : i64
+mind_body::chat_gate: fn acquire_instance_lock (state_dir : & Path) -> Result < InstanceLock >
 mind_body::chat_gate: fn call_socket (socket : & Path , request : & Request) -> Result < Answer >
 mind_body::chat_gate: fn serve_gate (config : Config , chat : impl Chat , socket : & Path , now_ms : impl Fn () -> u64) -> Result < () >
 mind_body::chat_gate: impl Answer
+mind_body::chat_gate: impl Drop for GateListener
 mind_body::chat_gate: impl Engine < C >: fn handle (& mut self , request : Request , now_ms : u64) -> Result < Answer >
 mind_body::chat_gate: impl Engine < C >: fn open (config : Config , chat : C , now_ms : u64) -> Result < Self >
 mind_body::chat_gate: impl< C : Chat > Engine < C >
 mind_body::chat_gate: struct Answer # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[exit: u8, stdout: String, stderr: String]
 mind_body::chat_gate: struct Config # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[instance: Slug, state_dir: PathBuf, minds: Vec < String >, operators: Vec < String >, own_sender: String, daily_cap: Option < u32 >, mod_rooms: Vec < String >, mod_audit_room: Option < String >, protected_users: Vec < String >, daily_mod_cap: Option < u32 >]
 mind_body::chat_gate: struct Engine< C : Chat >  pub-fields[]
+mind_body::chat_gate: struct InstanceLock  pub-fields[]
+mind_body::chat_gate::socket: impl Drop for ConnSlot < '_ >
 mind_body::chat_image: impl Skip
 mind_body::chat_rudp: fn connection_id (key_file_text : & str) -> u32
 mind_body::chat_rudp: impl Chat for RudpChat
@@ -276,7 +281,7 @@ mind_body::face_session: impl< C : Chat > Drop for TurnFinishGuard < '_ , C >
 mind_body::face_session: pub trait AgyChild { fn write_line (& mut self , line : & str) -> Result < () > ; fn close_input (& mut self) ; fn next (& mut self , timeout : Duration) -> ChildRead ; fn stop (& mut self , how : ChildStop) -> bool ; }
 mind_body::face_session: pub trait AgySpawner { fn spawn (& self , spec : & SandboxSpec) -> Result < Box < dyn AgyChild > > ; }
 mind_body::face_session: pub trait BrakeCheck { fn check (& self , instance : & Slug) -> std :: result :: Result < () , HeldReason > ; }
-mind_body::face_session: pub trait Clock { fn now (& self) -> DateTime < Utc > ; fn sleep (& self , duration : Duration) ; }
+mind_body::face_session: pub trait Clock { fn now (& self) -> DateTime < Utc > ; fn sleep (& self , duration : Duration) ; fn monotonic (& self) -> Instant { Instant :: now () } }
 mind_body::face_session: pub trait SeedSource { fn seed (& self , instance : & Slug) -> Result < String > ; }
 mind_body::face_session: struct BwrapSpawner  pub-fields[]
 mind_body::face_session: struct Config # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[mode: Mode, instance: Slug, state_dir: PathBuf, socket_path: PathBuf, huginn_endpoint: Option < String >, huginn_session: Option < String >, mind_chat_bin: Option < PathBuf >, mod_rooms: Vec < String >, mod_prompt_file: Option < PathBuf >, mod_batch_window_s: u64, mod_batch_size: usize, model: String, oauth_file: Option < PathBuf >, forge_token_file: Option < PathBuf >, forge_user: Option < String >, flush_ceiling: u64, idle_flush_s: u64, daily_turn_cap: u32, continuous: bool, continuous_cooldown_s: u64, poll_s: u64, turn_idle_timeout_s: u64, turn_max_timeout_s: u64, max_flush_failures: u32, agy_program: String, path_env: String, telemetry_file: Option < PathBuf >, telemetry_dir: Option < PathBuf >]
