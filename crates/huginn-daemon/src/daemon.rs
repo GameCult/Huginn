@@ -1238,7 +1238,7 @@ pub(crate) mod tests {
 
         // Door::Full keeps the caller's faculty and agent untouched.
         let mut full_state = state;
-        full_state["updatedAt"] = serde_json::json!("2026-11-19T10:00:01Z");
+        full_state["updatedAt"] = serde_json::json!("2026-09-16T12:00:01Z");
         let mut full_prov = provenance();
         full_prov.faculty = Faculty::SelfFaculty;
         full_prov.agent = Short("self-writer".into());
@@ -1246,7 +1246,7 @@ pub(crate) mod tests {
             instance: slug(INSTANCE),
             provenance: full_prov,
             state: full_state,
-            expected_updated_at: Some("2026-11-19T10:00:00Z".into()),
+            expected_updated_at: Some("2026-09-16T12:00:00Z".into()),
         };
         let HuginnMindResponse::PersonaPut(huginn_mind::PersonaPutOutcome::Committed { receipt_id: full_receipt_id }) =
             daemon.handle_at(Door::Full, full_put, now()).answered()
