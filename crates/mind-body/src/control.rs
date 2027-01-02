@@ -320,31 +320,45 @@ pub(crate) fn set_mode_world_readable(path: &Path) -> Result<()> {
 
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) -> Result<()> {
-    use rustix::fs::{CWD, Mode, OFlags, fchmod, openat};
+    use rustix::fs::{CWD, FileType, Mode, OFlags, fchmod, fstat, openat};
     let meta = std::fs::symlink_metadata(path).with_context(|| format!("failed to inspect {}", path.display()))?;
     if meta.file_type().is_symlink() {
         bail!("refusing to set mode on symlink {}", path.display());
     }
-    let flags = if meta.is_dir() {
+    let expect_dir = meta.is_dir();
+    let flags = if expect_dir {
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::DIRECTORY
     } else {
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK
     };
     let fd = openat(CWD, path, flags, Mode::empty())
         .with_context(|| format!("failed to open {} without following symlinks", path.display()))?;
+    let st = fstat(&fd).with_context(|| format!("failed to fstat {}", path.display()))?;
+    let ftype = FileType::from_raw_mode(st.st_mode);
+    if expect_dir && ftype != FileType::Directory {
+        bail!("refusing to set mode on non-directory {}", path.display());
+    }
+    if !expect_dir && ftype != FileType::RegularFile {
+        bail!("refusing to set mode on non-regular file {}", path.display());
+    }
     fchmod(&fd, Mode::from_raw_mode(mode)).with_context(|| format!("failed to set the mode of {}", path.display()))
 }
 
 #[cfg(unix)]
+static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
 struct UmaskGuard {
     previous: rustix::fs::Mode,
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 #[cfg(unix)]
 impl UmaskGuard {
     fn new(mask: u32) -> Self {
+        let lock = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(mask));
-        Self { previous }
+        Self { previous, _lock: lock }
     }
 }
 
@@ -481,12 +495,16 @@ fn prepare_store(path: &Path) -> Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(FILE_MODE).custom_flags(libc::O_NOFOLLOW);
+            opts.mode(FILE_MODE).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         let lock_file = opts.open(&lock).with_context(|| format!("failed to open {}", lock.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let fmeta = lock_file.metadata().with_context(|| format!("failed to fstat {}", lock.display()))?;
+            if !fmeta.is_file() {
+                bail!("refusing to write: lock {} is not a regular file", lock.display());
+            }
             lock_file
                 .set_permissions(std::fs::Permissions::from_mode(FILE_MODE))
                 .with_context(|| format!("failed to set the mode of {}", lock.display()))?;

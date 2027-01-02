@@ -400,24 +400,30 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 fn resolve_for_overlap(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut comps: Vec<Component<'_>> = abs.components().collect();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = path;
-    loop {
-        if let Ok(canon) = fs::canonicalize(cur) {
+    while !comps.is_empty() {
+        let prefix: PathBuf = comps.iter().collect();
+        if let Ok(canon) = fs::canonicalize(&prefix) {
             let mut resolved = canon;
             for comp in tail.into_iter().rev() {
                 resolved.push(comp);
             }
             return normalize_lexical(&resolved);
         }
-        match (cur.file_name(), cur.parent()) {
-            (Some(name), Some(parent)) if parent != cur => {
-                tail.push(name.to_os_string());
-                cur = parent;
-            }
-            _ => return normalize_lexical(path),
-        }
+        let Some(last) = comps.pop() else {
+            break;
+        };
+        tail.push(last.as_os_str().to_os_string());
     }
+    normalize_lexical(&abs)
 }
 
 /// Ensures the chat gate socket's parent directory is neither equal to nor an
@@ -635,21 +641,10 @@ fn ensure_persona_hooks(agy_home: &Path) -> Result<()> {
     fs_perm::create_dir_mode(&plugins_dir, 0o700)?;
     fs_perm::create_dir_mode(&face_plugin_dir, 0o700)?;
     let hooks_path = config_dir.join("hooks.json");
-    let needs_write = match fs::symlink_metadata(&hooks_path) {
-        Ok(meta) => {
-            ensure!(
-                !meta.file_type().is_symlink() && meta.is_file(),
-                "refusing to manage hooks.json at non-regular path {}",
-                hooks_path.display()
-            );
-            fs::read(&hooks_path)
-                .map(|existing| existing != PERSONA_HOOKS_JSON.as_bytes())
-                .unwrap_or(true)
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
-        Err(err) => {
-            return Err(err).with_context(|| format!("failed to stat {}", hooks_path.display()));
-        }
+    let needs_write = match fs_perm::read_regular_no_symlink(&hooks_path) {
+        Ok(Some(existing)) => existing != PERSONA_HOOKS_JSON.as_bytes(),
+        Ok(None) => true,
+        Err(err) => return Err(err),
     };
     if needs_write {
         let tmp = config_dir.join(format!(".hooks.json.tmp.{}", std::process::id()));
@@ -1339,6 +1334,19 @@ pub fn run<C: Chat>(config: &Config, organs: &Organs<'_, C>, stop: &AtomicBool) 
             }
             Some(turn_guard)
         } else {
+            // Pre-record the current waking Mod batch authors (and room aliases) without advancing
+            // seen_event_id so fail-closed `mind-chat redact` can authorize non-protected events
+            // and refuse ProtectedUser events during the turn.
+            if let WakeBatch::Matrix {
+                batch_deliveries, ..
+            } = &wake
+            {
+                let mut guard = organs
+                    .engine
+                    .lock()
+                    .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
+                guard.record_deliveries(batch_deliveries, false)?;
+            }
             None
         };
 
@@ -3059,14 +3067,16 @@ fn format_mod_bootstrap_prompt(seed: &str, batch: &str) -> String {
     format!("{}\n\n{MOD_OPERATIONAL_RULES}\n\n{batch}", seed.trim_end())
 }
 
-fn is_bidi_override(ch: char) -> bool {
+fn is_invisible_format_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
@@ -3092,7 +3102,7 @@ fn sanitize_mod_field(raw: &str, single_line: bool) -> String {
     let mut prev_lt = false;
     let mut prev_gt = false;
     for ch in raw.chars() {
-        if is_bidi_override(ch) {
+        if is_invisible_format_char(ch) {
             continue;
         }
         let mapped = if matches!(ch, '\u{2028}' | '\u{2029}') {
@@ -3167,7 +3177,7 @@ fn sanitize_notice_field(raw: &str, single_line: bool) -> String {
     let mut lt_run: usize = 0;
     let mut gt_run: usize = 0;
     for ch in raw.chars() {
-        if is_bidi_override(ch) {
+        if is_invisible_format_char(ch) {
             continue;
         }
         let mapped = if matches!(ch, '\u{2028}' | '\u{2029}') {
@@ -3487,16 +3497,8 @@ fn sanitize_telemetry_chars(raw: &str) -> String {
         .chars()
         .map(|c| {
             if c.is_control()
-                || matches!(
-                    c,
-                    '\u{2028}'
-                        | '\u{2029}'
-                        | '\u{200E}'
-                        | '\u{200F}'
-                        | '\u{061C}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
-                )
+                || matches!(c, '\u{2028}' | '\u{2029}')
+                || is_invisible_format_char(c)
             {
                 ' '
             } else if c == '"' {
@@ -3719,7 +3721,7 @@ fn sanitize_spin_sig_summary(raw: &str) -> String {
         if name_part.is_empty()
             || !name_part
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | ','))
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
         {
             continue;
         }
@@ -3739,6 +3741,20 @@ fn sanitize_spin_sig_summary(raw: &str) -> String {
     out
 }
 
+fn allowlisted_turn_kind(raw: &str) -> &'static str {
+    match raw {
+        "startup" => "startup",
+        "matrix" => "matrix",
+        "notices" => "notices",
+        "self_directed" => "self_directed",
+        "flush" => "flush",
+        "mod" => "mod",
+        "idle" => "idle",
+        "unknown" => "unknown",
+        _ => "other",
+    }
+}
+
 pub(crate) fn format_mod_telemetry_snapshot(dir: &Path, now_ms: u64) -> Option<String> {
     let entries = read_mod_telemetry_entries(dir)?;
     let today = utc_day(now_ms);
@@ -3753,7 +3769,7 @@ pub(crate) fn format_mod_telemetry_snapshot(dir: &Path, now_ms: u64) -> Option<S
         }
 
         let instance = sanitize_telemetry_text(&snap.instance, 64);
-        let kind = sanitize_telemetry_text(&snap.last_turn_kind, 32);
+        let kind = allowlisted_turn_kind(&snap.last_turn_kind);
         let age_s = now_ms.saturating_sub(snap.updated_at_unix_ms) / 1000;
         let (turns_str, idle, spin, paused, sig_suffix) = if snap.utc_day == today {
             let pct = if snap.daily_turn_cap > 0 {
@@ -3815,7 +3831,37 @@ mod fs_perm {
     use std::path::Path;
 
     use anyhow::{Context, Result, ensure};
-    use rustix::fs::{CWD, Mode, OFlags, fchmod, openat};
+    use rustix::fs::{CWD, FileType, Mode, OFlags, fchmod, fstat, openat};
+
+    pub(super) fn read_regular_no_symlink(path: &Path) -> Result<Option<Vec<u8>>> {
+        use std::io::Read;
+
+        let fd = match openat(
+            CWD,
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("refusing to open {} without following symlinks", path.display())
+                });
+            }
+        };
+        let st = fstat(&fd).with_context(|| format!("failed to fstat {}", path.display()))?;
+        ensure!(
+            FileType::from_raw_mode(st.st_mode) == FileType::RegularFile,
+            "refusing to read non-regular path {}",
+            path.display()
+        );
+        let mut file = fs::File::from(fd);
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        Ok(Some(bytes))
+    }
 
     pub(super) fn ensure_dir_no_symlink(path: &Path) -> Result<()> {
         let meta = fs::symlink_metadata(path)
@@ -3929,7 +3975,8 @@ mod fs_perm {
             mode,
             path.display()
         );
-        let flags = if meta.is_dir() {
+        let expect_dir = meta.is_dir();
+        let flags = if expect_dir {
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::DIRECTORY
         } else {
             ensure!(
@@ -3938,10 +3985,22 @@ mod fs_perm {
                 mode,
                 path.display()
             );
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK
         };
         let fd = openat(CWD, path, flags, Mode::empty())
             .with_context(|| format!("failed to open {} without following symlinks", path.display()))?;
+        let st = fstat(&fd).with_context(|| format!("failed to fstat {}", path.display()))?;
+        let ftype = FileType::from_raw_mode(st.st_mode);
+        ensure!(
+            if expect_dir {
+                ftype == FileType::Directory
+            } else {
+                ftype == FileType::RegularFile
+            },
+            "refusing to fchmod {:o} on unexpected file type at {}",
+            mode,
+            path.display()
+        );
         fchmod(&fd, Mode::from_raw_mode(mode))
             .with_context(|| format!("failed to fchmod {:o} on {}", mode, path.display()))
     }
@@ -4001,6 +4060,23 @@ mod fs_perm {
     use std::path::Path;
 
     use anyhow::{Context, Result, ensure};
+
+    pub(super) fn read_regular_no_symlink(path: &Path) -> Result<Option<Vec<u8>>> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                ensure!(
+                    !meta.file_type().is_symlink() && meta.is_file(),
+                    "refusing to read non-regular path {}",
+                    path.display()
+                );
+                let bytes = fs::read(path)
+                    .with_context(|| format!("failed to read {}", path.display()))?;
+                Ok(Some(bytes))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err).with_context(|| format!("failed to stat {}", path.display())),
+        }
+    }
 
     pub(super) fn ensure_dir_no_symlink(path: &Path) -> Result<()> {
         let meta = fs::symlink_metadata(path)
@@ -4092,8 +4168,9 @@ mod process {
     use std::io::{BufReader, Write};
     use std::os::unix::process::CommandExt;
     use std::path::Path;
-    use std::process::{ChildStdin, Command, Stdio};
-    use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, anyhow};
@@ -4134,14 +4211,43 @@ mod process {
             }
             let _ = lines.send(ChildRead::Eof);
         });
+        let child_slot = Arc::new(Mutex::new(Some(child)));
+        let reaper_slot = Arc::clone(&child_slot);
+        let reaper_sender = sender.clone();
         std::thread::spawn(move || {
-            let _ = sender.send(ChildRead::Exited(child.wait().ok().and_then(|s| s.code())));
+            loop {
+                let outcome = {
+                    let Ok(mut guard) = reaper_slot.lock() else {
+                        return;
+                    };
+                    let Some(proc) = guard.as_mut() else {
+                        return;
+                    };
+                    match proc.try_wait() {
+                        Ok(Some(status)) => {
+                            *guard = None;
+                            Some(status.code())
+                        }
+                        Ok(None) => None,
+                        Err(_) => {
+                            *guard = None;
+                            Some(None)
+                        }
+                    }
+                };
+                if let Some(code) = outcome {
+                    let _ = reaper_sender.send(ChildRead::Exited(code));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
         });
         Ok(Box::new(BwrapChild {
             stdin,
             facts,
             group,
-            exited: false,
+            child: child_slot,
+            exit_sender: sender,
         }))
     }
 
@@ -4149,21 +4255,68 @@ mod process {
         stdin: Option<ChildStdin>,
         facts: Receiver<ChildRead>,
         group: u32,
-        exited: bool,
+        // `Some(Child)` while unreaped; serialized with `try_wait()` so `kill -<group>` can never
+        // fire after reaping and race with PGID reuse.
+        child: Arc<Mutex<Option<Child>>>,
+        exit_sender: SyncSender<ChildRead>,
     }
 
     impl BwrapChild {
+        fn is_reaped(&self) -> bool {
+            self.child.lock().is_ok_and(|g| g.is_none())
+        }
+
+        fn signal_group_if_live(&self, how: ChildStop) -> bool {
+            let signal = match how {
+                ChildStop::Interrupt => "INT",
+                ChildStop::Terminate => "TERM",
+                ChildStop::Kill => "KILL",
+            };
+            let reaped_code = {
+                let Ok(mut guard) = self.child.lock() else {
+                    return false;
+                };
+                let Some(proc) = guard.as_mut() else {
+                    return false;
+                };
+                match proc.try_wait() {
+                    Ok(None) => {
+                        let ok = Command::new("kill")
+                            .args(["-s", signal, "--", &format!("-{}", self.group)])
+                            .stderr(Stdio::null())
+                            .status()
+                            .is_ok_and(|s| s.success());
+                        return ok;
+                    }
+                    Ok(Some(status)) => {
+                        *guard = None;
+                        Some(status.code())
+                    }
+                    Err(_) => {
+                        *guard = None;
+                        Some(None)
+                    }
+                }
+            };
+            if let Some(code) = reaped_code {
+                let _ = self.exit_sender.try_send(ChildRead::Exited(code));
+            }
+            false
+        }
+
         fn wait_for_exit(&mut self, wait: Duration) -> bool {
             let deadline = Instant::now() + wait;
             loop {
+                if self.is_reaped() {
+                    return true;
+                }
                 let now = Instant::now();
                 if now >= deadline {
-                    return false;
+                    return self.is_reaped();
                 }
                 let slice = Duration::from_millis(25).min(deadline.saturating_duration_since(now));
                 match self.facts.recv_timeout(slice) {
                     Ok(ChildRead::Exited(_)) | Err(RecvTimeoutError::Disconnected) => {
-                        self.exited = true;
                         return true;
                     }
                     Ok(_) | Err(RecvTimeoutError::Timeout) => {}
@@ -4174,15 +4327,19 @@ mod process {
 
     impl Drop for BwrapChild {
         fn drop(&mut self) {
-            if self.exited {
+            if self.is_reaped() {
                 return;
             }
             self.stdin = None;
-            let _ = self.stop(ChildStop::Terminate);
+            if !self.signal_group_if_live(ChildStop::Terminate) && self.is_reaped() {
+                return;
+            }
             if self.wait_for_exit(Duration::from_millis(500)) {
                 return;
             }
-            let _ = self.stop(ChildStop::Kill);
+            if !self.signal_group_if_live(ChildStop::Kill) && self.is_reaped() {
+                return;
+            }
             let _ = self.wait_for_exit(Duration::from_millis(500));
         }
     }
@@ -4202,31 +4359,14 @@ mod process {
 
         fn next(&mut self, timeout: Duration) -> ChildRead {
             match self.facts.recv_timeout(timeout) {
-                Ok(fact) => {
-                    if matches!(fact, ChildRead::Exited(_)) {
-                        self.exited = true;
-                    }
-                    fact
-                }
+                Ok(fact) => fact,
                 Err(RecvTimeoutError::Timeout) => ChildRead::Timeout,
-                Err(RecvTimeoutError::Disconnected) => {
-                    self.exited = true;
-                    ChildRead::Eof
-                }
+                Err(RecvTimeoutError::Disconnected) => ChildRead::Exited(None),
             }
         }
 
         fn stop(&mut self, how: ChildStop) -> bool {
-            let signal = match how {
-                ChildStop::Interrupt => "INT",
-                ChildStop::Terminate => "TERM",
-                ChildStop::Kill => "KILL",
-            };
-            Command::new("kill")
-                .args(["-s", signal, "--", &format!("-{}", self.group)])
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
+            self.signal_group_if_live(how)
         }
     }
 }

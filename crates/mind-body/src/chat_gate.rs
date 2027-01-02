@@ -1840,7 +1840,7 @@ fn fit_poll_inbox_payload(
     }
 
     // If even the first matrix delivery exceeds the socket line cap, truncate its text
-    // with an explicit marker so the queue cannot wedge permanently.
+    // (and metadata if needed) with an explicit marker so the queue cannot wedge or drop silently.
     if selected.is_empty() && !to_inject.is_empty() {
         let first = to_inject[0].clone();
         let suffix = "\n[truncated by gate size limit]";
@@ -1850,7 +1850,32 @@ fn fit_poll_inbox_payload(
             let refs = [&single];
             crate::face_session::format_waking_batch(&refs)
         });
-        return (vec![first], false, formatted);
+        if !formatted.is_empty() {
+            return (vec![first], false, formatted);
+        }
+        // Non-body metadata alone exceeded MAX_POLL_INBOX_LINE_BYTES: strip large optional fields
+        // and retry before falling back to a compact placeholder line.
+        let mut stripped = first.clone();
+        stripped.context.clear();
+        stripped.reply_to = crate::chat_client::ReplyLink::Absent;
+        stripped.image = None;
+        if stripped.sender_display.len() > 128 {
+            stripped.sender_display = truncate_utf8_prefix(&stripped.sender_display, 128).to_string();
+        }
+        let formatted = truncate_text_for_json_limit(&stripped.text, suffix, |body| {
+            let mut single = stripped.clone();
+            single.text = body.to_string();
+            let refs = [&single];
+            crate::face_session::format_waking_batch(&refs)
+        });
+        if !formatted.is_empty() {
+            return (vec![first], false, formatted);
+        }
+        let placeholder = format!(
+            "Incoming Matrix messages (oldest first):\n\n--- [delivery seq={} metadata truncated by gate size limit]\n",
+            first.seq
+        );
+        return (vec![first], false, placeholder);
     }
 
     let drain_all_matrix = selected.len() == to_inject.len();
@@ -1885,7 +1910,12 @@ fn fit_poll_inbox_payload(
             (notice_text, "\n[truncated by gate size limit]")
         };
         let truncated = truncate_text_for_json_limit(body, suffix, str::to_string);
-        return (selected, true, truncated);
+        let out = if truncated.is_empty() {
+            "<<<SELF_TO_FACE_NOTICES_BEGIN>>>\n[truncated by gate size limit]\n<<<SELF_TO_FACE_NOTICES_END>>>\n".to_string()
+        } else {
+            truncated
+        };
+        return (selected, true, out);
     }
 
     (selected, false, matrix_stdout.unwrap_or_default())
@@ -5175,6 +5205,24 @@ mod tests {
         assert!(j4.len() < MAX_LINE_BYTES as usize, "len={}", j4.len());
         assert!(p4.stdout.contains("[truncated by gate size limit]"));
         assert!(p4.stdout.contains("<<<SELF_TO_FACE_NOTICES_END>>>"));
+
+        // Single delivery whose non-body metadata (context/reply_to/sender_display) alone exceeds
+        // MAX_LINE_BYTES must emit a non-empty truncated delivery/placeholder instead of "".
+        let mut meta_huge = delivery(4, "#swarm:gamecult.org", "$meta4", "@meta:x", t0 + 800, "small body");
+        meta_huge.sender_display = "D".repeat(200_000);
+        meta_huge.context = vec![ContextLine {
+            sender: "@ctx:x".into(),
+            text: "c".repeat(1_100_000),
+            at_unix_ms: t0 + 799,
+        }];
+        engine.stage_mid_turn_matrix(vec![meta_huge]);
+        let p5 = engine
+            .handle(Request::PollInbox { conversation_id: Some("cid-cap".into()) }, t0 + 900)
+            .unwrap();
+        let j5 = serde_json::to_string(&p5).unwrap();
+        assert!(j5.len() < MAX_LINE_BYTES as usize, "len={}", j5.len());
+        assert!(!p5.stdout.is_empty(), "oversized metadata delivery must not silently drop to empty");
+        assert!(p5.stdout.contains("small body") || p5.stdout.contains("truncated by gate size limit"), "{}", p5.stdout);
     }
 
     #[cfg(unix)]
