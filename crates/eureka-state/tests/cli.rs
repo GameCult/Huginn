@@ -2895,7 +2895,7 @@ fn import_refuses_a_history_with_a_receipt_over_the_batch_limit() {
                 }
             }
         }
-        answer(op, &response)
+        answer(&op, &response)
     });
     let (root, daemon) = taker_mind(false);
     let taker = serve(root, daemon);
