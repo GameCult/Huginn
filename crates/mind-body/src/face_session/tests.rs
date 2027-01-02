@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use chrono::{TimeZone, Utc};
+use chrono::{Duration as ChronoDuration, TimeZone, Utc};
 use eureka_pipeline::Slug;
 
 use super::*;
@@ -27,6 +27,7 @@ type AckCallback = Box<dyn FnMut(u64) + Send>;
 #[derive(Clone, Default)]
 struct MockChatHandle {
     pending_replies: Arc<Mutex<VecDeque<Result<ChatPending>>>>,
+    last_page_top: Arc<Mutex<Option<(u64, String)>>>,
     send_replies: Arc<Mutex<VecDeque<Result<ChatSendReceipt>>>>,
     redact_replies: Arc<Mutex<VecDeque<ChatRedactReceipt>>>,
     ack_replies: Arc<Mutex<VecDeque<Result<()>>>>,
@@ -73,10 +74,32 @@ impl MockChat {
 }
 
 impl Chat for MockChat {
-    fn pending(&self, _after_seq: u64) -> Result<ChatPending> {
+    fn pending(&self, after_seq: u64) -> Result<ChatPending> {
+        {
+            let mut top = self.0.last_page_top.lock().unwrap();
+            if let Some((prev_top, persona)) = top.take()
+                && prev_top == after_seq
+                && after_seq > 0
+            {
+                return Ok(ChatPending {
+                    persona,
+                    deliveries: vec![],
+                    tail: None,
+                    tail_gaps: vec![],
+                });
+            }
+        }
         let next = self.0.pending_replies.lock().unwrap().pop_front();
         match next {
-            Some(reply) => reply,
+            Some(reply) => {
+                if let Ok(ref p) = reply {
+                    let max_seq = p.deliveries.iter().map(|d| d.seq).max().unwrap_or(0);
+                    if max_seq > after_seq {
+                        *self.0.last_page_top.lock().unwrap() = Some((max_seq, p.persona.clone()));
+                    }
+                }
+                reply
+            }
             None => {
                 let n = {
                     let mut guard = self.0.empty_polls.lock().unwrap();
@@ -129,6 +152,7 @@ impl Chat for MockChat {
     }
 
     fn ack(&self, through_seq: u64) -> Result<()> {
+        *self.0.last_page_top.lock().unwrap() = None;
         if let Some(cb) = self.0.on_ack.lock().unwrap().as_mut() {
             cb(through_seq);
         }
@@ -185,6 +209,7 @@ impl SeedSource for FakeSeed {
 
 struct FakeClock {
     now: Cell<DateTime<Utc>>,
+    mono: Cell<Instant>,
     sleeps: Cell<usize>,
     on_sleep: RefCell<Option<SleepCallback>>,
 }
@@ -193,6 +218,7 @@ impl FakeClock {
     fn at(unix_s: i64) -> Self {
         Self {
             now: Cell::new(Utc.timestamp_opt(unix_s, 0).unwrap()),
+            mono: Cell::new(Instant::now()),
             sleeps: Cell::new(0),
             on_sleep: RefCell::new(None),
         }
@@ -204,6 +230,10 @@ impl Clock for FakeClock {
         self.now.get()
     }
 
+    fn monotonic(&self) -> Instant {
+        self.mono.get()
+    }
+
     fn sleep(&self, duration: Duration) {
         let count = self.sleeps.get() + 1;
         self.sleeps.set(count);
@@ -211,8 +241,16 @@ impl Clock for FakeClock {
             self.now.get()
                 + ChronoDuration::milliseconds(i64::try_from(duration.as_millis()).unwrap_or(0)),
         );
+        self.mono.set(self.mono.get() + duration);
         if let Some(cb) = self.on_sleep.borrow_mut().as_mut() {
+            let before = self.now.get();
             cb(count, &self.now);
+            let after = self.now.get();
+            if after > before
+                && let Ok(extra) = (after - before).to_std()
+            {
+                self.mono.set(self.mono.get() + extra);
+            }
         }
     }
 }
@@ -1644,20 +1682,20 @@ fn face_driver_stop_ladder_stewardship_cache_and_event_cap() {
     let queries = StdCell::new(0);
     let counting = CountingMind { inner: &test_mind, queries: &queries };
     let mut cache = None;
-    let t_cache = Utc.timestamp_opt(1_765_900_000, 0).unwrap();
+    let t_cache = Instant::now();
     let _ = resolve_stewardships(Some(&counting), &mut cache, t_cache).unwrap();
     assert_eq!(queries.get(), 1);
     let _ = resolve_stewardships(
         Some(&counting),
         &mut cache,
-        t_cache + ChronoDuration::seconds(STEWARDSHIP_REFRESH_S - 1),
+        t_cache + Duration::from_secs(STEWARDSHIP_REFRESH_S - 1),
     )
     .unwrap();
     assert_eq!(queries.get(), 1);
     let _ = resolve_stewardships(
         Some(&counting),
         &mut cache,
-        t_cache + ChronoDuration::seconds(STEWARDSHIP_REFRESH_S),
+        t_cache + Duration::from_secs(STEWARDSHIP_REFRESH_S),
     )
     .unwrap();
     assert_eq!(queries.get(), 2);
@@ -1947,6 +1985,7 @@ fn face_driver_resume_failure_ladder_and_flush_failure_bounds() {
     };
     let stop_never = AtomicBool::new(false);
     let mut cache_fail = None;
+    let mut last_turn_mono_fail = None;
     let mut telemetry = startup_telemetry();
     assert!(
         maybe_flush(
@@ -1956,6 +1995,7 @@ fn face_driver_resume_failure_ladder_and_flush_failure_bounds() {
             false,
             &state_file,
             &mut sess,
+            &mut last_turn_mono_fail,
             &mut child_slot,
             &mut cache_fail,
             &mut telemetry,
@@ -3749,27 +3789,43 @@ fn mid_turn_poll_inbox_delivers_and_acks_internal_notice_without_matrix_send_or_
 }
 
 #[derive(Clone)]
-struct SharedClock(Arc<Mutex<DateTime<Utc>>>);
+struct SharedClock(Arc<Mutex<(DateTime<Utc>, Instant)>>);
 
 impl SharedClock {
     fn at(unix_s: i64) -> Self {
-        Self(Arc::new(Mutex::new(Utc.timestamp_opt(unix_s, 0).unwrap())))
+        Self(Arc::new(Mutex::new((
+            Utc.timestamp_opt(unix_s, 0).unwrap(),
+            Instant::now(),
+        ))))
     }
 
     fn advance_s(&self, secs: i64) {
         let mut g = self.0.lock().unwrap();
-        *g += ChronoDuration::seconds(secs);
+        g.0 += ChronoDuration::seconds(secs);
+        if secs > 0 {
+            g.1 += Duration::from_secs(u64::try_from(secs).unwrap_or(0));
+        }
+    }
+
+    fn step_wall_clock_s(&self, delta_secs: i64) {
+        let mut g = self.0.lock().unwrap();
+        g.0 += ChronoDuration::seconds(delta_secs);
     }
 }
 
 impl Clock for SharedClock {
     fn now(&self) -> DateTime<Utc> {
-        *self.0.lock().unwrap()
+        self.0.lock().unwrap().0
+    }
+
+    fn monotonic(&self) -> Instant {
+        self.0.lock().unwrap().1
     }
 
     fn sleep(&self, duration: Duration) {
         let mut g = self.0.lock().unwrap();
-        *g += ChronoDuration::milliseconds(i64::try_from(duration.as_millis()).unwrap_or(0));
+        g.0 += ChronoDuration::milliseconds(i64::try_from(duration.as_millis()).unwrap_or(0));
+        g.1 += duration;
     }
 }
 
@@ -7688,4 +7744,350 @@ fn w1a_mod_mode_pre_records_batch_authors_for_in_turn_redact() {
     assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
     assert!(*checked.lock().unwrap());
     assert_eq!(chat_handle.acks(), vec![2]);
+}
+
+#[test]
+fn ack_face_notices_chunks_over_64_notices_into_64_64_2_batches() {
+    use cultnet_rs::Selection;
+    use eureka_pipeline::{Para, PipelineDocument};
+    use huginn_mind::{
+        AckFaceNoticesOutcome, FaceNotice, FaceNoticeStatus, FaceNoticeTarget,
+        PipelineAdmissionOutcome, PipelinePageItems, PipelineSelectionPage,
+    };
+
+    struct ChunkCheckingMind {
+        slug: Slug,
+        pending: Mutex<Vec<FaceNotice>>,
+        ack_batches: Mutex<Vec<usize>>,
+        acked_ids: Mutex<Vec<String>>,
+    }
+
+    impl MindPort for ChunkCheckingMind {
+        fn instance(&self) -> &Slug {
+            &self.slug
+        }
+        fn query(&self, _selection: &Selection) -> Result<PipelineSelectionPage> {
+            Ok(PipelineSelectionPage {
+                matched: 0,
+                as_of: 1,
+                next: None,
+                items: PipelinePageItems::Headers(vec![]),
+                edges: None,
+                scores: None,
+            })
+        }
+        fn admit(
+            &self,
+            _agent: &str,
+            _session: &str,
+            _documents: Vec<PipelineDocument>,
+        ) -> Result<PipelineAdmissionOutcome> {
+            bail!("unused")
+        }
+        fn pending_face_notices(&self) -> Result<Vec<FaceNotice>> {
+            Ok(self.pending.lock().unwrap().clone())
+        }
+        fn ack_face_notices(
+            &self,
+            ids: &[Label],
+            _session: &str,
+        ) -> Result<AckFaceNoticesOutcome> {
+            if ids.len() > FACE_NOTICE_ACK_BATCH_MAX {
+                bail!("SelectionInvalid: batch {} exceeds {}", ids.len(), FACE_NOTICE_ACK_BATCH_MAX);
+            }
+            self.ack_batches.lock().unwrap().push(ids.len());
+            let mut acked = self.acked_ids.lock().unwrap();
+            let mut pend = self.pending.lock().unwrap();
+            for id in ids {
+                acked.push(id.0.clone());
+                pend.retain(|n| n.id != *id);
+            }
+            Ok(AckFaceNoticesOutcome::Acked {
+                acked: u32::try_from(ids.len()).unwrap_or(u32::MAX),
+                already_acked: 0,
+                receipt_id: Some("r-chunk".into()),
+            })
+        }
+    }
+
+    let notices: Vec<FaceNotice> = (1..=130_u32)
+        .map(|i| FaceNotice {
+            id: Label(format!("fn-{i:03}")),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            created_at_ms: 1_767_225_600_000 + u64::from(i),
+            sender_agent: "self".into(),
+            sender_session: "s1".into(),
+            target: FaceNoticeTarget::Internal,
+            answers: vec![],
+            text: Para(format!("notice {i}")),
+            status: FaceNoticeStatus::Pending,
+            acked_at: None,
+        })
+        .collect();
+
+    let mind = ChunkCheckingMind {
+        slug: Slug("nibu".into()),
+        pending: Mutex::new(notices),
+        ack_batches: Mutex::new(Vec::new()),
+        acked_ids: Mutex::new(Vec::new()),
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let t0_s = 1_770_000_000_i64;
+    let t0_ms = u64::try_from(t0_s * 1000).unwrap();
+    let (chat, chat_handle) = MockChat::new();
+    let engine = Arc::new(Mutex::new(
+        Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap(),
+    ));
+    let clock = FakeClock::at(t0_s);
+    let stop = Arc::new(AtomicBool::new(false));
+    // First empty poll wakes on the 130 pending notices; second empty poll stops after acks drain them.
+    chat_handle.stop_on_empty(Arc::clone(&stop), 2);
+
+    let spawner = ScriptedSpawner::new();
+    spawner.push_child(ScriptedChild {
+        turns: VecDeque::from([ScriptedTurn {
+            lines: vec![
+                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-chunk"}"#.into()),
+                ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into()),
+            ],
+            on_write: None,
+        }]),
+        current: VecDeque::new(),
+        writes: Arc::new(Mutex::new(Vec::new())),
+        closed: Arc::new(Mutex::new(false)),
+        stops: Arc::new(Mutex::new(Vec::new())),
+        eof_on_close: true,
+    });
+
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED");
+    let organs = Organs {
+        engine: &engine,
+        mind: Some(&mind),
+        brake: &brake,
+        seed: &seed,
+        spawner: &spawner,
+        clock: &clock,
+    };
+
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    assert_eq!(*mind.ack_batches.lock().unwrap(), vec![64, 64, 2]);
+    assert_eq!(mind.acked_ids.lock().unwrap().len(), 130);
+    assert!(mind.pending.lock().unwrap().is_empty());
+}
+
+#[test]
+fn drain_until_exit_does_not_prematurely_kill_after_50_shutdown_stdout_lines() {
+    struct ChattyShutdownChild {
+        events: VecDeque<ChildRead>,
+        stops: Arc<Mutex<Vec<ChildStop>>>,
+    }
+
+    impl AgyChild for ChattyShutdownChild {
+        fn write_line(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn close_input(&mut self) {}
+        fn next(&mut self, _: Duration) -> ChildRead {
+            self.events.pop_front().unwrap_or(ChildRead::Timeout)
+        }
+        fn stop(&mut self, how: ChildStop) -> bool {
+            self.stops.lock().unwrap().push(how);
+            true
+        }
+    }
+
+    let clock = FakeClock::at(1_770_010_000);
+    let stops = Arc::new(Mutex::new(Vec::new()));
+    let mut events: VecDeque<ChildRead> = (0..50)
+        .map(|i| ChildRead::Line(format!(r#"{{"event":"log","line":{i}}}"#)))
+        .collect();
+    events.push_back(ChildRead::Exited(Some(0)));
+
+    let mut slot: Option<Box<dyn AgyChild>> = Some(Box::new(ChattyShutdownChild {
+        events,
+        stops: Arc::clone(&stops),
+    }));
+    stop_child(&mut slot, &clock);
+    assert!(slot.is_none());
+    assert!(
+        stops.lock().unwrap().is_empty(),
+        "50 lines of shutdown stdout must not escalate to signals: {:?}",
+        stops.lock().unwrap()
+    );
+}
+
+#[test]
+fn monotonic_timers_ignore_ntp_wall_clock_jumps_during_turn_and_cooldown() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.poll_s = 5;
+    cfg.turn_idle_timeout_s = 10;
+    cfg.turn_max_timeout_s = 25;
+
+    let t0_s = 1_770_020_000_i64;
+    let t0_ms = u64::try_from(t0_s * 1000).unwrap();
+    let (chat, chat_handle) = MockChat::new();
+
+    // Poll 1: waking delivery starts turn.
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![delivery(
+            1,
+            "#swarm:gamecult.org",
+            "$ntp1",
+            "@meta:gamecult.org",
+            t0_ms,
+            "ping nibu",
+            Some(Basis::Tag),
+        )],
+        tail: None,
+        tail_gaps: vec![],
+    });
+    // Poll 2 (mid-turn): another waking delivery arrives after 5s monotonic time despite -7200s wall-clock step!
+    chat_handle.push_pending(ChatPending {
+        persona: "nibu".into(),
+        deliveries: vec![
+            delivery(
+                1,
+                "#swarm:gamecult.org",
+                "$ntp1",
+                "@meta:gamecult.org",
+                t0_ms,
+                "ping nibu",
+                Some(Basis::Tag),
+            ),
+            delivery(
+                2,
+                "#swarm:gamecult.org",
+                "$ntp2",
+                "@meta:gamecult.org",
+                t0_ms + 5_000,
+                "nibu mid-turn after ntp step",
+                Some(Basis::Tag),
+            ),
+        ],
+        tail: None,
+        tail_gaps: vec![],
+    });
+
+    let engine = Arc::new(Mutex::new(
+        Engine::open(gate_config(dir.path()), chat, t0_ms).unwrap(),
+    ));
+    let clock = SharedClock::at(t0_s);
+    let stop = Arc::new(AtomicBool::new(false));
+    chat_handle.stop_on_empty(Arc::clone(&stop), 1);
+
+    let c1 = clock.clone();
+    let c2 = clock.clone();
+    let c3 = clock.clone();
+    let eng_hook = Arc::clone(&engine);
+    let injected = Arc::new(Mutex::new(String::new()));
+    let injected_cb = Arc::clone(&injected);
+
+    struct OneChildSpawner(RefCell<Option<Box<dyn AgyChild>>>);
+    impl AgySpawner for OneChildSpawner {
+        fn spawn(&self, _: &SandboxSpec) -> Result<Box<dyn AgyChild>> {
+            Ok(self.0.borrow_mut().take().expect("one child"))
+        }
+    }
+    let spawner = OneChildSpawner(RefCell::new(Some(Box::new(StepChild {
+        steps: VecDeque::from([
+            Box::new(move || {
+                // Simulate NTP jumping wall clock FORWARD by +1 hour (> max_timeout_s=25s!).
+                // Monotonic deadline must NOT prematurely kill the healthy turn!
+                c1.step_wall_clock_s(3600);
+                ChildRead::Line(r#"{"event":"init","conversation_id":"cid-ntp"}"#.into())
+            }) as Box<dyn FnMut() -> ChildRead>,
+            Box::new(move || {
+                // Simulate NTP jumping wall clock BACKWARD by -2 hours, then advance monotonic +5s.
+                // `poll_mid_turn` must STILL fire on schedule instead of freezing for 2 hours!
+                c2.step_wall_clock_s(-7200);
+                c2.advance_s(5);
+                ChildRead::Timeout
+            }),
+            Box::new(move || {
+                let ans = eng_hook
+                    .lock()
+                    .unwrap()
+                    .handle(
+                        GateRequest::PollInbox {
+                            conversation_id: Some("cid-ntp".into()),
+                        },
+                        t0_ms + 6_000,
+                    )
+                    .unwrap();
+                *injected_cb.lock().unwrap() = ans.stdout;
+                c3.advance_s(1);
+                ChildRead::Line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#.into())
+            }),
+        ]),
+        writes: Arc::new(Mutex::new(Vec::new())),
+    }))));
+
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED");
+    let organs = Organs {
+        engine: &engine,
+        mind: None,
+        brake: &brake,
+        seed: &seed,
+        spawner: &spawner,
+        clock: &clock,
+    };
+
+    assert_eq!(run(&cfg, &organs, &stop).unwrap(), Outcome::Stopped);
+    assert!(
+        injected.lock().unwrap().contains("nibu mid-turn after ntp step"),
+        "poll_mid_turn must still run after backward NTP step; got: {:?}",
+        injected.lock().unwrap()
+    );
+    assert_eq!(chat_handle.acks(), vec![2]);
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_and_run_rejects_second_instance_via_flock_without_clobbering_socket() {
+    static TEST_STOP: AtomicBool = AtomicBool::new(false);
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    fs::create_dir_all(cfg.socket_path.parent().unwrap()).unwrap();
+    fs::write(&cfg.socket_path, b"active-gate-sentinel").unwrap();
+
+    let lock = crate::chat_gate::acquire_instance_lock(&cfg.state_dir).unwrap();
+    let (chat, _) = MockChat::new();
+    let brake = FakeBrake::released();
+    let seed = FakeSeed::new("SEED");
+    let spawner = ScriptedSpawner::new();
+    let clock = FakeClock::at(1_770_030_000);
+
+    let err = serve_and_run(
+        &cfg,
+        gate_config(dir.path()),
+        chat,
+        None,
+        &brake,
+        &seed,
+        &spawner,
+        &clock,
+        &TEST_STOP,
+    )
+    .expect_err("second serve_and_run on locked state_dir must fail fast");
+    assert!(
+        format!("{err:#}").contains("already holds lock"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(
+        fs::read(&cfg.socket_path).unwrap(),
+        b"active-gate-sentinel",
+        "rejected startup must not clobber live gate.sock"
+    );
+    assert!(
+        !cfg.state_dir.join(SESSION_FILE).exists(),
+        "rejected startup must not touch face-session.json"
+    );
+    drop(lock);
 }

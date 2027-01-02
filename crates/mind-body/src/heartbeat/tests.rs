@@ -1449,3 +1449,111 @@ fn lines_that_reach_a_mind_with_a_wake_open_start_no_second_unit_and_claim_nothi
     rig.advance(120);
     assert_eq!(rig.poll(), Outcome::Polled { launched: vec![] }, "her wake decided them all: nothing wakes her again");
 }
+
+#[test]
+fn woke_busy_race_releases_open_floor_claim_for_next_idle_mind_and_persists_rollback() {
+    struct RacingLauncher {
+        ann_checks: Cell<u32>,
+        bob_busy: Cell<bool>,
+        started: RefCell<Vec<Slug>>,
+    }
+
+    impl Launcher for RacingLauncher {
+        fn alive(&self, instance: &Slug, _turn: RunTurn) -> bool {
+            if instance.0 == "ann" {
+                let n = self.ann_checks.get() + 1;
+                self.ann_checks.set(n);
+                // Idle during initial row scan (n == 1), becomes Busy by the time `wake()` checks (n >= 2).
+                n >= 2
+            } else {
+                self.bob_busy.get()
+            }
+        }
+
+        fn start(&self, instance: &Slug, _turn: RunTurn) -> Result<()> {
+            self.started.borrow_mut().push(instance.clone());
+            Ok(())
+        }
+    }
+
+    let rig = quiet_rig();
+    let msg = wake_rule::general(1, "@newcomer:chat", "hello everyone!");
+    wake_rule::said_in_general(&rig, msg);
+
+    let launcher = RacingLauncher {
+        ann_checks: Cell::new(0),
+        bob_busy: Cell::new(false),
+        started: RefCell::new(Vec::new()),
+    };
+    let seats: Vec<Seat> = rig
+        .config
+        .personas
+        .iter()
+        .enumerate()
+        .map(|(i, who)| Seat {
+            who: who.clone(),
+            mind: &rig.minds[i],
+            chat: &rig.chats[i],
+            trace: &rig.traces[i],
+        })
+        .collect();
+    let organs = Organs {
+        seats: &seats,
+        control: &rig.control,
+        launcher: &launcher,
+        clock: &rig.clock,
+        store: &rig.store,
+    };
+
+    // Case 1: Ann becomes Busy inside `wake()` -> claim is rolled back and Bob takes the open floor in the same poll.
+    let outcome = poll(&organs, &rig.config).unwrap();
+    assert_eq!(outcome, Outcome::Polled { launched: vec![Slug("bob".into())] });
+    assert_eq!(*launcher.started.borrow(), vec![Slug("bob".into())]);
+    let saved = rig.store.state.borrow().clone().unwrap();
+    assert!(
+        !saved.handled_mentions.iter().any(|k| k.starts_with("ann:")),
+        "ann's Busy claim must not remain persisted: {:?}",
+        saved.handled_mentions
+    );
+    assert_eq!(saved.handled_mentions, vec!["bob:$e1".to_string()]);
+    assert_eq!(saved.last_turn_at.get("bob"), Some(&rig.now()));
+    assert_ne!(saved.last_turn_at.get("ann"), Some(&rig.now()));
+
+    // Case 2: Both Ann (races to Busy) and Bob (already Busy) cannot start -> persisted state rolls back to empty
+    // so the message is not silently dropped for the exchange window.
+    let rig2 = quiet_rig();
+    let msg2 = wake_rule::general(2, "@newcomer:chat", "anyone around?");
+    wake_rule::said_in_general(&rig2, msg2);
+    let launcher2 = RacingLauncher {
+        ann_checks: Cell::new(0),
+        bob_busy: Cell::new(true),
+        started: RefCell::new(Vec::new()),
+    };
+    let seats2: Vec<Seat> = rig2
+        .config
+        .personas
+        .iter()
+        .enumerate()
+        .map(|(i, who)| Seat {
+            who: who.clone(),
+            mind: &rig2.minds[i],
+            chat: &rig2.chats[i],
+            trace: &rig2.traces[i],
+        })
+        .collect();
+    let organs2 = Organs {
+        seats: &seats2,
+        control: &rig2.control,
+        launcher: &launcher2,
+        clock: &rig2.clock,
+        store: &rig2.store,
+    };
+    let outcome2 = poll(&organs2, &rig2.config).unwrap();
+    assert_eq!(outcome2, Outcome::Polled { launched: vec![] });
+    let saved2 = rig2.store.state.borrow().clone().unwrap();
+    assert!(
+        saved2.handled_mentions.is_empty(),
+        "when Busy rollback leaves no winner, disk state must roll back too: {:?}",
+        saved2.handled_mentions
+    );
+}

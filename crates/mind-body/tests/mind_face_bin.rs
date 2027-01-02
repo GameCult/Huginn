@@ -87,11 +87,13 @@ fn fake_agy_script_invokes_real_mind_chat_over_gate_socket() {
     }
 
     impl Chat for TestChat {
-        fn pending(&self, _after_seq: u64) -> Result<ChatPending> {
+        fn pending(&self, after_seq: u64) -> Result<ChatPending> {
             match self.pending.lock().unwrap().pop_front() {
                 Some(p) => Ok(p),
                 None => {
-                    self.stop_after_empty.store(true, Ordering::Release);
+                    if after_seq == 0 || !self.acks.lock().unwrap().is_empty() {
+                        self.stop_after_empty.store(true, Ordering::Release);
+                    }
                     Ok(ChatPending {
                         persona: "nibu".into(),
                         deliveries: vec![],

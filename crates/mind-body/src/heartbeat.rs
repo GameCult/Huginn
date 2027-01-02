@@ -851,7 +851,8 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
     }
     let now = organs.clock.now();
     let stored = organs.store.load()?;
-    let mut state = stored.clone().unwrap_or(HeartbeatState { last_beat_at: DateTime::<Utc>::UNIX_EPOCH, handled_mentions: vec![], last_turn_at: BTreeMap::new(), retired_slot_3: BTreeMap::new() });
+    let mut persisted = stored.clone();
+    let mut state = stored.unwrap_or(HeartbeatState { last_beat_at: DateTime::<Utc>::UNIX_EPOCH, handled_mentions: vec![], last_turn_at: BTreeMap::new(), retired_slot_3: BTreeMap::new() });
     let mut eventful = false;
     // The table as the last poll left it; unreadable counts as none, is noted in the trace, and is not overwritten.
     let (stored_addressing, addressing_unread) = match organs.store.load_addressing() {
@@ -936,8 +937,11 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
             };
             let Some(event) = mentioned else { continue };
             tried.push(index);
-            // The wake's lines are recorded before her unit starts, so the start reads them. A start that does not happen leaves the
-            // claim to lapse (`claim_stands`): she is neither running nor has she decided the line.
+            // The wake's lines are recorded before her unit starts, so the start reads them. If the
+            // start does not happen (`Woke::Busy` or `Woke::Refused`), roll back the claim immediately
+            // so a busy unit cannot hold a bogus claim via `claim_stands` and starve other idle Minds
+            // of the open floor.
+            let prior_mentions = state.handled_mentions.clone();
             for event in claimed(Some(&event), &floor[index]) {
                 let key = format!("{}:{event}", slug.0);
                 if !state.handled_mentions.contains(&key) {
@@ -947,6 +951,7 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
             let excess = state.handled_mentions.len().saturating_sub(MENTIONS_KEPT);
             state.handled_mentions.drain(..excess);
             organs.store.save(&state)?;
+            persisted = Some(state.clone());
             match wake(organs, row) {
                 Woke::Started => {
                     state.last_turn_at.insert(slug.0.clone(), now);
@@ -955,9 +960,11 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
                     launched.push(slug);
                 }
                 refused => {
+                    state.handled_mentions = prior_mentions;
                     match refused {
                         Woke::Refused(why) => row.note = why,
-                        _ => row.busy = true,
+                        Woke::Busy => row.busy = true,
+                        Woke::Started => unreachable!(),
                     }
                     if !floor[index].is_empty() {
                         passed_over.push(slug.0);
@@ -996,7 +1003,7 @@ pub fn poll(organs: &Organs, config: &Config) -> Result<Outcome> {
         passed[winner].eligible = false;
     }
 
-    if stored.as_ref() != Some(&state) {
+    if persisted.as_ref() != Some(&state) {
         organs.store.save(&state)?;
     }
     let addressing = Addressing { minds: rows.iter().map(|row| row.addressee.clone()).collect() };

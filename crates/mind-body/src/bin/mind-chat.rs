@@ -23,7 +23,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use eureka_pipeline::Slug;
-use mind_body::chat_gate::{Answer, Config, Engine, Request, call_socket, serve_gate};
+use mind_body::chat_gate::{Answer, Config, Engine, Request, acquire_instance_lock, call_socket, serve_gate};
 use mind_body::chat_rudp::{RudpChat, connection_id};
 
 const CHAT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -441,6 +441,7 @@ fn run_direct(request: Request) -> std::result::Result<Answer, DirectFailure> {
         ))
     };
     let (config, chat) = load_config().map_err(DirectFailure::Misconfigured)?;
+    let _instance_lock = acquire_instance_lock(&config.state_dir).map_err(DirectFailure::Unavailable)?;
     let mut engine = Engine::open(config, chat, now_ms()).map_err(DirectFailure::Unavailable)?;
     engine.handle(request, now_ms()).map_err(DirectFailure::Unavailable)
 }

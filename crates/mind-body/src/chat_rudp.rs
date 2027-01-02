@@ -48,6 +48,9 @@ const SOURCE_ROLE: &str = "persona-organ";
 const POLL: Duration = Duration::from_millis(20);
 /// How soon an unacknowledged packet is sent again.
 const RESEND_DELAY_MS: u64 = 50;
+/// Maximum RUDP fragment size so datagrams stay under WireGuard's 1420 B MTU
+/// (matching `huginn-daemon` and `eureka-state::HuginnClient`).
+const MAX_FRAGMENT_BYTES: u32 = 1200;
 
 /// The mouth's connection id for a chat credential: `sha256(key)` first four
 /// bytes, big endian, where `key` is the credential file's text trimmed of
@@ -94,21 +97,42 @@ impl RudpChat {
         self.warned.borrow().len()
     }
 
+    fn client_options(&self, runtime_id: String, socket: UdpSocket) -> CultNetRudpSocketTransportOptions {
+        let mut options = CultNetRudpSocketTransportOptions::client(runtime_id, socket, self.remote, self.connection_id);
+        options.resend_delay_ms = RESEND_DELAY_MS;
+        options.max_fragment_bytes = Some(MAX_FRAGMENT_BYTES);
+        options
+    }
+
+    fn disconnect_error(transport: &CultNetRudpSocketTransportConnection, context: &str) -> anyhow::Error {
+        let detail = transport
+            .disconnect_reason()
+            .filter(|reason| !reason.is_empty())
+            .map(|reason| format!(": {}", String::from_utf8_lossy(reason)))
+            .unwrap_or_default();
+        anyhow!("{context}{detail}")
+    }
+
     fn open(&self) -> Result<Link> {
         let bind: SocketAddr = if self.remote.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0_u16; 8], 0).into() };
         let socket = UdpSocket::bind(bind).context("the chat socket could not be opened")?;
         socket.set_read_timeout(Some(POLL))?;
         let runtime_id = format!("mind-persona-{}", self.persona);
-        let mut options = CultNetRudpSocketTransportOptions::client(runtime_id.clone(), socket, self.remote, self.connection_id);
-        options.resend_delay_ms = RESEND_DELAY_MS;
+        let options = self.client_options(runtime_id.clone(), socket);
         let mut transport = CultNetRudpSocketTransportConnection::new(options)?;
         transport.connect(Vec::new())?;
         let deadline = Instant::now() + self.reply_timeout;
         while !transport.connected() {
+            if transport.disconnect_reason().is_some() {
+                return Err(Self::disconnect_error(&transport, "the chat mouth refused the session"));
+            }
             if Instant::now() >= deadline {
                 bail!("the chat mouth did not accept the session");
             }
             transport.receive_once()?;
+            if !transport.connected() && transport.disconnect_reason().is_some() {
+                return Err(Self::disconnect_error(&transport, "the chat mouth refused the session"));
+            }
             transport.poll_resends()?;
         }
         Ok(Link { transport, runtime_id })
@@ -160,6 +184,9 @@ impl RudpChat {
             return Ok(None);
         };
         loop {
+            if !link.transport.connected() {
+                return Err(Self::disconnect_error(&link.transport, &format!("the chat mouth disconnected during {kind}")));
+            }
             if Instant::now() >= deadline {
                 bail!("the chat mouth did not answer {kind}");
             }
@@ -169,6 +196,8 @@ impl RudpChat {
                 if tagged && answers.contains(&(document.schema_id.as_str(), document.record_key.as_str())) {
                     return Ok(Some((document.schema_id, document.payload)));
                 }
+            } else if !link.transport.connected() {
+                return Err(Self::disconnect_error(&link.transport, &format!("the chat mouth disconnected during {kind}")));
             }
         }
     }
@@ -345,5 +374,62 @@ impl Drop for RudpChat {
         if let Some(mut link) = self.link.borrow_mut().take() {
             let _ = link.transport.disconnect(Vec::new());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use cultnet_rs::{CultNetRudpServerEvent, CultNetRudpServerHub, CultNetRudpServerHubOptions};
+
+    use super::*;
+
+    #[test]
+    fn client_options_fragment_under_wireguard_mtu() {
+        let remote: SocketAddr = ([127, 0, 0, 1], 17884).into();
+        let chat = RudpChat::new(remote, 0x1234_5678, "nibu", Duration::from_secs(5));
+        let socket = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let options = chat.client_options("mind-persona-nibu".into(), socket);
+        assert_eq!(options.max_fragment_bytes, Some(1200));
+        assert_eq!(options.max_fragment_bytes, Some(MAX_FRAGMENT_BYTES));
+    }
+
+    #[test]
+    fn exchange_fails_fast_when_mouth_disconnects() {
+        let conn_id = connection_id("test-disconnect-key");
+        let server_sock = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        server_sock.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let mut hub_options = CultNetRudpServerHubOptions::new("mouth-test", server_sock, conn_id);
+        hub_options.max_fragment_bytes = Some(MAX_FRAGMENT_BYTES);
+        let mut hub = CultNetRudpServerHub::new(hub_options).unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let _ = hub.poll_resends();
+                if let Ok(Some(CultNetRudpServerEvent::Frame { session, .. })) = hub.receive_event_once() {
+                    let _ = hub.disconnect(&session, b"mouth-restarting".to_vec());
+                    return;
+                }
+            }
+        });
+
+        // Give a 10s reply timeout; disconnect must fail fast (<< 2s) and drop the dead link.
+        let chat = RudpChat::new(server_addr, conn_id, "nibu", Duration::from_secs(10));
+        let started = Instant::now();
+        let err = chat.pending(0).unwrap_err();
+        let elapsed = started.elapsed();
+        server.join().unwrap();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected fast-fail on disconnect, took {elapsed:?} (err={err:#})"
+        );
+        let msg = format!("{err:#}");
+        assert!(msg.contains("disconnected"), "expected disconnect error, got: {msg}");
+        assert!(msg.contains("mouth-restarting"), "expected disconnect reason, got: {msg}");
+        assert!(chat.link.borrow().is_none(), "failed exchange must drop dead link");
     }
 }
