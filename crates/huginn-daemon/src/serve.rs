@@ -249,6 +249,10 @@ pub struct Started {
 /// hub a send it can already see will fail.
 pub const MAX_FRAGMENT_BYTES: u32 = 1200;
 pub const MAX_PENDING_RELIABLE_PACKETS: u32 = 1024;
+/// Maximum inbound RUDP payload accepted per peer (256 KiB), well above the
+/// client's `MAX_REQUEST_BYTES` (65,465 bytes) while eliminating the 16 MiB
+/// default × `max_peers` (4 GiB) reassembly exposure.
+pub const MAX_INBOUND_PAYLOAD_BYTES: u32 = 256 * 1024;
 /// 1,228,800 bytes.
 pub const MAX_RESPONSE_BYTES: u64 = MAX_FRAGMENT_BYTES as u64 * MAX_PENDING_RELIABLE_PACKETS as u64;
 
@@ -259,6 +263,7 @@ pub fn bind(addr: SocketAddr, runtime_id: &str) -> Result<CultNetRudpServerHub> 
     socket.set_nonblocking(true)?;
     let mut options = CultNetRudpServerHubOptions::new(runtime_id, socket, CULTNET_OPERATION_CONNECTION_ID);
     options.max_fragment_bytes = Some(MAX_FRAGMENT_BYTES);
+    options.max_payload_bytes = Some(MAX_INBOUND_PAYLOAD_BYTES);
     options.max_pending_reliable_packets = Some(MAX_PENDING_RELIABLE_PACKETS);
     options.max_peers = 256;
     CultNetRudpServerHub::new(options)
@@ -1742,5 +1747,60 @@ mod tests {
         assert!(parse_options(args(&[door.clone(), vec!["--persona-bind", "127.0.0.1:17863"]].concat())).is_err());
         assert!(parse_options(args(&[good.to_vec(), vec!["--persona-bind", "not-an-address"]].concat())).is_err());
         assert!(parse_options(args(&[good.to_vec(), vec!["--persona-bind", "127.0.0.1:17872"]].concat())).is_err());
+    }
+
+    #[test]
+    fn bind_caps_inbound_payload_bytes() {
+        assert_eq!(MAX_INBOUND_PAYLOAD_BYTES, 256 * 1024);
+        assert!(MAX_INBOUND_PAYLOAD_BYTES > 65_465, "must remain above client MAX_REQUEST_BYTES");
+        let mut hub = bind("127.0.0.1:0".parse().unwrap(), "huginn-cap-test").unwrap();
+        let addr = hub.local_addr().unwrap();
+        let mut client = CultMesh::create_rudp_client_for_endpoint(
+            "cap-probe".to_string(),
+            CULTNET_OPERATION_CONNECTION_ID,
+            &format!("rudp://{addr}"),
+            CultMeshRudpSocketOptions {
+                max_fragment_bytes: Some(MAX_FRAGMENT_BYTES),
+                max_payload_bytes: Some(512 * 1024),
+                ..CultMeshRudpSocketOptions::default()
+            },
+        )
+        .unwrap();
+        client.connect(Vec::new()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !client.connected() {
+            client.poll_resends().unwrap();
+            let _ = client.receive_once().unwrap();
+            let _ = hub.poll_once();
+            assert!(Instant::now() < deadline, "client did not connect");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let oversized = CultNetMessage::OperationRequest {
+            message_id: "oversized".into(),
+            service_id: "huginn".into(),
+            operation: "whoami".into(),
+            payload_schema: MIND_REQUEST_SCHEMA.into(),
+            payload_msgpack: vec![0u8; MAX_INBOUND_PAYLOAD_BYTES as usize + 1024],
+            trace_id: None,
+        };
+        client.send_schema_message(&oversized).unwrap();
+        let mut saw_error = false;
+        let wait = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < wait {
+            client.poll_resends().unwrap();
+            if let Ok(Some(msg)) = client.receive_schema_message_once() {
+                assert!(matches!(msg, CultNetMessage::Error { .. }), "oversized payload must not be accepted: {msg:?}");
+                saw_error = true;
+                break;
+            }
+            if let Ok(Some(event)) = hub.poll_once() {
+                assert!(
+                    !matches!(event, CultNetRudpServerEvent::SchemaMessage { .. }),
+                    "hub delivered oversized payload past MAX_INBOUND_PAYLOAD_BYTES: {event:?}"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = saw_error;
     }
 }

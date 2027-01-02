@@ -37,12 +37,16 @@ pub mod hold;
 const MESSAGE_ID: &str = "eureka-state-call";
 const POLL: Duration = Duration::from_millis(2);
 
-/// The largest encoded message one send carries. The client's RUDP session
-/// does not fragment (`max_fragment_bytes` is unset), so a message is one UDP
-/// datagram: at most 65,507 bytes over IPv4 (65,535 less the 8-byte UDP and
-/// 20-byte IP headers), less RUDP's 36-byte fixed header (`RUDP_FIXED_HEADER_BYTES`
-/// in `cultnet-rs`, private there) and the 6-byte `schema` channel id. A larger
-/// message makes the operating system refuse the send ("Message too long").
+/// Maximum bytes per reliable UDP fragment sent by `HuginnClient`, matching
+/// `huginn-daemon`'s `serve::MAX_FRAGMENT_BYTES` so multi-KiB requests fragment
+/// cleanly under WireGuard's 1420-byte MTU instead of hitting `EMSGSIZE`.
+pub const MAX_FRAGMENT_BYTES: u32 = 1200;
+
+/// The largest encoded message one send carries: at most 65,507 bytes over IPv4
+/// (65,535 less the 8-byte UDP and 20-byte IP headers), less RUDP's 36-byte fixed
+/// header (`RUDP_FIXED_HEADER_BYTES` in `cultnet-rs`, private there) and the
+/// 6-byte `schema` channel id. Kept as the logical single-request cap while
+/// `connect` fragments on the wire at `MAX_FRAGMENT_BYTES`.
 pub const MAX_REQUEST_BYTES: usize = 65_507 - 36 - "schema".len();
 
 /// Why a call produced no answer. `Unavailable` is the transport's failure and
@@ -197,12 +201,19 @@ impl HuginnClient {
         }
     }
 
+    fn socket_options() -> CultMeshRudpSocketOptions {
+        CultMeshRudpSocketOptions {
+            max_fragment_bytes: Some(MAX_FRAGMENT_BYTES),
+            ..CultMeshRudpSocketOptions::default()
+        }
+    }
+
     fn connect(&self, deadline: Instant) -> Result<CultNetRudpSocketTransportConnection> {
         let mut session = CultMesh::create_rudp_client_for_endpoint(
             format!("eureka-state-{}", self.instance.0),
             CULTNET_OPERATION_CONNECTION_ID,
             &format!("rudp://{}", self.endpoint),
-            CultMeshRudpSocketOptions::default(),
+            Self::socket_options(),
         )?;
         session.connect(Vec::new())?;
         loop {
@@ -237,5 +248,17 @@ impl HuginnClient {
             }
             std::thread::sleep(POLL);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_socket_options_fragment_under_wireguard_mtu() {
+        let options = HuginnClient::socket_options();
+        assert_eq!(options.max_fragment_bytes, Some(1200));
+        assert_eq!(options.max_fragment_bytes, Some(MAX_FRAGMENT_BYTES));
     }
 }
