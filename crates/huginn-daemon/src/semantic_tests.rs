@@ -602,3 +602,61 @@ fn a_search_asked_while_the_index_lags_waits_for_the_writes_ahead_of_it_and_read
     assert_eq!(state.held_when_searched, [written], "the search saw every document");
     assert!(written >= pending as usize);
 }
+
+/// When a peer disconnects while its semantic searches are queued behind an
+/// in-flight embed, the loop abandons those tickets so they are never embedded
+/// and do not saturate `SEARCHES_QUEUED_MAX = 16` across client retries.
+#[test]
+fn a_disconnected_peer_abandons_its_queued_searches() {
+    let gate = Gate::shut();
+    gate.open();
+    let embedder = FakeEmbedder::new("d1").behind(&gate);
+    let harness = Harness::start(shelf(), embedder, FakeIndex::default(), Duration::from_secs(30));
+    let mut blocker = harness.client();
+    let mut observer = harness.client();
+    until_index(&mut observer, "Current", |status| *status == IndexStatus::Current);
+    let queries = |harness: &Harness| -> Vec<String> {
+        harness.embedder.texts().into_iter().filter(|text| text.starts_with("Instruct: ")).collect()
+    };
+
+    // Hold the worker thread inside the first search's embed call.
+    gate.shut_again();
+    send(&mut blocker, "m-block", &semantic_of("blocker", standing(), 5));
+    gate.wait_arrived(1);
+
+    // Connect 20 transient peers (> SEARCHES_QUEUED_MAX = 16), each queuing a
+    // search and immediately disconnecting. If disconnects did not abandon
+    // queued searches, peers 17..20 would fail with queue-full and all 16
+    // abandoned searches would be embedded once the gate opens.
+    for i in 0..20 {
+        let mut transient = harness.client();
+        send(&mut transient, &format!("m-drop-{i}"), &semantic_of(&format!("abandoned-{i}"), standing(), 5));
+        // Let the frame reach the daemon before disconnecting.
+        std::thread::sleep(Duration::from_millis(10));
+        transient.disconnect(b"client-gave-up".to_vec()).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // A fresh peer queues a search while the blocker is still gated; the queue
+    // must NOT be saturated by the 20 disconnected peers' searches.
+    let mut survivor = harness.client();
+    send(&mut survivor, "m-live", &semantic_of("survivor", standing(), 5));
+    // Confirm the survivor was queued (not immediately refused as queue-full).
+    assert!(
+        receive(&mut survivor, "m-live", 30).is_none(),
+        "survivor search should be queued behind blocker, not refused as queue-full"
+    );
+
+    gate.open();
+    let live_answer = receive(&mut survivor, "m-live", 3000).expect("survivor search completes");
+    assert!(matches!(live_answer, HuginnMindResponse::Query(_)), "{live_answer:?}");
+    let _ = receive(&mut blocker, "m-block", 3000).expect("blocker search completes");
+
+    let embedded = queries(&harness);
+    assert_eq!(
+        embedded.len(),
+        2,
+        "only blocker and survivor should be embedded; disconnected peers' searches must be abandoned: {embedded:?}"
+    );
+    assert!(embedded[0].ends_with("Query: blocker") && embedded[1].ends_with("Query: survivor"), "{embedded:?}");
+}

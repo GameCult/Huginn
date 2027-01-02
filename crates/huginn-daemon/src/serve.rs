@@ -2,10 +2,11 @@
 //! frame on the frame's own session. The hub is CultLib's; what is here is the
 //! routing, the schema catalog and the order the process starts in.
 //!
-//! Stated limits. A socket error and a hostile datagram are indistinguishable
-//! at `receive_event_once`, so both are logged and served past: a dead socket
-//! spins with logging rather than exiting, and Cut 14's health check is the
-//! observer.
+//! Stated limits. `cultnet-rs` drops malformed datagrams and unknown peers
+//! internally, so `receive_event_once` and `poll_resends` return `Err` only on
+//! socket-level failures. Consecutive UDP socket errors are rate-limited in the
+//! logs and exit loudly after `MAX_CONSECUTIVE_SOCKET_ERRORS` so systemd can
+//! restart the daemon cleanly rather than spinning on a dead socket.
 //!
 //! One send carries `MAX_RESPONSE_BYTES` encoded, 1,228,800 today: the
 //! reliable window one session holds, `MAX_PENDING_RELIABLE_PACKETS` packets
@@ -346,12 +347,77 @@ impl Routed {
     }
 }
 
+/// Maximum events drained from one RUDP door per loop pass so one busy door
+/// cannot starve `poll_resends()`, the other door, the desk door, search
+/// collection, or `SIGTERM`.
+pub const MAX_FRAMES_PER_PASS: u32 = 64;
+
+/// Consecutive UDP socket error passes on one door before `run` exits loudly
+/// so systemd can restart the process cleanly.
+pub const MAX_CONSECUTIVE_SOCKET_ERRORS: u32 = 32;
+
+const SOCKET_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Tracks consecutive UDP socket errors on one RUDP door, rate-limiting log
+/// output and tripping a fatal exit once errors persist.
+struct DoorHealth {
+    consecutive_errors: u32,
+    last_logged: Option<Instant>,
+    suppressed: u32,
+}
+
+impl DoorHealth {
+    fn new() -> Self {
+        Self { consecutive_errors: 0, last_logged: None, suppressed: 0 }
+    }
+
+    fn record_ok(&mut self) {
+        self.consecutive_errors = 0;
+        self.suppressed = 0;
+        self.last_logged = None;
+    }
+
+    fn record_error(&mut self, door: Door, context: &str, error: &anyhow::Error, now: Instant) -> Result<()> {
+        self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        let should_log = match self.last_logged {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= SOCKET_ERROR_LOG_INTERVAL,
+        };
+        if self.consecutive_errors >= MAX_CONSECUTIVE_SOCKET_ERRORS {
+            eprintln!(
+                "huginn: {door:?} door hit {} consecutive UDP socket errors ({} suppressed); exiting: {context}: {error:#}",
+                self.consecutive_errors, self.suppressed
+            );
+            anyhow::bail!(
+                "{door:?} door hit {} consecutive UDP socket errors ({context}): {error:#}",
+                self.consecutive_errors
+            );
+        }
+        if should_log {
+            if self.suppressed > 0 {
+                eprintln!(
+                    "huginn: {door:?} door {context} ({} consecutive, {} suppressed): {error:#}",
+                    self.consecutive_errors, self.suppressed
+                );
+            } else {
+                eprintln!("huginn: {door:?} door {context}: {error:#}");
+            }
+            self.last_logged = Some(now);
+            self.suppressed = 0;
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+        }
+        Ok(())
+    }
+}
+
 /// One message in, one message out, or a search to wait for. Nothing here
 /// reaches a mind except through `Daemon::handle_at`, at the `door` the message
 /// arrived on, and an envelope that does
 /// not decode never gets that far. A chunk request is answered from `bodies`
 /// alone, on the session it came in on; every operation's reply leaves through
-/// `respond`.
+/// `respond`. `now` is the wall clock for admission/manifest timestamps;
+/// `mono_now` is the monotonic clock for `DeferredBodies` TTL expiry.
 pub fn answer<S: MindStore, I: IndexSink<S>>(
     daemon: &mut Daemon<S, I>,
     door: Door,
@@ -359,9 +425,10 @@ pub fn answer<S: MindStore, I: IndexSink<S>>(
     bodies: &mut DeferredBodies,
     message: CultNetMessage,
     now: DateTime<Utc>,
+    mono_now: Instant,
 ) -> Routed {
     let runtime_id = daemon.runtime_id();
-    bodies.expire(now);
+    bodies.expire(mono_now);
     if let Some(field) = overlong_echo(&message) {
         return Routed::Reply(CultNetMessage::Error {
             error: format!("{MIND_SERVICE_ID} refuses a {field} over {MAX_ECHOED_FIELD_BYTES} bytes"),
@@ -374,7 +441,9 @@ pub fn answer<S: MindStore, I: IndexSink<S>>(
             Ok((message_id, request)) => {
                 let operation = request.operation();
                 match daemon.handle_at(door, request, now) {
-                    Handled::Answered(response) => respond(&response, &message_id, operation, &runtime_id, bodies, now),
+                    Handled::Answered(response) => {
+                        respond(&response, &message_id, operation, &runtime_id, bodies, now, mono_now)
+                    }
                     Handled::Searching(search) => return Routed::Search { message_id, operation, search },
                 }
             }
@@ -385,7 +454,7 @@ pub fn answer<S: MindStore, I: IndexSink<S>>(
             Err(error) => CultNetMessage::Error { error: format!("{error:#}"), code: None, details: None },
         },
         CultNetMessage::ContentChunkRequest { .. } => {
-            answer_content_chunk_request(&message, |hash| bodies.chunk(hash, now))
+            answer_content_chunk_request(&message, |hash| bodies.chunk(hash, mono_now))
         }
         _ => CultNetMessage::Error {
             error: format!(
@@ -407,9 +476,10 @@ fn respond(
     runtime_id: &str,
     bodies: &mut DeferredBodies,
     now: DateTime<Utc>,
+    mono_now: Instant,
 ) -> CultNetMessage {
     let reply = encode_or_fail(message_id, operation, response, runtime_id);
-    deliver(reply, message_id, operation, runtime_id, bodies, now)
+    deliver(reply, message_id, operation, runtime_id, bodies, now, mono_now)
 }
 
 /// One response in its envelope, or the failure that says it did not encode.
@@ -460,6 +530,7 @@ fn deliver(
     runtime_id: &str,
     bodies: &mut DeferredBodies,
     now: DateTime<Utc>,
+    mono_now: Instant,
 ) -> CultNetMessage {
     let not_encodable = |message: String| {
         encode_failure(
@@ -502,7 +573,7 @@ fn deliver(
         DEFERRED_CHUNK_BYTES,
     )
     .expect("the deferral constants are a valid pack");
-    bodies.retain(&manifest, chunks, now);
+    bodies.retain(&manifest, chunks, mono_now);
     let mut deferred =
         encode_or_fail(message_id, operation, &HuginnMindResponse::Deferred(DeferredAnswer { manifest }), runtime_id);
     if let CultNetMessage::OperationResponse { status, .. } = &mut deferred {
@@ -545,18 +616,49 @@ pub fn run<S: MindStore, I: IndexSink<S>>(
 ) -> Result<()> {
     let mut bodies = DeferredBodies::new(DEFERRED_BUDGET_BYTES, options.deferred_ttl);
     let mut waiting: BTreeMap<SearchTicket, Waiting> = BTreeMap::new();
+    let mut full_health = DoorHealth::new();
+    let mut persona_health = DoorHealth::new();
     while !stopping.load(Ordering::Relaxed) {
-        let mut served = serve_frames(daemon, hub, Door::Full, registry, &mut bodies, &mut waiting, options);
+        let mut served = serve_frames(
+            daemon,
+            hub,
+            Door::Full,
+            registry,
+            &mut bodies,
+            &mut waiting,
+            &mut full_health,
+            options,
+        )?;
         if let Some(door) = persona.as_deref_mut() {
-            served += serve_frames(daemon, door, Door::Persona, registry, &mut bodies, &mut waiting, options);
+            served += serve_frames(
+                daemon,
+                door,
+                Door::Persona,
+                registry,
+                &mut bodies,
+                &mut waiting,
+                &mut persona_health,
+                options,
+            )?;
         }
         let desk_served = desk.as_deref_mut().map_or(0, |door| door.serve_ready(daemon, Utc::now()));
+        if !bodies.is_empty() {
+            bodies.expire(Instant::now());
+        }
         let finished = collect_searches(daemon, &waiting);
         let answered = !finished.is_empty();
         for (ticket, found) in finished {
             let Some(asked) = waiting.remove(&ticket) else { continue };
             let response = daemon.finish(asked.search, found);
-            let reply = respond(&response, &asked.message_id, asked.operation, &daemon.runtime_id(), &mut bodies, Utc::now());
+            let reply = respond(
+                &response,
+                &asked.message_id,
+                asked.operation,
+                &daemon.runtime_id(),
+                &mut bodies,
+                Utc::now(),
+                Instant::now(),
+            );
             let out = match asked.door {
                 Door::Full => &mut *hub,
                 Door::Persona => match persona.as_deref_mut() {
@@ -573,9 +675,57 @@ pub fn run<S: MindStore, I: IndexSink<S>>(
     Ok(())
 }
 
-/// One pass over one RUDP door: expire its idle sessions, resend what it has
-/// unacknowledged, and answer every frame waiting on its socket as asked at
-/// `door`. Returns how many frames it answered or queued.
+/// Abandons queued/in-flight searches owned by a departed session so client
+/// retries cannot saturate `SEARCHES_QUEUED_MAX`.
+fn abandon_session<S: MindStore, I: IndexSink<S>>(
+    daemon: &mut Daemon<S, I>,
+    door: Door,
+    session: &CultNetRudpServerSessionContext,
+    waiting: &mut BTreeMap<SearchTicket, Waiting>,
+) {
+    let departed: Vec<SearchTicket> = waiting
+        .iter()
+        .filter(|(_, asked)| {
+            asked.door == door
+                && asked.session.remote_addr == session.remote_addr
+                && asked.session.session_generation == session.session_generation
+        })
+        .map(|(ticket, _)| *ticket)
+        .collect();
+    for ticket in departed {
+        waiting.remove(&ticket);
+        daemon.abandon(ticket);
+    }
+}
+
+/// Abandons searches belonging to any older session generation at the same
+/// remote address when a peer reconnects on a fresh generation.
+fn abandon_stale_generation<S: MindStore, I: IndexSink<S>>(
+    daemon: &mut Daemon<S, I>,
+    door: Door,
+    session: &CultNetRudpServerSessionContext,
+    waiting: &mut BTreeMap<SearchTicket, Waiting>,
+) {
+    let stale: Vec<SearchTicket> = waiting
+        .iter()
+        .filter(|(_, asked)| {
+            asked.door == door
+                && asked.session.remote_addr == session.remote_addr
+                && asked.session.session_generation != session.session_generation
+        })
+        .map(|(ticket, _)| *ticket)
+        .collect();
+    for ticket in stale {
+        waiting.remove(&ticket);
+        daemon.abandon(ticket);
+    }
+}
+
+/// One bounded pass over one RUDP door: expire its idle sessions (abandoning
+/// their queued searches), resend what it has unacknowledged, and drain at most
+/// `MAX_FRAMES_PER_PASS` events from its socket as asked at `door`. Returns how
+/// many events were processed in this pass.
+#[allow(clippy::too_many_arguments)]
 fn serve_frames<S: MindStore, I: IndexSink<S>>(
     daemon: &mut Daemon<S, I>,
     hub: &mut CultNetRudpServerHub,
@@ -583,45 +733,63 @@ fn serve_frames<S: MindStore, I: IndexSink<S>>(
     registry: &CultNetSchemaRegistry,
     bodies: &mut DeferredBodies,
     waiting: &mut BTreeMap<SearchTicket, Waiting>,
+    health: &mut DoorHealth,
     options: &ServeOptions,
-) -> u32 {
-    hub.remove_timed_out_sessions(options.session_timeout.as_millis() as u64);
-    if let Err(error) = hub.poll_resends() {
-        eprintln!("huginn: resending to a peer failed: {error:#}");
+) -> Result<u32> {
+    let timed_out = hub.remove_timed_out_sessions(options.session_timeout.as_millis() as u64);
+    for session in &timed_out {
+        abandon_session(daemon, door, session, waiting);
     }
-    let mut served = 0_u32;
-    loop {
+    let mut had_error = false;
+    if let Err(error) = hub.poll_resends() {
+        health.record_error(door, "resending to a peer failed", &error, Instant::now())?;
+        had_error = true;
+    }
+    let mut events = 0_u32;
+    while events < MAX_FRAMES_PER_PASS {
         let event = match hub.receive_event_once() {
             Ok(Some(event)) => event,
             Ok(None) => break,
             Err(error) => {
-                eprintln!("huginn: a datagram was not readable and was discarded: {error:#}");
+                health.record_error(door, "UDP socket receive failed", &error, Instant::now())?;
+                had_error = true;
                 break;
             }
         };
-        let CultNetRudpServerEvent::Frame { session, frame } = event else {
-            continue;
-        };
-        if frame.channel_id != "schema" {
-            continue;
-        }
-        let message = match decode_cultnet_message_from_slice(&frame.payload, CultNetWireContract::CultNetSchemaV0) {
-            Ok(message) => message,
-            Err(error) => {
-                eprintln!("huginn: a frame was not a CultNet message and was discarded: {error:#}");
-                continue;
+        events += 1;
+        match event {
+            CultNetRudpServerEvent::Disconnected { session, .. } => {
+                abandon_session(daemon, door, &session, waiting);
             }
-        };
-        match answer(daemon, door, registry, bodies, message, Utc::now()) {
-            Routed::Reply(reply) => send(hub, &session, &reply),
-            Routed::Search { message_id, operation, search } => {
-                let until = Instant::now() + daemon.search_deadline();
-                waiting.insert(search.ticket, Waiting { door, session, message_id, operation, search, until });
+            CultNetRudpServerEvent::Connected { session } => {
+                abandon_stale_generation(daemon, door, &session, waiting);
+            }
+            CultNetRudpServerEvent::Pong { .. } => {}
+            CultNetRudpServerEvent::Frame { session, frame } => {
+                if frame.channel_id != "schema" {
+                    continue;
+                }
+                let message = match decode_cultnet_message_from_slice(&frame.payload, CultNetWireContract::CultNetSchemaV0) {
+                    Ok(message) => message,
+                    Err(error) => {
+                        eprintln!("huginn: a frame was not a CultNet message and was discarded: {error:#}");
+                        continue;
+                    }
+                };
+                match answer(daemon, door, registry, bodies, message, Utc::now(), Instant::now()) {
+                    Routed::Reply(reply) => send(hub, &session, &reply),
+                    Routed::Search { message_id, operation, search } => {
+                        let until = Instant::now() + daemon.search_deadline();
+                        waiting.insert(search.ticket, Waiting { door, session, message_id, operation, search, until });
+                    }
+                }
             }
         }
-        served += 1;
     }
-    served
+    if !had_error {
+        health.record_ok();
+    }
+    Ok(events)
 }
 
 /// What the index has finished, then what has waited too long: the latter as
@@ -737,14 +905,14 @@ mod tests {
             ("m-5b", request("m-5b", MIND_SERVICE_ID, "Admit", MIND_REQUEST_SCHEMA, admit), "operation-mismatch"),
         ];
         for (id, message, code) in cases {
-            let reply = answer(&mut daemon, Door::Full, &registry, &mut fresh_bodies(), message, now()).reply();
+            let reply = answer(&mut daemon, Door::Full, &registry, &mut fresh_bodies(), message, now(), Instant::now()).reply();
             assert_eq!(rejected(&reply).0, id, "the client's own correlation key is echoed");
             assert_eq!(rejected(&reply).1, code);
         }
         // The sixth code, `not-an-operation-request`, is the codec's and is
         // pinned in `huginn_mind::envelope::tests`: `answer` never produces it, because a
         // message of another family is answered with `Error` instead.
-        let reply = answer(&mut daemon, Door::Full, &registry, &mut fresh_bodies(), CultNetMessage::Error { error: "hello".into(), code: None, details: None }, now()).reply();
+        let reply = answer(&mut daemon, Door::Full, &registry, &mut fresh_bodies(), CultNetMessage::Error { error: "hello".into(), code: None, details: None }, now(), Instant::now()).reply();
         let CultNetMessage::Error { error, .. } = &reply else { panic!("expected an error, got {reply:?}") };
         assert!(
             !error.is_empty() && error.contains("cultnet.operation_request.v0") && error.contains("cultnet.schema_catalog_request.v0"),
@@ -756,7 +924,7 @@ mod tests {
         // A mind's refusal is an answer on the response schema, not a failure
         // of the envelope: the client decodes it as the typed refusal it is.
         let read = HuginnMindRequest::Query { instance: slug(OTHER), selection: Selection::default(), semantic: None };
-        let reply = answer(&mut daemon, Door::Full, &registry, &mut fresh_bodies(), encode_request("m-r", &read, None).unwrap(), now()).reply();
+        let reply = answer(&mut daemon, Door::Full, &registry, &mut fresh_bodies(), encode_request("m-r", &read, None).unwrap(), now(), Instant::now()).reply();
         let CultNetMessage::OperationResponse { status, payload_schema, .. } = &reply else {
             panic!("expected an operation response, got {reply:?}");
         };
@@ -774,7 +942,7 @@ mod tests {
             schema_ids: None,
             kinds: None,
         };
-        let reply = answer(&mut daemon, Door::Full, &registry, &mut fresh_bodies(), catalog, now()).reply();
+        let reply = answer(&mut daemon, Door::Full, &registry, &mut fresh_bodies(), catalog, now(), Instant::now()).reply();
         let CultNetMessage::SchemaCatalogResponse { message_id, schemas } = reply else {
             panic!("expected a catalog response");
         };
@@ -1141,28 +1309,30 @@ mod tests {
         }
     }
 
-    /// One operation asked of `answer` at an injected time, and the manifest of
+    /// One operation asked of `answer` at an injected monotonic time, and the manifest of
     /// the deferred answer it gives back.
     fn ask_deferred(
         daemon: &mut BodyDaemon,
         bodies: &mut DeferredBodies,
         message_id: &str,
         read: &HuginnMindRequest,
-        at: DateTime<Utc>,
+        wall: DateTime<Utc>,
+        at: Instant,
     ) -> CultMeshCdnArtifactManifest {
         let registry = schema_registry().unwrap();
-        deferred_manifest(&answer(daemon, Door::Full, &registry, bodies, encode_request(message_id, read, None).unwrap(), at).reply())
+        deferred_manifest(&answer(daemon, Door::Full, &registry, bodies, encode_request(message_id, read, None).unwrap(), wall, at).reply())
     }
 
-    /// Whether the first chunk of a manifest is still served at an injected time.
+    /// Whether the first chunk of a manifest is still served at an injected monotonic time.
     fn first_chunk_found(
         daemon: &mut BodyDaemon,
         bodies: &mut DeferredBodies,
         manifest: &CultMeshCdnArtifactManifest,
-        at: DateTime<Utc>,
+        wall: DateTime<Utc>,
+        at: Instant,
     ) -> bool {
         let registry = schema_registry().unwrap();
-        found(&answer(daemon, Door::Full, &registry, bodies, chunk_request(manifest, 0), at).reply())
+        found(&answer(daemon, Door::Full, &registry, bodies, chunk_request(manifest, 0), wall, at).reply())
     }
 
     /// An answer larger than one send can carry is deferred to the body plane
@@ -1374,11 +1544,11 @@ mod tests {
             let mut bodies = fresh_bodies();
             let case = format!("{operation}/{runtime_id}/{}", stem.len());
 
-            let delivered = deliver(at.clone(), &id_at, operation, runtime_id, &mut bodies, now());
+            let delivered = deliver(at.clone(), &id_at, operation, runtime_id, &mut bodies, now(), Instant::now());
             assert_eq!(delivered, at, "{case}: exactly the limit is delivered whole");
             assert_eq!(bodies.body_count(), 0, "{case}: nothing was retained for it");
 
-            let deferred = deliver(over.clone(), &id_over, operation, runtime_id, &mut bodies, now());
+            let deferred = deliver(over.clone(), &id_over, operation, runtime_id, &mut bodies, now(), Instant::now());
             let (correlation, answered) = decode_response(&deferred).unwrap();
             assert_eq!(correlation, id_over, "{case}");
             let Some(HuginnMindResponse::Deferred(DeferredAnswer { manifest })) = answered.ok() else {
@@ -1422,7 +1592,7 @@ mod tests {
         let id = "m".repeat(MAX_ECHOED_FIELD_BYTES);
 
         let at = reply_with_payload(&id, "view", "huginn-yggdrasil", payload_of(MAX_DEFERRED_BODY_BYTES));
-        let deferred = deliver(at, &id, "view", "huginn-yggdrasil", &mut bodies, now());
+        let deferred = deliver(at, &id, "view", "huginn-yggdrasil", &mut bodies, now(), Instant::now());
         let manifest = deferred_manifest(&deferred);
         assert_eq!(manifest.size_bytes as u64, MAX_DEFERRED_BODY_BYTES);
         assert_eq!(manifest.chunks.len() as u64, MAX_DEFERRED_BODY_BYTES / DEFERRED_CHUNK_BYTES as u64);
@@ -1432,7 +1602,7 @@ mod tests {
 
         let over = reply_with_payload(&id, "view", "huginn-yggdrasil", payload_of(MAX_DEFERRED_BODY_BYTES + 1));
         let mut empty = fresh_bodies();
-        let refused = deliver(over, &id, "view", "huginn-yggdrasil", &mut empty, now());
+        let refused = deliver(over, &id, "view", "huginn-yggdrasil", &mut empty, now(), Instant::now());
         let (correlation, answered) = decode_response(&refused).unwrap();
         assert_eq!(correlation, id);
         let HuginnMindResponse::Refused(MindRefusal::ResponseTooLarge { bytes, limit }) =
@@ -1455,16 +1625,16 @@ mod tests {
             CultNetMessage::Error { error: "e".repeat(MAX_RESPONSE_BYTES as usize + 1), code: None, details: None };
         for reply in [not_base64, not_a_response] {
             assert!(encoded_len(&reply) > MAX_RESPONSE_BYTES);
-            let answered = deliver(reply, "m-x", "view", "huginn-yggdrasil", &mut bodies, now());
+            let answered = deliver(reply, "m-x", "view", "huginn-yggdrasil", &mut bodies, now(), Instant::now());
             assert_eq!(rejected(&answered).1, "response-not-encodable");
         }
         assert_eq!(bodies.body_count(), 0);
     }
 
     /// Lifecycle end to end through the daemon's own `answer`, on an injected
-    /// clock: a chunk served inside the TTL slides the expiry, a body untouched
-    /// for the TTL is gone and its chunk is answered `found: false` by name,
-    /// and the client asks again and fetches the same answer.
+    /// monotonic clock: a chunk served inside the TTL slides the expiry, a body
+    /// untouched for the TTL is gone and its chunk is answered `found: false`
+    /// by name, and the client asks again and fetches the same answer.
     #[test]
     fn an_expired_body_answers_found_false_and_the_client_can_ask_again() {
         let (_root, mut daemon) = seeded_wide();
@@ -1472,14 +1642,16 @@ mod tests {
         let wide = spec_ref(&mut daemon, WIDE_CUT);
         let read = HuginnMindRequest::View { instance: slug(INSTANCE), id: wide };
         let expected = rmp_serde::to_vec_named(&daemon.handle(read.clone(), now()).answered()).unwrap();
-        let t0 = now();
-        let after = |seconds: i64| t0 + chrono::Duration::seconds(seconds);
+        let wall0 = now();
+        let mono0 = Instant::now();
+        let wall_after = |seconds: i64| wall0 + chrono::Duration::seconds(seconds);
+        let mono_after = |seconds: u64| mono0 + Duration::from_secs(seconds);
         let mut bodies = fresh_bodies();
 
-        let manifest = ask_deferred(&mut daemon, &mut bodies, "m-v", &read, t0);
+        let manifest = ask_deferred(&mut daemon, &mut bodies, "m-v", &read, wall0, mono0);
         assert!(manifest.chunks.len() >= 2, "the fixture needs a second chunk to serve");
-        let mut chunk = |index: usize, at: i64| {
-            answer(&mut daemon, Door::Full, &registry, &mut bodies, chunk_request(&manifest, index), after(at)).reply()
+        let mut chunk = |index: usize, at: u64| {
+            answer(&mut daemon, Door::Full, &registry, &mut bodies, chunk_request(&manifest, index), wall_after(at as i64), mono_after(at)).reply()
         };
         assert!(found(&chunk(0, 59)), "inside the TTL");
         assert!(found(&chunk(1, 118)), "serving a chunk slid the expiry past the first TTL");
@@ -1489,13 +1661,38 @@ mod tests {
         assert!(error.starts_with("FileNotFoundException"), "{error}");
         assert!(payload.is_empty());
 
-        let again = ask_deferred(&mut daemon, &mut bodies, "m-v2", &read, after(179));
+        let again = ask_deferred(&mut daemon, &mut bodies, "m-v2", &read, wall_after(179), mono_after(179));
         assert_eq!(again.content_hash, manifest.content_hash, "the same answer is the same body");
         let bytes = fetch_content(&again, MAX_DEFERRED_BODY_BYTES, |request| {
-            Ok(answer(&mut daemon, Door::Full, &registry, &mut bodies, request, after(180)).reply())
+            Ok(answer(&mut daemon, Door::Full, &registry, &mut bodies, request, wall_after(180), mono_after(180)).reply())
         })
         .unwrap();
         assert_eq!(bytes, expected);
+    }
+
+    /// Wall-clock jumps (NTP forward/backward steps) do not affect deferred
+    /// body TTL because expiry tracks monotonic `Instant`.
+    #[test]
+    fn deferred_body_ttl_ignores_wall_clock_jumps() {
+        let (_root, mut daemon) = seeded_wide();
+        let wide = spec_ref(&mut daemon, WIDE_CUT);
+        let read = HuginnMindRequest::View { instance: slug(INSTANCE), id: wide };
+        let wall0 = now();
+        let mono0 = Instant::now();
+        let mut bodies = fresh_bodies();
+
+        let manifest = ask_deferred(&mut daemon, &mut bodies, "m-ntp", &read, wall0, mono0);
+        // Wall clock jumps +10 hours, monotonic elapsed is only 10 seconds -> still alive.
+        assert!(
+            first_chunk_found(&mut daemon, &mut bodies, &manifest, wall0 + chrono::Duration::hours(10), mono0 + Duration::from_secs(10)),
+            "forward wall-clock step must not prematurely drop an active deferred body"
+        );
+        // Wall clock jumps -10 hours, monotonic elapsed since last touch is 60s -> expires on schedule.
+        assert!(
+            !first_chunk_found(&mut daemon, &mut bodies, &manifest, wall0 - chrono::Duration::hours(10), mono0 + Duration::from_secs(70)),
+            "backward wall-clock step must not pin an expired deferred body"
+        );
+        assert_eq!(bodies.body_count(), 0);
     }
 
     /// Past the budget the body touched longest ago is evicted, its chunks
@@ -1513,25 +1710,27 @@ mod tests {
         let (view_bytes, query_bytes) = (size(&mut daemon, &view), size(&mut daemon, &query));
         // Room for the larger body alone, and not for both.
         let budget = view_bytes.max(query_bytes) + 1;
-        let t0 = now();
-        let after = |seconds: i64| t0 + chrono::Duration::seconds(seconds);
+        let wall0 = now();
+        let mono0 = Instant::now();
+        let wall_after = |seconds: i64| wall0 + chrono::Duration::seconds(seconds);
+        let mono_after = |seconds: u64| mono0 + Duration::from_secs(seconds);
         let mut bodies = DeferredBodies::new(budget, TTL);
 
-        let first = ask_deferred(&mut daemon, &mut bodies, "m-1", &view, after(0));
-        let same = ask_deferred(&mut daemon, &mut bodies, "m-2", &view, after(1));
+        let first = ask_deferred(&mut daemon, &mut bodies, "m-1", &view, wall_after(0), mono_after(0));
+        let same = ask_deferred(&mut daemon, &mut bodies, "m-2", &view, wall_after(1), mono_after(1));
         assert_eq!(first.content_hash, same.content_hash, "two identical answers are one body");
         assert_eq!((bodies.body_count(), bodies.stored_bytes()), (1, view_bytes));
 
-        let second = ask_deferred(&mut daemon, &mut bodies, "m-3", &query, after(2));
+        let second = ask_deferred(&mut daemon, &mut bodies, "m-3", &query, wall_after(2), mono_after(2));
         assert_eq!(bodies.body_count(), 1, "the least recently touched body was evicted");
         assert!(bodies.stored_bytes() <= budget);
-        assert!(!first_chunk_found(&mut daemon, &mut bodies, &first, after(3)), "the evicted body answers found: false");
-        assert!(first_chunk_found(&mut daemon, &mut bodies, &second, after(3)), "the newer body stays");
+        assert!(!first_chunk_found(&mut daemon, &mut bodies, &first, wall_after(3), mono_after(3)), "the evicted body answers found: false");
+        assert!(first_chunk_found(&mut daemon, &mut bodies, &second, wall_after(3), mono_after(3)), "the newer body stays");
 
-        let again = ask_deferred(&mut daemon, &mut bodies, "m-4", &view, after(4));
-        assert!(first_chunk_found(&mut daemon, &mut bodies, &again, after(5)));
+        let again = ask_deferred(&mut daemon, &mut bodies, "m-4", &view, wall_after(4), mono_after(4));
+        assert!(first_chunk_found(&mut daemon, &mut bodies, &again, wall_after(5), mono_after(5)));
         assert!(
-            !first_chunk_found(&mut daemon, &mut bodies, &second, after(5)),
+            !first_chunk_found(&mut daemon, &mut bodies, &second, wall_after(5), mono_after(5)),
             "the client's re-ask evicted the one touched longest ago"
         );
     }
@@ -1592,7 +1791,7 @@ mod tests {
             ("record_key", chunk("m", "abc", &huge)),
         ];
         for (case, message) in refused {
-            let reply = answer(&mut daemon, Door::Full, &registry, &mut bodies, message, now()).reply();
+            let reply = answer(&mut daemon, Door::Full, &registry, &mut bodies, message, now(), Instant::now()).reply();
             let CultNetMessage::Error { error, .. } = &reply else {
                 panic!("{case}: expected a transport error, got {reply:?}");
             };
@@ -1601,9 +1800,9 @@ mod tests {
         }
         assert_eq!(documents(&mut daemon), 0);
 
-        let reply = answer(&mut daemon, Door::Full, &registry, &mut bodies, whoami(&at, MIND_SERVICE_ID, "whoami", MIND_REQUEST_SCHEMA), now()).reply();
+        let reply = answer(&mut daemon, Door::Full, &registry, &mut bodies, whoami(&at, MIND_SERVICE_ID, "whoami", MIND_REQUEST_SCHEMA), now(), Instant::now()).reply();
         assert_eq!(decode_response(&reply).unwrap().0, at, "a field of exactly the bound is served");
-        let reply = answer(&mut daemon, Door::Full, &registry, &mut bodies, chunk(&at, &at, &at), now()).reply();
+        let reply = answer(&mut daemon, Door::Full, &registry, &mut bodies, chunk(&at, &at, &at), now(), Instant::now()).reply();
         assert!(!found(&reply), "an unknown chunk is answered found: false, not refused at the door");
     }
 
@@ -1617,7 +1816,7 @@ mod tests {
             let CultNetMessage::OperationResponse { status: carried, .. } = &mut reply else { unreachable!() };
             *carried = status.into();
             let mut bodies = fresh_bodies();
-            let deferred = deliver(reply, "m-s", "view", "huginn-yggdrasil", &mut bodies, now());
+            let deferred = deliver(reply, "m-s", "view", "huginn-yggdrasil", &mut bodies, now(), Instant::now());
             let CultNetMessage::OperationResponse { status: envelope, .. } = &deferred else {
                 panic!("expected an operation response, got {deferred:?}");
             };
@@ -1814,5 +2013,92 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(disconnected, "hub must disconnect peer sending payload past MAX_RUDP_PAYLOAD_BYTES");
+    }
+
+    /// `serve_frames` caps work per pass at `MAX_FRAMES_PER_PASS` so a burst of
+    /// frames on one door leaves the remainder for the next pass instead of
+    /// starving `poll_resends`, the other door, or `stopping`.
+    #[test]
+    fn serve_frames_caps_events_per_pass_for_fairness() {
+        let root = tempfile::tempdir().unwrap();
+        let mut daemon = open_unindexed(root.path(), &slug(INSTANCE)).unwrap();
+        let mut hub = bind("127.0.0.1:0".parse().unwrap(), &daemon.runtime_id()).unwrap();
+        let (mut client, _session) = settled_session(&mut hub);
+        let registry = schema_registry().unwrap();
+        let mut bodies = fresh_bodies();
+        let mut waiting = BTreeMap::new();
+        let mut health = DoorHealth::new();
+        let options = ServeOptions::default();
+
+        // Queue more than MAX_FRAMES_PER_PASS requests before calling serve_frames once.
+        let total = MAX_FRAMES_PER_PASS + 20;
+        for i in 0..total {
+            let msg = encode_request(&format!("burst-{i}"), &HuginnMindRequest::Whoami, None).unwrap();
+            client.send_schema_message(&msg).unwrap();
+        }
+        // Give loopback UDP a moment to deliver packets into the kernel receive buffer.
+        std::thread::sleep(Duration::from_millis(20));
+
+        let pass1 = serve_frames(
+            &mut daemon,
+            &mut hub,
+            Door::Full,
+            &registry,
+            &mut bodies,
+            &mut waiting,
+            &mut health,
+            &options,
+        )
+        .unwrap();
+        assert_eq!(pass1, MAX_FRAMES_PER_PASS, "first pass must cap at MAX_FRAMES_PER_PASS");
+
+        let mut drained = pass1;
+        for _ in 0..20 {
+            let n = serve_frames(
+                &mut daemon,
+                &mut hub,
+                Door::Full,
+                &registry,
+                &mut bodies,
+                &mut waiting,
+                &mut health,
+                &options,
+            )
+            .unwrap();
+            drained += n;
+            if drained >= total {
+                break;
+            }
+            let _ = client.poll_resends();
+            while client.receive_schema_message_once().unwrap().is_some() {}
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(drained >= total, "remaining queued frames are drained across subsequent passes: {drained}/{total}");
+    }
+
+    /// `DoorHealth` resets on recovery, rate-limits repetitive error logging,
+    /// and returns a fatal error once `MAX_CONSECUTIVE_SOCKET_ERRORS` persist.
+    #[test]
+    fn door_health_rate_limits_and_exits_after_consecutive_socket_errors() {
+        let mut health = DoorHealth::new();
+        let t0 = Instant::now();
+        let err = anyhow::anyhow!("EBADF");
+
+        // Transient errors recover cleanly on record_ok.
+        for i in 0..(MAX_CONSECUTIVE_SOCKET_ERRORS - 1) {
+            health.record_error(Door::Full, "receive", &err, t0 + Duration::from_millis(i as u64)).unwrap();
+        }
+        assert!(health.suppressed > 0, "errors within SOCKET_ERROR_LOG_INTERVAL were rate-limited");
+        health.record_ok();
+        assert_eq!((health.consecutive_errors, health.suppressed), (0, 0));
+
+        // Persistent errors trip a loud fatal error at MAX_CONSECUTIVE_SOCKET_ERRORS.
+        for i in 0..(MAX_CONSECUTIVE_SOCKET_ERRORS - 1) {
+            health.record_error(Door::Persona, "receive", &err, t0 + Duration::from_millis(i as u64)).unwrap();
+        }
+        let fatal = health
+            .record_error(Door::Persona, "receive", &err, t0 + Duration::from_millis(MAX_CONSECUTIVE_SOCKET_ERRORS as u64))
+            .unwrap_err();
+        assert!(fatal.to_string().contains("consecutive UDP socket errors"), "{fatal:#}");
     }
 }
