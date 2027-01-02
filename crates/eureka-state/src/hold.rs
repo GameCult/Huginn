@@ -15,7 +15,7 @@
 
 use anyhow::{Result, bail};
 use cultnet_rs::{Citation, FieldPredicate, Incoming, RecordRef, Selection};
-use huginn_mind::eureka_pipeline::{PipelineKind, PipelineRef};
+use huginn_mind::eureka_pipeline::{PipelineKind, PipelineRef, ResolutionOutcome};
 use huginn_mind::{
     PipelineDocumentSummary, PipelineFacts, PipelinePageItems, PipelineSelectionPage,
     PipelineStatusSummary,
