@@ -430,9 +430,8 @@ mod door_smoke {
                 std::thread::sleep(Duration::from_millis(1));
             }
         };
-        wait_ready(&rig.door, 4);
+        wait_ready(&rig.door, 6);
         assert_eq!(rig.door.serve_ready(&mut rig.daemon, now()), 4);
-        wait_ready(&rig.door, 2);
         assert_eq!(rig.door.serve_ready(&mut rig.daemon, now()), 2);
         assert_eq!(rig.door.serve_ready(&mut rig.daemon, now()), 0, "an empty queue ends the pass");
         for client in &mut clients {
@@ -1123,7 +1122,7 @@ mod bounds {
         });
 
         let stall_started = Instant::now();
-        let mut stalled: Vec<UnixStream> = (0..4)
+        let mut stalled: Vec<UnixStream> = (0..8)
             .map(|_| {
                 let mut s = connect(&path);
                 s.write_all(&[0, 0]).unwrap();
@@ -1132,8 +1131,8 @@ mod bounds {
             .collect();
         std::thread::sleep(Duration::from_millis(20));
 
-        // While all 4 desk workers are occupied by stalled peers, RUDP connects
-        // and answers Whoami immediately (< 350ms, nowhere near 1s or 4s).
+        // While all 8 desk workers are occupied by stalled peers, RUDP connects
+        // and answers Whoami immediately (< 400ms, nowhere near 1s or 4s).
         let rudp_started = Instant::now();
         let mut rudp = CultMesh::create_rudp_client_for_endpoint(
             "desk-nonblock-test".to_string(),

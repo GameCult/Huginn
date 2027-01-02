@@ -76,8 +76,10 @@ pub const DESK_CONNECTION_DEADLINE: Duration = Duration::from_secs(1);
 pub const DESK_ACCEPTS_PER_PASS: u32 = 4;
 
 /// Fixed I/O worker threads reading framed requests and writing replies off the
-/// main RUDP serve loop.
-const DESK_WORKERS: usize = 4;
+/// main RUDP serve loop. Sized at `2 * DESK_ACCEPTS_PER_PASS` so a burst larger
+/// than one pass is already framed in `ready_rx` for the immediately following
+/// pass without incurring an `idle_sleep` bubble.
+const DESK_WORKERS: usize = (DESK_ACCEPTS_PER_PASS as usize) * 2;
 
 /// Bounded capacity for accepted streams waiting for a worker and for parsed
 /// requests waiting for the main loop to dispatch.
