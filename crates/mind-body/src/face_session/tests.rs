@@ -249,7 +249,7 @@ impl AgyChild for ScriptedChild {
         }
     }
 
-    fn next(&mut self, _timeout: Duration) -> ChildRead {
+    fn next(&mut self, timeout: Duration) -> ChildRead {
         match self.current.pop_front() {
             Some(ev) => {
                 TIMEOUT_SPIN.with(|c| c.set(0));
@@ -262,6 +262,9 @@ impl AgyChild for ScriptedChild {
                     next
                 });
                 assert!(n <= 2000, "ScriptedChild entered runaway Timeout loop");
+                if !timeout.is_zero() {
+                    std::thread::sleep(timeout.min(Duration::from_millis(10)));
+                }
                 ChildRead::Timeout
             }
         }
