@@ -188,9 +188,9 @@ mod tests {
     use eureka_pipeline::PipelineKind;
     use serde_json::json;
 
-    const T1: &str = "2026-10-10T10:00:00Z";
-    const T2: &str = "2026-10-10T10:00:01Z";
-    const T3: &str = "2026-10-10T10:00:02Z";
+    const T1: &str = "2026-09-16T10:00:00Z";
+    const T2: &str = "2026-09-16T10:00:01Z";
+    const T3: &str = "2026-09-16T10:00:02Z";
     const CANARY: &str = "CANARY-7f3a91-do-not-echo";
     const NOT_LATER: &str = "must be later than the stored updatedAt";
 
@@ -364,7 +364,7 @@ mod tests {
         let mut mind = seeded_over(&store);
         let mut previous: Option<String> = None;
         for second in 0..5 {
-            let stamp = format!("2026-10-10T10:00:0{second}Z");
+            let stamp = format!("2026-09-16T10:00:0{second}Z");
             let receipt = committed(put(&mut mind, persona(INSTANCE, &stamp), previous.as_deref()));
             assert_eq!(mind.persona().unwrap().unwrap().receipt_id, receipt, "after put {second}");
             previous = Some(stamp);
@@ -590,10 +590,10 @@ mod tests {
         assert_eq!(refused(put(&mut mind, persona(INSTANCE, T2), Some(T2))), not_later());
         assert_eq!(refused(put(&mut mind, persona(INSTANCE, T1), Some(T2))), not_later());
         // Instants compare, not spellings: the same instant at another offset is not later.
-        assert_eq!(refused(put(&mut mind, persona(INSTANCE, "2026-10-10T12:00:01+02:00"), Some(T2))), not_later());
+        assert_eq!(refused(put(&mut mind, persona(INSTANCE, "2026-09-16T12:00:01+02:00"), Some(T2))), not_later());
         assert_eq!(store.rows(), rows);
         assert_eq!(receipts(&mind), base + 2);
-        committed(put(&mut mind, persona(INSTANCE, "2026-10-10T12:00:02+02:00"), Some(T2)));
+        committed(put(&mut mind, persona(INSTANCE, "2026-09-16T12:00:02+02:00"), Some(T2)));
         assert_eq!(receipts(&mind), base + 3);
 
         // The second put's receipt read the first document and wrote the second.
