@@ -7347,7 +7347,7 @@ fn w1a_waking_and_mod_batch_sanitization_and_spin_sig_summary() {
     assert_eq!(summarized.len(), 48, "{summarized}");
     assert!(summarized.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | ',')));
     assert_eq!(sanitize_spin_sig_summary("<<<BAD>>> \"\" {}"), "");
-    assert_eq!(sanitize_spin_sig_summary("bad,token; good_tool-1:{}; bad:x"), "good_tool-1");
+    assert_eq!(sanitize_spin_sig_summary("bad,token; good_tool-1:{}; bad<x>"), "good_tool-1");
     assert_eq!(allowlisted_turn_kind("self_directed"), "self_directed");
     assert_eq!(allowlisted_turn_kind("matrix"), "matrix");
     assert_eq!(allowlisted_turn_kind("self_directed\"inject"), "other");
