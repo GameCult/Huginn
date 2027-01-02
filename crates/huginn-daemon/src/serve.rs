@@ -256,7 +256,7 @@ pub const MAX_PENDING_RELIABLE_PACKETS: u32 = 1024;
 /// 16 MiB default × `max_peers` (4 GiB -> ~300 MiB, 13.6× reduction).
 /// A lower inbound-only cap (e.g. 256 KiB) requires splitting inbound vs
 /// outbound limits in `cultnet-rs`.
-pub const MAX_INBOUND_PAYLOAD_BYTES: u32 = MAX_RESPONSE_BYTES as u32;
+pub const MAX_RUDP_PAYLOAD_BYTES: u32 = MAX_RESPONSE_BYTES as u32;
 /// 1,228,800 bytes.
 pub const MAX_RESPONSE_BYTES: u64 = MAX_FRAGMENT_BYTES as u64 * MAX_PENDING_RELIABLE_PACKETS as u64;
 
@@ -267,7 +267,7 @@ pub fn bind(addr: SocketAddr, runtime_id: &str) -> Result<CultNetRudpServerHub> 
     socket.set_nonblocking(true)?;
     let mut options = CultNetRudpServerHubOptions::new(runtime_id, socket, CULTNET_OPERATION_CONNECTION_ID);
     options.max_fragment_bytes = Some(MAX_FRAGMENT_BYTES);
-    options.max_payload_bytes = Some(MAX_INBOUND_PAYLOAD_BYTES);
+    options.max_payload_bytes = Some(MAX_RUDP_PAYLOAD_BYTES);
     options.max_pending_reliable_packets = Some(MAX_PENDING_RELIABLE_PACKETS);
     options.max_peers = 256;
     CultNetRudpServerHub::new(options)
@@ -1758,10 +1758,10 @@ mod tests {
     }
 
     #[test]
-    fn bind_caps_inbound_payload_bytes() {
-        assert_eq!(MAX_INBOUND_PAYLOAD_BYTES, MAX_RESPONSE_BYTES as u32);
-        const { assert!(MAX_INBOUND_PAYLOAD_BYTES > 65_465) };
-        const { assert!(MAX_INBOUND_PAYLOAD_BYTES < 16 * 1024 * 1024) };
+    fn bind_caps_rudp_payload_bytes() {
+        assert_eq!(MAX_RUDP_PAYLOAD_BYTES, MAX_RESPONSE_BYTES as u32);
+        const { assert!(MAX_RUDP_PAYLOAD_BYTES > 65_465) };
+        const { assert!(MAX_RUDP_PAYLOAD_BYTES < 16 * 1024 * 1024) };
         let mut hub = bind("127.0.0.1:0".parse().unwrap(), "huginn-cap-test").unwrap();
         let addr = hub.local_addr().unwrap();
         let mut client = CultMesh::create_rudp_client_for_endpoint(
@@ -1770,7 +1770,7 @@ mod tests {
             &format!("rudp://{addr}"),
             CultMeshRudpSocketOptions {
                 max_fragment_bytes: Some(MAX_FRAGMENT_BYTES),
-                max_payload_bytes: Some(MAX_INBOUND_PAYLOAD_BYTES * 2),
+                max_payload_bytes: Some(MAX_RUDP_PAYLOAD_BYTES * 2),
                 max_pending_reliable_packets: Some(MAX_PENDING_RELIABLE_PACKETS * 2),
                 ..CultMeshRudpSocketOptions::default()
             },
@@ -1791,25 +1791,28 @@ mod tests {
             operation: "whoami".into(),
             payload_schema: MIND_REQUEST_SCHEMA.into(),
             payload_encoding: "messagepack-base64".into(),
-            payload: "A".repeat(MAX_INBOUND_PAYLOAD_BYTES as usize + 1024),
+            payload: "A".repeat(MAX_RUDP_PAYLOAD_BYTES as usize + 1024),
             source_runtime_id: None,
             target_runtime_id: None,
         };
         client.send_schema_message(&oversized).expect("probe client sends oversized payload for hub to reject");
-        let wait = Instant::now() + Duration::from_millis(500);
+        let mut disconnected = false;
+        let wait = Instant::now() + Duration::from_secs(5);
         while Instant::now() < wait {
             let _ = client.poll_resends();
-            if let Ok(Some(msg)) = client.receive_schema_message_once() {
-                assert!(matches!(msg, CultNetMessage::Error { .. }), "oversized payload must not be accepted: {msg:?}");
-                break;
-            }
-            if let Ok(Some(event)) = hub.receive_event_once() {
-                assert!(
-                    !matches!(event, CultNetRudpServerEvent::Frame { .. }),
-                    "hub delivered oversized payload past MAX_INBOUND_PAYLOAD_BYTES: {event:?}"
-                );
+            let _ = client.receive_once();
+            match hub.receive_event_once() {
+                Ok(Some(CultNetRudpServerEvent::Frame { .. })) => {
+                    panic!("hub delivered oversized payload past MAX_RUDP_PAYLOAD_BYTES");
+                }
+                Ok(Some(CultNetRudpServerEvent::Disconnected { .. })) => {
+                    disconnected = true;
+                    break;
+                }
+                Ok(_) | Err(_) => {}
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+        assert!(disconnected, "hub must disconnect peer sending payload past MAX_RUDP_PAYLOAD_BYTES");
     }
 }
