@@ -80,6 +80,47 @@ fn run(mut command: Command, what: &str) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+/// Validates a Forgejo repository slug before using it in mirror paths or git
+/// invocations. Refuses path separators, traversal components, NUL bytes, and
+/// leading hyphens so untrusted catalog/cursor strings can never escape `root`
+/// or inject git flags.
+pub fn validate_repo_name(name: &str) -> Result<()> {
+    ensure!(!name.is_empty() && name.len() <= 128, "invalid repo name length");
+    ensure!(name != "." && name != "..", "repo name must not be a dot component");
+    ensure!(!name.starts_with('-'), "repo name must not start with '-'");
+    ensure!(
+        name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+        "repo name contains disallowed characters: {name:?}"
+    );
+    Ok(())
+}
+
+/// Validates a git branch name before interpolating it into a fetch refspec.
+pub fn validate_branch_name(branch: &str) -> Result<()> {
+    ensure!(!branch.is_empty() && branch.len() <= 256, "invalid branch name length");
+    ensure!(
+        !branch.starts_with('-')
+            && !branch.starts_with('/')
+            && !branch.ends_with('/')
+            && !branch.ends_with('.')
+            && !branch.ends_with(".lock")
+            && !branch.contains("..")
+            && !branch.contains("//")
+            && !branch.contains("/.")
+            && !branch.contains("@{"),
+        "invalid branch name: {branch:?}"
+    );
+    ensure!(
+        branch.bytes().all(|b| {
+            b > 0x20
+                && b != 0x7f
+                && !matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        }),
+        "branch name contains disallowed characters: {branch:?}"
+    );
+    Ok(())
+}
+
 /// A bare mirror of one forge repo's default branch.
 pub struct Mirror {
     dir: PathBuf,
@@ -87,12 +128,16 @@ pub struct Mirror {
 }
 
 impl Mirror {
-    pub fn path_for(root: &Path, name: &str) -> PathBuf {
-        root.join(format!("{name}.git"))
+    pub fn path_for(root: &Path, name: &str) -> Result<PathBuf> {
+        validate_repo_name(name)?;
+        let path = root.join(format!("{name}.git"));
+        ensure!(path.parent() == Some(root), "mirror path escaped root");
+        Ok(path)
     }
 
-    pub fn new(root: &Path, name: &str, branch: &str) -> Self {
-        Self { dir: Self::path_for(root, name), branch: branch.to_owned() }
+    pub fn new(root: &Path, name: &str, branch: &str) -> Result<Self> {
+        validate_branch_name(branch)?;
+        Ok(Self { dir: Self::path_for(root, name)?, branch: branch.to_owned() })
     }
 
     /// Fetches the default branch, creating the mirror if it is absent, and
@@ -106,7 +151,7 @@ impl Mirror {
             run(init, "initialise a mirror")?;
         }
         let refspec = format!("+refs/heads/{0}:refs/heads/{0}", self.branch);
-        run(git(&self.dir, &["fetch", "--quiet", "--no-tags", remote, &refspec]), "fetch the default branch")?;
+        run(git(&self.dir, &["fetch", "--quiet", "--no-tags", "--", remote, &refspec]), "fetch the default branch")?;
         self.head()
     }
 

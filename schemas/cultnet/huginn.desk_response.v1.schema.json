@@ -150,6 +150,18 @@
         "gamecult.fork.entry.v0"
       ]
     },
+    "ForkAnswerCode": {
+      "description": "The six codes a refused answer is stored with, as her schema spells them.",
+      "type": "string",
+      "enum": [
+        "stale_fork",
+        "not_a_decider",
+        "fork_closed",
+        "choice_invalid",
+        "bad_retraction",
+        "already_retracted"
+      ]
+    },
     "ForkCard": {
       "description": "`gamecult.fork.card.v0`: closed, her field order.",
       "type": "object",
@@ -178,13 +190,19 @@
           }
         },
         "flag": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "fork_id": {
           "type": "string"
         },
         "leans": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "options": {
           "type": "array",
@@ -203,23 +221,19 @@
         },
         "raised_at": {
           "description": "RFC3339 (UTC, seconds, `Z`) of the question's first admission, or nil when unknown. Outside `options_hash`.",
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "raised_in": {
-          "description": "A typed reference, as the question holds it (`raised_in`).",
-          "type": "object",
-          "properties": {
-            "id": {
-              "type": "string"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ForkRef"
             },
-            "kind": {
-              "type": "string"
+            {
+              "type": "null"
             }
-          },
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "id"
           ]
         },
         "recommendation": {
@@ -232,7 +246,10 @@
           }
         },
         "ruling": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "schemaVersion": {
           "$ref": "#/$defs/CardSchema"
@@ -266,6 +283,10 @@
         "options_hash"
       ]
     },
+    "ForkCursor": {
+      "type": "string",
+      "pattern": "^c[1-9][0-9]*$"
+    },
     "ForkDeskAnswer": {
       "description": "`gamecult.desk_answer.v0`: one stored answer as the desk shows it, her field order,\n`request_id` last. Every value is a stored fact; `answer_id`, `of` and `retracts` are the\nrecord keys in her `n<seq>` spelling.",
       "type": "object",
@@ -278,37 +299,47 @@
         },
         "answerer": {
           "description": "The answering account, or nil in a non-decider's view (the key is kept). A stored answer always has one.",
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "authority": {
           "$ref": "#/$defs/DeskAuthority"
         },
         "choice": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "claim_in_future": {
           "type": "boolean"
         },
         "code": {
-          "description": "The six codes a refused answer is stored with, as her schema spells them.",
-          "type": "string",
-          "enum": [
-            "stale_fork",
-            "not_a_decider",
-            "fork_closed",
-            "choice_invalid",
-            "bad_retraction",
-            "already_retracted"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ForkAnswerCode"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "fork_id": {
           "type": "string"
         },
         "note": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "of": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "options_hash": {
           "type": "string"
@@ -323,7 +354,10 @@
           "type": "string"
         },
         "retracts": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "schemaVersion": {
           "$ref": "#/$defs/AnswerSchema"
@@ -384,8 +418,14 @@
           "type": "string"
         },
         "next_cursor": {
-          "type": "string",
-          "pattern": "^c[1-9][0-9]*$"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ForkCursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "open_count": {
           "type": "integer",
@@ -449,7 +489,10 @@
           }
         },
         "counted_answer_id": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "fork_id": {
           "type": "string"
@@ -469,6 +512,23 @@
         "counted_answer_id",
         "answerer_count",
         "answers"
+      ]
+    },
+    "ForkRef": {
+      "description": "A typed reference, as the question holds it (`raised_in`).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id"
       ]
     },
     "ForkRefusal": {

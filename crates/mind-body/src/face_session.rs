@@ -539,6 +539,11 @@ pub fn bwrap_args(spec: &SandboxSpec) -> Vec<String> {
     }
     args.extend([
         "--unshare-pid".into(),
+        "--unshare-ipc".into(),
+        "--unshare-uts".into(),
+        "--unshare-cgroup".into(),
+        "--cap-drop".into(),
+        "ALL".into(),
         "--die-with-parent".into(),
         "--new-session".into(),
         "--chdir".into(), SANDBOX_WORK.into(),

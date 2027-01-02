@@ -2395,9 +2395,11 @@ mod tests {
             committed(admit(&mut mind, (start..(start + crate::admission::BATCH_MAX as u32).min(250)).map(question_n).collect()));
         }
         // Forty questions are answered: resolved, and named as a subject.
+        // Each ruling derives one Resolution, so chunk by BATCH_MAX / 2 to keep
+        // every committed receipt within BATCH_MAX (importable by `huginn import`).
         let answered: Vec<D> =
             (0..40).map(|n| answering(&format!("R{n}"), &id("question", &format!("Q{n}")))).collect();
-        for batch in answered.chunks(crate::admission::BATCH_MAX) {
+        for batch in answered.chunks(crate::admission::BATCH_MAX / 2) {
             committed(admit(&mut mind, batch.to_vec()));
         }
         let questions = of_kinds(&[K::Question]);

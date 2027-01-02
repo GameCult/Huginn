@@ -190,6 +190,11 @@ impl<S: MindStore> Mind<S> {
                 docs.push(stage(envelope, &mind)?)?;
             }
         }
+        // Re-check A2 after derived writes so no committed receipt ever exceeds BATCH_MAX
+        // (which would permanently break `huginn import` with `ImportFault::BatchTooLarge`).
+        if docs.batch.len() > BATCH_MAX {
+            return Err(MindRefusal::BatchSize { actual: docs.batch.len() as u32 });
+        }
         refuse_documents_at_the_wrong_door(door, &docs)?;
         for staged in &docs.batch[originals..] {
             resolve(&docs, staged, &mind, external, &mut strong)?;
@@ -3881,5 +3886,29 @@ mod tests {
             refusal(mind.admit_prepared(&slug(INSTANCE), provenance(Faculty::Hands), envelopes, now())),
             MindRefusal::Unavailable { .. }
         ));
+    }
+
+    /// Derived writes (one `Resolution` per ruling) count toward `BATCH_MAX` (64), so
+    /// admitting 33 rulings answering 33 open questions (= 66 total docs) is refused
+    /// with `BatchSize` rather than committing an un-importable receipt.
+    #[test]
+    fn derived_writes_pushing_batch_over_batch_max_are_refused() {
+        let mut mind = opened(MemoryStore::new(), INSTANCE);
+        seed(&mut mind);
+        let questions: Vec<D> = (1..=33).map(|i| question(&format!("Q{i}"), &["A", "B"], "A")).collect();
+        committed(admit(&mut mind, questions));
+        let rulings: Vec<D> = (1..=33)
+            .map(|i| {
+                D::Ruling(eureka_pipeline::PipelineRuling {
+                    answers: Some(s(&format!("{CAMPAIGN}:question:Q{i}"))),
+                    choice: Some(l("A")),
+                    ..ruling(&format!("R{i}"))
+                })
+            })
+            .collect();
+        assert_eq!(
+            refusal(admit(&mut mind, rulings)),
+            MindRefusal::BatchSize { actual: 66 }
+        );
     }
 }

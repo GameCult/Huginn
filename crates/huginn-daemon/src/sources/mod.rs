@@ -467,12 +467,14 @@ fn retire<S: SourceIndex>(
 }
 
 fn retire_one<S: SourceIndex>(index: &mut S, name: &str, mirrors: &Path, cursors: &mut BTreeMap<String, String>) -> Result<()> {
+    let mirror = Mirror::path_for(mirrors, name)
+        .with_context(|| format!("refusing to retire unsafe repo key {name:?}"))?;
     index.delete_by(name, None, None).with_context(|| format!("deleting the chunks of retired {name}"))?;
     if cursors.remove(name).is_some() {
         index.set_cursors(cursors).context("dropping a retired repo's cursor")?;
     }
-    let mirror = Mirror::path_for(mirrors, name);
-    if mirror.exists() {
+    if let Ok(meta) = std::fs::symlink_metadata(&mirror) {
+        anyhow::ensure!(!meta.file_type().is_symlink(), "refusing to remove symlinked mirror {}", mirror.display());
         std::fs::remove_dir_all(&mirror).with_context(|| format!("removing {}", mirror.display()))?;
     }
     Ok(())
@@ -487,7 +489,7 @@ fn refresh_repo<E: Embedder, S: SourceIndex, F: Forge>(
     dimensions: &u32,
     cursors: &mut BTreeMap<String, String>,
 ) -> Result<Report> {
-    let mirror = Mirror::new(mirrors, &repo.name, &repo.default_branch);
+    let mirror = Mirror::new(mirrors, &repo.name, &repo.default_branch)?;
     let head = mirror.fetch(&forge.clone_url(&repo.name))?;
     let old = cursors.get(&repo.name).cloned();
     let mut report = Report { name: repo.name.clone(), old: old.clone(), new: head.clone(), files: 0, chunks: 0, seconds: 0.0 };

@@ -82,17 +82,17 @@ pub struct ForkCard {
     pub recommendation: String,
     pub depends: Vec<String>,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "super::nullable_schema::<String>")]
     pub leans: Option<String>,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "super::nullable_schema::<String>")]
     pub flag: Option<String>,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "super::nullable_schema::<ForkRef>")]
     pub raised_in: Option<ForkRef>,
     /// RFC3339 (UTC, seconds, `Z`) of the question's first admission, or nil when unknown. Outside `options_hash`.
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "super::nullable_schema::<String>")]
     pub raised_at: Option<String>,
     /// The call's decider ids for a decider; empty for any other reader (the ids are withheld, never "no deciders").
     pub deciders: Vec<String>,
@@ -101,7 +101,7 @@ pub struct ForkCard {
     pub decider_count: u64,
     pub status: CardStatus,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "super::nullable_schema::<String>")]
     pub ruling: Option<String>,
     pub ruled_from: Vec<String>,
     /// The question's rank: unique, 0-based, in (admission ordinal, key) order among all the Mind's
@@ -124,16 +124,16 @@ struct CardFields {
     recommendation: String,
     depends: Vec<String>,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "super::nullable_schema::<String>")]
     leans: Option<String>,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "super::nullable_schema::<String>")]
     flag: Option<String>,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "super::nullable_schema::<ForkRef>")]
     raised_in: Option<ForkRef>,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "super::nullable_schema::<String>")]
     /// RFC3339 (UTC, seconds, `Z`) of the question's first admission, or nil when unknown. Outside `options_hash`.
     raised_at: Option<String>,
     /// The call's decider ids for a decider; empty for any other reader (the ids are withheld, never "no deciders").
@@ -143,7 +143,7 @@ struct CardFields {
     decider_count: u64,
     status: CardStatus,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "super::nullable_schema::<String>")]
     ruling: Option<String>,
     ruled_from: Vec<String>,
     /// The question's rank: unique, 0-based, in (admission ordinal, key) order among all the Mind's
@@ -194,7 +194,7 @@ pub struct ForkRecord {
     pub fork_id: String,
     pub options_hash: String,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "super::nullable_schema::<String>")]
     pub counted_answer_id: Option<String>,
     /// Distinct answerers over ALL the fork's stored answers, refusals included; the same for every reader.
     pub answerer_count: u64,
@@ -223,7 +223,7 @@ pub struct ForkList {
     pub recorded_count: u64,
     pub forks: Vec<ForkEntry>,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "super::nullable_schema::<ForkCursor>")]
     pub next_cursor: Option<ForkCursor>,
 }
 

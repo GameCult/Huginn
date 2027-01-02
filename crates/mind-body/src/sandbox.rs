@@ -29,9 +29,10 @@ const WALK_MAX: usize = 20_000;
 /// The bubblewrap arguments up to the program: the whole filesystem read-only, a private `/tmp` and `/run`, the scratch
 /// directory read-only with only its `claude-config` writable (nothing can create, replace or link a file where the organ
 /// writes), her sandbox writable, each of `extra_rw` writable, her unit's credentials (`/etc/gamecult`, the other `/var/lib`
-/// directories, everything under `/run`) hidden, a private process table, and the child dead when its parent is. The network
-/// is shared: what it reaches is the uid fence's (gamecult-ops `mind-fence.service`). The boundary is the operating system's,
-/// not a pattern list (ruling `eureka-body:ruling:persona-git-personal-sandbox`).
+/// directories, everything under `/run`) hidden, a clean environment (`--clearenv` with only `PATH` and `HOME`), isolated
+/// PID/IPC/UTS/cgroup namespaces, all capabilities dropped, and the child dead when its parent is. The network is shared:
+/// what it reaches is the uid fence's (gamecult-ops `mind-fence.service`). The boundary is the operating system's, not a
+/// pattern list (ruling `eureka-body:ruling:persona-git-personal-sandbox`).
 pub(crate) fn sandbox_args(sandbox: &Path, scratch: &Path, extra_rw: &[&Path]) -> Vec<String> {
     let (sandbox, scratch) = (sandbox.to_string_lossy(), scratch.to_string_lossy());
     let config = scratch.to_string() + "/" + CONFIG_DIR_NAME;
@@ -54,7 +55,23 @@ pub(crate) fn sandbox_args(sandbox: &Path, scratch: &Path, extra_rw: &[&Path]) -
         let path = path.to_string_lossy().into_owned();
         args.extend(["--bind".to_owned(), path.clone(), path]);
     }
-    args.extend(["--unshare-pid", "--die-with-parent", "--new-session", "--chdir", &sandbox, "--"].map(String::from));
+    args.extend(
+        [
+            "--clearenv",
+            "--setenv", "PATH", "/opt/commons/bin:/usr/bin:/bin",
+            "--setenv", "HOME", &sandbox,
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--unshare-cgroup",
+            "--cap-drop", "ALL",
+            "--die-with-parent",
+            "--new-session",
+            "--chdir", &sandbox,
+            "--",
+        ]
+        .map(String::from),
+    );
     args
 }
 
@@ -74,9 +91,9 @@ struct BoxRequest {
     timeout_s: Option<u64>,
 }
 
-/// The whole argv `run_box` executes for `command`: bwrap, the profile, then `/bin/sh -c command`.
+/// The whole argv `run_box` executes for `command`: `/usr/bin/bwrap`, the profile, then `/bin/sh -c command`.
 pub(crate) fn box_argv(paths: &BoxPaths<'_>, command: &str) -> Vec<String> {
-    let mut argv = vec!["bwrap".to_owned()];
+    let mut argv = vec!["/usr/bin/bwrap".to_owned()];
     argv.extend(sandbox_args(paths.home, paths.scratch, paths.extra_rw));
     argv.extend(["/bin/sh".to_owned(), "-c".to_owned(), command.to_owned()]);
     argv
@@ -102,7 +119,7 @@ pub(crate) fn run_box(request: &[u8], paths: &BoxPaths<'_>) -> Value {
     let since = std::fs::File::create(&marker).and_then(|file| file.metadata()).and_then(|meta| meta.modified()).unwrap_or_else(|_| SystemTime::now());
     let argv = box_argv(paths, &request.command);
     let began = Instant::now();
-    let mut child = match Command::new(&argv[0]).args(&argv[1..]).env("PATH", "/opt/commons/bin:/usr/bin:/bin").env("HOME", paths.home).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+    let mut child = match Command::new(&argv[0]).args(&argv[1..]).env_clear().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(child) => child,
         Err(fault) => return error(format!("the box could not start: {fault}")),
     };

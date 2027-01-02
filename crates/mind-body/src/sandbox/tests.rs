@@ -8,7 +8,7 @@ use super::*;
 #[test]
 fn the_profile_is_pinned() {
     let args = sandbox_args(Path::new("/var/lib/mind-x-box"), Path::new("/run/mind-x-box"), &[Path::new("/opt/commons/handoff")]);
-    let expected: Vec<String> = "--ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --ro-bind-try /run/systemd/resolve /run/systemd/resolve --ro-bind /run/mind-x-box /run/mind-x-box --bind /run/mind-x-box/claude-config /run/mind-x-box/claude-config --tmpfs /etc/gamecult --tmpfs /var/lib --bind /var/lib/mind-x-box /var/lib/mind-x-box --bind /opt/commons/handoff /opt/commons/handoff --unshare-pid --die-with-parent --new-session --chdir /var/lib/mind-x-box --"
+    let expected: Vec<String> = "--ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --ro-bind-try /run/systemd/resolve /run/systemd/resolve --ro-bind /run/mind-x-box /run/mind-x-box --bind /run/mind-x-box/claude-config /run/mind-x-box/claude-config --tmpfs /etc/gamecult --tmpfs /var/lib --bind /var/lib/mind-x-box /var/lib/mind-x-box --bind /opt/commons/handoff /opt/commons/handoff --clearenv --setenv PATH /opt/commons/bin:/usr/bin:/bin --setenv HOME /var/lib/mind-x-box --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup --cap-drop ALL --die-with-parent --new-session --chdir /var/lib/mind-x-box --"
         .split(' ')
         .map(String::from)
         .collect();
@@ -24,7 +24,7 @@ fn t_a2_box_profile_is_sandbox_args() {
     let (home, scratch, handoff, art) = (Path::new("/var/lib/mind-x-box"), Path::new("/run/mind-x-box"), Path::new("/opt/commons/handoff"), Path::new("/opt/commons/cast-art"));
     let paths = BoxPaths { home, scratch, extra_rw: &[handoff, art] };
     let argv = box_argv(&paths, "ls -la");
-    let mut expected = vec!["bwrap".to_owned()];
+    let mut expected = vec!["/usr/bin/bwrap".to_owned()];
     expected.extend(sandbox_args(home, scratch, &[handoff, art]));
     expected.extend(["/bin/sh", "-c", "ls -la"].map(String::from));
     assert_eq!(argv, expected, "bwrap, the one profile with the two commons data dirs, then /bin/sh -c");
@@ -63,14 +63,15 @@ fn has_bwrap() -> bool {
     Command::new(program).arg("--version").output().is_ok_and(|out| out.status.success())
 }
 
-/// Inside the box, the drain's files are not there: the unit's configuration, its credentials and her Persona's state.
+/// Inside the box, the drain's files are not there: the unit's configuration, its credentials, its environment variables,
+/// and her Persona's state.
 #[test]
 fn t_a2_box_hides_drain_files() {
     if !has_bwrap() {
         return eprintln!("no bwrap on this host: skipped");
     }
     let rig = box3();
-    let receipt = run(&rig, "[ -z \"$(ls -A /etc/gamecult)\" ] && [ ! -e /run/credentials ] && [ ! -e /var/lib/mind-eureka ] && [ ! -e /var/lib/mind-heartbeat ] && [ -d \"$HOME\" ] && pwd", 20);
+    let receipt = run(&rig, "[ -z \"$(ls -A /etc/gamecult)\" ] && [ ! -e /run/credentials ] && [ ! -e /var/lib/mind-eureka ] && [ ! -e /var/lib/mind-heartbeat ] && [ -z \"${CREDENTIALS_DIRECTORY:-}\" ] && [ -z \"${USER:-}\" ] && [ -d \"$HOME\" ] && pwd", 20);
     assert_eq!(receipt["status"], "ok", "{receipt}");
     assert_eq!(receipt["stdout_tail"].as_str().map(str::trim), rig.home.to_str(), "the command runs in her box's home");
     // On a host where they exist outside, the box hides them; where they do not, the check above still holds.

@@ -1220,4 +1220,79 @@ mod tests {
             );
         }
     }
+
+    /// Serialized `DeskResponse` wire payloads containing `null` on all 13 nullable fields
+    /// must validate strictly against the published `huginn.desk_response.v1.schema.json`.
+    #[test]
+    fn published_desk_response_schema_validates_nullable_wire_payloads() {
+        use crate::desk_wire::{
+            AnswerSchema, CardSchema, CardStatus, DESK_RESPONSE_SCHEMA_JSON, DeskResponse, EntrySchema, ForkCard,
+            ForkDeskAnswer, ForkEntry, ForkList, ForkOption, ForkRecord, ListSchema, RecordSchema,
+        };
+        use eureka_pipeline::DeskAuthority;
+        let schema: serde_json::Value = serde_json::from_str(DESK_RESPONSE_SCHEMA_JSON).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let sample = DeskResponse::Forks {
+            as_of: 1,
+            list: ForkList {
+                schema_version: ListSchema::V0,
+                mind: "eureka".into(),
+                stamp: "1".into(),
+                open_count: 1,
+                recorded_count: 0,
+                forks: vec![ForkEntry {
+                    schema_version: EntrySchema::V0,
+                    card: ForkCard {
+                        schema_version: CardSchema::V0,
+                        fork_id: "c:question:q1".into(),
+                        title: "Title".into(),
+                        context: "Ctx".into(),
+                        options: vec![ForkOption { id: "A".into(), text: "Opt A".into() }],
+                        recommendation: "A".into(),
+                        depends: vec![],
+                        leans: None,
+                        flag: None,
+                        raised_in: None,
+                        raised_at: None,
+                        deciders: vec![],
+                        decider_count: 1,
+                        status: CardStatus::Open,
+                        ruling: None,
+                        ruled_from: vec![],
+                        order: 0,
+                        options_hash: "sha256:00".into(),
+                    },
+                    record: ForkRecord {
+                        schema_version: RecordSchema::V0,
+                        fork_id: "c:question:q1".into(),
+                        options_hash: "sha256:00".into(),
+                        counted_answer_id: None,
+                        answerer_count: 1,
+                        answers: vec![ForkDeskAnswer {
+                            schema_version: AnswerSchema::V0,
+                            answer_id: "n1".into(),
+                            fork_id: "c:question:q1".into(),
+                            outcome: "Counted".into(),
+                            of: None,
+                            retracts: None,
+                            code: None,
+                            options_hash: "sha256:00".into(),
+                            choice: None,
+                            note: None,
+                            answered_at: "2026-11-10T12:00:00Z".into(),
+                            received_at: "2026-11-10T12:00:00Z".into(),
+                            claim_in_future: false,
+                            answerer: None,
+                            authority: DeskAuthority::Member,
+                            request_id: "00000000-0000-4000-8000-000000000001".into(),
+                        }],
+                    },
+                }],
+                next_cursor: None,
+            },
+        };
+        let wire_value = serde_json::to_value(&sample).unwrap();
+        let errors: Vec<String> = validator.iter_errors(&wire_value).map(|e| e.to_string()).collect();
+        assert!(errors.is_empty(), "nullable DeskResponse must satisfy published schema: {errors:?}");
+    }
 }

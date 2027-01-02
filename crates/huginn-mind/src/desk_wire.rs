@@ -117,6 +117,13 @@ impl From<DeskRefusal> for ForkAnswerCode {
     }
 }
 
+/// Generates a nullable JSON Schema (`T | null`) for `Option<T>` fields that
+/// are also marked `#[schemars(required)]` so the property key stays required
+/// while explicit JSON `null` values validate strictly.
+pub(crate) fn nullable_schema<T: JsonSchema>(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    <Option<T>>::json_schema(generator)
+}
+
 /// `gamecult.desk_answer.v0`: one stored answer as the desk shows it, her field order,
 /// `request_id` last. Every value is a stored fact; `answer_id`, `of` and `retracts` are the
 /// record keys in her `n<seq>` spelling.
@@ -129,27 +136,27 @@ pub struct ForkDeskAnswer {
     pub fork_id: String,
     pub outcome: String,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "nullable_schema::<String>")]
     pub of: Option<String>,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "nullable_schema::<String>")]
     pub retracts: Option<String>,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "nullable_schema::<ForkAnswerCode>")]
     pub code: Option<ForkAnswerCode>,
     pub options_hash: String,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "nullable_schema::<String>")]
     pub choice: Option<String>,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "nullable_schema::<String>")]
     pub note: Option<String>,
     pub answered_at: String,
     pub received_at: String,
     pub claim_in_future: bool,
     /// The answering account, or nil in a non-decider's view (the key is kept). A stored answer always has one.
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "nullable_schema::<String>")]
     pub answerer: Option<String>,
     pub authority: DeskAuthority,
     pub request_id: String,

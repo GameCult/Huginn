@@ -107,7 +107,7 @@ impl Rig {
     }
 
     fn mirror(&self, name: &str) -> PathBuf {
-        Mirror::path_for(&mirrors_dir(self.root.path()), name)
+        Mirror::path_for(&mirrors_dir(self.root.path()), name).unwrap()
     }
 }
 
@@ -1202,4 +1202,40 @@ fn chat_purge_tombstones_survive_collection_rebuild() {
     assert_eq!(after.get("chat-purge:!r:s").map(String::as_str), Some("100..200,300..400"), "tombstone must survive rebuild");
     assert!(!after.contains_key("chat:!r:s"), "chat cursor is reset on rebuild");
     assert!(after.contains_key("Keep"), "forge cursor is rewritten after rebuild");
+}
+
+#[test]
+fn unsafe_repo_names_and_branch_names_are_refused() {
+    let root = tempfile::tempdir().unwrap();
+    for bad in ["", ".", "..", "-flag", "../escape", "/etc/passwd", "a/b", "a\\b", "a\0b", "a b"] {
+        assert!(git::validate_repo_name(bad).is_err(), "repo name {bad:?} must be refused");
+        assert!(Mirror::path_for(root.path(), bad).is_err(), "Mirror::path_for({bad:?}) must be refused");
+        let page = serde_json::json!([
+            { "name": bad, "default_branch": "main", "private": false, "archived": false, "mirror": false, "empty": false }
+        ]);
+        assert!(forge::indexable(&page).is_err(), "indexable must refuse {bad:?}");
+    }
+    for bad_branch in ["", "-v", "/main", "main/", "main.", "main.lock", "a..b", "a//b", "a/.b", "a@{0}", "a b", "a:b", "a~1", "a^1", "a?b", "a*b", "a[b", "a\\b"] {
+        assert!(git::validate_branch_name(bad_branch).is_err(), "branch {bad_branch:?} must be refused");
+        assert!(Mirror::new(root.path(), "Demo", bad_branch).is_err(), "Mirror::new({bad_branch:?}) must be refused");
+    }
+    assert!(git::validate_repo_name("CultLib.rs_2-test").is_ok());
+    assert!(git::validate_branch_name("release/v1.0-rc_1").is_ok());
+
+    // Hostile cursor key in Qdrant must be refused during retire without touching outside paths.
+    let keep = Remote::new();
+    keep.commit(&[("a.rs", b"a\n")], &[]);
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim.git");
+    std::fs::create_dir(&victim).unwrap();
+    let victim_key = victim.to_string_lossy().strip_suffix(".git").unwrap().to_owned();
+    let mut rig = Rig::new();
+    rig.converged(&mut FakeForge::of(&[("Keep", &keep)]));
+    let mut cursors = rig.index.cursors();
+    cursors.insert(victim_key.clone(), "deadbeef".into());
+    rig.index.set_cursors(&cursors).unwrap();
+    let (res, _) = rig.run(&mut FakeForge::of(&[("Keep", &keep)]));
+    let refreshed = res.unwrap();
+    assert!(refreshed.failed.contains(&victim_key), "hostile cursor key must fail retirement: {refreshed:?}");
+    assert!(victim.exists(), "outside victim directory must not be removed");
 }

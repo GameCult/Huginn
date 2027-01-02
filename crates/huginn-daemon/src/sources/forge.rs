@@ -65,13 +65,19 @@ pub(crate) fn shortfall(listed: usize, stated: Option<usize>) -> Option<String> 
 pub(crate) fn indexable(page: &Value) -> Result<Vec<SourceRepo>> {
     let repos = page.as_array().context("the forge's repo page is not a list")?;
     let flag = |repo: &Value, key: &str| repo[key].as_bool().unwrap_or(true);
-    Ok(repos
-        .iter()
-        .filter(|repo| !flag(repo, "private") && !flag(repo, "archived") && !flag(repo, "mirror") && !flag(repo, "empty"))
-        .filter_map(|repo| {
-            Some(SourceRepo { name: repo["name"].as_str()?.to_owned(), default_branch: repo["default_branch"].as_str()?.to_owned() })
-        })
-        .collect())
+    let mut out = Vec::new();
+    for repo in repos.iter().filter(|repo| {
+        !flag(repo, "private") && !flag(repo, "archived") && !flag(repo, "mirror") && !flag(repo, "empty")
+    }) {
+        let Some(name) = repo["name"].as_str() else { continue };
+        let Some(default_branch) = repo["default_branch"].as_str() else { continue };
+        super::git::validate_repo_name(name)
+            .with_context(|| format!("forge catalog returned unsafe repo name {name:?}"))?;
+        super::git::validate_branch_name(default_branch)
+            .with_context(|| format!("forge catalog returned unsafe default_branch {default_branch:?}"))?;
+        out.push(SourceRepo { name: name.to_owned(), default_branch: default_branch.to_owned() });
+    }
+    Ok(out)
 }
 
 impl Forge for HttpForge {

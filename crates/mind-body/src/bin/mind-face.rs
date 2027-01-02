@@ -465,9 +465,14 @@ fn parse_args_and_env(
     };
     let daily_cap = match daily_cap {
         Some(v) => Some(v),
-        None => lookup("MIND_CHAT_DAILY_CAP")
+        None => match lookup("MIND_CHAT_DAILY_CAP")
             .map(|v| parse_u32_flag("MIND_CHAT_DAILY_CAP", &v))
-            .transpose()?,
+            .transpose()?
+        {
+            Some(v) => Some(v),
+            None if mode == Mode::Mod => Some(DEFAULT_MOD_DAILY_CAP),
+            None => None,
+        },
     };
     let poll_s = match poll_s {
         Some(v) => v,
