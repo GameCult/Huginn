@@ -245,6 +245,7 @@ impl AgyChild for ScriptedChild {
         *self.closed.lock().unwrap() = true;
         if self.eof_on_close {
             self.current.push_back(ChildRead::Eof);
+            self.current.push_back(ChildRead::Exited(Some(0)));
         }
     }
 

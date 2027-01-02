@@ -743,7 +743,7 @@ pub fn stage_persona_forge_credentials(
         src.display()
     );
 
-    fs_perm::ensure_dir_no_symlink(agy_home)?;
+    fs_perm::create_dir_mode(agy_home, 0o700)?;
     fs_perm::create_dir_mode(&config_dir, 0o700)?;
     fs_perm::create_dir_mode(&gamecult_dir, 0o700)?;
     fs_perm::ensure_absent_or_regular(&token_path)?;
@@ -3716,13 +3716,14 @@ fn sanitize_spin_sig_summary(raw: &str) -> String {
             .split(|c: char| c == ':' || c.is_whitespace() || matches!(c, '{' | '[' | '"' | '\''))
             .next()
             .unwrap_or("");
-        let clean: String = name_part
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | ','))
-            .collect();
-        if clean.is_empty() {
+        if name_part.is_empty()
+            || !name_part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | ','))
+        {
             continue;
         }
+        let clean = name_part;
         if !out.is_empty() {
             if out.len() + 1 >= MAX_SPIN_SIG_SUMMARY_CHARS {
                 break;
