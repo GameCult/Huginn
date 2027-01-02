@@ -39,15 +39,32 @@ const POLL: Duration = Duration::from_millis(2);
 
 /// Maximum bytes per reliable UDP fragment sent by `HuginnClient`, matching
 /// `huginn-daemon`'s `serve::MAX_FRAGMENT_BYTES` so multi-KiB requests fragment
-/// cleanly under WireGuard's 1420-byte MTU instead of hitting `EMSGSIZE`.
+/// cleanly under WireGuard's 1420-byte MTU across both IPv4 (20-byte IP + 8-byte
+/// UDP + 36-byte RUDP + 6-byte `"schema"` = 70 bytes overhead -> 1270 B) and
+/// IPv6 (40-byte IP + 8-byte UDP + 36-byte RUDP + 6-byte `"schema"` = 90 bytes
+/// overhead -> 1290 B) without hitting `EMSGSIZE`.
 pub const MAX_FRAGMENT_BYTES: u32 = 1200;
 
+/// RUDP fixed header bytes (`RUDP_FIXED_HEADER_BYTES` in `cultnet-rs`, private there).
+const RUDP_FIXED_HEADER_BYTES: usize = 36;
+const SCHEMA_CHANNEL_BYTES: usize = "schema".len();
+const UDP_HEADER_BYTES: usize = 8;
+const IPV4_HEADER_BYTES: usize = 20;
+const IPV6_HEADER_BYTES: usize = 40;
+const WIREGUARD_MTU_BYTES: usize = 1420;
+
+const _: () = {
+    let fragment = MAX_FRAGMENT_BYTES as usize;
+    assert!(fragment + RUDP_FIXED_HEADER_BYTES + SCHEMA_CHANNEL_BYTES + UDP_HEADER_BYTES + IPV4_HEADER_BYTES <= WIREGUARD_MTU_BYTES);
+    assert!(fragment + RUDP_FIXED_HEADER_BYTES + SCHEMA_CHANNEL_BYTES + UDP_HEADER_BYTES + IPV6_HEADER_BYTES <= WIREGUARD_MTU_BYTES);
+};
+
 /// The largest encoded message one send carries: at most 65,507 bytes over IPv4
-/// (65,535 less the 8-byte UDP and 20-byte IP headers), less RUDP's 36-byte fixed
-/// header (`RUDP_FIXED_HEADER_BYTES` in `cultnet-rs`, private there) and the
-/// 6-byte `schema` channel id. Kept as the logical single-request cap while
-/// `connect` fragments on the wire at `MAX_FRAGMENT_BYTES`.
-pub const MAX_REQUEST_BYTES: usize = 65_507 - 36 - "schema".len();
+/// (65,535 less the 8-byte UDP and 20-byte IPv4 headers), less RUDP's 36-byte fixed
+/// header and the 6-byte `schema` channel id. Kept as the logical single-request
+/// cap while `connect` fragments every request on the wire at `MAX_FRAGMENT_BYTES`,
+/// keeping every datagram well below both IPv4/IPv6 UDP limits and WireGuard's MTU.
+pub const MAX_REQUEST_BYTES: usize = 65_507 - RUDP_FIXED_HEADER_BYTES - SCHEMA_CHANNEL_BYTES;
 
 /// Why a call produced no answer. `Unavailable` is the transport's failure and
 /// the only one worth retrying: the daemon could not be reached, went quiet
@@ -222,6 +239,9 @@ impl HuginnClient {
             if session.connected() {
                 return Ok(session);
             }
+            if let Some(reason) = session.disconnect_reason() {
+                bail!("the daemon refused the connection: {}", format_disconnect_reason(reason));
+            }
             if Instant::now() >= deadline {
                 bail!("no accept before the call's {:?} deadline", self.timeout);
             }
@@ -230,7 +250,8 @@ impl HuginnClient {
     }
 
     /// One message on the session and the next message back, before the call's
-    /// `deadline`.
+    /// `deadline`. Fails fast if the daemon disconnects the session rather than
+    /// waiting out the entire call timeout.
     fn ask(
         &self,
         session: &mut CultNetRudpSocketTransportConnection,
@@ -243,11 +264,28 @@ impl HuginnClient {
             if let Some(reply) = session.receive_schema_message_once()? {
                 return Ok(reply);
             }
+            if !session.connected() || session.disconnect_reason().is_some() {
+                let reason = session
+                    .disconnect_reason()
+                    .map(format_disconnect_reason)
+                    .unwrap_or_else(|| "no reason given".to_string());
+                bail!("the daemon disconnected before answering: {reason}");
+            }
             if Instant::now() >= deadline {
                 bail!("no answer before the call's {:?} deadline", self.timeout);
             }
             std::thread::sleep(POLL);
         }
+    }
+}
+
+fn format_disconnect_reason(reason: &[u8]) -> String {
+    let text = String::from_utf8_lossy(reason);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        "no reason given".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 

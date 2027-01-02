@@ -4611,6 +4611,66 @@ fn huginn_notify_face_and_face_notices_cli_round_trip() {
         assert_eq!(ran.code, 2, "{bad:?}: {} {}", ran.out, ran.err);
         assert!(ran.err.starts_with("InvalidInput: "), "{bad:?}: {}", ran.err);
     }
+
+    // Default generated IDs for `notify-face` and `escalate` carry a 16-char hex nonce
+    // and never collide across back-to-back calls.
+    let fn_a = at(server.addr, &["notify-face", "--text", "First default notice.", "--session", "s"], None);
+    let fn_b = at(server.addr, &["notify-face", "--text", "Second default notice.", "--session", "s"], None);
+    assert_eq!(fn_a.code, 0, "{} {}", fn_a.out, fn_a.err);
+    assert_eq!(fn_b.code, 0, "{} {}", fn_b.out, fn_b.err);
+    let fn_id_a = fn_a.out.split_whitespace().nth(1).expect("Queued <id>");
+    let fn_id_b = fn_b.out.split_whitespace().nth(1).expect("Queued <id>");
+    assert_ne!(fn_id_a, fn_id_b);
+    for id in [fn_id_a, fn_id_b] {
+        assert!(id.starts_with("fn-"), "{id}");
+        let parts: Vec<&str> = id.split('-').collect();
+        assert_eq!(parts.len(), 4, "expected fn-<ms>-<pid>-<nonce>: {id}");
+        assert_eq!(parts[3].len(), 16, "expected 64-bit hex nonce: {id}");
+        assert!(parts[3].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "{id}");
+    }
+
+    let esc_a = at(
+        persona_addr,
+        &[
+            "escalate",
+            "--campaign", CAMPAIGN,
+            "--repo", REPO,
+            "--item", "First default escalation.",
+            "--why-it-can-wait", "Can wait.",
+            "--session", "s",
+        ],
+        None,
+    );
+    let esc_b = at(
+        persona_addr,
+        &[
+            "escalate",
+            "--campaign", CAMPAIGN,
+            "--repo", REPO,
+            "--item", "Second default escalation.",
+            "--why-it-can-wait", "Can wait.",
+            "--session", "s",
+        ],
+        None,
+    );
+    assert_eq!(esc_a.code, 0, "{} {}", esc_a.out, esc_a.err);
+    assert_eq!(esc_b.code, 0, "{} {}", esc_b.out, esc_b.err);
+    let wrote_label = |out: &str| {
+        out.lines()
+            .find_map(|line| line.strip_prefix(&format!("wrote {CAMPAIGN}:follow_up:")))
+            .expect("wrote follow_up line")
+            .to_string()
+    };
+    let esc_id_a = wrote_label(&esc_a.out);
+    let esc_id_b = wrote_label(&esc_b.out);
+    assert_ne!(esc_id_a, esc_id_b);
+    for id in [&esc_id_a, &esc_id_b] {
+        assert!(id.starts_with("esc-"), "{id}");
+        let parts: Vec<&str> = id.split('-').collect();
+        assert_eq!(parts.len(), 4, "expected esc-<ms>-<pid>-<nonce>: {id}");
+        assert_eq!(parts[3].len(), 16, "expected 64-bit hex nonce: {id}");
+        assert!(parts[3].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "{id}");
+    }
 }
 
 #[test]

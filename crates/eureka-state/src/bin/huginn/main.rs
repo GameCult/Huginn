@@ -30,10 +30,15 @@ mod schema;
 mod trouble;
 
 use std::cell::{Cell, RefCell};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::process::ExitCode;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use cultnet_rs::{PROJECTION_DOCUMENT, Selection};
@@ -992,9 +997,7 @@ fn escalate(
         None => settings.client()?.instance().0.clone(),
     };
     let campaign = Slug(campaign);
-    let label = Label(label.unwrap_or_else(|| {
-        format!("esc-{}-{}", chrono::Utc::now().timestamp_millis(), std::process::id())
-    }));
+    let label = Label(label.unwrap_or_else(|| default_id("esc")));
     let repo = OrgRepo(repo);
     let item = Line(item);
     let why_it_can_wait = Line(why_it_can_wait);
@@ -1092,9 +1095,7 @@ fn notify_face(
             .map_err(|refusal| Trouble::invalid(format!("invalid --answers id: {refusal:?}")))?;
         parsed_answers.push(pref);
     }
-    let id = Label(id.unwrap_or_else(|| {
-        format!("fn-{}-{}", chrono::Utc::now().timestamp_millis(), std::process::id())
-    }));
+    let id = Label(id.unwrap_or_else(|| default_id("fn")));
     id.validate_label()
         .map_err(|refusal| Trouble::invalid(format!("invalid --id: {refusal:?}")))?;
     let provenance = PipelineProvenance {
@@ -1584,9 +1585,67 @@ pub(crate) fn unexpected(answer: &HuginnMindResponse) -> Trouble {
     Trouble::Internal(format!("the daemon answered with {name}, which this call did not ask for"))
 }
 
+/// Generates a collision-resistant default `Label` carrying a wall-clock
+/// timestamp, PID, and 64-bit random hex nonce so multi-host, PID-reuse, and
+/// clock-rollback calls do not collide. Always fits within `Label`'s 64-byte bound.
+fn default_id(prefix: &str) -> String {
+    default_id_at(prefix, chrono::Utc::now().timestamp_millis(), std::process::id())
+}
+
+fn default_id_at(prefix: &str, timestamp_ms: i64, pid: u32) -> String {
+    let nonce = random_nonce_u64();
+    format!("{prefix}-{timestamp_ms}-{pid}-{nonce:016x}")
+}
+
+fn random_nonce_u64() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Sha256::new();
+    #[cfg(unix)]
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        let mut os_bytes = [0_u8; 16];
+        if std::io::Read::read_exact(&mut file, &mut os_bytes).is_ok() {
+            hasher.update(os_bytes);
+        }
+    }
+    // Mix OS-seeded stdlib RandomState entropy, monotonic counter, PID, and
+    // nanosecond SystemTime so every call is unique across hosts, PIDs, and
+    // same-millisecond bursts even without /dev/urandom.
+    let mut s1 = RandomState::new().build_hasher();
+    s1.write_u64(seq);
+    let mut s2 = RandomState::new().build_hasher();
+    s2.write_u32(std::process::id());
+    hasher.update(s1.finish().to_le_bytes());
+    hasher.update(s2.finish().to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    hasher.update(nanos.to_le_bytes());
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest[..8].try_into().expect("SHA-256 is 32 bytes"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_ids_are_distinct_valid_labels_with_hex_nonce() {
+        use std::collections::BTreeSet;
+        let mut seen = BTreeSet::new();
+        for prefix in ["esc", "fn"] {
+            for _ in 0..64 {
+                // Pin identical timestamp and PID to prove randomness prevents collisions.
+                let id = default_id_at(prefix, 1_800_000_000_000, 4242);
+                assert!(id.starts_with(&format!("{prefix}-1800000000000-4242-")), "{id}");
+                let suffix = id.rsplit('-').next().unwrap();
+                assert_eq!(suffix.len(), 16, "64-bit hex nonce: {id}");
+                assert!(suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "{id}");
+                Label(id.clone()).validate_label().unwrap_or_else(|e| panic!("invalid label {id}: {e:?}"));
+                assert!(seen.insert(id), "collision detected");
+            }
+        }
+    }
 
     #[test]
     fn cli_parses_persona_intention_retire_drop_and_prune() {

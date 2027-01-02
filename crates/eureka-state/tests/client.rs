@@ -555,3 +555,94 @@ fn the_limit_is_the_largest_message_the_transport_sends() {
     session.send_schema_message(&message_of_size(MAX_REQUEST_BYTES)).expect("the limit is carried");
     assert!(session.send_schema_message(&message_of_size(MAX_REQUEST_BYTES + 1)).is_err(), "one byte more is sent");
 }
+
+/// If the daemon actively disconnects the session after accepting the request,
+/// `HuginnClient::ask` fails fast instead of waiting out its full call deadline.
+#[test]
+fn a_server_disconnect_fails_ask_fast_without_waiting_for_deadline() {
+    use cultnet_rs::CultNetRudpServerEvent;
+    use huginn_daemon::serve::bind;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let mut hub = bind("127.0.0.1:0".parse().unwrap(), "disconnect-script").unwrap();
+    let addr = hub.local_addr().unwrap();
+    let stopping = Arc::new(AtomicBool::new(false));
+    let loop_stopping = Arc::clone(&stopping);
+    let server = std::thread::spawn(move || {
+        while !loop_stopping.load(Ordering::Relaxed) {
+            let _ = hub.poll_resends();
+            while let Ok(Some(event)) = hub.receive_event_once() {
+                if let CultNetRudpServerEvent::Frame { session, .. } = event {
+                    let _ = hub.disconnect(&session, b"server-refused".to_vec());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+
+    let started = Instant::now();
+    let error = HuginnClient::new(addr, slug(INSTANCE), Duration::from_secs(15))
+        .call(HuginnMindRequest::Whoami)
+        .unwrap_err();
+    let elapsed = started.elapsed();
+
+    stopping.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "client stalled for {elapsed:?} instead of failing fast on server disconnect"
+    );
+    let (endpoint, detail) = unavailable(error);
+    assert_eq!(endpoint, addr);
+    assert!(
+        detail.contains("disconnected") && detail.contains("server-refused"),
+        "expected disconnect reason in error detail, got: {detail}"
+    );
+}
+
+/// `HuginnClient` fragments requests at `MAX_FRAGMENT_BYTES` (1200 B) so a
+/// request right at `MAX_REQUEST_BYTES` crosses both IPv4 and IPv6 sockets
+/// without exceeding UDP datagram limits.
+#[test]
+fn max_request_bytes_fragments_cleanly_over_ipv4_and_ipv6() {
+    use cultnet_rs::CultNetRudpServerEvent;
+    use huginn_daemon::serve::bind;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let fits = largest_request_that_fits();
+    let reply = admitted_answer();
+
+    let run_on = |bind_addr: SocketAddr| {
+        let mut hub = bind(bind_addr, "ipv-frag-test").unwrap();
+        let addr = hub.local_addr().unwrap();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let loop_stopping = Arc::clone(&stopping);
+        let reply = reply.clone();
+        let server = std::thread::spawn(move || {
+            while !loop_stopping.load(Ordering::Relaxed) {
+                let _ = hub.poll_resends();
+                while let Ok(Some(event)) = hub.receive_event_once() {
+                    if let CultNetRudpServerEvent::Frame { session, .. } = event {
+                        hub.send_schema_message(&session, &reply).unwrap();
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let outcome = HuginnClient::new(addr, slug(INSTANCE), Duration::from_secs(10)).call(fits.clone());
+        stopping.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        assert!(
+            matches!(outcome, Ok(HuginnMindResponse::Admit(PipelineAdmissionOutcome::AlreadyAdmitted { .. }))),
+            "{bind_addr}: {outcome:?}"
+        );
+    };
+
+    run_on("127.0.0.1:0".parse().unwrap());
+    if UdpSocket::bind("[::1]:0").is_ok() {
+        run_on("[::1]:0".parse().unwrap());
+    }
+}
