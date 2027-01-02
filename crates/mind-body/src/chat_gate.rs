@@ -265,6 +265,9 @@ pub struct Engine<C: Chat> {
     gapped_notice_rooms: BTreeSet<String>,
     host_owns_ack: bool,
     turn_inbox: Option<TurnInbox>,
+    in_flight_says: BTreeMap<String, u32>,
+    in_flight_mod_actions: BTreeMap<String, u32>,
+    in_flight_request_ids: BTreeSet<String>,
 }
 
 impl<C: Chat> Engine<C> {
@@ -317,6 +320,9 @@ impl<C: Chat> Engine<C> {
             gapped_notice_rooms: BTreeSet::new(),
             host_owns_ack: false,
             turn_inbox: None,
+            in_flight_says: BTreeMap::new(),
+            in_flight_mod_actions: BTreeMap::new(),
+            in_flight_request_ids: BTreeSet::new(),
         })
     }
 
@@ -658,27 +664,70 @@ impl<C: Chat> Engine<C> {
 
     /// Executes one gate request against the mouth and updates state atomically.
     pub fn handle(&mut self, request: Request, now_ms: u64) -> Result<Answer> {
-        let plan = self.prepare_request(request, now_ms)?;
+        let (plan, reservation) = self.prepare_request(request, now_ms)?;
         if let GateIoPlan::Done(answer) = plan {
+            self.release_reservation(reservation);
             return Ok(answer);
         }
         let chat = Arc::clone(&self.chat_link);
-        let io_res = execute_gate_io(&chat, plan)?;
-        self.commit_io_result(io_res)
+        let io_res = execute_gate_io(&chat, plan);
+        self.release_reservation(reservation);
+        self.commit_io_result(io_res?)
     }
 
-    fn prepare_request(&mut self, request: Request, now_ms: u64) -> Result<GateIoPlan> {
+    fn reserve_say(&mut self, day: String, req_id: Option<String>) -> InFlightReservation {
+        *self.in_flight_says.entry(day.clone()).or_insert(0) += 1;
+        if let Some(ref id) = req_id {
+            self.in_flight_request_ids.insert(id.clone());
+        }
+        InFlightReservation { say_day: Some(day), mod_day: None, req_id }
+    }
+
+    fn reserve_mod(&mut self, day: String) -> InFlightReservation {
+        *self.in_flight_mod_actions.entry(day.clone()).or_insert(0) += 1;
+        InFlightReservation { say_day: None, mod_day: Some(day), req_id: None }
+    }
+
+    fn release_reservation(&mut self, reservation: InFlightReservation) {
+        if let Some(day) = reservation.say_day
+            && let Some(count) = self.in_flight_says.get_mut(&day)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.in_flight_says.remove(&day);
+            }
+        }
+        if let Some(day) = reservation.mod_day
+            && let Some(count) = self.in_flight_mod_actions.get_mut(&day)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.in_flight_mod_actions.remove(&day);
+            }
+        }
+        if let Some(req_id) = reservation.req_id {
+            self.in_flight_request_ids.remove(&req_id);
+        }
+    }
+
+    fn prepare_request(&mut self, request: Request, now_ms: u64) -> Result<(GateIoPlan, InFlightReservation)> {
         match request {
-            Request::Pending { ack } => Ok(self.prepare_pending(ack)),
-            Request::Tail { room } => Ok(self.prepare_tail(room)),
+            Request::Pending { ack } => Ok((self.prepare_pending(ack), InFlightReservation::default())),
+            Request::Tail { room } => Ok((self.prepare_tail(room), InFlightReservation::default())),
             Request::Say { room, text, resend, pose } => self.prepare_say(room, text, resend, pose, now_ms),
-            Request::Ack { through } => Ok(self.prepare_ack(through)),
-            Request::MarkRead { room, event, at_unix_ms } => Ok(self.prepare_mark_read(room, event, at_unix_ms)),
+            Request::Ack { through } => Ok((self.prepare_ack(through), InFlightReservation::default())),
+            Request::MarkRead { room, event, at_unix_ms } => {
+                Ok((self.prepare_mark_read(room, event, at_unix_ms), InFlightReservation::default()))
+            }
             Request::OpenDirect { user, text, pose } => self.prepare_open_direct(user, text, pose, now_ms),
             Request::Redact { room, event, reason } => self.prepare_redact(room, event, reason, now_ms),
             Request::Kick { room, user, reason } => self.prepare_kick(room, user, reason, now_ms),
-            Request::PollInbox { conversation_id } => Ok(GateIoPlan::Done(self.poll_inbox(conversation_id)?)),
-            Request::Status {} => Ok(GateIoPlan::Done(Answer::ok(self.render_status(now_ms)))),
+            Request::PollInbox { conversation_id } => {
+                Ok((GateIoPlan::Done(self.poll_inbox(conversation_id)?), InFlightReservation::default()))
+            }
+            Request::Status {} => {
+                Ok((GateIoPlan::Done(Answer::ok(self.render_status(now_ms))), InFlightReservation::default()))
+            }
         }
     }
 
@@ -906,21 +955,21 @@ impl<C: Chat> Engine<C> {
         Ok(Answer::ok(lines.join("\n")))
     }
 
-    fn prepare_say(&mut self, room_arg: String, text: Option<String>, resend: Option<String>, pose: Option<String>, now_ms: u64) -> Result<GateIoPlan> {
+    fn prepare_say(&mut self, room_arg: String, text: Option<String>, resend: Option<String>, pose: Option<String>, now_ms: u64) -> Result<(GateIoPlan, InFlightReservation)> {
         let room_arg = room_arg.trim().to_string();
         if room_arg.is_empty() {
-            return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --room must not be blank")));
+            return Ok((GateIoPlan::Done(Answer::invalid("InvalidInput: --room must not be blank")), InFlightReservation::default()));
         }
         if text.is_some() == resend.is_some() {
-            return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: pass exactly one of --text or --resend")));
+            return Ok((GateIoPlan::Done(Answer::invalid("InvalidInput: pass exactly one of --text or --resend")), InFlightReservation::default()));
         }
         if resend.is_some() && pose.is_some() {
-            return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --pose cannot be combined with --resend")));
+            return Ok((GateIoPlan::Done(Answer::invalid("InvalidInput: --pose cannot be combined with --resend")), InFlightReservation::default()));
         }
         let normalized_pose = match pose {
             Some(raw) => match normalize_pose(&raw) {
                 Some(slug) => Some(slug),
-                None => return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --pose must be a lowercase pose slug (e.g. happy, thinking, hood-smug)"))),
+                None => return Ok((GateIoPlan::Done(Answer::invalid("InvalidInput: --pose must be a lowercase pose slug (e.g. happy, thinking, hood-smug)")), InFlightReservation::default())),
             },
             None => None,
         };
@@ -928,28 +977,45 @@ impl<C: Chat> Engine<C> {
         let room_key = self.canonical_room(&room_arg);
         let is_resend = resend.is_some();
         let send_request = if let Some(resend_id) = resend {
+            if self.in_flight_request_ids.contains(&resend_id) {
+                return Ok((
+                    GateIoPlan::Done(Answer::refused(format!(
+                        "Refused room_unsettled: pending send {resend_id} is already in flight for {room_arg}"
+                    ))),
+                    InFlightReservation::default(),
+                ));
+            }
             let pending = match self.state.rooms.get(&room_key).and_then(|r| r.pending_send.clone()) {
                 Some(pending) => pending,
                 None => {
-                    return Ok(GateIoPlan::Done(Answer::refused(format!(
-                        "Refused ResendUnknown: no unsettled pending send for {room_arg}"
-                    ))));
+                    return Ok((
+                        GateIoPlan::Done(Answer::refused(format!(
+                            "Refused ResendUnknown: no unsettled pending send for {room_arg}"
+                        ))),
+                        InFlightReservation::default(),
+                    ));
                 }
             };
             if pending.request_id != resend_id {
-                return Ok(GateIoPlan::Done(Answer::refused(format!(
-                    "Refused ResendUnknown: unsettled pending send is {} not {resend_id}",
-                    pending.request_id
-                ))));
+                return Ok((
+                    GateIoPlan::Done(Answer::refused(format!(
+                        "Refused ResendUnknown: unsettled pending send is {} not {resend_id}",
+                        pending.request_id
+                    ))),
+                    InFlightReservation::default(),
+                ));
             }
             if now_ms.saturating_sub(pending.started_unix_ms) >= UNSETTLED_WINDOW_MS {
                 if let Some(room) = self.state.rooms.get_mut(&room_key) {
                     room.pending_send = None;
                 }
                 write_state_atomic(&self.state_path, &self.state)?;
-                return Ok(GateIoPlan::Done(Answer::refused(format!(
-                    "Refused ResendUnknown: pending send {resend_id} exceeded {UNSETTLED_WINDOW_S}s window"
-                ))));
+                return Ok((
+                    GateIoPlan::Done(Answer::refused(format!(
+                        "Refused ResendUnknown: pending send {resend_id} exceeded {UNSETTLED_WINDOW_S}s window"
+                    ))),
+                    InFlightReservation::default(),
+                ));
             }
             ChatSendRequest {
                 request_id: pending.request_id,
@@ -963,14 +1029,26 @@ impl<C: Chat> Engine<C> {
         } else {
             let text = text.unwrap_or_default();
             if text.trim().is_empty() {
-                return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --text must not be blank")));
+                return Ok((GateIoPlan::Done(Answer::invalid("InvalidInput: --text must not be blank")), InFlightReservation::default()));
             }
             if let Some(existing) = self.state.rooms.get(&room_key).and_then(|r| r.pending_send.clone()) {
+                if self.in_flight_request_ids.contains(&existing.request_id) {
+                    return Ok((
+                        GateIoPlan::Done(Answer::refused(format!(
+                            "Refused room_unsettled: pending send {} is already in flight for {room_arg}",
+                            existing.request_id
+                        ))),
+                        InFlightReservation::default(),
+                    ));
+                }
                 if now_ms.saturating_sub(existing.started_unix_ms) < UNSETTLED_WINDOW_MS {
-                    return Ok(GateIoPlan::Done(Answer::refused(format!(
-                        "Refused room_unsettled: pending send {} is unsettled for {room_arg}; retry with --resend {}",
-                        existing.request_id, existing.request_id
-                    ))));
+                    return Ok((
+                        GateIoPlan::Done(Answer::refused(format!(
+                            "Refused room_unsettled: pending send {} is unsettled for {room_arg}; retry with --resend {}",
+                            existing.request_id, existing.request_id
+                        ))),
+                        InFlightReservation::default(),
+                    ));
                 }
                 if let Some(room) = self.state.rooms.get_mut(&room_key) {
                     room.pending_send = None;
@@ -979,7 +1057,7 @@ impl<C: Chat> Engine<C> {
             }
 
             if let Some(refused) = self.check_daily_cap(now_ms) {
-                return Ok(GateIoPlan::Done(refused));
+                return Ok((GateIoPlan::Done(refused), InFlightReservation::default()));
             }
 
             let is_mod_audit = self.config.mod_audit_room.as_deref() == Some(room_key.as_str());
@@ -988,9 +1066,12 @@ impl<C: Chat> Engine<C> {
                 if let Some(room) = self.state.rooms.get(&room_key) {
                     let run = trailing_mind_run(room, &room_key, &self.config.own_sender, &minds, now_ms);
                     if run >= MIND_RUN_BACKSTOP {
-                        return Ok(GateIoPlan::Done(Answer::refused(format!(
-                            "Refused mind_run_backstop: {run} consecutive Mind lines in {room_arg} within {EXCHANGE_MINUTES}m"
-                        ))));
+                        return Ok((
+                            GateIoPlan::Done(Answer::refused(format!(
+                                "Refused mind_run_backstop: {run} consecutive Mind lines in {room_arg} within {EXCHANGE_MINUTES}m"
+                            ))),
+                            InFlightReservation::default(),
+                        ));
                     }
                 }
             }
@@ -1024,7 +1105,8 @@ impl<C: Chat> Engine<C> {
             }
         };
 
-        Ok(GateIoPlan::Say { room_key, is_resend, request: send_request, now_ms })
+        let reservation = self.reserve_say(utc_day(now_ms), Some(send_request.request_id.clone()));
+        Ok((GateIoPlan::Say { room_key, is_resend, request: send_request, now_ms }, reservation))
     }
 
     fn commit_say(
@@ -1040,7 +1122,8 @@ impl<C: Chat> Engine<C> {
                 (_, Some(refusal)) => self.settle_send_refusal(room_key, req_id, is_resend, refusal, &receipt.newer),
                 (Some(event_id), None) => {
                     let room = self.state.rooms.entry(room_key.to_string()).or_default();
-                    if room.pending_send.as_ref().is_some_and(|p| p.request_id == req_id) {
+                    let settled_pending = room.pending_send.as_ref().is_some_and(|p| p.request_id == req_id);
+                    if settled_pending {
                         room.pending_send = None;
                     }
                     record_line(
@@ -1053,7 +1136,9 @@ impl<C: Chat> Engine<C> {
                         },
                         false,
                     );
-                    self.increment_daily_says(now_ms);
+                    if settled_pending {
+                        self.increment_daily_says(now_ms);
+                    }
                     write_state_atomic(&self.state_path, &self.state)?;
                     Ok(Answer::ok(format!("Posted {event_id} request_id={req_id}")))
                 }
@@ -1334,20 +1419,20 @@ impl<C: Chat> Engine<C> {
         GateIoPlan::MarkRead { room, event, read }
     }
 
-    fn prepare_open_direct(&mut self, user: String, text: String, pose: Option<String>, now_ms: u64) -> Result<GateIoPlan> {
+    fn prepare_open_direct(&mut self, user: String, text: String, pose: Option<String>, now_ms: u64) -> Result<(GateIoPlan, InFlightReservation)> {
         let user = user.trim().to_string();
         if user.is_empty() || text.trim().is_empty() {
-            return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --user and --text must not be blank")));
+            return Ok((GateIoPlan::Done(Answer::invalid("InvalidInput: --user and --text must not be blank")), InFlightReservation::default()));
         }
         let normalized_pose = match pose {
             Some(raw) => match normalize_pose(&raw) {
                 Some(slug) => Some(slug),
-                None => return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --pose must be a lowercase pose slug (e.g. happy, thinking, hood-smug)"))),
+                None => return Ok((GateIoPlan::Done(Answer::invalid("InvalidInput: --pose must be a lowercase pose slug (e.g. happy, thinking, hood-smug)")), InFlightReservation::default())),
             },
             None => None,
         };
         if let Some(refused) = self.check_daily_cap(now_ms) {
-            return Ok(GateIoPlan::Done(refused));
+            return Ok((GateIoPlan::Done(refused), InFlightReservation::default()));
         }
         let request_id = format!("od-{now_ms}-{}", self.state.next_send_seq);
         self.state.next_send_seq += 1;
@@ -1360,7 +1445,8 @@ impl<C: Chat> Engine<C> {
             text,
             pose: normalized_pose,
         };
-        Ok(GateIoPlan::OpenDirect { request, now_ms })
+        let reservation = self.reserve_say(utc_day(now_ms), None);
+        Ok((GateIoPlan::OpenDirect { request, now_ms }, reservation))
     }
 
     fn commit_open_direct(&mut self, now_ms: u64, res: Result<ChatOpenDirectReceipt>) -> Result<Answer> {
@@ -1399,23 +1485,23 @@ impl<C: Chat> Engine<C> {
             || self.config.minds.iter().any(|u| u == user)
     }
 
-    fn prepare_redact(&mut self, room: String, event: String, reason: String, now_ms: u64) -> Result<GateIoPlan> {
+    fn prepare_redact(&mut self, room: String, event: String, reason: String, now_ms: u64) -> Result<(GateIoPlan, InFlightReservation)> {
         let room = room.trim().to_string();
         let event = event.trim().to_string();
         if room.is_empty() {
-            return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --room must not be blank")));
+            return Ok((GateIoPlan::Done(Answer::invalid("InvalidInput: --room must not be blank")), InFlightReservation::default()));
         }
         if !event_id_shape(&event) {
-            return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --event must be a valid Matrix event id ($...)")));
+            return Ok((GateIoPlan::Done(Answer::invalid("InvalidInput: --event must be a valid Matrix event id ($...)")), InFlightReservation::default()));
         }
         let reason = match validate_mod_reason(reason) {
             Ok(reason) => reason,
-            Err(invalid) => return Ok(GateIoPlan::Done(invalid)),
+            Err(invalid) => return Ok((GateIoPlan::Done(invalid), InFlightReservation::default())),
         };
 
         let room_key = self.canonical_room(&room);
         if !self.is_allowed_mod_room(&room_key) {
-            return Ok(GateIoPlan::Done(Answer::refused("Refused RoomNotAllowed")));
+            return Ok((GateIoPlan::Done(Answer::refused("Refused RoomNotAllowed")), InFlightReservation::default()));
         }
         let known_sender = self.state.rooms.get(&room_key).and_then(|r| {
             r.lines
@@ -1432,15 +1518,15 @@ impl<C: Chat> Engine<C> {
         });
         match known_sender {
             Some(sender) if self.is_protected_user(sender) => {
-                return Ok(GateIoPlan::Done(Answer::refused("Refused ProtectedUser")));
+                return Ok((GateIoPlan::Done(Answer::refused("Refused ProtectedUser")), InFlightReservation::default()));
             }
             None => {
-                return Ok(GateIoPlan::Done(Answer::refused("Refused EventAuthorUnknown")));
+                return Ok((GateIoPlan::Done(Answer::refused("Refused EventAuthorUnknown")), InFlightReservation::default()));
             }
             Some(_) => {}
         }
         if let Some(refused) = self.check_daily_mod_cap(now_ms) {
-            return Ok(GateIoPlan::Done(refused));
+            return Ok((GateIoPlan::Done(refused), InFlightReservation::default()));
         }
 
         let request_id = format!("rd-{now_ms}-{}", self.state.next_send_seq);
@@ -1454,7 +1540,8 @@ impl<C: Chat> Engine<C> {
             event_id: event,
             reason,
         };
-        Ok(GateIoPlan::Redact { request, now_ms })
+        let reservation = self.reserve_mod(utc_day(now_ms));
+        Ok((GateIoPlan::Redact { request, now_ms }, reservation))
     }
 
     fn commit_redact(&mut self, now_ms: u64, res: Result<ChatRedactReceipt>) -> Result<Answer> {
@@ -1483,29 +1570,29 @@ impl<C: Chat> Engine<C> {
         }
     }
 
-    fn prepare_kick(&mut self, room: String, user: String, reason: String, now_ms: u64) -> Result<GateIoPlan> {
+    fn prepare_kick(&mut self, room: String, user: String, reason: String, now_ms: u64) -> Result<(GateIoPlan, InFlightReservation)> {
         let room = room.trim().to_string();
         let user = user.trim().to_string();
         if room.is_empty() {
-            return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --room must not be blank")));
+            return Ok((GateIoPlan::Done(Answer::invalid("InvalidInput: --room must not be blank")), InFlightReservation::default()));
         }
         if !matrix_user_id(&user) {
-            return Ok(GateIoPlan::Done(Answer::invalid("InvalidInput: --user must be a valid Matrix user id (@localpart:server)")));
+            return Ok((GateIoPlan::Done(Answer::invalid("InvalidInput: --user must be a valid Matrix user id (@localpart:server)")), InFlightReservation::default()));
         }
         let reason = match validate_mod_reason(reason) {
             Ok(reason) => reason,
-            Err(invalid) => return Ok(GateIoPlan::Done(invalid)),
+            Err(invalid) => return Ok((GateIoPlan::Done(invalid), InFlightReservation::default())),
         };
 
         let room_key = self.canonical_room(&room);
         if !self.is_allowed_mod_room(&room_key) {
-            return Ok(GateIoPlan::Done(Answer::refused("Refused RoomNotAllowed")));
+            return Ok((GateIoPlan::Done(Answer::refused("Refused RoomNotAllowed")), InFlightReservation::default()));
         }
         if self.is_protected_user(&user) {
-            return Ok(GateIoPlan::Done(Answer::refused("Refused ProtectedUser")));
+            return Ok((GateIoPlan::Done(Answer::refused("Refused ProtectedUser")), InFlightReservation::default()));
         }
         if let Some(refused) = self.check_daily_mod_cap(now_ms) {
-            return Ok(GateIoPlan::Done(refused));
+            return Ok((GateIoPlan::Done(refused), InFlightReservation::default()));
         }
 
         let request_id = format!("kk-{now_ms}-{}", self.state.next_send_seq);
@@ -1519,7 +1606,8 @@ impl<C: Chat> Engine<C> {
             user_id: user.clone(),
             reason,
         };
-        Ok(GateIoPlan::Kick { user, request, now_ms })
+        let reservation = self.reserve_mod(utc_day(now_ms));
+        Ok((GateIoPlan::Kick { user, request, now_ms }, reservation))
     }
 
     fn commit_kick(&mut self, user: &str, now_ms: u64, res: Result<ChatKickReceipt>) -> Result<Answer> {
@@ -1546,7 +1634,9 @@ impl<C: Chat> Engine<C> {
     fn check_daily_cap(&self, now_ms: u64) -> Option<Answer> {
         let cap = self.config.daily_cap?;
         let today = utc_day(now_ms);
-        let used = if self.state.daily_says.utc_day == today { self.state.daily_says.count } else { 0 };
+        let committed = if self.state.daily_says.utc_day == today { self.state.daily_says.count } else { 0 };
+        let in_flight = self.in_flight_says.get(&today).copied().unwrap_or(0);
+        let used = committed.saturating_add(in_flight);
         (used >= cap).then(|| Answer::refused(format!("Refused daily_cap: {used}/{cap} outbound sends on {today}")))
     }
 
@@ -1562,11 +1652,13 @@ impl<C: Chat> Engine<C> {
     fn check_daily_mod_cap(&self, now_ms: u64) -> Option<Answer> {
         let cap = self.config.daily_mod_cap?;
         let today = utc_day(now_ms);
-        let used = if self.state.daily_mod_actions.utc_day == today {
+        let committed = if self.state.daily_mod_actions.utc_day == today {
             self.state.daily_mod_actions.count
         } else {
             0
         };
+        let in_flight = self.in_flight_mod_actions.get(&today).copied().unwrap_or(0);
+        let used = committed.saturating_add(in_flight);
         (used >= cap).then(|| Answer::refused("Refused DailyLimit"))
     }
 
@@ -1838,28 +1930,58 @@ pub(crate) fn ack_through_shared<C: Chat>(engine: &Arc<Mutex<Engine<C>>>, throug
     Ok(())
 }
 
+#[derive(Default)]
+struct InFlightReservation {
+    say_day: Option<String>,
+    mod_day: Option<String>,
+    req_id: Option<String>,
+}
+
+struct ReservationGuard<'a, C: Chat> {
+    engine: &'a Arc<Mutex<Engine<C>>>,
+    reservation: Option<InFlightReservation>,
+}
+
+impl<C: Chat> Drop for ReservationGuard<'_, C> {
+    fn drop(&mut self) {
+        if let Some(reservation) = self.reservation.take()
+            && let Ok(mut guard) = self.engine.lock()
+        {
+            guard.release_reservation(reservation);
+        }
+    }
+}
+
 /// Executes one gate request over a shared `Arc<Mutex<Engine<C>>>`, dropping the
-/// `Engine` mutex across any blocking `Chat` (RUDP) I/O.
+/// `Engine` mutex across any blocking `Chat` (RUDP) I/O while holding any
+/// reserved daily-cap slot or in-flight `pending_send` request id until commit
+/// or drop.
 pub(crate) fn handle_shared<C: Chat>(
     engine: &Arc<Mutex<Engine<C>>>,
     request: Request,
     now_ms: u64,
 ) -> Result<Answer> {
-    let (plan, chat) = {
+    let (plan, reservation, chat) = {
         let mut guard = engine
             .lock()
             .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-        let plan = guard.prepare_request(request, now_ms)?;
+        let (plan, reservation) = guard.prepare_request(request, now_ms)?;
         if let GateIoPlan::Done(answer) = plan {
+            guard.release_reservation(reservation);
             return Ok(answer);
         }
-        (plan, Arc::clone(&guard.chat_link))
+        (plan, reservation, Arc::clone(&guard.chat_link))
     };
+    let mut res_guard = ReservationGuard { engine, reservation: Some(reservation) };
     let io_res = execute_gate_io(&chat, plan)?;
     let mut guard = engine
         .lock()
         .map_err(|_| anyhow!("chat gate engine lock poisoned"))?;
-    guard.commit_io_result(io_res)
+    let answer = guard.commit_io_result(io_res);
+    if let Some(reservation) = res_guard.reservation.take() {
+        guard.release_reservation(reservation);
+    }
+    answer
 }
 
 /// Bound `0600` Unix gate socket ready to accept client requests.
@@ -6168,5 +6290,251 @@ mod tests {
         let capped = engine2.fetch_pending().unwrap();
         assert_eq!(engine2.chat().calls.lock().unwrap().len(), FETCH_PENDING_MAX_PAGES);
         assert_eq!(capped.deliveries.len(), FETCH_PENDING_MAX_PAGES * 2);
+    }
+
+    #[test]
+    fn concurrent_say_and_mod_actions_obey_daily_caps_without_toctou() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct BlockingCapChat {
+            send_entered: Mutex<Option<mpsc::Sender<()>>>,
+            send_release: Mutex<mpsc::Receiver<()>>,
+            kick_entered: Mutex<Option<mpsc::Sender<()>>>,
+            kick_release: Mutex<mpsc::Receiver<()>>,
+            sent_count: std::sync::atomic::AtomicUsize,
+            kick_count: std::sync::atomic::AtomicUsize,
+        }
+
+        impl Chat for BlockingCapChat {
+            fn pending(&self, _after_seq: u64) -> Result<ChatPending> {
+                Ok(ChatPending { persona: "nibu".into(), deliveries: vec![], tail: None, tail_gaps: vec![] })
+            }
+            fn send(&self, request: &ChatSendRequest) -> Result<ChatSendReceipt> {
+                self.sent_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(tx) = self.send_entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = self.send_release.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                Ok(ChatSendReceipt {
+                    request_id: request.request_id.clone(),
+                    event_id: Some(format!("$ev-{}", request.request_id)),
+                    refusal: None,
+                    newer: vec![],
+                })
+            }
+            fn open_direct(&self, _request: &ChatOpenDirectRequest) -> Result<ChatOpenDirectReceipt> {
+                anyhow::bail!("unused")
+            }
+            fn fetch(&self, _request: &ChatFetchRequest) -> Result<ChatFetchReceipt> {
+                anyhow::bail!("unused")
+            }
+            fn redact(&self, _request: &ChatRedactRequest) -> Result<ChatRedactReceipt> {
+                anyhow::bail!("unused")
+            }
+            fn kick(&self, request: &ChatKickRequest) -> Result<ChatKickReceipt> {
+                self.kick_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(tx) = self.kick_entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = self.kick_release.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                Ok(ChatKickReceipt {
+                    request_id: request.request_id.clone(),
+                    outcome: KickOutcome::Kicked,
+                    room_id: Some("!general:gamecult.org".into()),
+                    audit_event_id: Some("$audit-kick".into()),
+                })
+            }
+            fn ack(&self, _through_seq: u64) -> Result<()> { Ok(()) }
+            fn read(&self, _read: &ChatRead) -> Result<()> { Ok(()) }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_280_000_000_u64;
+        let (send_entered_tx, send_entered_rx) = mpsc::channel();
+        let (send_release_tx, send_release_rx) = mpsc::channel();
+        let (kick_entered_tx, kick_entered_rx) = mpsc::channel();
+        let (kick_release_tx, kick_release_rx) = mpsc::channel();
+        let chat = BlockingCapChat {
+            send_entered: Mutex::new(Some(send_entered_tx)),
+            send_release: Mutex::new(send_release_rx),
+            kick_entered: Mutex::new(Some(kick_entered_tx)),
+            kick_release: Mutex::new(kick_release_rx),
+            sent_count: std::sync::atomic::AtomicUsize::new(0),
+            kick_count: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let mut config = cfg(dir.path(), Some(1));
+        config.mod_rooms = vec!["#general:gamecult.org".into()];
+        config.daily_mod_cap = Some(1);
+        let engine = Arc::new(Mutex::new(Engine::open(config, chat, t0).unwrap()));
+
+        // 1. Concurrent cross-room Say under daily_cap=1 must allow exactly 1 send.
+        let e1 = Arc::clone(&engine);
+        let t_say = std::thread::spawn(move || {
+            handle_shared(
+                &e1,
+                Request::Say {
+                    room: "#room-a:gamecult.org".into(),
+                    text: Some("first".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 10,
+            )
+        });
+        send_entered_rx.recv_timeout(Duration::from_secs(2)).expect("first Say did not enter Chat::send");
+
+        let second_say = handle_shared(
+            &engine,
+            Request::Say {
+                room: "#room-b:gamecult.org".into(),
+                text: Some("second".into()),
+                resend: None,
+                pose: None,
+            },
+            t0 + 20,
+        )
+        .unwrap();
+        assert_eq!(second_say.exit, 1, "second concurrent Say must be refused: {}", second_say.stdout);
+        assert!(second_say.stdout.contains("Refused daily_cap"), "{}", second_say.stdout);
+
+        let _ = send_release_tx.send(());
+        let first_say = t_say.join().unwrap().unwrap();
+        assert_eq!(first_say.exit, 0, "{}", first_say.stdout);
+        assert_eq!(engine.lock().unwrap().chat().sent_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(engine.lock().unwrap().state.daily_says.count, 1);
+
+        // 2. Concurrent Kick under daily_mod_cap=1 must allow exactly 1 mod action.
+        let e2 = Arc::clone(&engine);
+        let t_kick = std::thread::spawn(move || {
+            handle_shared(
+                &e2,
+                Request::Kick {
+                    room: "#general:gamecult.org".into(),
+                    user: "@spammer1:example.org".into(),
+                    reason: "flooding".into(),
+                },
+                t0 + 30,
+            )
+        });
+        kick_entered_rx.recv_timeout(Duration::from_secs(2)).expect("first Kick did not enter Chat::kick");
+
+        let second_kick = handle_shared(
+            &engine,
+            Request::Kick {
+                room: "#general:gamecult.org".into(),
+                user: "@spammer2:example.org".into(),
+                reason: "flooding".into(),
+            },
+            t0 + 40,
+        )
+        .unwrap();
+        assert_eq!(second_kick.exit, 1, "second concurrent Kick must be refused: {}", second_kick.stdout);
+        assert!(second_kick.stdout.contains("Refused DailyLimit"), "{}", second_kick.stdout);
+
+        let _ = kick_release_tx.send(());
+        let first_kick = t_kick.join().unwrap().unwrap();
+        assert_eq!(first_kick.exit, 0, "{}", first_kick.stdout);
+        assert_eq!(engine.lock().unwrap().chat().kick_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(engine.lock().unwrap().state.daily_mod_actions.count, 1);
+    }
+
+    #[test]
+    fn concurrent_resend_while_in_flight_is_refused_and_never_double_counts_daily_says() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct BlockingSendChat {
+            entered: Mutex<Option<mpsc::Sender<String>>>,
+            release: Mutex<mpsc::Receiver<()>>,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl Chat for BlockingSendChat {
+            fn pending(&self, _after_seq: u64) -> Result<ChatPending> {
+                Ok(ChatPending { persona: "nibu".into(), deliveries: vec![], tail: None, tail_gaps: vec![] })
+            }
+            fn send(&self, request: &ChatSendRequest) -> Result<ChatSendReceipt> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(request.request_id.clone());
+                }
+                let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                Ok(ChatSendReceipt {
+                    request_id: request.request_id.clone(),
+                    event_id: Some("$ev-once".into()),
+                    refusal: None,
+                    newer: vec![],
+                })
+            }
+            fn open_direct(&self, _: &ChatOpenDirectRequest) -> Result<ChatOpenDirectReceipt> { anyhow::bail!("unused") }
+            fn fetch(&self, _: &ChatFetchRequest) -> Result<ChatFetchReceipt> { anyhow::bail!("unused") }
+            fn redact(&self, _: &ChatRedactRequest) -> Result<ChatRedactReceipt> { anyhow::bail!("unused") }
+            fn kick(&self, _: &ChatKickRequest) -> Result<ChatKickReceipt> { anyhow::bail!("unused") }
+            fn ack(&self, _: u64) -> Result<()> { Ok(()) }
+            fn read(&self, _: &ChatRead) -> Result<()> { Ok(()) }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_290_000_000_u64;
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let chat = BlockingSendChat {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let engine = Arc::new(Mutex::new(Engine::open(cfg(dir.path(), Some(5)), chat, t0).unwrap()));
+
+        let e1 = Arc::clone(&engine);
+        let t_first = std::thread::spawn(move || {
+            handle_shared(
+                &e1,
+                Request::Say {
+                    room: "#swarm:gamecult.org".into(),
+                    text: Some("hello".into()),
+                    resend: None,
+                    pose: None,
+                },
+                t0 + 10,
+            )
+        });
+        let req_id = entered_rx.recv_timeout(Duration::from_secs(2)).expect("initial Say did not enter Chat::send");
+
+        // Concurrent --resend of the same in-flight request_id must be refused immediately.
+        let resend_ans = handle_shared(
+            &engine,
+            Request::Say {
+                room: "#swarm:gamecult.org".into(),
+                text: None,
+                resend: Some(req_id.clone()),
+                pose: None,
+            },
+            t0 + 20,
+        )
+        .unwrap();
+        assert_eq!(resend_ans.exit, 1, "{}", resend_ans.stdout);
+        assert!(resend_ans.stdout.contains("already in flight"), "{}", resend_ans.stdout);
+
+        // Even if now_ms exceeds UNSETTLED_WINDOW_MS while the send is still in flight, a new Say must not clear pending_send.
+        let late_new_say = handle_shared(
+            &engine,
+            Request::Say {
+                room: "#swarm:gamecult.org".into(),
+                text: Some("override".into()),
+                resend: None,
+                pose: None,
+            },
+            t0 + UNSETTLED_WINDOW_MS + 5_000,
+        )
+        .unwrap();
+        assert_eq!(late_new_say.exit, 1, "{}", late_new_say.stdout);
+        assert!(late_new_say.stdout.contains("already in flight"), "{}", late_new_say.stdout);
+
+        let _ = release_tx.send(());
+        let first_ans = t_first.join().unwrap().unwrap();
+        assert_eq!(first_ans.exit, 0, "{}", first_ans.stdout);
+        assert_eq!(engine.lock().unwrap().chat().calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(engine.lock().unwrap().state.daily_says.count, 1);
     }
 }
