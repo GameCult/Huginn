@@ -1362,7 +1362,7 @@ mod tests {
                 deciders: vec![acct],
                 status: None,
                 cursor: None,
-                limit: ForkLimit(20),
+                limit: ForkLimit::new(20).unwrap(),
             },
         ];
         for sample in samples {
