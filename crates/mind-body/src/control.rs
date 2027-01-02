@@ -347,10 +347,10 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
 #[cfg(unix)]
 static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(all(unix, test))]
+#[cfg(test)]
 pub(crate) static TEST_UMASK_RW: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-#[cfg(all(unix, test))]
+#[cfg(test)]
 thread_local! {
     pub(crate) static OWNS_TEST_UMASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
