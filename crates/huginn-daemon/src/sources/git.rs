@@ -100,10 +100,12 @@ pub fn validate_branch_name(branch: &str) -> Result<()> {
     ensure!(!branch.is_empty() && branch.len() <= 256, "invalid branch name length");
     ensure!(
         !branch.starts_with('-')
+            && !branch.starts_with('.')
             && !branch.starts_with('/')
             && !branch.ends_with('/')
             && !branch.ends_with('.')
             && !branch.ends_with(".lock")
+            && !branch.contains(".lock/")
             && !branch.contains("..")
             && !branch.contains("//")
             && !branch.contains("/.")

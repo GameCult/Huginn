@@ -1295,4 +1295,80 @@ mod tests {
         let errors: Vec<String> = validator.iter_errors(&wire_value).map(|e| e.to_string()).collect();
         assert!(errors.is_empty(), "nullable DeskResponse must satisfy published schema: {errors:?}");
     }
+
+    /// Serialized `DeskRequest` wire payloads containing `null` on all 6 nullable fields
+    /// must validate strictly against the published `huginn.desk_request.v1.schema.json`.
+    #[test]
+    fn published_desk_request_schema_validates_nullable_wire_payloads() {
+        use crate::desk_wire::{
+            DESK_REQUEST_SCHEMA_JSON, DeskRequest, ForkAnswer, ForkAnswerRequest, ForkLimit, RequestSchema,
+        };
+        use eureka_pipeline::{AccountId, DeskAuthority, Slug};
+        let schema: serde_json::Value = serde_json::from_str(DESK_REQUEST_SCHEMA_JSON).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let acct = AccountId("00000000-0000-4000-8000-000000000001".into());
+        let samples = vec![
+            DeskRequest::Answer {
+                mind: Slug("eureka".into()),
+                subject: acct.clone(),
+                authority: DeskAuthority::Operator,
+                deciders: vec![acct.clone()],
+                request: ForkAnswerRequest {
+                    schema_version: RequestSchema::V0,
+                    fork_id: "c:question:q1".into(),
+                    options_hash: "sha256:00".into(),
+                    answer: Some(ForkAnswer { choice: Some("A".into()), note: None }),
+                    retracted: false,
+                    retracts: None,
+                    answered_at: "2026-11-10T12:00:00Z".into(),
+                    request_id: "00000000-0000-4000-8000-000000000002".into(),
+                },
+            },
+            DeskRequest::Answer {
+                mind: Slug("eureka".into()),
+                subject: acct.clone(),
+                authority: DeskAuthority::Operator,
+                deciders: vec![acct.clone()],
+                request: ForkAnswerRequest {
+                    schema_version: RequestSchema::V0,
+                    fork_id: "c:question:q1".into(),
+                    options_hash: "sha256:00".into(),
+                    answer: None,
+                    retracted: true,
+                    retracts: Some("n1".into()),
+                    answered_at: "2026-11-10T12:01:00Z".into(),
+                    request_id: "00000000-0000-4000-8000-000000000003".into(),
+                },
+            },
+            DeskRequest::Answer {
+                mind: Slug("eureka".into()),
+                subject: acct.clone(),
+                authority: DeskAuthority::Member,
+                deciders: vec![acct.clone()],
+                request: ForkAnswerRequest {
+                    schema_version: RequestSchema::V0,
+                    fork_id: "c:question:q1".into(),
+                    options_hash: "sha256:00".into(),
+                    answer: Some(ForkAnswer { choice: None, note: Some("just a note".into()) }),
+                    retracted: false,
+                    retracts: None,
+                    answered_at: "2026-11-10T12:02:00Z".into(),
+                    request_id: "00000000-0000-4000-8000-000000000004".into(),
+                },
+            },
+            DeskRequest::Forks {
+                mind: Slug("eureka".into()),
+                subject: acct.clone(),
+                deciders: vec![acct],
+                status: None,
+                cursor: None,
+                limit: ForkLimit(20),
+            },
+        ];
+        for sample in samples {
+            let wire_value = serde_json::to_value(&sample).unwrap();
+            let errors: Vec<String> = validator.iter_errors(&wire_value).map(|e| e.to_string()).collect();
+            assert!(errors.is_empty(), "nullable DeskRequest must satisfy published schema: {errors:?}");
+        }
+    }
 }

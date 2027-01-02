@@ -2867,17 +2867,42 @@ fn import_refuses_her_own_records_under_the_root() {
 
 #[test]
 fn import_refuses_a_history_with_a_receipt_over_the_batch_limit() {
-    // 33 rulings each answering a question: 33 documents admitted, 66 written in one receipt.
-    let questions: Vec<PipelineDocument> = (0..33).map(|n| question_of(CAMPAIGN, &format!("Q{n}"), "A fork")).collect();
+    // Live admission now refuses any batch whose post-derived writes exceed BATCH_MAX (64).
+    let questions_a: Vec<PipelineDocument> = (0..33).map(|n| question_of(CAMPAIGN, &format!("Q{n}"), "A fork")).collect();
     let rulings: Vec<PipelineDocument> = (0..33).map(|n| answering_ruling(&format!("R{n}"), CAMPAIGN, Some(format!("{CAMPAIGN}:question:Q{n}")))).collect();
-    let (root, daemon) = mind(vec![vec![campaign(), stewardship()], questions, rulings, vec![moving_to(TAKER)]]);
-    let giver = serve(root, daemon);
+    let (_root, mut daemon) = mind(vec![vec![campaign(), stewardship()], questions_a]);
+    let refused = answered(daemon.handle(HuginnMindRequest::Admit(batch(INSTANCE, rulings)), chrono::Utc::now()));
+    assert!(
+        matches!(refused, HuginnMindResponse::Admit(PipelineAdmissionOutcome::Refused(MindRefusal::BatchSize { actual: 66 }))),
+        "live admission must refuse 66-doc post-derived batch, got {refused:?}"
+    );
+
+    // Import still defends against a legacy giver serving a 66-document receipt at one ordinal.
+    let questions_b: Vec<PipelineDocument> = (33..66).map(|n| question_of(CAMPAIGN, &format!("Q{n}"), "A fork")).collect();
+    for docs in [questions_b, vec![moving_to(TAKER)]] {
+        let out = answered(daemon.handle(HuginnMindRequest::Admit(batch(INSTANCE, docs)), chrono::Utc::now()));
+        assert!(matches!(out, HuginnMindResponse::Admit(PipelineAdmissionOutcome::Committed { .. })), "{out:?}");
+    }
+    let giver = scripted(move |message| {
+        let (op, request) = decode_request(message).expect("a mind request");
+        let mut response = answered(daemon.handle(request, chrono::Utc::now()));
+        if let HuginnMindResponse::Query(ref mut page) = response
+            && let PipelinePageItems::Documents(ref mut docs) = page.items
+        {
+            for doc in docs.iter_mut() {
+                if doc.id.id.0.contains(":question:Q") {
+                    doc.admission.ordinal = 3;
+                }
+            }
+        }
+        answer(op, &response)
+    });
     let (root, daemon) = taker_mind(false);
     let taker = serve(root, daemon);
 
     let ran = importing(&taker, INSTANCE, giver.addr);
     assert_eq!(ran.code, 4, "{}{}", ran.out, ran.err);
-    assert!(ran.err.starts_with("Integrity: BatchTooLarge { ordinal: ") && ran.err.contains("documents: 66 }"), "{}", ran.err);
+    assert!(ran.err.starts_with("Integrity: BatchTooLarge { ordinal: 3, documents: 66 }"), "{}", ran.err);
     assert_eq!(shown_by(&taker, TAKER, &campaign_id(), false).code, 1, "refused before the first write");
 }
 

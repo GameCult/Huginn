@@ -1186,6 +1186,7 @@ mod tests {
         assert_eq!(parsed.driver.mod_batch_size, DEFAULT_MOD_BATCH_SIZE);
         assert_eq!(parsed.driver.daily_turn_cap, DEFAULT_MOD_DAILY_TURN_CAP);
         assert_eq!(parsed.driver.daily_turn_cap, 500);
+        assert_eq!(parsed.gate.daily_cap, Some(DEFAULT_MOD_DAILY_CAP));
         assert_eq!(parsed.gate.daily_mod_cap, Some(DEFAULT_MOD_DAILY_CAP));
         assert_eq!(
             parsed.driver.mind_chat_bin,

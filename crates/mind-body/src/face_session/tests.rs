@@ -2736,6 +2736,10 @@ fn mod_mode_bwrap_args_isolates_huginn_and_mounts_single_mind_chat_binary() {
     let pos = |needle: &str| argv.iter().position(|a| a == needle).unwrap();
     assert!(pos("/run/mind-chat-bin") > pos("/run"));
     assert!(argv.windows(3).any(|w| w == ["--setenv", "PATH", SANDBOX_MOD_PATH]));
+    assert!(argv.iter().any(|a| a == "--unshare-ipc"), "{argv:?}");
+    assert!(argv.iter().any(|a| a == "--unshare-uts"), "{argv:?}");
+    assert!(argv.iter().any(|a| a == "--unshare-cgroup"), "{argv:?}");
+    assert!(argv.windows(2).any(|w| w == ["--cap-drop", "ALL"]), "{argv:?}");
 }
 
 #[test]

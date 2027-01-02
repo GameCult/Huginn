@@ -70,11 +70,11 @@ pub struct ForkAnswerRequest {
     pub fork_id: String,
     pub options_hash: String,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "nullable_schema::<ForkAnswer>")]
     pub answer: Option<ForkAnswer>,
     pub retracted: bool,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "nullable_schema::<String>")]
     pub retracts: Option<String>,
     pub answered_at: String,
     pub request_id: String,
@@ -85,10 +85,10 @@ pub struct ForkAnswerRequest {
 #[serde(deny_unknown_fields)]
 pub struct ForkAnswer {
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "nullable_schema::<String>")]
     pub choice: Option<String>,
     #[serde(deserialize_with = "required")]
-    #[schemars(required)]
+    #[schemars(required, schema_with = "nullable_schema::<String>")]
     pub note: Option<String>,
 }
 
@@ -328,10 +328,10 @@ pub enum DeskRequest {
         #[schemars(schema_with = "deciders_schema")]
         deciders: Vec<AccountId>,
         #[serde(deserialize_with = "required")]
-        #[schemars(required)]
+        #[schemars(required, schema_with = "nullable_schema::<ListStatus>")]
         status: Option<ListStatus>,
         #[serde(deserialize_with = "required")]
-        #[schemars(required)]
+        #[schemars(required, schema_with = "nullable_schema::<ForkCursor>")]
         cursor: Option<ForkCursor>,
         limit: ForkLimit,
     },

@@ -53,7 +53,10 @@
           "type": "object",
           "properties": {
             "cursor": {
-              "type": "string",
+              "type": [
+                "string",
+                "null"
+              ],
               "pattern": "^c[1-9][0-9]*$"
             },
             "deciders": {
@@ -73,10 +76,17 @@
             },
             "status": {
               "description": "Which forks a list asks for; absent is both. `recorded` is a closed card.",
-              "type": "string",
-              "enum": [
-                "open",
-                "recorded"
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "open",
+                    "recorded"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
               ]
             },
             "subject": {
@@ -159,20 +169,33 @@
       "type": "object",
       "properties": {
         "answer": {
-          "description": "The person's words: a choice, a note, or both.",
-          "type": "object",
-          "properties": {
-            "choice": {
-              "type": "string"
+          "anyOf": [
+            {
+              "description": "The person's words: a choice, a note, or both.",
+              "type": "object",
+              "properties": {
+                "choice": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "note": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "choice",
+                "note"
+              ]
             },
-            "note": {
-              "type": "string"
+            {
+              "type": "null"
             }
-          },
-          "additionalProperties": false,
-          "required": [
-            "choice",
-            "note"
           ]
         },
         "answered_at": {
@@ -191,7 +214,10 @@
           "type": "boolean"
         },
         "retracts": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "schemaVersion": {
           "$ref": "#/$defs/RequestSchema"
