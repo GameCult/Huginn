@@ -495,6 +495,7 @@ mind_body::projection::read: impl ReadRequest
 mind_body::projection::read: impl ReadRequest: fn from_target (kind : & str , target : & str) -> Result < Self , String >
 mind_body::projection::read: impl ReadSource for LiveReads
 mind_body::projection::read: impl ReadSource for ReadFixture
+mind_body::projection::read: impl ureq :: unversioned :: resolver :: Resolver for PublicIpResolver
 mind_body::projection::read: pub trait ReadSource { fn read (& self , request : & ReadRequest , since : DateTime < Utc >) -> Result < String , ReadFailure > ; }
 mind_body::projection::read: struct LiveReads  pub-fields[]
 mind_body::projection::read: struct ReadFixture # [derive (Clone , Debug , Default , PartialEq , Eq , Deserialize)] pub-fields[]
