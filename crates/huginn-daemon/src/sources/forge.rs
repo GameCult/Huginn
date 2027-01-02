@@ -1,7 +1,8 @@
 //! The forge's catalog over its own loopback API. JSON for the forge is spoken
 //! here and in `index/qdrant.rs`, and nowhere else.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -10,6 +11,7 @@ use huginn_mind::eureka_pipeline::{OrgRepo, Short, Slug};
 use huginn_mind::{OpenPr, PrAction, RepoActivity, RepoChange, RepoEvent, RepoMoved};
 use serde_json::Value;
 
+use crate::daemon::ActivityTicket;
 use super::{Catalog, Forge, SourceRepo};
 
 /// The organisation whose repositories are the corpus.
@@ -97,13 +99,142 @@ impl Forge for HttpForge {
     }
 }
 
-/// The whole of one activity read, from its first call to its last. A call is given what is left of it, so a forge that
-/// answers slowly, and not only one that never answers, cannot hold the daemon's one thread longer than this.
-const ACTIVITY_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+/// The whole of one activity read, from enqueue to its last HTTP call.
+pub const ACTIVITY_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum activity reads queued waiting for a background worker.
+pub const ACTIVITY_QUEUED_MAX: usize = 16;
+/// Fixed background worker threads executing blocking Forgejo HTTP activity
+/// reads so `StewardedActivity` never stalls the RUDP serve loop.
+const ACTIVITY_WORKERS: usize = 2;
 /// How many pages of one repo's feed a read takes: 200 entries, of anyone. A repo with more inside the read's reach is named in `capped`.
 const REPO_FEED_PAGES: usize = 4;
 /// How far back a read with no cursor looks.
 const FIRST_WINDOW_MS: i64 = 72 * 3600 * 1000;
+
+struct QueuedActivity {
+    ticket: ActivityTicket,
+    repos: Vec<OrgRepo>,
+    instance: Slug,
+    after: Option<u64>,
+    now: DateTime<Utc>,
+    due: Instant,
+}
+
+struct ActivityShared {
+    closed: bool,
+    next_ticket: u64,
+    queued: VecDeque<QueuedActivity>,
+    finished: Vec<(ActivityTicket, Result<RepoActivity, String>)>,
+}
+
+/// Bounded background worker pool executing blocking `HttpForge::activity`
+/// reads off the main RUDP serve loop.
+pub struct ActivityWorker {
+    shared: Arc<(Mutex<ActivityShared>, Condvar)>,
+    deadline: Duration,
+}
+
+impl ActivityWorker {
+    pub fn spawn(forge: HttpForge) -> Self {
+        let shared = Arc::new((
+            Mutex::new(ActivityShared {
+                closed: false,
+                next_ticket: 0,
+                queued: VecDeque::new(),
+                finished: Vec::new(),
+            }),
+            Condvar::new(),
+        ));
+        let forge = Arc::new(forge);
+        for _ in 0..ACTIVITY_WORKERS {
+            let worker_forge = Arc::clone(&forge);
+            let worker_shared = Arc::clone(&shared);
+            std::thread::spawn(move || activity_worker_loop(worker_forge, worker_shared));
+        }
+        Self { shared, deadline: ACTIVITY_CALL_TIMEOUT }
+    }
+
+    pub fn deadline(&self) -> Duration {
+        self.deadline
+    }
+
+    pub fn enqueue(
+        &self,
+        repos: Vec<OrgRepo>,
+        instance: Slug,
+        after: Option<u64>,
+        now: DateTime<Utc>,
+    ) -> Result<ActivityTicket, String> {
+        let mut guard = self.shared.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.queued.len() >= ACTIVITY_QUEUED_MAX {
+            return Err(format!(
+                "the forge activity queue has {} reads waiting and takes no more until some finish",
+                guard.queued.len()
+            ));
+        }
+        let ticket = ActivityTicket(guard.next_ticket);
+        guard.next_ticket += 1;
+        guard.queued.push_back(QueuedActivity {
+            ticket,
+            repos,
+            instance,
+            after,
+            now,
+            due: Instant::now() + self.deadline,
+        });
+        drop(guard);
+        self.shared.1.notify_one();
+        Ok(ticket)
+    }
+
+    pub fn finished(&self) -> Vec<(ActivityTicket, Result<RepoActivity, String>)> {
+        let mut guard = self.shared.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut guard.finished)
+    }
+
+    pub fn abandon(&self, ticket: ActivityTicket) {
+        let mut guard = self.shared.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.queued.retain(|req| req.ticket != ticket);
+        guard.finished.retain(|(finished_ticket, _)| *finished_ticket != ticket);
+    }
+}
+
+impl Drop for ActivityWorker {
+    fn drop(&mut self) {
+        let mut guard = self.shared.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.closed = true;
+        guard.queued.clear();
+        drop(guard);
+        self.shared.1.notify_all();
+    }
+}
+
+fn activity_worker_loop(forge: Arc<HttpForge>, shared: Arc<(Mutex<ActivityShared>, Condvar)>) {
+    loop {
+        let req = {
+            let mut guard = shared.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !guard.closed && guard.queued.is_empty() {
+                guard = shared.1.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            if guard.closed {
+                return;
+            }
+            guard.queued.pop_front()
+        };
+        let Some(req) = req else { continue };
+        let result = if Instant::now() >= req.due {
+            Err("the forge could not be read in time".into())
+        } else {
+            forge
+                .activity_until(&req.repos, &req.instance, req.after, req.now, req.due)
+                .map_err(|_| "the forge could not be read in time".to_string())
+        };
+        let mut guard = shared.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.closed {
+            guard.finished.push((req.ticket, result));
+        }
+    }
+}
 
 impl HttpForge {
     /// One GET inside the read's budget, anonymous, and no redirect followed: a redirect names a path on the public address, which the
@@ -145,7 +276,17 @@ impl HttpForge {
     /// call that fails, or that the budget cannot reach, fails the read whole: an answer is complete or names `capped` and `unseen`, never a silent
     /// part. Only ids, instants, logins, repo names, numbers and counts leave: a title, a comment and a commit message are never read.
     pub fn activity(&self, repos: &[OrgRepo], instance: &Slug, after: Option<u64>, now: DateTime<Utc>) -> Result<RepoActivity> {
-        let deadline = Instant::now() + ACTIVITY_CALL_TIMEOUT;
+        self.activity_until(repos, instance, after, now, Instant::now() + ACTIVITY_CALL_TIMEOUT)
+    }
+
+    pub fn activity_until(
+        &self,
+        repos: &[OrgRepo],
+        instance: &Slug,
+        after: Option<u64>,
+        now: DateTime<Utc>,
+        deadline: Instant,
+    ) -> Result<RepoActivity> {
         let window_start = if after.is_some() { i64::MIN } else { now.timestamp_millis() - FIRST_WINDOW_MS };
         let (mut head, mut events, mut capped, mut dark, mut moved) = (0_u64, Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for repo in repos {

@@ -228,7 +228,14 @@ impl Rig {
                 std::thread::sleep(Duration::from_millis(1));
             }
             let out = handle.join().unwrap();
-            while self.door.serve_ready(&mut self.daemon, now()) > 0 {}
+            let drain_until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < drain_until {
+                let served = self.door.serve_ready(&mut self.daemon, now());
+                if served == 0 && !self.door.has_in_flight() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
             out
         })
     }
@@ -403,7 +410,7 @@ mod door_smoke {
         assert!(rig.index.seen.lock().unwrap().is_empty(), "a desk answer is not indexed");
     }
 
-    /// A pass takes at most `DESK_ACCEPTS_PER_PASS` waiting connections and says how many it took.
+    /// A pass takes at most `DESK_ACCEPTS_PER_PASS` ready requests and leaves the rest for the next pass.
     #[test]
     fn a_pass_takes_four_connections_and_the_rest_wait() {
         let mut rig = rig(my_uid());
@@ -416,7 +423,16 @@ mod door_smoke {
                 stream
             })
             .collect();
+        let wait_ready = |door: &DeskDoor, want: usize| {
+            let until = Instant::now() + Duration::from_secs(2);
+            while door.ready_count() < want {
+                assert!(Instant::now() < until, "only {} desk requests became ready (wanted {want})", door.ready_count());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        wait_ready(&rig.door, 4);
         assert_eq!(rig.door.serve_ready(&mut rig.daemon, now()), 4);
+        wait_ready(&rig.door, 2);
         assert_eq!(rig.door.serve_ready(&mut rig.daemon, now()), 2);
         assert_eq!(rig.door.serve_ready(&mut rig.daemon, now()), 0, "an empty queue ends the pass");
         for client in &mut clients {
@@ -710,6 +726,7 @@ mod door_smoke {
     #[test]
     fn a_reply_lost_after_commit_replays_on_retry() {
         let mut rig = rig(my_uid());
+        let before = rig.state();
         let hash = rig.hash.clone();
         let bytes = framed(&message("m-1", &answer("x", DeskAuthority::Operator, &["x"], wire(&hash, R1))));
         let (replayed, first_state) = {
@@ -719,6 +736,12 @@ mod door_smoke {
                 stream.write_all(&sent).unwrap();
                 drop(stream); // closes without reading the reply
             });
+            let until = Instant::now() + Duration::from_secs(2);
+            while rig.state().0 == before.0 {
+                assert!(Instant::now() < until, "first write never committed");
+                rig.door.serve_ready(&mut rig.daemon, now());
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let first_state = rig.state();
             let replayed = rig.serving(|path| exchange(path, &bytes).expect("the retry is answered"));
             (replayed, first_state)
@@ -1031,41 +1054,136 @@ mod bounds {
 
     use super::*;
 
-    /// One connection costs the loop one second and no more, whatever the peer does: the stated
-    /// worst stall is `DESK_ACCEPTS_PER_PASS` of them, four seconds. The lower edge fails a
-    /// shorter bound, the upper a longer one or one that restarts on every byte.
-    fn served_within_one_second(client: impl FnOnce(UnixStream) + Send) {
+    /// One connection is bounded by `DESK_CONNECTION_DEADLINE` (1s) on its
+    /// dedicated desk I/O worker while `serve_ready` on the main loop returns
+    /// immediately without blocking.
+    fn served_within_one_second(client: impl FnOnce(&mut UnixStream) + Send) {
         let mut rig = rig(my_uid());
-        let peer = connect(&rig.path);
+        let mut peer = connect(&rig.path);
         std::thread::scope(|scope| {
-            scope.spawn(move || client(peer));
             let started = Instant::now();
-            assert_eq!(rig.door.serve_ready(&mut rig.daemon, now()), 1);
-            let took = started.elapsed();
+            let closed_after = scope.spawn(move || {
+                client(&mut peer);
+                // Block reading until the desk worker closes the connection at its deadline.
+                let mut buf = [0_u8; 1];
+                let _ = peer.read(&mut buf);
+                started.elapsed()
+            });
+            // Wait for the accept thread to take the peer, then prove serve_ready is non-blocking.
+            let wait_accept = Instant::now() + Duration::from_secs(1);
+            while !rig.door.has_in_flight() {
+                assert!(Instant::now() < wait_accept, "peer was never accepted");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let poll_started = Instant::now();
+            assert_eq!(rig.door.serve_ready(&mut rig.daemon, now()), 0, "stalled peer must not produce ready work");
+            assert!(
+                poll_started.elapsed() < Duration::from_millis(50),
+                "serve_ready blocked the main loop for {:?}",
+                poll_started.elapsed()
+            );
+            let took = closed_after.join().unwrap();
             assert!(took >= Duration::from_millis(950), "the connection was cut after {took:?}, short of the one-second deadline (the kernel timeout is jiffy-granular)");
-            assert!(took < Duration::from_millis(1250), "the connection held the loop for {took:?}");
+            assert!(took < Duration::from_millis(1350), "the connection lived for {took:?}");
         });
     }
 
     #[test]
     fn a_silent_peer_is_cut_off_at_one_second() {
-        served_within_one_second(|peer| {
-            std::thread::sleep(Duration::from_millis(1500));
-            drop(peer);
-        });
+        served_within_one_second(|_peer| {});
     }
 
     #[test]
     fn a_dripping_peer_is_cut_off_at_one_second() {
         let bytes = framed(&message("m-1", &answer("x", DeskAuthority::Operator, &["x"], wire("0", R1))));
-        served_within_one_second(move |mut peer| {
+        served_within_one_second(move |peer| {
             for byte in bytes.iter().take(20) {
                 if peer.write_all(&[*byte]).is_err() {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(150));
             }
         });
+    }
+
+    /// Four simultaneous stalled desk peers (which previously blocked the main
+    /// RUDP loop for up to 4 seconds) never stall RUDP ticks at all: RUDP
+    /// `Whoami` answers immediately while all four desk peers are stalled, and
+    /// all four stalled peers are cut off in parallel around ~1s.
+    #[test]
+    fn stalled_desk_peers_never_block_rudp_loop() {
+        let Rig { _dir, _root, path, mut daemon, mut door, hash, .. } = rig(my_uid());
+        let mut hub = bind("127.0.0.1:0".parse().unwrap(), &daemon.runtime_id()).unwrap();
+        let endpoint = format!("rudp://{}", hub.local_addr().unwrap());
+        let registry = schema_registry().unwrap();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let loop_stopping = Arc::clone(&stopping);
+        let serving = std::thread::spawn(move || {
+            run(&mut daemon, &mut hub, None, &registry, Some(&mut door), &loop_stopping, &ServeOptions::default()).unwrap();
+        });
+
+        let stall_started = Instant::now();
+        let mut stalled: Vec<UnixStream> = (0..4)
+            .map(|_| {
+                let mut s = connect(&path);
+                s.write_all(&[0, 0]).unwrap();
+                s
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(20));
+
+        // While all 4 desk workers are occupied by stalled peers, RUDP connects
+        // and answers Whoami immediately (< 350ms, nowhere near 1s or 4s).
+        let rudp_started = Instant::now();
+        let mut rudp = CultMesh::create_rudp_client_for_endpoint(
+            "desk-nonblock-test".to_string(),
+            CULTNET_OPERATION_CONNECTION_ID,
+            &endpoint,
+            CultMeshRudpSocketOptions::default(),
+        )
+        .unwrap();
+        rudp.connect(Vec::new()).unwrap();
+        for _ in 0..500 {
+            let _ = rudp.receive_once();
+            if rudp.connected() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(rudp.connected(), "RUDP connected while 4 desk peers were stalled");
+        rudp.send_schema_message(&encode_request("w-fast", &HuginnMindRequest::Whoami, None).unwrap()).unwrap();
+        let mut whoami = None;
+        for _ in 0..500 {
+            rudp.poll_resends().unwrap();
+            if let Some(reply) = rudp.receive_schema_message_once().unwrap() {
+                whoami = Some(reply);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (_, whoami) = decode_response(&whoami.expect("whoami answered")).unwrap();
+        assert!(matches!(whoami.unwrap(), HuginnMindResponse::Whoami(_)));
+        assert!(
+            rudp_started.elapsed() < Duration::from_millis(400),
+            "RUDP stalled behind 4 desk peers: {:?}",
+            rudp_started.elapsed()
+        );
+
+        // All 4 stalled peers expire in parallel (~1s, not 4s sequentially), and
+        // a valid desk request immediately succeeds afterwards.
+        for peer in &mut stalled {
+            assert!(read_reply(peer).is_none(), "stalled desk peer must be cut off");
+        }
+        assert!(
+            stall_started.elapsed() < Duration::from_millis(2000),
+            "4 stalled desk peers took {:?} (expected parallel ~1s cutoff)",
+            stall_started.elapsed()
+        );
+        let answered = reply_of(&path, "m-after", &answer("x", DeskAuthority::Operator, &["x"], wire(&hash, R1)));
+        counted(answered);
+
+        stopping.store(true, Ordering::Relaxed);
+        serving.join().unwrap();
     }
 
     /// The write side of the deadline: a peer that stops reading is let go of at one second, the

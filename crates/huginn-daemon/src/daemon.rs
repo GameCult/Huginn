@@ -4,13 +4,13 @@
 
 use chrono::{DateTime, Utc};
 use cultnet_rs::Selection;
-use crate::sources::forge::HttpForge;
+use crate::sources::forge::{ACTIVITY_CALL_TIMEOUT, ActivityWorker, HttpForge};
 use huginn_mind::desk_wire::{DeskRequest, DeskResponse};
 use huginn_mind::eureka_pipeline::{AccountId, PipelineDocument, PipelineFollowUp, PipelineKind, PipelineRef, Short, Slug};
 use huginn_mind::wire::{ACTIVITY_REPOS_MAX, HuginnMindRequest, HuginnMindResponse, IndexStatus};
 use huginn_mind::{
     ChatHits, ChatQuery, ChatWindow, ChatWindowQuery, Members, Mind, MindRefusal, MindStore, PipelineAdmissionBatch,
-    PipelineAdmissionOutcome, SelfSessionSummary, SemanticQuery, SourceHits, SourceQuery,
+    PipelineAdmissionOutcome, RepoActivity, SelfSessionSummary, SemanticQuery, SourceHits, SourceQuery,
 };
 
 /// Where the index attaches. Called after a batch commits, with the refs the
@@ -60,6 +60,11 @@ pub trait IndexSink<S: MindStore> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SearchTicket(pub u64);
 
+/// Names one offloaded forge activity read, so the loop can match the answer
+/// to the client that is waiting for it without colliding with `SearchTicket`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ActivityTicket(pub u64);
+
 /// What a search returns: candidate documents and how near each scored, best
 /// first. Nothing else about them.
 pub type Hits = Vec<(PipelineRef, f32)>;
@@ -94,20 +99,22 @@ pub enum Found {
     Failed(String),
 }
 
-/// What a request came to: an answer, or a search the index has yet to
-/// finish.
+/// What a request came to: an answer, a search the index has yet to finish, or
+/// a forge activity read offloaded onto the activity worker pool.
 pub enum Handled {
     Answered(HuginnMindResponse),
     Searching(Search),
+    Activity(ActivityTicket),
 }
 
 impl Handled {
-    /// The answer, for a request that cannot be a search.
+    /// The answer, for a request that cannot be a search or offloaded activity.
     #[cfg(test)]
     pub(crate) fn answered(self) -> HuginnMindResponse {
         match self {
             Self::Answered(response) => response,
             Self::Searching(search) => panic!("expected an answer, got the search {:?}", search.ticket),
+            Self::Activity(ticket) => panic!("expected an answer, got the activity {ticket:?}"),
         }
     }
 }
@@ -156,8 +163,9 @@ pub fn runtime_id(instance: &Slug) -> String {
 pub struct Daemon<S: MindStore, I: IndexSink<S>> {
     mind: Mind<S>,
     index: I,
-    /// The forge a persona's activity read goes to; none, and the read is refused as unavailable.
-    forge: Option<HttpForge>,
+    /// Bounded background worker pool executing blocking Forgejo HTTP activity
+    /// reads off the serve loop; none, and the read is refused as unavailable.
+    forge: Option<ActivityWorker>,
 }
 
 impl<S: MindStore, I: IndexSink<S>> Daemon<S, I> {
@@ -168,9 +176,11 @@ impl<S: MindStore, I: IndexSink<S>> Daemon<S, I> {
         Self { mind, index, forge: None }
     }
 
-    /// Lets the daemon read the forge's activity for the persona it serves. The read is its own and touches no document of the mind.
+    /// Lets the daemon read the forge's activity for the persona it serves,
+    /// executed off the serve loop on a bounded worker pool. The read is its
+    /// own and touches no document of the mind.
     pub fn with_forge(mut self, forge: HttpForge) -> Self {
-        self.forge = Some(forge);
+        self.forge = Some(ActivityWorker::spawn(forge));
         self
     }
 
@@ -367,11 +377,14 @@ impl<S: MindStore, I: IndexSink<S>> Daemon<S, I> {
                 if repos.iter().any(|repo| repo.validate_org_repo().is_err()) {
                     return Handled::Answered(HuginnMindResponse::Refused(refused("a repo is not an Org/Repo")));
                 }
-                let unavailable = |detail: &str| HuginnMindResponse::Refused(MindRefusal::Unavailable { detail: detail.into() });
-                match &self.forge {
-                    None => unavailable("this daemon has no forge to read"),
-                    Some(forge) => forge.activity(&repos, &instance, after, now).map_or_else(|_| unavailable("the forge could not be read in time"), HuginnMindResponse::Activity),
-                }
+                let unavailable = |detail: String| HuginnMindResponse::Refused(MindRefusal::Unavailable { detail });
+                return match &self.forge {
+                    None => Handled::Answered(unavailable("this daemon has no forge to read".into())),
+                    Some(worker) => match worker.enqueue(repos, instance, after, now) {
+                        Ok(ticket) => Handled::Activity(ticket),
+                        Err(detail) => Handled::Answered(unavailable(detail)),
+                    },
+                };
             }
             HuginnMindRequest::SearchSources { query, .. } => {
                 if let Err(refusal) = query.check() {
@@ -453,6 +466,31 @@ impl<S: MindStore, I: IndexSink<S>> Daemon<S, I> {
     /// The client has stopped waiting for `ticket`.
     pub fn abandon(&mut self, ticket: SearchTicket) {
         self.index.abandon(ticket);
+    }
+
+    /// How long an offloaded forge activity read is worth waiting for.
+    pub fn activity_deadline(&self) -> std::time::Duration {
+        self.forge.as_ref().map_or(ACTIVITY_CALL_TIMEOUT, ActivityWorker::deadline)
+    }
+
+    /// Forge activity reads that have finished since this was last called.
+    pub fn activity_finished(&mut self) -> Vec<(ActivityTicket, Result<RepoActivity, String>)> {
+        self.forge.as_ref().map_or_else(Vec::new, ActivityWorker::finished)
+    }
+
+    /// The client has stopped waiting for an offloaded forge activity read.
+    pub fn abandon_activity(&mut self, ticket: ActivityTicket) {
+        if let Some(worker) = &self.forge {
+            worker.abandon(ticket);
+        }
+    }
+
+    /// Formats a finished activity worker result into a wire response.
+    pub fn finish_activity(&self, result: Result<RepoActivity, String>) -> HuginnMindResponse {
+        match result {
+            Ok(activity) => HuginnMindResponse::Activity(activity),
+            Err(detail) => HuginnMindResponse::Refused(MindRefusal::Unavailable { detail }),
+        }
     }
 
     /// The answer to a search: the index's scores for the members ranked
@@ -1696,8 +1734,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// A forge that never answers refuses the read inside the bound, and the mind answers the next request at once: the one thread
-    /// the daemon serves on is not held.
+    /// A forge that never answers never blocks `Daemon::handle`: the request
+    /// returns `Handled::Activity` immediately so `Whoami` is answered without
+    /// waiting, and the background worker finishes `Unavailable` inside its bound.
     #[test]
     fn a_hung_forge_answers_unavailable_within_its_bound() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1706,12 +1745,26 @@ pub(crate) mod tests {
         let (_root, daemon) = seeded();
         let mut daemon = daemon.with_forge(crate::sources::forge::HttpForge::new(&base));
         let started = std::time::Instant::now();
-        let answer = daemon.handle(activity_request(&["GameCult/Huginn"]), now()).answered();
-        assert!(matches!(answer, HuginnMindResponse::Refused(MindRefusal::Unavailable { .. })), "{answer:?}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
-        let started = std::time::Instant::now();
+        let Handled::Activity(ticket) = daemon.handle(activity_request(&["GameCult/Huginn"]), now()) else {
+            panic!("expected offloaded Handled::Activity");
+        };
+        assert!(started.elapsed() < std::time::Duration::from_millis(200), "handle must not block: {:?}", started.elapsed());
+        // While the hung forge request is in flight, Whoami answers immediately.
+        let whoami_started = std::time::Instant::now();
         assert!(matches!(daemon.handle(HuginnMindRequest::Whoami, now()).answered(), HuginnMindResponse::Whoami(_)));
-        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        assert!(whoami_started.elapsed() < std::time::Duration::from_millis(200));
+
+        // The offloaded worker finishes with Unavailable inside its 2s bound.
+        let mut finished = None;
+        while started.elapsed() < std::time::Duration::from_secs(3) {
+            if let Some((_, result)) = daemon.activity_finished().into_iter().find(|(t, _)| *t == ticket) {
+                finished = Some(daemon.finish_activity(result));
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let answer = finished.expect("activity worker must finish within bound");
+        assert!(matches!(answer, HuginnMindResponse::Refused(MindRefusal::Unavailable { .. })), "{answer:?}");
     }
 
     #[test]

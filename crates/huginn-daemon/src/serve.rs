@@ -79,7 +79,7 @@ use huginn_mind::{Mind, MindRefusal, MindStore, OwnedRedbMessagePackBackingStore
 use crate::bodies::{
     DEFERRED_BUDGET_BYTES, DEFERRED_CHUNK_BYTES, DeferredBodies,
 };
-use crate::daemon::{Daemon, Door, Handled, IndexSink, Search, SearchTicket, runtime_id};
+use crate::daemon::{ActivityTicket, Daemon, Door, Handled, IndexSink, Search, SearchTicket, runtime_id};
 use crate::desk_door::{DeskDoor, bind_desk};
 use huginn_mind::envelope::{OperationFailure, decode_request, encode_failure, encode_response};
 use huginn_mind::MAX_DEFERRED_BODY_BYTES;
@@ -328,21 +328,23 @@ pub(crate) fn overlong_echo(message: &CultNetMessage) -> Option<&'static str> {
     echoed.into_iter().find(|(_, value)| value.len() > MAX_ECHOED_FIELD_BYTES).map(|(name, _)| name)
 }
 
-/// What one message came to: a message to send back now, or a semantic query
-/// the index has yet to answer, which the loop holds against the session it
-/// came in on.
+/// What one message came to: a message to send back now, a semantic query
+/// the index has yet to answer, or a forge activity read offloaded onto the
+/// activity worker pool.
 pub enum Routed {
     Reply(CultNetMessage),
     Search { message_id: String, operation: &'static str, search: Search },
+    Activity { message_id: String, operation: &'static str, ticket: ActivityTicket },
 }
 
 impl Routed {
-    /// The reply, for a message that cannot be a search.
+    /// The reply, for a message that cannot be a search or offloaded activity.
     #[cfg(test)]
     pub(crate) fn reply(self) -> CultNetMessage {
         match self {
             Self::Reply(reply) => reply,
             Self::Search { .. } => panic!("expected a reply, got a search"),
+            Self::Activity { .. } => panic!("expected a reply, got an offloaded activity"),
         }
     }
 }
@@ -445,6 +447,7 @@ pub fn answer<S: MindStore, I: IndexSink<S>>(
                         respond(&response, &message_id, operation, &runtime_id, bodies, now, mono_now)
                     }
                     Handled::Searching(search) => return Routed::Search { message_id, operation, search },
+                    Handled::Activity(ticket) => return Routed::Activity { message_id, operation, ticket },
                 }
             }
             Err(failure) => encode_failure(message_id, operation, &failure, &runtime_id),
@@ -594,17 +597,20 @@ struct Waiting {
     until: Instant,
 }
 
+/// An offloaded forge activity read in flight: who asked, at which door,
+/// what to call the answer, and when the client stops being promised one.
+struct WaitingActivity {
+    door: Door,
+    session: CultNetRudpServerSessionContext,
+    message_id: String,
+    operation: &'static str,
+    until: Instant,
+}
+
 /// Until `stopping`: expire what timed out, resend what was not acknowledged,
-/// answer every frame waiting on either RUDP door's socket, then answer every
-/// semantic query the index has finished or that has waited out the index's
-/// own `search_deadline`. A frame on `hub` is asked at `Door::Full`, one on
-/// `persona` at `Door::Persona`, and a search's answer leaves by the door it
-/// came in at. A semantic
-/// query is never answered inline: `answer` hands back a `Search`, the loop
-/// holds it beside its session and goes on serving, and the embedder and the
-/// vector store are the worker's to wait on. A hostile datagram and a departed
-/// session are logged and served past, never fatal. The clock is read once per
-/// frame, and once per pass for the searches' deadlines.
+/// answer a bounded batch of frames waiting on either RUDP door's socket,
+/// dispatch ready desk requests, then answer every semantic query and forge
+/// activity read whose background worker has finished or reached its deadline.
 pub fn run<S: MindStore, I: IndexSink<S>>(
     daemon: &mut Daemon<S, I>,
     hub: &mut CultNetRudpServerHub,
@@ -616,6 +622,7 @@ pub fn run<S: MindStore, I: IndexSink<S>>(
 ) -> Result<()> {
     let mut bodies = DeferredBodies::new(DEFERRED_BUDGET_BYTES, options.deferred_ttl);
     let mut waiting: BTreeMap<SearchTicket, Waiting> = BTreeMap::new();
+    let mut waiting_activity: BTreeMap<ActivityTicket, WaitingActivity> = BTreeMap::new();
     let mut full_health = DoorHealth::new();
     let mut persona_health = DoorHealth::new();
     while !stopping.load(Ordering::Relaxed) {
@@ -626,6 +633,7 @@ pub fn run<S: MindStore, I: IndexSink<S>>(
             registry,
             &mut bodies,
             &mut waiting,
+            &mut waiting_activity,
             &mut full_health,
             options,
         )?;
@@ -637,6 +645,7 @@ pub fn run<S: MindStore, I: IndexSink<S>>(
                 registry,
                 &mut bodies,
                 &mut waiting,
+                &mut waiting_activity,
                 &mut persona_health,
                 options,
             )?;
@@ -646,10 +655,32 @@ pub fn run<S: MindStore, I: IndexSink<S>>(
             bodies.expire(Instant::now());
         }
         let finished = collect_searches(daemon, &waiting);
-        let answered = !finished.is_empty();
+        let finished_activity = collect_activities(daemon, &waiting_activity);
+        let answered = !finished.is_empty() || !finished_activity.is_empty();
         for (ticket, found) in finished {
             let Some(asked) = waiting.remove(&ticket) else { continue };
             let response = daemon.finish(asked.search, found);
+            let reply = respond(
+                &response,
+                &asked.message_id,
+                asked.operation,
+                &daemon.runtime_id(),
+                &mut bodies,
+                Utc::now(),
+                Instant::now(),
+            );
+            let out = match asked.door {
+                Door::Full => &mut *hub,
+                Door::Persona => match persona.as_deref_mut() {
+                    Some(door) => door,
+                    None => continue,
+                },
+            };
+            send(out, &asked.session, &reply);
+        }
+        for (ticket, result) in finished_activity {
+            let Some(asked) = waiting_activity.remove(&ticket) else { continue };
+            let response = daemon.finish_activity(result);
             let reply = respond(
                 &response,
                 &asked.message_id,
@@ -675,13 +706,14 @@ pub fn run<S: MindStore, I: IndexSink<S>>(
     Ok(())
 }
 
-/// Abandons queued/in-flight searches owned by a departed session so client
-/// retries cannot saturate `SEARCHES_QUEUED_MAX`.
+/// Abandons queued/in-flight searches and activity reads owned by a departed
+/// session so client retries cannot saturate bounded worker queues.
 fn abandon_session<S: MindStore, I: IndexSink<S>>(
     daemon: &mut Daemon<S, I>,
     door: Door,
     session: &CultNetRudpServerSessionContext,
     waiting: &mut BTreeMap<SearchTicket, Waiting>,
+    waiting_activity: &mut BTreeMap<ActivityTicket, WaitingActivity>,
 ) {
     let departed: Vec<SearchTicket> = waiting
         .iter()
@@ -696,15 +728,29 @@ fn abandon_session<S: MindStore, I: IndexSink<S>>(
         waiting.remove(&ticket);
         daemon.abandon(ticket);
     }
+    let departed_activity: Vec<ActivityTicket> = waiting_activity
+        .iter()
+        .filter(|(_, asked)| {
+            asked.door == door
+                && asked.session.remote_addr == session.remote_addr
+                && asked.session.session_generation == session.session_generation
+        })
+        .map(|(ticket, _)| *ticket)
+        .collect();
+    for ticket in departed_activity {
+        waiting_activity.remove(&ticket);
+        daemon.abandon_activity(ticket);
+    }
 }
 
-/// Abandons searches belonging to any older session generation at the same
-/// remote address when a peer reconnects on a fresh generation.
+/// Abandons searches and activity reads belonging to any older session
+/// generation at the same remote address when a peer reconnects.
 fn abandon_stale_generation<S: MindStore, I: IndexSink<S>>(
     daemon: &mut Daemon<S, I>,
     door: Door,
     session: &CultNetRudpServerSessionContext,
     waiting: &mut BTreeMap<SearchTicket, Waiting>,
+    waiting_activity: &mut BTreeMap<ActivityTicket, WaitingActivity>,
 ) {
     let stale: Vec<SearchTicket> = waiting
         .iter()
@@ -719,12 +765,25 @@ fn abandon_stale_generation<S: MindStore, I: IndexSink<S>>(
         waiting.remove(&ticket);
         daemon.abandon(ticket);
     }
+    let stale_activity: Vec<ActivityTicket> = waiting_activity
+        .iter()
+        .filter(|(_, asked)| {
+            asked.door == door
+                && asked.session.remote_addr == session.remote_addr
+                && asked.session.session_generation != session.session_generation
+        })
+        .map(|(ticket, _)| *ticket)
+        .collect();
+    for ticket in stale_activity {
+        waiting_activity.remove(&ticket);
+        daemon.abandon_activity(ticket);
+    }
 }
 
 /// One bounded pass over one RUDP door: expire its idle sessions (abandoning
-/// their queued searches), resend what it has unacknowledged, and drain at most
-/// `MAX_FRAMES_PER_PASS` events from its socket as asked at `door`. Returns how
-/// many events were processed in this pass.
+/// their queued searches and activity reads), resend what it has
+/// unacknowledged, and drain at most `MAX_FRAMES_PER_PASS` events from its
+/// socket as asked at `door`. Returns how many events were processed.
 #[allow(clippy::too_many_arguments)]
 fn serve_frames<S: MindStore, I: IndexSink<S>>(
     daemon: &mut Daemon<S, I>,
@@ -733,12 +792,13 @@ fn serve_frames<S: MindStore, I: IndexSink<S>>(
     registry: &CultNetSchemaRegistry,
     bodies: &mut DeferredBodies,
     waiting: &mut BTreeMap<SearchTicket, Waiting>,
+    waiting_activity: &mut BTreeMap<ActivityTicket, WaitingActivity>,
     health: &mut DoorHealth,
     options: &ServeOptions,
 ) -> Result<u32> {
     let timed_out = hub.remove_timed_out_sessions(options.session_timeout.as_millis() as u64);
     for session in &timed_out {
-        abandon_session(daemon, door, session, waiting);
+        abandon_session(daemon, door, session, waiting, waiting_activity);
     }
     let mut had_error = false;
     if let Err(error) = hub.poll_resends() {
@@ -759,10 +819,10 @@ fn serve_frames<S: MindStore, I: IndexSink<S>>(
         events += 1;
         match event {
             CultNetRudpServerEvent::Disconnected { session, .. } => {
-                abandon_session(daemon, door, &session, waiting);
+                abandon_session(daemon, door, &session, waiting, waiting_activity);
             }
             CultNetRudpServerEvent::Connected { session } => {
-                abandon_stale_generation(daemon, door, &session, waiting);
+                abandon_stale_generation(daemon, door, &session, waiting, waiting_activity);
             }
             CultNetRudpServerEvent::Pong { .. } => {}
             CultNetRudpServerEvent::Frame { session, frame } => {
@@ -782,6 +842,10 @@ fn serve_frames<S: MindStore, I: IndexSink<S>>(
                         let until = Instant::now() + daemon.search_deadline();
                         waiting.insert(search.ticket, Waiting { door, session, message_id, operation, search, until });
                     }
+                    Routed::Activity { message_id, operation, ticket } => {
+                        let until = Instant::now() + daemon.activity_deadline();
+                        waiting_activity.insert(ticket, WaitingActivity { door, session, message_id, operation, until });
+                    }
                 }
             }
         }
@@ -790,6 +854,22 @@ fn serve_frames<S: MindStore, I: IndexSink<S>>(
         health.record_ok();
     }
     Ok(events)
+}
+
+/// Offloaded forge activity reads that have finished or reached their deadline.
+fn collect_activities<S: MindStore, I: IndexSink<S>>(
+    daemon: &mut Daemon<S, I>,
+    waiting: &BTreeMap<ActivityTicket, WaitingActivity>,
+) -> Vec<(ActivityTicket, Result<huginn_mind::RepoActivity, String>)> {
+    let mut collected = daemon.activity_finished();
+    let now = Instant::now();
+    for (ticket, asked) in waiting {
+        if asked.until <= now {
+            daemon.abandon_activity(*ticket);
+            collected.push((*ticket, Err("the forge could not be read in time".into())));
+        }
+    }
+    collected
 }
 
 /// What the index has finished, then what has waited too long: the latter as
@@ -2027,6 +2107,7 @@ mod tests {
         let registry = schema_registry().unwrap();
         let mut bodies = fresh_bodies();
         let mut waiting = BTreeMap::new();
+        let mut waiting_activity = BTreeMap::new();
         let mut health = DoorHealth::new();
         let options = ServeOptions::default();
 
@@ -2046,6 +2127,7 @@ mod tests {
             &registry,
             &mut bodies,
             &mut waiting,
+            &mut waiting_activity,
             &mut health,
             &options,
         )
@@ -2061,6 +2143,7 @@ mod tests {
                 &registry,
                 &mut bodies,
                 &mut waiting,
+                &mut waiting_activity,
                 &mut health,
                 &options,
             )
@@ -2100,5 +2183,85 @@ mod tests {
             .record_error(Door::Persona, "receive", &err, t0 + Duration::from_millis(MAX_CONSECUTIVE_SOCKET_ERRORS as u64))
             .unwrap_err();
         assert!(fatal.to_string().contains("consecutive UDP socket errors"), "{fatal:#}");
+    }
+
+    /// Blocking `StewardedActivity` against a hung Forgejo socket on
+    /// `Door::Persona` runs on the offloaded activity worker pool and never
+    /// stalls concurrent RUDP clients on either `Door::Full` or `Door::Persona`.
+    #[test]
+    fn stewarded_activity_against_hung_forge_does_not_stall_rudp_doors() {
+        use huginn_mind::eureka_pipeline::OrgRepo;
+
+        // A fake forge that accepts TCP connections and never responds.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let forge_base = format!("http://{}", listener.local_addr().unwrap());
+        let _hung_forge = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                if let Ok(s) = stream {
+                    held.push(s);
+                }
+            }
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let mut daemon = open_unindexed(root.path(), &slug(INSTANCE))
+            .unwrap()
+            .with_forge(crate::sources::forge::HttpForge::new(&forge_base));
+        let mut hub = bind("127.0.0.1:0".parse().unwrap(), &daemon.runtime_id()).unwrap();
+        let mut persona_hub = bind("127.0.0.1:0".parse().unwrap(), &daemon.runtime_id()).unwrap();
+        let full_ep = format!("rudp://{}", hub.local_addr().unwrap());
+        let persona_ep = format!("rudp://{}", persona_hub.local_addr().unwrap());
+        let registry = schema_registry().unwrap();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let loop_stopping = Arc::clone(&stopping);
+        let serving = std::thread::spawn(move || {
+            run(&mut daemon, &mut hub, Some(&mut persona_hub), &registry, None, &loop_stopping, &ServeOptions::default())
+        });
+
+        let mut activity_client = connect(&persona_ep, "persona-activity");
+        let mut persona_whoami = connect(&persona_ep, "persona-whoami");
+        let mut full_whoami = connect(&full_ep, "full-whoami");
+
+        let activity_req = HuginnMindRequest::StewardedActivity {
+            instance: slug(INSTANCE),
+            repos: vec![OrgRepo("GameCult/Huginn".into())],
+            after: Some(1),
+        };
+        let started = Instant::now();
+        activity_client
+            .send_schema_message(&encode_request("act-hung", &activity_req, None).unwrap())
+            .unwrap();
+        // Give the daemon a moment to dispatch the activity read to the background worker.
+        std::thread::sleep(Duration::from_millis(20));
+
+        // While the hung forge request is blocked on the activity worker (2s timeout),
+        // both Door::Full and Door::Persona answer Whoami immediately (< 400ms).
+        let probe_start = Instant::now();
+        assert!(matches!(ask(&mut full_whoami, "f-who", &HuginnMindRequest::Whoami), HuginnMindResponse::Whoami(_)));
+        assert!(matches!(ask(&mut persona_whoami, "p-who", &HuginnMindRequest::Whoami), HuginnMindResponse::Whoami(_)));
+        assert!(
+            probe_start.elapsed() < Duration::from_millis(500),
+            "RUDP doors stalled while StewardedActivity was in flight: {:?}",
+            probe_start.elapsed()
+        );
+
+        // The hung StewardedActivity eventually answers Unavailable inside its 2s bound.
+        let mut activity_reply = None;
+        while started.elapsed() < Duration::from_secs(4) {
+            activity_client.poll_resends().unwrap();
+            if let Some(reply) = activity_client.receive_schema_message_once().unwrap() {
+                activity_reply = Some(reply);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let reply = activity_reply.expect("hung StewardedActivity must answer Unavailable");
+        let (corr, answered) = decode_response(&reply).unwrap();
+        assert_eq!(corr, "act-hung");
+        assert!(matches!(answered.unwrap(), HuginnMindResponse::Refused(MindRefusal::Unavailable { .. })));
+
+        stopping.store(true, Ordering::Relaxed);
+        serving.join().unwrap().unwrap();
     }
 }

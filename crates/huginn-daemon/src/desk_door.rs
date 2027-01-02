@@ -28,13 +28,15 @@
 //! relisting is withdrawing the withdrawal, not a second admission.
 //!
 //! It owns no rule. Which Mind method answers is `Daemon::handle_desk`'s; when the door is
-//! served is `serve::run`'s, once per pass in the thread that owns the Mind. A peer that is
-//! slow costs the loop at most `DESK_ACCEPTS_PER_PASS` connections of `DESK_CONNECTION_DEADLINE`
-//! each, four seconds, and only the configured peer can reach that.
+//! served is `serve::run`'s, once per pass in the thread that owns the Mind. Socket accept,
+//! peer-uid verification, framed reads, and framed writes run on dedicated desk I/O threads
+//! with bounded queues and `DESK_CONNECTION_DEADLINE` per connection, so slow or stalled desk
+//! peers never block the RUDP serve loop.
 //!
 //! The door keeps no request id: a retry after a lost reply is a new connection with the same
 //! request, and the stored answer is what replays it, across a restart as well.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -42,6 +44,9 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -62,18 +67,64 @@ use rustix::net::sockopt::{Timeout, set_socket_timeout};
 use crate::daemon::{Daemon, IndexSink};
 use crate::serve::{MAX_ECHOED_FIELD_BYTES, overlong_echo};
 
-/// How long one connection of the configured peer may hold the loop, reading and writing together.
+/// How long one connection of the configured peer may live on a desk I/O
+/// worker, reading, waiting for dispatch, and writing together.
 pub const DESK_CONNECTION_DEADLINE: Duration = Duration::from_secs(1);
 
-/// Connections one loop pass serves, so a peer that connects in a stream cannot hold the RUDP door off.
+/// Parsed desk requests one main-loop pass dispatches, so a burst of desk
+/// traffic cannot starve the RUDP doors.
 pub const DESK_ACCEPTS_PER_PASS: u32 = 4;
 
-/// The listening socket, and the one uid that may speak on it.
+/// Fixed I/O worker threads reading framed requests and writing replies off the
+/// main RUDP serve loop.
+const DESK_WORKERS: usize = 4;
+
+/// Bounded capacity for accepted streams waiting for a worker and for parsed
+/// requests waiting for the main loop to dispatch.
+const DESK_QUEUE_CAP: usize = 16;
+
+const ACCEPT_WAKE_INTERVAL: Duration = Duration::from_millis(50);
+
+struct DeskWork {
+    message: CultNetMessage,
+    reply_tx: mpsc::SyncSender<CultNetMessage>,
+}
+
+struct StreamQueue {
+    closed: bool,
+    streams: VecDeque<UnixStream>,
+}
+
+struct UnlinkOnDrop(Option<PathBuf>);
+
+impl Drop for UnlinkOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The listening desk door: a dedicated accept thread and fixed I/O worker pool
+/// handling Unix-socket framing and timeouts off the RUDP serve loop, feeding
+/// parsed requests to the main loop over a bounded channel.
 pub struct DeskDoor {
-    listener: UnixListener,
     path: PathBuf,
-    peer_uid: u32,
     registry: CultNetSchemaRegistry,
+    ready_rx: Option<mpsc::Receiver<DeskWork>>,
+    ready_count: Arc<AtomicUsize>,
+    in_flight: Arc<AtomicUsize>,
+    shutdown: Arc<AtomicBool>,
+    stream_queue: Arc<(Mutex<StreamQueue>, Condvar)>,
+    accept_thread: Option<JoinHandle<()>>,
 }
 
 /// What became of one connection. `Display` is the log line for the ones that are not answered.
@@ -139,10 +190,190 @@ pub fn bind_desk(path: &Path, peer_uid: u32) -> Result<DeskDoor> {
     }
     let listener = UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
     // The door owns the path from here, so a failure below still unlinks it on drop.
-    let door = DeskDoor { listener, path: path.to_path_buf(), peer_uid, registry: desk_registry()? };
-    fs::set_permissions(path, fs::Permissions::from_mode(0o660)).with_context(|| format!("setting the mode of {}", path.display()))?;
-    door.listener.set_nonblocking(true)?;
-    Ok(door)
+    let mut unlink_guard = UnlinkOnDrop(Some(path.to_path_buf()));
+    fs::set_permissions(path, fs::Permissions::from_mode(0o660))
+        .with_context(|| format!("setting the mode of {}", path.display()))?;
+    set_socket_timeout(&listener, Timeout::Recv, Some(ACCEPT_WAKE_INTERVAL))
+        .map_err(io::Error::from)
+        .with_context(|| format!("setting accept timeout on {}", path.display()))?;
+    let registry = desk_registry()?;
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let stream_queue = Arc::new((
+        Mutex::new(StreamQueue { closed: false, streams: VecDeque::new() }),
+        Condvar::new(),
+    ));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let ready_count = Arc::new(AtomicUsize::new(0));
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<DeskWork>(DESK_QUEUE_CAP);
+
+    for _ in 0..DESK_WORKERS {
+        let worker_queue = Arc::clone(&stream_queue);
+        let worker_tx = ready_tx.clone();
+        let worker_ready = Arc::clone(&ready_count);
+        let worker_in_flight = Arc::clone(&in_flight);
+        std::thread::spawn(move || desk_worker_loop(worker_queue, worker_tx, worker_ready, worker_in_flight));
+    }
+    drop(ready_tx);
+
+    let accept_shutdown = Arc::clone(&shutdown);
+    let accept_queue = Arc::clone(&stream_queue);
+    let accept_in_flight = Arc::clone(&in_flight);
+    let accept_thread = std::thread::spawn(move || {
+        desk_accept_loop(listener, peer_uid, accept_shutdown, accept_queue, accept_in_flight);
+    });
+
+    // Ownership transfers to `DeskDoor` (whose `Drop` joins `accept_thread` and unlinks `path`).
+    unlink_guard.0.take();
+    Ok(DeskDoor {
+        path: path.to_path_buf(),
+        registry,
+        ready_rx: Some(ready_rx),
+        ready_count,
+        in_flight,
+        shutdown,
+        stream_queue,
+        accept_thread: Some(accept_thread),
+    })
+}
+
+fn desk_accept_loop(
+    listener: UnixListener,
+    peer_uid: u32,
+    shutdown: Arc<AtomicBool>,
+    stream_queue: Arc<(Mutex<StreamQueue>, Condvar)>,
+    in_flight: Arc<AtomicUsize>,
+) {
+    while !shutdown.load(Ordering::Acquire) {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut
+                    || error.kind() == io::ErrorKind::Interrupted =>
+            {
+                continue;
+            }
+            Err(error) => {
+                if !shutdown.load(Ordering::Acquire) {
+                    eprintln!("huginn: the desk socket could not accept: {error}");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                continue;
+            }
+        };
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let uid = match rustix::net::sockopt::socket_peercred(&stream) {
+            Ok(credentials) => credentials.uid.as_raw(),
+            Err(error) => {
+                eprintln!("huginn: {}", Served::Dropped(format!("the peer's credentials could not be read: {error}")));
+                continue;
+            }
+        };
+        if uid != peer_uid {
+            eprintln!("huginn: {}", Served::Refused { uid, expected: peer_uid });
+            continue;
+        }
+        let mut guard = stream_queue.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.closed {
+            break;
+        }
+        if guard.streams.len() >= DESK_QUEUE_CAP {
+            drop(guard);
+            eprintln!("huginn: {}", Served::Dropped("desk accept queue is full".into()));
+            continue;
+        }
+        in_flight.fetch_add(1, Ordering::AcqRel);
+        guard.streams.push_back(stream);
+        drop(guard);
+        stream_queue.1.notify_one();
+    }
+}
+
+fn desk_worker_loop(
+    stream_queue: Arc<(Mutex<StreamQueue>, Condvar)>,
+    ready_tx: mpsc::SyncSender<DeskWork>,
+    ready_count: Arc<AtomicUsize>,
+    in_flight: Arc<AtomicUsize>,
+) {
+    loop {
+        let stream = {
+            let mut guard = stream_queue.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !guard.closed && guard.streams.is_empty() {
+                guard = stream_queue.1.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            if guard.closed {
+                return;
+            }
+            guard.streams.pop_front()
+        };
+        let Some(stream) = stream else { continue };
+        let _guard = InFlightGuard(Arc::clone(&in_flight));
+        handle_desk_stream(stream, &ready_tx, &ready_count);
+    }
+}
+
+fn handle_desk_stream(
+    stream: UnixStream,
+    ready_tx: &mpsc::SyncSender<DeskWork>,
+    ready_count: &Arc<AtomicUsize>,
+) {
+    if let Err(error) = stream.set_nonblocking(false) {
+        eprintln!("huginn: {}", Served::Dropped(format!("the stream could not be readied: {error}")));
+        return;
+    }
+    let deadline = Instant::now() + DESK_CONNECTION_DEADLINE;
+    let mut transport = TcpFramedTransportConnection::new(Deadlined::until(stream, deadline), profile());
+    let frame = match transport.receive() {
+        Ok(frame) => frame,
+        Err(error) => {
+            eprintln!("huginn: {}", Served::Dropped(format!("no whole frame arrived: {error:#}")));
+            return;
+        }
+    };
+    let message = match decode_cultnet_message_from_slice(&frame.payload, CultNetWireContract::CultNetSchemaV0) {
+        Ok(message) => message,
+        Err(error) => {
+            eprintln!("huginn: {}", Served::Dropped(format!("a frame was not a CultNet message: {error:#}")));
+            return;
+        }
+    };
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    match ready_tx.try_send(DeskWork { message, reply_tx }) {
+        Ok(()) => {
+            ready_count.fetch_add(1, Ordering::AcqRel);
+        }
+        Err(mpsc::TrySendError::Full(_)) => {
+            eprintln!("huginn: {}", Served::Dropped("desk request queue is full".into()));
+            return;
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => return,
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        eprintln!("huginn: {}", Served::Dropped("desk connection deadline elapsed before dispatch".into()));
+        return;
+    }
+    let reply = match reply_rx.recv_timeout(remaining) {
+        Ok(reply) => reply,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!("huginn: {}", Served::Dropped("desk dispatch timed out".into()));
+            return;
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+    };
+    let bytes = match encode_cultnet_message_to_vec(&reply, CultNetWireContract::CultNetSchemaV0) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("huginn: {}", Served::Dropped(format!("the reply could not be encoded: {error:#}")));
+            return;
+        }
+    };
+    if let Err(error) = transport.send("schema", &bytes) {
+        eprintln!("huginn: {}", Served::Dropped(format!("the reply was not delivered: {error:#}")));
+    }
 }
 
 impl DeskDoor {
@@ -150,25 +381,32 @@ impl DeskDoor {
         &self.path
     }
 
-    /// Serves at most `DESK_ACCEPTS_PER_PASS` waiting connections, each to completion, and says
-    /// how many it took. A refusal or a dropped connection is logged and counted: the loop was
-    /// busy with it.
+    #[cfg(test)]
+    pub(crate) fn has_in_flight(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire) > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ready_count(&self) -> usize {
+        self.ready_count.load(Ordering::Acquire)
+    }
+
+    /// Non-blocking drain of at most `DESK_ACCEPTS_PER_PASS` already-read,
+    /// peer-verified desk requests from the I/O worker channel. Dispatches each
+    /// to `Daemon::handle_desk` and hands back its reply without ever blocking
+    /// on Unix-socket I/O.
     pub fn serve_ready<S: MindStore, I: IndexSink<S>>(&mut self, daemon: &mut Daemon<S, I>, now: DateTime<Utc>) -> u32 {
+        let Some(ready_rx) = &self.ready_rx else { return 0 };
         let mut taken = 0;
         while taken < DESK_ACCEPTS_PER_PASS {
-            let stream = match self.listener.accept() {
-                Ok((stream, _)) => stream,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) => {
-                    eprintln!("huginn: the desk socket could not accept: {error}");
-                    break;
-                }
+            let work = match ready_rx.try_recv() {
+                Ok(work) => work,
+                Err(_) => break,
             };
+            self.ready_count.fetch_sub(1, Ordering::AcqRel);
             taken += 1;
-            let served = serve_connection(stream, self.peer_uid, daemon, &self.registry, now, |stream| stream.set_nonblocking(false));
-            if served != Served::Answered {
-                eprintln!("huginn: {served}");
-            }
+            let reply = answer_desk_message(daemon, &self.registry, work.message, now);
+            let _ = work.reply_tx.try_send(reply);
         }
         taken
     }
@@ -176,6 +414,24 @@ impl DeskDoor {
 
 impl Drop for DeskDoor {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        // Drop the receiver first so any worker waiting on a reply unblocks immediately.
+        self.ready_rx.take();
+        {
+            let mut guard = self.stream_queue.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.closed = true;
+            let dropped = guard.streams.len();
+            guard.streams.clear();
+            if dropped > 0 {
+                self.in_flight.fetch_sub(dropped, Ordering::AcqRel);
+            }
+        }
+        self.stream_queue.1.notify_all();
+        // Wake the blocking accept() call immediately instead of waiting for ACCEPT_WAKE_INTERVAL.
+        let _ = UnixStream::connect(&self.path);
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -196,7 +452,11 @@ pub(crate) struct Deadlined<St> {
 
 impl<St: AsFd> Deadlined<St> {
     pub(crate) fn new(inner: St, within: Duration) -> Self {
-        Self { inner, deadline: Instant::now() + within }
+        Self::until(inner, Instant::now() + within)
+    }
+
+    pub(crate) fn until(inner: St, deadline: Instant) -> Self {
+        Self { inner, deadline }
     }
 
     fn remaining(&self, which: Timeout) -> io::Result<()> {

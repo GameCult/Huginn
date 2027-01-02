@@ -122,6 +122,7 @@ pub fn answered(handled: Handled) -> HuginnMindResponse {
     match handled {
         Handled::Answered(response) => response,
         Handled::Searching(_) => panic!("the inert index cannot search"),
+        Handled::Activity(_) => panic!("the test daemon has no forge configured"),
     }
 }
 
