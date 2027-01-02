@@ -1272,7 +1272,11 @@ impl huginn_daemon::sources::SourceIndex for Desk {
         })
     }
 
-    fn recreate_sources(&mut self, _meta: &huginn_daemon::sources::SourcesMeta) -> anyhow::Result<()> {
+    fn recreate_sources(
+        &mut self,
+        _meta: &huginn_daemon::sources::SourcesMeta,
+        _initial_cursors: &std::collections::BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
         anyhow::bail!("a daemon never writes the source index")
     }
 

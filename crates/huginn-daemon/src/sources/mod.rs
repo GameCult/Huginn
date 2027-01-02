@@ -231,10 +231,11 @@ pub struct SourceRow {
 pub trait SourceIndex {
     fn describe_sources(&mut self, within: Duration) -> Result<DescribedSources>;
     /// Drops the collection if it exists and creates it empty with this
-    /// metadata, no cursors, keyword indexes on `repo`, `path`, `corpus`,
+    /// metadata and `initial_cursors` written atomically in the collection
+    /// creation body, plus keyword indexes on `repo`, `path`, `corpus`,
     /// `room_id`, `room_alias` and `event_ids`, and integer indexes on
     /// `ts_start_ms` and `ts_end_ms`.
-    fn recreate_sources(&mut self, meta: &SourcesMeta) -> Result<()>;
+    fn recreate_sources(&mut self, meta: &SourcesMeta, initial_cursors: &BTreeMap<String, String>) -> Result<()>;
     /// Ensures the 8 payload indexes required for source and chat filtering exist.
     /// Idempotent; called during refresh when reusing an existing collection so a
     /// prior interrupted `recreate_sources` cannot leave indexes missing forever.
@@ -378,8 +379,9 @@ pub fn refresh<E: Embedder, S: SourceIndex, F: Forge>(
     };
     let mut cursors = match described {
         DescribedSources::Absent => {
-            index.recreate_sources(&wanted).context("creating the source collection")?;
-            BTreeMap::new()
+            let empty = BTreeMap::new();
+            index.recreate_sources(&wanted, &empty).context("creating the source collection")?;
+            empty
         }
         DescribedSources::Unlabelled => {
             bail!("collection {COLLECTION} exists and carries no Huginn metadata; it is not this job's to rewrite")
@@ -393,10 +395,7 @@ pub fn refresh<E: Embedder, S: SourceIndex, F: Forge>(
                 .into_iter()
                 .filter(|(key, _)| key.starts_with(chat::CHAT_PURGE_PREFIX))
                 .collect();
-            index.recreate_sources(&wanted).context("rebuilding the source collection")?;
-            if !tombstones.is_empty() {
-                index.set_cursors(&tombstones).context("restoring chat purge tombstones after rebuild")?;
-            }
+            index.recreate_sources(&wanted, &tombstones).context("rebuilding the source collection")?;
             tombstones
         }
     };

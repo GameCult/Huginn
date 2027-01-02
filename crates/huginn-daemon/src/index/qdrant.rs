@@ -365,7 +365,7 @@ impl SourceIndex for QdrantIndex {
         Ok(sources_described(&answer["result"]["config"]["metadata"]))
     }
 
-    fn recreate_sources(&mut self, meta: &SourcesMeta) -> Result<()> {
+    fn recreate_sources(&mut self, meta: &SourcesMeta, initial_cursors: &BTreeMap<String, String>) -> Result<()> {
         let collection = self.sources.clone();
         let path = format!("/collections/{collection}");
         self.ask(Method::Delete, &format!("{path}?wait=true"), None, &[200, 404])?;
@@ -378,7 +378,7 @@ impl SourceIndex for QdrantIndex {
                 "model_digest": meta.model_digest,
                 "dimensions": meta.dimensions,
                 "chunker_version": meta.chunker_version,
-                "cursors": {},
+                "cursors": initial_cursors,
             },
         });
         self.ask(Method::Put, &format!("{path}?wait=true"), Some(&body), &[200])?;

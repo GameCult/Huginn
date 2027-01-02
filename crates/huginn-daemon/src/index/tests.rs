@@ -2200,7 +2200,7 @@ fn qdrant_recreate_sources_creates_the_corpus_and_time_indexes() {
     use crate::sources::{CORPUS, SourceIndex, SourcesMeta};
     let building = stub(&[("DELETE /collections/", 200, "{}"), ("PUT /collections/", 200, r#"{"result":true}"#)]);
     let meta = SourcesMeta { managed_by: MANAGED_BY.into(), corpus: CORPUS.into(), model: "m".into(), model_digest: "d".into(), dimensions: 4, chunker_version: 1 };
-    QdrantIndex::new(&building.url).recreate_sources(&meta).unwrap();
+    QdrantIndex::new(&building.url).recreate_sources(&meta, &BTreeMap::new()).unwrap();
     let seen = building.seen.lock().unwrap();
     let indexed: Vec<(String, String)> = seen
         .iter()
@@ -2213,6 +2213,30 @@ fn qdrant_recreate_sources_creates_the_corpus_and_time_indexes() {
     let has = |field: &str, schema: &str| indexed.iter().any(|(f, s)| f == field && s == schema);
     assert!(has("corpus", "keyword"), "{indexed:?}");
     assert!(has("ts_start_ms", "integer") && has("ts_end_ms", "integer"), "{indexed:?}");
+}
+
+#[test]
+fn qdrant_recreate_sources_writes_initial_cursors_atomically_even_if_index_put_fails() {
+    use crate::sources::{CORPUS, SourceIndex, SourcesMeta};
+    // Index PUTs fail (500), simulating a crash mid-rebuild after collection creation.
+    let building = stub(&[
+        ("DELETE /collections/", 200, "{}"),
+        ("PUT /collections/huginn_sources/index", 500, r#"{"status":{"error":"boom"}}"#),
+        ("PUT /collections/huginn_sources", 200, r#"{"result":true}"#),
+    ]);
+    let meta = SourcesMeta { managed_by: MANAGED_BY.into(), corpus: CORPUS.into(), model: "m".into(), model_digest: "d".into(), dimensions: 4, chunker_version: 1 };
+    let mut tombstones = BTreeMap::new();
+    tombstones.insert("chat-purge:!r:s".into(), "100..200".into());
+    assert!(QdrantIndex::new(&building.url).recreate_sources(&meta, &tombstones).is_err());
+
+    let seen = building.seen.lock().unwrap();
+    let create_body = seen
+        .iter()
+        .find(|(method, path, _)| method == "PUT" && !path.contains("/index"))
+        .map(|(_, _, body)| serde_json::from_str::<serde_json::Value>(body).unwrap())
+        .expect("PUT /collections/huginn_sources must have been issued");
+    assert_eq!(create_body["metadata"]["cursors"], serde_json::json!({ "chat-purge:!r:s": "100..200" }));
+    assert!(seen.iter().all(|(method, _, _)| method != "PATCH"), "tombstones must be written in PUT, not a later PATCH");
 }
 
 #[test]

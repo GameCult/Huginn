@@ -325,12 +325,12 @@ impl SourceIndex for FakeSources {
         Ok(self.state.lock().unwrap().described.clone().unwrap_or(DescribedSources::Absent))
     }
 
-    fn recreate_sources(&mut self, meta: &SourcesMeta) -> Result<()> {
+    fn recreate_sources(&mut self, meta: &SourcesMeta, initial_cursors: &BTreeMap<String, String>) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         state.recreated += 1;
         state.points.clear();
         state.chat.clear();
-        state.described = Some(DescribedSources::Labelled { meta: meta.clone(), cursors: BTreeMap::new() });
+        state.described = Some(DescribedSources::Labelled { meta: meta.clone(), cursors: initial_cursors.clone() });
         Ok(())
     }
 
@@ -471,8 +471,8 @@ impl SourceIndex for FakeIndex {
     fn describe_sources(&mut self, within: Duration) -> Result<DescribedSources> {
         self.sources.describe_sources(within)
     }
-    fn recreate_sources(&mut self, meta: &SourcesMeta) -> Result<()> {
-        self.sources.recreate_sources(meta)
+    fn recreate_sources(&mut self, meta: &SourcesMeta, initial_cursors: &BTreeMap<String, String>) -> Result<()> {
+        self.sources.recreate_sources(meta, initial_cursors)
     }
     fn ensure_source_indexes(&mut self) -> Result<()> {
         self.sources.ensure_source_indexes()
