@@ -314,6 +314,7 @@ impl<S: MindStore> Mind<S> {
     /// on two hosts may share it; this tells them apart unless their first
     /// batches were byte-identical.
     pub fn genesis_receipt_id(&self) -> Result<Option<String>, MindRefusal> {
+        let _ = self.image()?;
         Ok(self.receipts()?.into_iter().find(|receipt| receipt.ordinal == 1).map(|receipt| receipt.receipt_id))
     }
 

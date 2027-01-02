@@ -271,13 +271,17 @@ pub struct LiveReads {
 impl LiveReads {
     /// `forge` is the forge's API root; none fails every repo read.
     pub fn new(client: HuginnClient, forge: Option<HttpForge>) -> Self {
-        let web: ureq::Agent = ureq::Agent::config_builder()
+        let web_config = ureq::Agent::config_builder()
             .timeout_global(Some(WEB_TIMEOUT))
             .http_status_as_error(false)
             .max_redirects(0)
             .proxy(None)
-            .build()
-            .into();
+            .build();
+        let web = ureq::Agent::with_parts(
+            web_config,
+            ureq::unversioned::transport::DefaultConnector::default(),
+            PublicIpResolver,
+        );
         Self { client, forge, web }
     }
 
@@ -314,9 +318,11 @@ impl LiveReads {
     }
 
     fn web(&self, url: &str) -> Result<String, ReadFailure> {
-        if !url.starts_with("http://") || !is_public_http_url(url) {
+        if !url.starts_with("http://") || !has_valid_public_http_authority(url) {
             // No TLS in this body, and host-side reads must never reach loopback,
-            // RFC1918/mesh, link-local, or cloud metadata endpoints.
+            // RFC1918/mesh, link-local, or cloud metadata endpoints. Actual DNS
+            // resolution and IP validation happen once inside `PublicIpResolver`
+            // (zero DNS-rebinding TOCTOU).
             return Err(ReadFailure::Failed);
         }
         let mut response = self.web.get(url).call().map_err(|_| ReadFailure::Failed)?;
@@ -326,6 +332,29 @@ impl LiveReads {
             401 | 403 => Err(ReadFailure::Private),
             _ => Err(ReadFailure::Failed),
         }
+    }
+}
+
+#[derive(Debug, Default)]
+struct PublicIpResolver;
+
+impl ureq::unversioned::resolver::Resolver for PublicIpResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let host = uri.host().ok_or(ureq::Error::HostNotFound)?;
+        let bare_host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+        if !is_allowed_public_host(bare_host) {
+            return Err(ureq::Error::HostNotFound);
+        }
+        let addrs = ureq::unversioned::resolver::DefaultResolver::default().resolve(uri, config, timeout)?;
+        if addrs.is_empty() || addrs.iter().any(|addr| !is_public_ip(addr.ip())) {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(addrs)
     }
 }
 
@@ -350,19 +379,64 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_public_ip(std::net::IpAddr::V4(mapped));
             }
-            let seg0 = v6.segments()[0];
+            let segs = v6.segments();
+            // Reject IPv4-compatible (::/96), IPv4-translated (::ffff:0:0/96),
+            // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48),
+            // 6to4 (2002::/16), Teredo (2001::/32), benchmarking (2001:2::/48),
+            // ORCHIDv2 (2001:20::/28), documentation (2001:db8::/32),
+            // discard-only (100::/64), ULA (fc00::/7), link-local (fe80::/10),
+            // site-local (fec0::/10), loopback, unspecified, and multicast.
+            let is_ipv4_compatible = segs[0..6] == [0; 6];
+            let is_ipv4_translated = segs[0..4] == [0; 4] && segs[4] == 0xffff && segs[5] == 0;
+            let is_nat64_wk = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0; 4];
+            let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+            let is_6to4 = segs[0] == 0x2002;
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+            let is_benchmark = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000;
+            let is_orchid = segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020;
+            let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8;
+            let is_discard = segs[0] == 0x0100 && segs[1..4] == [0; 3];
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00
-                || (seg0 & 0xffc0) == 0xfe80
-                || (seg0 & 0xffc0) == 0xfec0)
+                || is_ipv4_compatible
+                || is_ipv4_translated
+                || is_nat64_wk
+                || is_nat64_local
+                || is_6to4
+                || is_teredo
+                || is_benchmark
+                || is_orchid
+                || is_documentation
+                || is_discard
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xffc0) == 0xfec0)
         }
     }
 }
 
-fn is_public_http_url(url: &str) -> bool {
-    use std::net::ToSocketAddrs;
+fn is_allowed_public_host(host: &str) -> bool {
+    if host.is_empty() || host.ends_with("..") {
+        return false;
+    }
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized == "localhost"
+        || normalized.ends_with(".localhost")
+        || normalized.ends_with(".local")
+        || normalized.ends_with(".internal")
+        || normalized.ends_with(".home.arpa")
+    {
+        return false;
+    }
+    if let Ok(ip) = normalized.parse::<std::net::IpAddr>() {
+        return is_public_ip(ip);
+    }
+    true
+}
+
+fn has_valid_public_http_authority(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("http://") else { return false };
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
@@ -392,24 +466,7 @@ fn is_public_http_url(url: &str) -> bool {
     if host.is_empty() || port == 0 {
         return false;
     }
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
-        || lower.ends_with(".home.arpa")
-    {
-        return false;
-    }
-    let Ok(addrs) = (host, port).to_socket_addrs() else { return false };
-    let mut saw_any = false;
-    for addr in addrs {
-        saw_any = true;
-        if !is_public_ip(addr.ip()) {
-            return false;
-        }
-    }
-    saw_any
+    is_allowed_public_host(host)
 }
 
 /// The line that ends a read whose result is titles and nothing of what they head (map 16.35, R19): she reads it with the

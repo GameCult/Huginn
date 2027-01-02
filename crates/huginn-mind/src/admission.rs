@@ -184,7 +184,7 @@ impl<S: MindStore> Mind<S> {
         // Derived writes pass A3-A7 themselves. An import derives none: the source's rode in its batch.
         let originals = docs.batch.len();
         if import.is_none() {
-            for document in derive(&docs, &mind) {
+            for document in derive(&docs, &mind)? {
                 document.validate()?;
                 let envelope = prepare(&document, self.cache())?;
                 docs.push(stage(envelope, &mind)?)?;
@@ -492,7 +492,7 @@ fn resolve(
 /// the stewardship withdrawal on its source side and the stewardship
 /// assignment on its receiving side. One the batch already carries is not
 /// derived again.
-fn derive(docs: &Docs<'_>, mind: &Slug) -> Vec<PipelineDocument> {
+fn derive(docs: &Docs<'_>, mind: &Slug) -> Result<Vec<PipelineDocument>, MindRefusal> {
     use PipelineDocument as D;
     use PipelineKind as K;
     let mut derived = Vec::new();
@@ -503,7 +503,7 @@ fn derive(docs: &Docs<'_>, mind: &Slug) -> Vec<PipelineDocument> {
                     let subject = PipelineRef { kind: K::Question, id: question.clone() };
                     let sequence = docs.derived_resolution_sequence(&subject, |outcome| {
                         matches!(outcome, ResolutionOutcome::Answered { by } if by.kind == K::Ruling && by.id.0 == staged.key)
-                    });
+                    })?;
                     derived.push(D::Resolution(PipelineResolution {
                         sequence,
                         subject,
@@ -520,7 +520,7 @@ fn derive(docs: &Docs<'_>, mind: &Slug) -> Vec<PipelineDocument> {
                     let subject = PipelineRef { kind: K::Stewardship, id: Short(stewardship_key.to_string()) };
                     let sequence = docs.derived_resolution_sequence(&subject, |outcome| {
                         matches!(outcome, ResolutionOutcome::Withdrawn { reason } if reason.0 == staged.key)
-                    });
+                    })?;
                     derived.push(D::Resolution(PipelineResolution {
                         sequence,
                         subject,
@@ -532,7 +532,7 @@ fn derive(docs: &Docs<'_>, mind: &Slug) -> Vec<PipelineDocument> {
                 if hand_off.to_instance == *mind {
                     derived.push(D::Stewardship(PipelineStewardship {
                         instance: mind.clone(),
-                        sequence: docs.derived_stewardship_sequence(mind, &hand_off.repo, &staged.key),
+                        sequence: docs.derived_stewardship_sequence(mind, &hand_off.repo, &staged.key)?,
                         repo: hand_off.repo.clone(),
                         assigned_on: hand_off.handed_on.clone(),
                         names: vec![],
@@ -544,7 +544,7 @@ fn derive(docs: &Docs<'_>, mind: &Slug) -> Vec<PipelineDocument> {
         }
     }
     derived.retain(|document| !docs.batch.iter().any(|staged| staged.document == *document));
-    derived
+    Ok(derived)
 }
 
 /// An import replays a campaign's history: every document is rooted at a campaign this mind holds

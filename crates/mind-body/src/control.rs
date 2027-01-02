@@ -334,6 +334,9 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
     let fd = openat(CWD, path, flags, Mode::empty())
         .with_context(|| format!("failed to open {} without following symlinks", path.display()))?;
     let st = fstat(&fd).with_context(|| format!("failed to fstat {}", path.display()))?;
+    if rustix::process::geteuid().is_root() && st.st_uid != 0 {
+        bail!("refusing to set mode on non-root path {}", path.display());
+    }
     let ftype = FileType::from_raw_mode(st.st_mode);
     if expect_dir && ftype != FileType::Directory {
         bail!("refusing to set mode on non-directory {}", path.display());
@@ -472,14 +475,43 @@ fn require_root_only_writable_ancestor(_path: &Path, _allow_sticky: bool) -> Res
     Ok(())
 }
 
+/// Resolves a control path lexically to an absolute path (prepending
+/// `current_dir()` when relative, dropping `.`, and refusing empty or `..`
+/// components) WITHOUT following symlinks, so ancestor checks always inspect
+/// the complete chain from `/` down to the store directory.
+fn resolve_lexical_absolute(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        bail!("refusing empty control path");
+    }
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("failed to read current working directory for relative control path")?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                bail!("refusing to traverse '..' in control path {}", path.display());
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
 /// Validates existing control path, lock file, directory, and every existing
 /// ancestor BEFORE opening or pulling any backing store as root.
 fn validate_existing_store_paths(path: &Path) -> Result<()> {
-    let directory = path.parent().context("control path has no directory")?;
-    let mut lock_name = path.file_name().context("control path has no file name")?.to_os_string();
+    let abs_path = resolve_lexical_absolute(path)?;
+    let directory = abs_path.parent().context("control path has no directory")?;
+    let mut lock_name = abs_path.file_name().context("control path has no file name")?.to_os_string();
     lock_name.push(".lock");
-    let lock = path.with_file_name(lock_name);
-    for existing in [directory, lock.as_path(), path] {
+    let lock = abs_path.with_file_name(lock_name);
+    for existing in [directory, lock.as_path(), abs_path.as_path()] {
         match std::fs::symlink_metadata(existing) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -497,6 +529,8 @@ fn validate_existing_store_paths(path: &Path) -> Result<()> {
             Err(err) => return Err(err).with_context(|| format!("failed to inspect {}", existing.display())),
         }
     }
+    let mut saw_missing = false;
+    let mut checked_deepest_existing = false;
     for ancestor in directory.ancestors() {
         if ancestor.as_os_str().is_empty() {
             continue;
@@ -509,9 +543,22 @@ fn validate_existing_store_paths(path: &Path) -> Result<()> {
                 if !meta.is_dir() {
                     bail!("refusing to write: {} is not a directory", ancestor.display());
                 }
-                require_root_only_writable_ancestor(ancestor, ancestor != directory)?;
+                // Neither the store directory itself nor the deepest existing
+                // ancestor under which missing directories will be created may
+                // be a world-writable sticky directory (such as /tmp).
+                let allow_sticky = if ancestor == directory {
+                    false
+                } else if saw_missing && !checked_deepest_existing {
+                    checked_deepest_existing = true;
+                    false
+                } else {
+                    true
+                };
+                require_root_only_writable_ancestor(ancestor, allow_sticky)?;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                saw_missing = true;
+            }
             Err(err) => return Err(err).with_context(|| format!("failed to inspect {}", ancestor.display())),
         }
     }
@@ -526,14 +573,16 @@ fn validate_existing_store_paths(path: &Path) -> Result<()> {
 /// refused write creates nothing.
 fn prepare_store(path: &Path) -> Result<()> {
     validate_existing_store_paths(path)?;
-    let directory = path.parent().context("control path has no directory")?;
-    let mut lock_name = path.file_name().context("control path has no file name")?.to_os_string();
+    let abs_path = resolve_lexical_absolute(path)?;
+    let directory = abs_path.parent().context("control path has no directory")?;
+    let mut lock_name = abs_path.file_name().context("control path has no file name")?.to_os_string();
     lock_name.push(".lock");
-    let lock = path.with_file_name(lock_name);
+    let lock = abs_path.with_file_name(lock_name);
     // Every directory this write creates is 0755, ancestors included: a
     // restrictive process umask would otherwise leave /etc/gamecult/minds
     // untraversable by the units that only read.
     let mut missing = Vec::new();
+    let mut checked_deepest_existing = false;
     for ancestor in directory.ancestors() {
         if ancestor.as_os_str().is_empty() {
             continue;
@@ -546,7 +595,15 @@ fn prepare_store(path: &Path) -> Result<()> {
                 if !meta.is_dir() {
                     bail!("refusing to write: {} is not a directory", ancestor.display());
                 }
-                require_root_only_writable_ancestor(ancestor, ancestor != directory)?;
+                let allow_sticky = if ancestor == directory {
+                    false
+                } else if !missing.is_empty() && !checked_deepest_existing {
+                    checked_deepest_existing = true;
+                    false
+                } else {
+                    true
+                };
+                require_root_only_writable_ancestor(ancestor, allow_sticky)?;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 missing.push(ancestor);

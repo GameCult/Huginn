@@ -371,14 +371,7 @@ pub fn refresh<E: Embedder, S: SourceIndex, F: Forge>(
     let described = index.describe_sources(INDEX_CALL_TIMEOUT).context("describing the source collection")?;
     let built_model = if let DescribedSources::Labelled { meta, .. } = &described { Some(meta.model_identity()) } else { None };
     embedder.built_under(built_model.as_ref());
-    let identity = match embedder.model_identity(BULK_EMBED_TIMEOUT) {
-        Ok(id) => id,
-        Err(_) if built_model.is_some() => {
-            embedder.built_under(None);
-            embedder.model_identity(BULK_EMBED_TIMEOUT).context("reading the embedding model's identity")?
-        }
-        Err(err) => return Err(err).context("reading the embedding model's identity"),
-    };
+    let identity = embedder.model_identity(BULK_EMBED_TIMEOUT).context("reading the embedding model's identity")?;
     let wanted = SourcesMeta {
         managed_by: MANAGED_BY.into(),
         corpus: CORPUS.into(),

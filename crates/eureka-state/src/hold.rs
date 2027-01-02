@@ -140,9 +140,14 @@ pub fn holds(ask: &Ask) -> Result<Vec<Hold>> {
             ..of_kind(PipelineKind::Question)
         };
         for question in headers(ask, &questions)? {
-            if matches!(question.status, PipelineStatusSummary::InForce)
-                || !answered_retire(ask, &question.id)?
-            {
+            let PipelineStatusSummary::Resolved {
+                outcome: ResolutionOutcome::Answered { by },
+                ..
+            } = &question.status
+            else {
+                continue;
+            };
+            if !ruling_chose_retire(ask, by)? {
                 continue;
             }
             let mut items = Vec::new();
@@ -167,11 +172,16 @@ pub fn holds(ask: &Ask) -> Result<Vec<Hold>> {
     Ok(found)
 }
 
-/// Whether an in-force ruling answers `question` with the option `retire`.
-fn answered_retire(ask: &Ask, question: &PipelineRef) -> Result<bool> {
-    let answers = Selection {
-        cites: Some(citing(question, Some("answers"))),
-        ..in_force(of_kind(PipelineKind::Ruling))
+/// Whether the closing ruling `by` chose the option `retire`.
+fn ruling_chose_retire(ask: &Ask, by: &PipelineRef) -> Result<bool> {
+    if by.kind != PipelineKind::Ruling {
+        return Ok(false);
+    }
+    let lookup = Selection {
+        keys: Some(vec![by.id.0.clone()]),
+        ..of_kind(PipelineKind::Ruling)
     };
-    Ok(headers(ask, &answers)?.iter().any(|ruling| matches!(&ruling.facts, PipelineFacts::Ruling { choice: Some(choice), .. } if choice.0 == RETIRE)))
+    Ok(headers(ask, &lookup)?.iter().any(|ruling| {
+        matches!(&ruling.facts, PipelineFacts::Ruling { choice: Some(choice), .. } if choice.0 == RETIRE)
+    }))
 }

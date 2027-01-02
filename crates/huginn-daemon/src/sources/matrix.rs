@@ -65,7 +65,8 @@ impl HttpMatrix {
             let whoami = self.ok("/_matrix/client/v3/account/whoami")?;
             let user_id = whoami["user_id"]
                 .as_str()
-                .context("synapse whoami answer has no user_id")?;
+                .filter(|id| !id.is_empty())
+                .context("synapse whoami answer has no non-empty user_id")?;
             let (status, body) = self.get(&format!(
                 "/_matrix/client/v3/user/{}/account_data/m.direct",
                 segment(user_id)
@@ -73,15 +74,18 @@ impl HttpMatrix {
             let mut rooms = std::collections::HashSet::new();
             match status {
                 200 => {
-                    if let Some(map) = body.as_object() {
-                        for list in map.values() {
-                            if let Some(arr) = list.as_array() {
-                                for room in arr {
-                                    if let Some(id) = room.as_str() {
-                                        rooms.insert(id.to_owned());
-                                    }
-                                }
-                            }
+                    let Some(map) = body.as_object() else {
+                        bail!("synapse account_data/m.direct answer is not a JSON object");
+                    };
+                    for list in map.values() {
+                        let Some(arr) = list.as_array() else {
+                            bail!("synapse account_data/m.direct entry is not a JSON array");
+                        };
+                        for room in arr {
+                            let Some(id) = room.as_str() else {
+                                bail!("synapse account_data/m.direct room id is not a string");
+                            };
+                            rooms.insert(id.to_owned());
                         }
                     }
                 }
@@ -104,7 +108,13 @@ impl HttpMatrix {
             .with_context(|| format!("no answer from {url}"))?;
         let status = response.status().as_u16();
         let body = response.body_mut().read_to_string().with_context(|| format!("reading the answer from {url}"))?;
-        Ok((status, serde_json::from_str(&body).unwrap_or(Value::Null)))
+        if status == 200 {
+            let parsed = serde_json::from_str(&body)
+                .with_context(|| format!("synapse answered invalid JSON for {path}"))?;
+            Ok((status, parsed))
+        } else {
+            Ok((status, serde_json::from_str(&body).unwrap_or(Value::Null)))
+        }
     }
 
     fn ok(&self, path: &str) -> Result<Value> {

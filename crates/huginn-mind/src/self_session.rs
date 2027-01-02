@@ -165,6 +165,7 @@ impl<S: MindStore> Mind<S> {
         is_default: bool,
         now: DateTime<Utc>,
     ) -> Result<RegisterSelfOutcome, MindRefusal> {
+        let _ = self.image()?;
         self.require_instance(instance)?;
         refuse_provenance(&provenance)?;
         if provenance.imported_from.is_some() {
@@ -311,6 +312,7 @@ impl<S: MindStore> Mind<S> {
         label: Label,
         now: DateTime<Utc>,
     ) -> Result<UnregisterSelfOutcome, MindRefusal> {
+        let _ = self.image()?;
         self.require_instance(instance)?;
         refuse_provenance(&provenance)?;
         if provenance.imported_from.is_some() {
@@ -364,6 +366,7 @@ impl<S: MindStore> Mind<S> {
 
     /// Active registered Self sessions sorted ascending by `label`. Fails closed on any corrupt row.
     pub fn list_self_sessions(&self) -> Result<Vec<SelfSession>, MindRefusal> {
+        let _ = self.image()?;
         let Some(keyed) = self.envelopes.get(HuginnSelfSessionEntry::TYPE) else {
             return Ok(Vec::new());
         };

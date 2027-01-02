@@ -599,6 +599,8 @@ pub fn bwrap_args(spec: &SandboxSpec) -> Vec<String> {
 fn is_valid_conversation_id(cid: &str) -> bool {
     !cid.is_empty()
         && cid.len() <= 128
+        && cid != "."
+        && cid != ".."
         && !cid.starts_with('-')
         && cid
             .bytes()
@@ -4082,6 +4084,8 @@ mod fs_perm {
     use anyhow::{Context, Result, ensure};
 
     pub(super) fn read_regular_no_symlink(path: &Path) -> Result<Option<Vec<u8>>> {
+        use std::io::Read;
+        const MAX_READ_BYTES: u64 = 1024 * 1024;
         match fs::symlink_metadata(path) {
             Ok(meta) => {
                 ensure!(
@@ -4089,8 +4093,18 @@ mod fs_perm {
                     "refusing to read non-regular path {}",
                     path.display()
                 );
-                let bytes = fs::read(path)
+                let file = fs::File::open(path)
+                    .with_context(|| format!("failed to open {}", path.display()))?;
+                let mut bytes = Vec::new();
+                file.take(MAX_READ_BYTES + 1)
+                    .read_to_end(&mut bytes)
                     .with_context(|| format!("failed to read {}", path.display()))?;
+                ensure!(
+                    (bytes.len() as u64) <= MAX_READ_BYTES,
+                    "refusing to read oversized file {} (> {} bytes)",
+                    path.display(),
+                    MAX_READ_BYTES
+                );
                 Ok(Some(bytes))
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),

@@ -51,6 +51,10 @@ struct Health {
     probing: bool,
     /// What the last read found, until the roster has judged it.
     seen: Option<Result<ModelIdentity, String>>,
+    /// The last identity probe outcome observed for this member (retained after
+    /// `judge()` clears `seen` so `model_identity` can distinguish a unanimous
+    /// fleet-wide model upgrade from a primary outage beside a foreign reserve).
+    last_seen: Option<Result<ModelIdentity, String>>,
 }
 
 struct Roster {
@@ -140,8 +144,10 @@ fn probe<E: Embedder>(shared: &Shared, embedder: &Mutex<E>, at: usize, retry_aft
     let read = std::panic::catch_unwind(AssertUnwindSafe(|| locked(embedder).model_identity(IDENTITY_WITHIN)))
         .unwrap_or_else(|_| Err(anyhow::anyhow!("the embedder panicked")));
     let mut roster = locked(&shared.roster);
+    let outcome = read.map_err(|error| format!("{error:#}"));
     roster.members[at].probing = false;
-    roster.members[at].seen = Some(read.map_err(|error| format!("{error:#}")));
+    roster.members[at].seen = Some(outcome.clone());
+    roster.members[at].last_seen = Some(outcome);
     roster.judge(retry_after);
     drop(roster);
     shared.changed.notify_all();
@@ -162,7 +168,7 @@ impl<E: Embedder + Send + 'static> EmbedderPool<E> {
         let tiers = primaries.into_iter().map(|primary| (false, primary)).chain(reserve.into_iter().map(|spare| (true, spare)));
         for (is_reserve, (name, embedder)) in tiers {
             embedders.push(Arc::new(Mutex::new(embedder)));
-            members.push(Health { name, reserve: is_reserve, out: Some((Instant::now(), "not yet read".into())), probing: false, seen: None });
+            members.push(Health { name, reserve: is_reserve, out: Some((Instant::now(), "not yet read".into())), probing: false, seen: None, last_seen: None });
         }
         let shared = Arc::new(Shared { roster: Mutex::new(Roster { pinned: None, members }), changed: Condvar::new() });
         Self { embedders, shared, retry_after: RETRY_AFTER }
@@ -227,17 +233,68 @@ impl<E: Embedder + Send + 'static> Embedder for EmbedderPool<E> {
         roster.pinned = built.cloned();
         for member in &mut roster.members {
             member.seen = None;
+            member.last_seen = None;
             member.out = Some((Instant::now(), "not yet read under the collection's model".into()));
         }
     }
 
     fn model_identity(&mut self, within: Duration) -> Result<ModelIdentity> {
+        let deadline = Instant::now() + within;
         self.admit(within);
-        let roster = locked(&self.shared.roster);
-        match &roster.pinned {
-            Some(pinned) if !roster.active().is_empty() => Ok(pinned.clone()),
-            _ => Err(roster.unavailable()),
+        let mut roster = locked(&self.shared.roster);
+        if let Some(pinned) = &roster.pinned
+            && !roster.active().is_empty()
+        {
+            return Ok(pinned.clone());
         }
+        // Only adopt a new model over a pinned collection when EVERY configured
+        // endpoint (all primaries and all reserves) is reachable and unanimously
+        // reports the exact same new ModelIdentity. If any endpoint failed,
+        // timed out, or disagrees, stay pinned so a primary outage can never
+        // rebuild a collection around a foreign reserve model.
+        if roster.pinned.is_some() && !roster.members.is_empty() {
+            while roster.members.iter().any(|m| m.probing) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                roster = self.shared.changed.wait_timeout(roster, left).unwrap_or_else(PoisonError::into_inner).0;
+            }
+            if !roster.active().is_empty()
+                && let Some(pinned) = &roster.pinned
+            {
+                return Ok(pinned.clone());
+            }
+            let mut unanimous: Option<ModelIdentity> = None;
+            let mut all_ok = true;
+            for member in &roster.members {
+                match &member.last_seen {
+                    Some(Ok(id)) => match &unanimous {
+                        None => unanimous = Some(id.clone()),
+                        Some(prev) if prev == id => {}
+                        Some(_) => {
+                            all_ok = false;
+                            break;
+                        }
+                    },
+                    _ => {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            if all_ok
+                && let Some(new_id) = unanimous
+            {
+                roster.pinned = Some(new_id.clone());
+                for member in &mut roster.members {
+                    member.out = None;
+                    member.seen = None;
+                }
+                return Ok(new_id);
+            }
+        }
+        Err(roster.unavailable())
     }
 
     fn embed(&mut self, texts: &[String], within: Duration) -> Result<Vec<Vec<f32>>> {

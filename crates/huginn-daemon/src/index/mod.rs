@@ -431,16 +431,7 @@ impl<E: Embedder, V: VectorIndex> Projector<E, V> {
         let described = self.index.describe(&self.collection, INDEX_CALL_TIMEOUT).context("describing the collection")?;
         let built_model = if let Described::Labelled(found) = &described { Some(found.model_identity()) } else { None };
         self.embedder.built_under(built_model.as_ref());
-        let identity = match self.embedder.model_identity(BULK_EMBED_TIMEOUT) {
-            Ok(id) => id,
-            Err(_) if built_model.is_some() => {
-                // Every endpoint may have upgraded to a new model digest/name; unpin so the
-                // pool can adopt the live model and trigger a clean collection rebuild below.
-                self.embedder.built_under(None);
-                self.embedder.model_identity(BULK_EMBED_TIMEOUT).context("reading the embedding model's identity")?
-            }
-            Err(err) => return Err(err).context("reading the embedding model's identity").map_err(Into::into),
-        };
+        let identity = self.embedder.model_identity(BULK_EMBED_TIMEOUT).context("reading the embedding model's identity")?;
         let wanted = self.collection_meta(&mind, &identity);
         match described {
             Described::Absent => {

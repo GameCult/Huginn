@@ -164,17 +164,39 @@ impl<'i> Docs<'i> {
         &self,
         subject: &PipelineRef,
         derived: impl Fn(&ResolutionOutcome) -> bool,
-    ) -> u32 {
-        self.resolutions_of(subject)
-            .find(|(_, resolution)| derived(&resolution.outcome))
-            .map_or_else(|| self.latest_resolution(subject, None) + 1, |(_, resolution)| resolution.sequence)
+    ) -> Result<u32, MindRefusal> {
+        if let Some((_, resolution)) = self.resolutions_of(subject).find(|(_, resolution)| derived(&resolution.outcome)) {
+            return Ok(resolution.sequence);
+        }
+        self.latest_resolution(subject, None)
+            .checked_add(1)
+            .ok_or_else(|| MindRefusal::ResolutionOutOfSequence {
+                subject: subject.id.0.clone(),
+                expected: u32::MAX,
+                actual: u32::MAX,
+            })
     }
 
     /// The same for the assignment a hand-off derives, which notes its key.
-    pub(crate) fn derived_stewardship_sequence(&self, mind: &Slug, repo: &OrgRepo, note: &str) -> u32 {
-        self.stewardships()
+    pub(crate) fn derived_stewardship_sequence(
+        &self,
+        mind: &Slug,
+        repo: &OrgRepo,
+        note: &str,
+    ) -> Result<u32, MindRefusal> {
+        if let Some((_, stewardship)) = self
+            .stewardships()
             .find(|(_, stewardship)| stewardship.instance == *mind && stewardship.repo == *repo && stewardship.note.0 == note)
-            .map_or_else(|| self.latest_stewardship(mind, repo, None) + 1, |(_, stewardship)| stewardship.sequence)
+        {
+            return Ok(stewardship.sequence);
+        }
+        self.latest_stewardship(mind, repo, None)
+            .checked_add(1)
+            .ok_or_else(|| MindRefusal::StewardshipOutOfSequence {
+                repo: repo.0.clone(),
+                expected: u32::MAX,
+                actual: u32::MAX,
+            })
     }
 
     /// The same for a repo's assignments to one mind.

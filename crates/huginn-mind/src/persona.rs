@@ -169,6 +169,7 @@ impl<S: MindStore> Mind<S> {
     /// `PersonaGet`: the document, its `updatedAt` and the receipt of the put
     /// that wrote exactly these bytes.
     pub fn persona(&self) -> Result<Option<PersonaStateView>, MindRefusal> {
+        let _ = self.image()?;
         let Some(envelope) = self.persona_envelope() else { return Ok(None) };
         let value = decode(envelope)?;
         let integrity = |detail: &str| MindRefusal::Unavailable { detail: detail.into() };

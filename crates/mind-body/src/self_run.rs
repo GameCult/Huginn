@@ -1451,6 +1451,31 @@ impl Drop for ClaudeProcess {
         self.stdin = None;
         if !self.reaped.load(std::sync::atomic::Ordering::Acquire) {
             let _ = self.stop(Stop::Terminate);
+            let deadline = std::time::Instant::now() + StdDuration::from_secs(2);
+            while !self.reaped.load(std::sync::atomic::Ordering::Acquire) {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match self.facts.recv_timeout(left.min(StdDuration::from_millis(50))) {
+                    Ok(Read::Exited(_)) | Err(RecvTimeoutError::Disconnected) => break,
+                    Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
+            if !self.reaped.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = self.stop(Stop::Kill);
+                let kill_deadline = std::time::Instant::now() + StdDuration::from_secs(2);
+                while !self.reaped.load(std::sync::atomic::Ordering::Acquire) {
+                    let left = kill_deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    match self.facts.recv_timeout(left.min(StdDuration::from_millis(50))) {
+                        Ok(Read::Exited(_)) | Err(RecvTimeoutError::Disconnected) => break,
+                        Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                    }
+                }
+            }
         }
     }
 }

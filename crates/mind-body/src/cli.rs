@@ -95,7 +95,12 @@ pub fn run(
     stop_units: &mut dyn FnMut(StopScope<'_>) -> Result<()>,
 ) -> Result<()> {
     let (root, args) = match args {
-        [flag, dir, rest @ ..] if flag == "--root" => (Path::new(dir), rest),
+        [flag, dir, rest @ ..] if flag == "--root" => {
+            if dir.is_empty() {
+                bail!("--root must not be empty");
+            }
+            (Path::new(dir), rest)
+        }
         _ => (root, args),
     };
     if let [word, rest @ ..] = args

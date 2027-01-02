@@ -230,7 +230,7 @@ pub struct HttpForge {
 impl HttpForge {
     /// `base_url` is the forge's root, the one `/api/v1` hangs from.
     pub fn new(base_url: &str) -> Self {
-        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(FORGE_TIMEOUT)).http_status_as_error(false).max_redirects(0).max_redirects_will_error(false).build().into();
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(FORGE_TIMEOUT)).http_status_as_error(false).max_redirects(0).max_redirects_will_error(false).proxy(None).build().into();
         Self { agent, base: base_url.trim_end_matches('/').to_owned() }
     }
 }

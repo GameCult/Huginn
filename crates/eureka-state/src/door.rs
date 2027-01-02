@@ -45,10 +45,11 @@ pub fn documents(text: &str) -> Result<Vec<PipelineDocument>, Refusal> {
         .collect::<Result<Vec<PipelineDocument>, Refusal>>()?;
     let mut kept = reserialise(&typed, "documents")?;
     for (doc, held) in typed.iter().zip(&mut kept) {
-        if let (PipelineDocument::Pulse(pulse), Value::Object(map)) = (doc, held)
+        if let (PipelineDocument::Pulse(pulse), Value::Object(outer)) = (doc, held)
             && !pulse.tempo_vote_withdrawn
+            && let Some(Value::Object(inner)) = outer.get_mut("value")
         {
-            map.entry("tempo_vote_withdrawn".to_string()).or_insert(Value::Bool(false));
+            inner.entry("tempo_vote_withdrawn".to_string()).or_insert(Value::Bool(false));
         }
     }
     let mut lost = Vec::new();
