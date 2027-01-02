@@ -2884,7 +2884,8 @@ fn import_refuses_a_history_with_a_receipt_over_the_batch_limit() {
         assert!(matches!(out, HuginnMindResponse::Admit(PipelineAdmissionOutcome::Committed { .. })), "{out:?}");
     }
     let giver = scripted(move |message| {
-        let (op, request) = decode_request(message).expect("a mind request");
+        let (call_id, request) = decode_request(message).expect("a mind request");
+        let op = request.operation();
         let mut response = answered(daemon.handle(request, chrono::Utc::now()));
         if let HuginnMindResponse::Query(ref mut page) = response
             && let PipelinePageItems::Documents(ref mut docs) = page.items
@@ -2895,7 +2896,7 @@ fn import_refuses_a_history_with_a_receipt_over_the_batch_limit() {
                 }
             }
         }
-        answer(&op, &response)
+        encode_response(&call_id, op, &response, "scripted").unwrap()
     });
     let (root, daemon) = taker_mind(false);
     let taker = serve(root, daemon);
