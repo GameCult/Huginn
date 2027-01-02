@@ -347,18 +347,39 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
 #[cfg(unix)]
 static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(all(unix, test))]
+pub(crate) static TEST_UMASK_RW: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(all(unix, test))]
+thread_local! {
+    pub(crate) static OWNS_TEST_UMASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[cfg(unix)]
 struct UmaskGuard {
     previous: rustix::fs::Mode,
     _lock: std::sync::MutexGuard<'static, ()>,
+    #[cfg(test)]
+    _test_read: Option<std::sync::RwLockReadGuard<'static, ()>>,
 }
 
 #[cfg(unix)]
 impl UmaskGuard {
     fn new(mask: u32) -> Self {
+        #[cfg(test)]
+        let test_read = if OWNS_TEST_UMASK.get() {
+            None
+        } else {
+            Some(TEST_UMASK_RW.read().unwrap_or_else(|e| e.into_inner()))
+        };
         let lock = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(mask));
-        Self { previous, _lock: lock }
+        Self {
+            previous,
+            _lock: lock,
+            #[cfg(test)]
+            _test_read: test_read,
+        }
     }
 }
 

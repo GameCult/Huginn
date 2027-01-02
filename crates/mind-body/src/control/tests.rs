@@ -260,18 +260,31 @@ fn set_brake_uses_0o022_umask_and_restores_previous_umask() {
     use rustix::fs::Mode;
     use std::os::unix::fs::PermissionsExt;
 
-    let prev = rustix::process::umask(Mode::from_raw_mode(0o077));
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let path = store_path(dir.path());
-        ControlWriter::open(&path).unwrap().set_brake(true, at(0), "op").unwrap();
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644);
-        assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o755);
-        assert_eq!(rustix::process::umask(Mode::from_raw_mode(0o077)), Mode::from_raw_mode(0o077));
-
-        let swarm = swarm_path(dir.path());
-        SwarmWriter::open(&swarm).unwrap().set_brake(true, at(0), "op").unwrap();
-        assert_eq!(std::fs::metadata(&swarm).unwrap().permissions().mode() & 0o777, 0o644);
+    struct ExclusiveUmaskTestGuard {
+        prev: Mode,
+        _write: std::sync::RwLockWriteGuard<'static, ()>,
     }
-    let _ = rustix::process::umask(prev);
+
+    impl Drop for ExclusiveUmaskTestGuard {
+        fn drop(&mut self) {
+            let _ = rustix::process::umask(self.prev);
+            OWNS_TEST_UMASK.set(false);
+        }
+    }
+
+    let write = TEST_UMASK_RW.write().unwrap_or_else(|e| e.into_inner());
+    OWNS_TEST_UMASK.set(true);
+    let prev = rustix::process::umask(Mode::from_raw_mode(0o077));
+    let _guard = ExclusiveUmaskTestGuard { prev, _write: write };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = store_path(dir.path());
+    ControlWriter::open(&path).unwrap().set_brake(true, at(0), "op").unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644);
+    assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(rustix::process::umask(Mode::from_raw_mode(0o077)), Mode::from_raw_mode(0o077));
+
+    let swarm = swarm_path(dir.path());
+    SwarmWriter::open(&swarm).unwrap().set_brake(true, at(0), "op").unwrap();
+    assert_eq!(std::fs::metadata(&swarm).unwrap().permissions().mode() & 0o777, 0o644);
 }
