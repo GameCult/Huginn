@@ -680,12 +680,17 @@ fn exit_codes_follow_the_answer() {
     assert!(too_large.err.starts_with("TooLarge: "), "{}", too_large.err);
     assert!(too_large.err.contains(&eureka_state::MAX_REQUEST_BYTES.to_string()), "{}", too_large.err);
 
-    // The mind saying no: a refusal is an answer on stdout.
+    // Empty --session is refused client-side (exit 2), matching HUGINN_SESSION.
     let live = live();
-    let refused = at(live.addr, &["admit", "--faculty", "Hands", "--agent", "a", "--session", "", &file], None);
+    let bad_session = at(live.addr, &["admit", "--faculty", "Hands", "--agent", "a", "--session", "", &file], None);
+    assert_eq!(bad_session.code, 2, "{} {}", bad_session.out, bad_session.err);
+    assert!(bad_session.err.contains("--session"), "{}", bad_session.err);
+
+    // The mind saying no: a refusal is an answer on stdout.
+    let refused = at(live.addr, &["admit", "--faculty", "Hands", "--agent", "", "--session", "s", &file], None);
     assert_eq!(refused.code, 1);
     assert!(refused.out.starts_with("Refused "), "{}", refused.out);
-    assert!(refused.out.contains("provenance.session"), "{}", refused.out);
+    assert!(refused.out.contains("provenance.agent"), "{}", refused.out);
     assert_eq!(refused.err, "");
 
     // Absent: the mind answered null.
@@ -4990,7 +4995,7 @@ fn persona_memory_prune_clears_retired_resolved_trims_short_term_and_skips_noop(
     });
     seed_persona(server.addr, &doc);
 
-    // 1. Prune removes retired + resolved from shortTerm & incubation, leaving active + all memories untouched.
+    // 1. Prune removes retired + resolved from shortTerm, memories & incubation, leaving active + crystallized untouched.
     let pruned = at(
         server.addr,
         &["persona", "memory", "prune", "--faculty", "Hands", "--agent", "a", "--session", "s"],
@@ -4998,7 +5003,7 @@ fn persona_memory_prune_clears_retired_resolved_trims_short_term_and_skips_noop(
     );
     assert_eq!(pruned.code, 0, "{} {}", pruned.out, pruned.err);
     assert!(pruned.out.starts_with("Committed "), "{}", pruned.out);
-    assert!(pruned.out.contains("\nPruned 4 (shortTerm=2, incubation=2)\n"), "{}", pruned.out);
+    assert!(pruned.out.contains("\nPruned 5 (shortTerm=2, memories=1, incubation=2)\n"), "{}", pruned.out);
 
     let mid_doc = fetch_persona_json(server.addr);
     let st_ids: Vec<&str> = mid_doc["thoughtMemory"]["shortTerm"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
@@ -5006,7 +5011,7 @@ fn persona_memory_prune_clears_retired_resolved_trims_short_term_and_skips_noop(
     let inc_ids: Vec<&str> = mid_doc["thoughtMemory"]["incubation"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
     assert_eq!(inc_ids, vec!["w-act"]);
     let mem_ids: Vec<&str> = mid_doc["thoughtMemory"]["memories"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
-    assert_eq!(mem_ids, vec!["m-cryst", "m-res"]);
+    assert_eq!(mem_ids, vec!["m-cryst"]);
 
     // 2. 0-match prune is a clean no-op that skips PersonaPut.
     let (spy, seen) = replying(
@@ -5034,7 +5039,7 @@ fn persona_memory_prune_clears_retired_resolved_trims_short_term_and_skips_noop(
     );
     assert_eq!(capped.code, 0, "{} {}", capped.out, capped.err);
     assert!(capped.out.starts_with("Committed "), "{}", capped.out);
-    assert!(capped.out.contains("\nPruned 1 (shortTerm=1, incubation=0)\n"), "{}", capped.out);
+    assert!(capped.out.contains("\nPruned 1 (shortTerm=1, memories=0, incubation=0)\n"), "{}", capped.out);
 
     let after = fetch_persona_json(server.addr);
     let kept_ids: Vec<&str> = after["thoughtMemory"]["shortTerm"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
