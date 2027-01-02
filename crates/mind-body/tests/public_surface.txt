@@ -169,6 +169,7 @@ mind_body::control: impl ControlState
 mind_body::control: impl ControlWriter
 mind_body::control: impl ControlWriter: fn open (path : impl Into < PathBuf >) -> Result < Self >
 mind_body::control: impl ControlWriter: fn set_brake (& mut self , released : bool , set_at : DateTime < Utc > , set_by : & str) -> Result < () >
+mind_body::control: impl Drop for UmaskGuard
 mind_body::control: impl FileSource
 mind_body::control: impl FileSource: fn new (path : impl Into < PathBuf >) -> Self
 mind_body::control: impl Grant
@@ -177,6 +178,7 @@ mind_body::control: impl SwarmState
 mind_body::control: impl SwarmWriter
 mind_body::control: impl SwarmWriter: fn open (path : impl Into < PathBuf >) -> Result < Self >
 mind_body::control: impl SwarmWriter: fn set_brake (& mut self , released : bool , set_at : DateTime < Utc > , set_by : & str) -> Result < () >
+mind_body::control: impl UmaskGuard
 mind_body::control: impl std :: error :: Error for UnsafeStore
 mind_body::control: impl std :: fmt :: Display for UnsafeStore
 mind_body::control: pub trait ControlSource { fn snapshot (& self) -> Result < Vec < CultCacheEnvelope > > ; }
@@ -288,6 +290,8 @@ mind_body::face_session: struct SessionState # [derive (Clone , Debug , PartialE
 mind_body::face_session: struct SystemBrakeCheck  pub-fields[]
 mind_body::face_session: struct SystemClock  pub-fields[]
 mind_body::face_session::process: impl AgyChild for BwrapChild
+mind_body::face_session::process: impl BwrapChild
+mind_body::face_session::process: impl Drop for BwrapChild
 mind_body::launch: # [derive (Clone , Copy , Debug , PartialEq , Eq)] pub enum StopScope < 'a > { Mind (& 'a Slug) , Swarm , }
 mind_body::launch: impl Clock for SystemClock
 mind_body::launch: impl Default for SystemdLauncher
