@@ -3868,7 +3868,7 @@ mod fs_perm {
             "refusing to read non-regular path {}",
             path.display()
         );
-        let mut file = fs::File::from(fd);
+        let file = fs::File::from(fd);
         const MAX_REGULAR_READ_BYTES: usize = 1024 * 1024;
         let mut bytes = Vec::new();
         file.take((MAX_REGULAR_READ_BYTES + 1) as u64)
