@@ -167,9 +167,11 @@ impl<S: MindStore> Mind<S> {
     }
 
     /// `PersonaGet`: the document, its `updatedAt` and the receipt of the put
-    /// that wrote exactly these bytes.
+    /// that wrote exactly these bytes. Intentionally independent of the
+    /// pipeline `image` fold (pinned by `read_tests::a_faulted_store_refuses_alike_at_every_snapshot`)
+    /// so `status()` remains total and persona reads enforce their own
+    /// `persona_receipt` integrity check.
     pub fn persona(&self) -> Result<Option<PersonaStateView>, MindRefusal> {
-        let _ = self.image()?;
         let Some(envelope) = self.persona_envelope() else { return Ok(None) };
         let value = decode(envelope)?;
         let integrity = |detail: &str| MindRefusal::Unavailable { detail: detail.into() };
