@@ -714,6 +714,13 @@ impl<S: MindStore> Mind<S> {
         if semantic.text.0.trim().is_empty() {
             return Err(refused("semantic.text", None, "a semantic query needs text"));
         }
+        if semantic.text.0.len() > crate::wire::LINE_MAX_BYTES {
+            return Err(refused(
+                "semantic.text",
+                Some(semantic.text.0.len().to_string()),
+                "a semantic query text is at most 1000 bytes",
+            ));
+        }
         if !(LIMIT_MIN..=LIMIT_MAX).contains(&semantic.top_k) {
             return Err(refused(
                 "semantic.top_k",

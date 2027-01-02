@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cultcache_rs::DatabaseEntry;
 use cultnet_rs::Selection;
-use eureka_pipeline::{PipelineDocument, PipelineKind, PipelineRef, PipelineResolution, ResolutionOutcome, Short};
+use eureka_pipeline::{PipelineDocument, PipelineKind, PipelineRef, PipelineResolution, ResolutionOutcome, Short, pipeline_key};
 
 use crate::docs::{Docs, citations, kind_of_id, kind_of_type};
 use crate::face_notice::HuginnFaceNoticeEntry;
@@ -98,6 +98,14 @@ impl Image {
                 let document = PipelineDocument::decode(envelope).map_err(|refusal| MindRefusal::Unavailable {
                     detail: format!("stored document {key} does not decode: {refusal}"),
                 })?;
+                let derived = pipeline_key(&document).map_err(|refusal| MindRefusal::Unavailable {
+                    detail: format!("stored document {key} has invalid identity: {refusal}"),
+                })?;
+                if derived != *key {
+                    return Err(MindRefusal::Unavailable {
+                        detail: format!("stored document {key} has a key the leaf no longer computes ({derived})"),
+                    });
+                }
                 decoded.insert((type_id.as_str(), key.as_str()), document);
             }
         }
@@ -223,8 +231,15 @@ impl Image {
         let mut touched: BTreeSet<u32> = (first..self.rows.len() as u32).collect();
         for id in first..self.rows.len() as u32 {
             let mut current = id;
+            let mut seen = BTreeSet::new();
+            seen.insert(current);
             while let PipelineDocument::Resolution(resolution) = &self.row(current).view.document {
                 let Some(subject) = self.id_of(resolution.subject.kind, &resolution.subject.id.0) else { break };
+                if !seen.insert(subject) {
+                    return Err(MindRefusal::Unavailable {
+                        detail: format!("cyclic resolution chain involving {}", self.row(subject).key),
+                    });
+                }
                 touched.insert(subject);
                 current = subject;
             }
@@ -255,8 +270,13 @@ impl Image {
         let mut view = old.view.clone();
         view.status = status;
         let mut current = id;
+        let mut seen = BTreeSet::new();
+        seen.insert(current);
         while let PipelineDocument::Resolution(resolution) = &self.row(current).view.document {
             let Some(subject) = self.id_of(resolution.subject.kind, &resolution.subject.id.0) else { break };
+            if !seen.insert(subject) {
+                break;
+            }
             current = subject;
         }
         let base = self.row(current);

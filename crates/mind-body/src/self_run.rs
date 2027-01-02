@@ -1211,7 +1211,7 @@ fn move_out_transcripts(config: &Path, keep: &Path) -> std::io::Result<()> {
             let file = file?;
             let ftype = file.file_type()?;
             let path = file.path();
-            if ftype.is_symlink() || !ftype.is_file() || !path.extension().is_some_and(|extension| extension == "jsonl") {
+            if ftype.is_symlink() || !ftype.is_file() || path.extension().is_none_or(|extension| extension != "jsonl") {
                 continue;
             }
             let name = file.file_name().to_string_lossy().into_owned();

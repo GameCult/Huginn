@@ -31,7 +31,15 @@ impl std::fmt::Debug for HttpMatrix {
 }
 
 /// A path segment with everything but unreserved characters escaped.
+/// Dot-segments `.` and `..` are percent-encoded so they can never normalize
+/// into path traversal.
 fn segment(raw: &str) -> String {
+    if raw == "." {
+        return "%2E".to_string();
+    }
+    if raw == ".." {
+        return "%2E%2E".to_string();
+    }
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {

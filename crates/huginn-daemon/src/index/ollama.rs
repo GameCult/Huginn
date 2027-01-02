@@ -102,7 +102,11 @@ impl Embedder for OllamaEmbedder {
                     .as_array()
                     .context("an embedding is not a list")?
                     .iter()
-                    .map(|number| number.as_f64().map(|value| value as f32).context("an embedding holds a non-number"))
+                    .map(|number| {
+                        let value = number.as_f64().context("an embedding holds a non-number")? as f32;
+                        ensure!(value.is_finite(), "an embedding holds a non-finite float");
+                        Ok(value)
+                    })
                     .collect()
             })
             .collect()

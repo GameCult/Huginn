@@ -89,7 +89,8 @@ impl Forge for HttpForge {
     fn catalog(&mut self) -> Result<Catalog> {
         let mut found = Vec::new();
         let (mut listed_in_all, mut stated) = (0, None);
-        for page in 1.. {
+        const MAX_CATALOG_PAGES: usize = 100;
+        for page in 1..=MAX_CATALOG_PAGES {
             let path = format!("/api/v1/orgs/{ORG}/repos?page={page}&limit={PAGE}");
             let (status, total, answer) = self.page(&path)?;
             ensure!(status == 200, "the forge answered {status} to {path}");
@@ -101,6 +102,7 @@ impl Forge for HttpForge {
             if listed < PAGE {
                 break;
             }
+            ensure!(page < MAX_CATALOG_PAGES, "the forge catalog exceeded {MAX_CATALOG_PAGES} pages");
         }
         Ok(Catalog { repos: found, shortfall: shortfall(listed_in_all, stated) })
     }

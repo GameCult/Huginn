@@ -241,6 +241,10 @@ pub struct RepoMoved {
     pub to: OrgRepo,
 }
 
+/// Published wire schema byte caps (`Line.maxLength = 1000`, `Short.maxLength = 200`).
+pub const LINE_MAX_BYTES: usize = 1_000;
+pub const SHORT_MAX_BYTES: usize = 200;
+
 /// The most hits a source search answers.
 pub const SOURCE_TOP_K_MAX: u32 = 50;
 
@@ -286,17 +290,26 @@ impl SourceQuery {
         if self.texts.is_empty() && self.text.0.trim().is_empty() {
             return Err(refused("text", None, "a source search needs text to find"));
         }
+        if self.text.0.len() > LINE_MAX_BYTES {
+            return Err(refused("text", Some(self.text.0.len().to_string()), "a source search text is at most 1000 bytes"));
+        }
         if self.texts.len() > SOURCE_TEXTS_MAX {
             return Err(refused("texts", Some(self.texts.len().to_string()), "a source search takes 1 to 8 texts"));
         }
         if self.texts.iter().any(|text| text.0.trim().is_empty()) {
             return Err(refused("texts", None, "every text of a source search says something"));
         }
+        if let Some(too_long) = self.texts.iter().find(|text| text.0.len() > LINE_MAX_BYTES) {
+            return Err(refused("texts", Some(too_long.0.len().to_string()), "every text of a source search is at most 1000 bytes"));
+        }
         if !(1..=SOURCE_TOP_K_MAX).contains(&self.top_k) {
             return Err(refused("top_k", Some(self.top_k.to_string()), "a source search asks for 1 to 50 hits"));
         }
         if self.repo.as_ref().is_some_and(|repo| repo.0.trim().is_empty()) {
             return Err(refused("repo", None, "a repo filter names a repo or is absent"));
+        }
+        if let Some(repo) = self.repo.as_ref().filter(|repo| repo.0.len() > SHORT_MAX_BYTES) {
+            return Err(refused("repo", Some(repo.0.len().to_string()), "a repo filter is at most 200 bytes"));
         }
         Ok(())
     }
@@ -368,8 +381,14 @@ impl ChatQuery {
         if self.texts.iter().any(|text| text.0.trim().is_empty()) {
             return Err(refused("texts", None, "every text of a chat search says something"));
         }
+        if let Some(too_long) = self.texts.iter().find(|text| text.0.len() > LINE_MAX_BYTES) {
+            return Err(refused("texts", Some(too_long.0.len().to_string()), "every text of a chat search is at most 1000 bytes"));
+        }
         if self.rooms.len() > CHAT_ROOMS_MAX {
             return Err(refused("rooms", Some(self.rooms.len().to_string()), "a chat search names at most 16 rooms"));
+        }
+        if let Some(too_long) = self.rooms.iter().find(|room| room.0.len() > SHORT_MAX_BYTES) {
+            return Err(refused("rooms", Some(too_long.0.len().to_string()), "every room of a chat search is at most 200 bytes"));
         }
         if let Some(room) = self.rooms.iter().find(|room| !(room.0.starts_with('!') || room.0.starts_with('#')) || room.0.len() < 2) {
             return Err(refused("rooms", Some(room.0.clone()), "a room is a room id beginning `!` or a canonical alias beginning `#`"));

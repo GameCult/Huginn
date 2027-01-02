@@ -277,7 +277,7 @@ impl<C: Chat> Engine<C> {
         ensure!(!config.own_sender.trim().is_empty(), "own-sender must not be empty");
         if let Some(ref audit) = config.mod_audit_room {
             ensure!(
-                !config.mod_rooms.iter().any(|r| r == audit),
+                !config.mod_rooms.iter().any(|r| r.eq_ignore_ascii_case(audit)),
                 "mod_audit_room {audit} must not overlap mod_rooms"
             );
         }
@@ -1060,7 +1060,11 @@ impl<C: Chat> Engine<C> {
                 return Ok((GateIoPlan::Done(refused), InFlightReservation::default()));
             }
 
-            let is_mod_audit = self.config.mod_audit_room.as_deref() == Some(room_key.as_str());
+            let is_mod_audit = self
+                .config
+                .mod_audit_room
+                .as_deref()
+                .is_some_and(|audit| audit.eq_ignore_ascii_case(&room_key));
             if !is_mod_audit && !is_minds_coordination_room(&room_key) {
                 let minds = self.all_minds();
                 if let Some(room) = self.state.rooms.get(&room_key) {
@@ -1475,14 +1479,14 @@ impl<C: Chat> Engine<C> {
     }
 
     fn is_allowed_mod_room(&self, room_key: &str) -> bool {
-        self.config.mod_rooms.iter().any(|r| r == room_key)
+        self.config.mod_rooms.iter().any(|r| r.eq_ignore_ascii_case(room_key))
     }
 
     fn is_protected_user(&self, user: &str) -> bool {
-        user == self.config.own_sender
-            || self.config.protected_users.iter().any(|u| u == user)
-            || self.config.operators.iter().any(|u| u == user)
-            || self.config.minds.iter().any(|u| u == user)
+        user.eq_ignore_ascii_case(&self.config.own_sender)
+            || self.config.protected_users.iter().any(|u| u.eq_ignore_ascii_case(user))
+            || self.config.operators.iter().any(|u| u.eq_ignore_ascii_case(user))
+            || self.config.minds.iter().any(|u| u.eq_ignore_ascii_case(user))
     }
 
     fn prepare_redact(&mut self, room: String, event: String, reason: String, now_ms: u64) -> Result<(GateIoPlan, InFlightReservation)> {

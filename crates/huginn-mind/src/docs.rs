@@ -226,14 +226,39 @@ impl<'i> Docs<'i> {
 
     /// The in-force resolution naming the document, other than `own`, if any;
     /// exact rather than a tie-break because A8 and the Q19 cap admit at most
-    /// one.
+    /// one. Tracks visited keys so a tampered/corrupt cyclic resolution graph
+    /// terminates instead of overflowing the stack.
     pub(crate) fn closing_resolution_unless(
         &self,
         kind: PipelineKind,
         id: &str,
         own: impl Fn(&PipelineResolution) -> bool,
     ) -> Option<(&str, &PipelineResolution)> {
-        self.resolutions_naming(kind, id).find(|&(key, resolution)| !own(resolution) && self.in_force(PipelineKind::Resolution, key))
+        let mut visited = std::collections::BTreeSet::new();
+        visited.insert((kind, id.to_string()));
+        self.closing_resolution_unless_visited(kind, id, &own, &mut visited)
+    }
+
+    fn closing_resolution_unless_visited(
+        &self,
+        kind: PipelineKind,
+        id: &str,
+        own: &dyn Fn(&PipelineResolution) -> bool,
+        visited: &mut std::collections::BTreeSet<(PipelineKind, String)>,
+    ) -> Option<(&str, &PipelineResolution)> {
+        self.resolutions_naming(kind, id).find(|&(key, resolution)| {
+            if own(resolution) {
+                return false;
+            }
+            if !visited.insert((PipelineKind::Resolution, key.to_string())) {
+                return false;
+            }
+            let open = self
+                .closing_resolution_unless_visited(PipelineKind::Resolution, key, &|_| false, visited)
+                .is_none();
+            visited.remove(&(PipelineKind::Resolution, key.to_string()));
+            open
+        })
     }
 
     /// The repos a campaign's cuts may name: the repo set of the highest-revision

@@ -3936,7 +3936,39 @@ mod fs_perm {
         }
     }
 
+    fn reject_symlink_ancestors(path: &Path) -> Result<()> {
+        for ancestor in path.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() || ancestor == Path::new("/") {
+                continue;
+            }
+            match fs::symlink_metadata(ancestor) {
+                Ok(meta) => {
+                    ensure!(
+                        !meta.file_type().is_symlink(),
+                        "refusing to use or create directory under symlink {}",
+                        ancestor.display()
+                    );
+                    ensure!(
+                        meta.is_dir(),
+                        "refusing to use or create directory under non-directory {}",
+                        ancestor.display()
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("failed to stat ancestor {}", ancestor.display())
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn create_dir_mode(path: &Path, mode: u32) -> Result<()> {
+        // Check EVERY ancestor up to '/' unconditionally (whether `path` already
+        // exists or not, never stopping at the first existing directory).
+        reject_symlink_ancestors(path)?;
         match fs::symlink_metadata(path) {
             Ok(meta) => {
                 ensure!(
@@ -3951,30 +3983,6 @@ mod fs_perm {
                 );
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                // Reject any existing symlink along the ancestor chain before creating.
-                for ancestor in path.ancestors().skip(1) {
-                    match fs::symlink_metadata(ancestor) {
-                        Ok(meta) => {
-                            ensure!(
-                                !meta.file_type().is_symlink(),
-                                "refusing to create directory under symlink {}",
-                                ancestor.display()
-                            );
-                            ensure!(
-                                meta.is_dir(),
-                                "refusing to create directory under non-directory {}",
-                                ancestor.display()
-                            );
-                            break;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => {
-                            return Err(e).with_context(|| {
-                                format!("failed to stat ancestor {}", ancestor.display())
-                            });
-                        }
-                    }
-                }
                 let mut builder = DirBuilder::new();
                 builder.recursive(true).mode(mode);
                 builder
@@ -4301,10 +4309,10 @@ mod process {
         }
 
         fn signal_group_if_live(&self, how: ChildStop) -> bool {
-            let signal = match how {
-                ChildStop::Interrupt => "INT",
-                ChildStop::Terminate => "TERM",
-                ChildStop::Kill => "KILL",
+            let sig = match how {
+                ChildStop::Interrupt => rustix::process::Signal::INT,
+                ChildStop::Terminate => rustix::process::Signal::TERM,
+                ChildStop::Kill => rustix::process::Signal::KILL,
             };
             let reaped_code = {
                 let Ok(mut guard) = self.child.lock() else {
@@ -4315,11 +4323,12 @@ mod process {
                 };
                 match proc.try_wait() {
                     Ok(None) => {
-                        let ok = Command::new("kill")
-                            .args(["-s", signal, "--", &format!("-{}", self.group)])
-                            .stderr(Stdio::null())
-                            .status()
-                            .is_ok_and(|s| s.success());
+                        let ok = i32::try_from(self.group)
+                            .ok()
+                            .and_then(rustix::process::Pid::from_raw)
+                            .is_some_and(|pgid| {
+                                rustix::process::kill_process_group(pgid, sig).is_ok()
+                            });
                         return ok;
                     }
                     Ok(Some(status)) => {

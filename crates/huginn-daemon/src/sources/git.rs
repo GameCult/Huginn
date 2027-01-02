@@ -165,19 +165,24 @@ impl Mirror {
     /// Whether `old` is an ancestor of `new`. A commit the mirror no longer
     /// holds is not.
     pub fn is_ancestor(&self, old: &str, new: &str) -> bool {
+        if old.starts_with('-') || new.starts_with('-') {
+            return false;
+        }
         git(&self.dir, &["merge-base", "--is-ancestor", old, new]).status().is_ok_and(|status| status.success())
     }
 
     /// The paths that differ between two commits, a rename counted as a delete
     /// and an add.
     pub fn changed_paths(&self, old: &str, new: &str) -> Result<Vec<String>> {
-        let out = run(git(&self.dir, &["diff", "--no-renames", "--name-only", "-z", old, new]), "diff two commits")?;
+        ensure!(!old.starts_with('-') && !new.starts_with('-'), "commit ref must not start with '-'");
+        let out = run(git(&self.dir, &["diff", "--no-renames", "--name-only", "-z", old, new, "--"]), "diff two commits")?;
         Ok(out.split(|byte| *byte == 0).filter(|path| !path.is_empty()).map(|path| String::from_utf8_lossy(path).into_owned()).collect())
     }
 
     /// Every regular file at `commit`; symlinks and submodules are not files.
     pub fn files(&self, commit: &str) -> Result<Vec<TreeFile>> {
-        let out = run(git(&self.dir, &["ls-tree", "-r", "-z", "-l", commit]), "list a tree")?;
+        ensure!(!commit.starts_with('-'), "commit ref must not start with '-'");
+        let out = run(git(&self.dir, &["ls-tree", "-r", "-z", "-l", commit, "--"]), "list a tree")?;
         let mut files = Vec::new();
         for entry in out.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
             let text = String::from_utf8_lossy(entry);
@@ -226,6 +231,10 @@ impl Blobs {
         };
         ensure!(kind == "blob", "git cat-file says {blob} is a {kind}");
         let size: usize = size.parse().with_context(|| format!("a blob size of {size:?}"))?;
+        ensure!(
+            (size as u64) <= BLOB_BYTES_MAX,
+            "blob {blob} size {size} exceeds BLOB_BYTES_MAX ({BLOB_BYTES_MAX})"
+        );
         let mut bytes = vec![0; size];
         self.stdout.read_exact(&mut bytes).context("reading a blob")?;
         let mut newline = [0_u8; 1];

@@ -765,15 +765,15 @@ fn publish(shared: &Lock, status: IndexStatus) {
 fn including(status: &IndexStatus, queued: u32) -> IndexStatus {
     use IndexStatus as S;
     match status {
-        S::Reconciling { pending } => S::Reconciling { pending: pending + queued },
+        S::Reconciling { pending } => S::Reconciling { pending: pending.saturating_add(queued) },
         S::Current if queued == 0 => S::Current,
         S::Current => S::Behind { pending: queued },
-        S::Behind { pending } => S::Behind { pending: pending + queued },
+        S::Behind { pending } => S::Behind { pending: pending.saturating_add(queued) },
         S::Failing { pending, attempts, error } => {
-            S::Failing { pending: pending + queued, attempts: *attempts, error: error.clone() }
+            S::Failing { pending: pending.saturating_add(queued), attempts: *attempts, error: error.clone() }
         }
         S::Refused { pending, attempts, reason } => {
-            S::Refused { pending: pending + queued, attempts: *attempts, reason: reason.clone() }
+            S::Refused { pending: pending.saturating_add(queued), attempts: *attempts, reason: reason.clone() }
         }
     }
 }

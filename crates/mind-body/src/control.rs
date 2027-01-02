@@ -183,6 +183,33 @@ impl FileSource {
 
 impl ControlSource for FileSource {
     fn snapshot(&self) -> Result<Vec<CultCacheEnvelope>> {
+        // Guard against symlinks and FIFOs (blocking open DoS) before handing
+        // the path to CultCache's read-only snapshot reader.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            match opts.open(&self.path) {
+                Ok(file) => {
+                    let meta = file.metadata().with_context(|| {
+                        format!("failed to stat control store {}", self.path.display())
+                    })?;
+                    if !meta.is_file() {
+                        bail!(
+                            "control store {} is not a regular file",
+                            self.path.display()
+                        );
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("failed to open control store {}", self.path.display())
+                    });
+                }
+            }
+        }
         SingleFileMessagePackBackingStore::new(&self.path).pull_all_read_only_snapshot()
     }
 }
