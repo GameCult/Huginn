@@ -590,6 +590,7 @@ mind_body::self_run: fn writes_hour_cache (line : & str) -> Option < bool >
 mind_body::self_run: impl Child for ClaudeProcess
 mind_body::self_run: impl ClaudeSpawner
 mind_body::self_run: impl ClaudeSpawner: fn new (unit_environment : impl IntoIterator < Item = (OsString , OsString) >) -> Result < Self >
+mind_body::self_run: impl Drop for ClaudeProcess
 mind_body::self_run: impl Drop for FreshConfig
 mind_body::self_run: impl FreshConfig
 mind_body::self_run: impl Heard
