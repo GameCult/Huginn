@@ -426,8 +426,12 @@ fn a_faulted_store_refuses_alike_at_every_snapshot() {
 
     let mut rows = healthy_rows();
     let mut twice = receipt_of(&rows, 2);
+    let extra = prepare(&question_n(5));
     twice.ordinal = 3;
-    twice.receipt_id = "mind-commit-twice".into();
+    twice.writes.push(crate::DocumentVersion::from_envelope(&extra));
+    twice.writes.sort_by(|left, right| left.identity().cmp(&right.identity()));
+    twice.receipt_id = twice.digest().unwrap();
+    rows.push(extra);
     rows.push(cache.prepare_entry_named(&twice.receipt_id, &twice).unwrap().0);
     cases.push(("a document written by two receipts", rows));
 

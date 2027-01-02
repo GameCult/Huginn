@@ -2735,9 +2735,12 @@ mod tests {
             .unwrap();
             let mut receipt =
                 mind.receipts().unwrap().into_iter().find(|receipt| receipt.writes.iter().any(|write| write.document_key == old)).unwrap();
+            let old_receipt_id = receipt.receipt_id.clone();
             receipt.writes.iter_mut().filter(|write| write.document_key == old).for_each(|write| write.document_key.push('x'));
+            receipt.writes.sort_by(|left, right| left.identity().cmp(&right.identity()));
+            receipt.receipt_id = receipt.digest().unwrap();
             let renamed = schema_cache().unwrap().prepare_entry_named(&receipt.receipt_id, &receipt).unwrap().0;
-            let at = rows.iter().position(|row| row.r#type == renamed.r#type && row.key == renamed.key).unwrap();
+            let at = rows.iter().position(|row| row.r#type == renamed.r#type && row.key == old_receipt_id).unwrap();
             rows[at] = renamed;
         });
         refused_with(rows, "key the leaf no longer computes", &key);
@@ -2818,13 +2821,11 @@ mod tests {
     #[test]
     fn read_back_refuses_an_in_place_valid_msgpack_overwrite() {
         let (rows, key) = faulted(|rows, at| {
-            let mut replaced = question_n(999);
-            if let D::Question(ref mut q) = replaced {
+            let mut decoded = PipelineDocument::decode(&rows[at]).unwrap();
+            if let D::Question(ref mut q) = decoded {
                 q.title = Title("Tampered valid question title".into());
             }
-            let mut env = prepare(&replaced);
-            env.key = rows[at].key.clone();
-            rows[at] = env;
+            rows[at] = prepare(&decoded);
         });
         refused_with(rows, "payload digest does not match its commit receipt", &key);
     }
