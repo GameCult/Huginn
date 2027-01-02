@@ -20,7 +20,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cultnet_rs::Selection;
 use eureka_state::door::{self, Refusal};
 use eureka_state::{ClientError, HuginnClient};
 use huginn_mind::eureka_pipeline::{PipelineDocument, PipelineRef, Short, Slug};
@@ -101,7 +100,7 @@ struct ViewInput {
 struct QueryInput {
     /// A CultNet typed selection over the mind's documents.
     #[schemars(schema_with = "selection_schema")]
-    selection: Selection,
+    selection: Value,
     /// Optional: rank by nearness to this text instead of ordering by key.
     semantic: Option<SemanticQuery>,
 }
@@ -296,9 +295,13 @@ impl EurekaState {
         description = "Query the mind with a CultNet typed selection, optionally ranked by semantic nearness. Returns one page; pass its cursor back in the selection for the next. A semantic answer returns at most top_k members of the selection, nearest first, with scores (one cosine similarity per row, in order)."
     )]
     async fn query(&self, Parameters(input): Parameters<QueryInput>) -> CallToolResult {
+        let selection = match door::selection_value(&input.selection) {
+            Ok(selection) => selection,
+            Err(refusal) => return Self::replied(Err(Trouble::Invalid(refusal.detail))),
+        };
         self.answer(move |instance| HuginnMindRequest::Query {
             instance,
-            selection: input.selection,
+            selection,
             semantic: input.semantic,
         })
         .await

@@ -1185,23 +1185,63 @@ impl Drop for FreshConfig {
 
 /// Copies the main transcripts out of a config directory, `projects/*/*.jsonl`
 /// and nothing deeper (never a project's `memory/` or a session's own directory),
-/// into `keep` as `<name>`, each through a `.tmp` and a rename.
+/// into `keep` as `<name>`, each through a `.tmp` and a rename. Refuses symlinked
+/// `projects` or transcript files, caps each file at 64 MiB, and writes `0600`.
 fn move_out_transcripts(config: &Path, keep: &Path) -> std::io::Result<()> {
+    const MAX_TRANSCRIPT_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_TRANSCRIPT_FILES: usize = 256;
+    let projects = config.join("projects");
+    let projects_meta = std::fs::symlink_metadata(&projects)?;
+    if projects_meta.file_type().is_symlink() || !projects_meta.is_dir() {
+        return Ok(());
+    }
     make_kept_dir(keep)?;
-    for project in std::fs::read_dir(config.join("projects"))? {
+    let mut copied = 0usize;
+    for project in std::fs::read_dir(&projects)? {
         let project = project?;
-        if !project.file_type()?.is_dir() {
+        let ptype = project.file_type()?;
+        if ptype.is_symlink() || !ptype.is_dir() {
             continue;
         }
         for file in std::fs::read_dir(project.path())? {
-            let file = file?;
-            let path = file.path();
-            if file.file_type()?.is_file() && path.extension().is_some_and(|extension| extension == "jsonl") {
-                let name = file.file_name().to_string_lossy().into_owned();
-                let tmp = keep.join(format!("{name}.tmp"));
-                std::fs::copy(&path, &tmp)?;
-                std::fs::rename(tmp, keep.join(name))?;
+            if copied >= MAX_TRANSCRIPT_FILES {
+                return Ok(());
             }
+            let file = file?;
+            let ftype = file.file_type()?;
+            let path = file.path();
+            if ftype.is_symlink() || !ftype.is_file() || !path.extension().is_some_and(|extension| extension == "jsonl") {
+                continue;
+            }
+            let name = file.file_name().to_string_lossy().into_owned();
+            if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+                continue;
+            }
+            let mut src_opts = std::fs::OpenOptions::new();
+            src_opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                src_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let Ok(src) = src_opts.open(&path) else { continue };
+            let Ok(src_meta) = src.metadata() else { continue };
+            if !src_meta.is_file() || src_meta.len() > MAX_TRANSCRIPT_BYTES {
+                continue;
+            }
+            let tmp = keep.join(format!("{name}.tmp"));
+            let mut dst_opts = std::fs::OpenOptions::new();
+            dst_opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                dst_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut dst = dst_opts.open(&tmp)?;
+            std::io::copy(&mut src.take(MAX_TRANSCRIPT_BYTES), &mut dst)?;
+            drop(dst);
+            std::fs::rename(tmp, keep.join(name))?;
+            copied += 1;
         }
     }
     Ok(())
@@ -1384,10 +1424,14 @@ fn spawn_program(program: &Path, args: &[String], token: &TokenFd, (unit, sessio
         let _ = lines.send(Read::Eof);
     });
     // The one waitpid: the child's end is a fact of its own, not inferred from its stream.
+    let reaped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reaped_waiter = std::sync::Arc::clone(&reaped);
     std::thread::spawn(move || {
-        let _ = sender.send(Read::Exited(process.wait().ok().and_then(|status| status.code())));
+        let code = process.wait().ok().and_then(|status| status.code());
+        reaped_waiter.store(true, std::sync::atomic::Ordering::Release);
+        let _ = sender.send(Read::Exited(code));
     });
-    Ok(Box::new(ClaudeProcess { stdin, facts, group, _config: config }))
+    Ok(Box::new(ClaudeProcess { stdin, facts, group, reaped, _config: config }))
 }
 
 struct ClaudeProcess {
@@ -1395,8 +1439,19 @@ struct ClaudeProcess {
     facts: Receiver<Read>,
     /// The child's pid, which is its process group's id.
     group: u32,
+    /// Set once `waitpid` has reaped the child, preventing PGID-reuse kills.
+    reaped: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Its configuration, removed when the child's handle goes.
     _config: FreshConfig,
+}
+
+impl Drop for ClaudeProcess {
+    fn drop(&mut self) {
+        self.stdin = None;
+        if !self.reaped.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = self.stop(Stop::Terminate);
+        }
+    }
 }
 
 impl Child for ClaudeProcess {
@@ -1419,6 +1474,9 @@ impl Child for ClaudeProcess {
     }
 
     fn stop(&mut self, how: Stop) -> bool {
+        if self.reaped.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
         // The `kill` program, not a libc call: the library names no FFI.
         let signal = match how {
             Stop::Interrupt => "INT",

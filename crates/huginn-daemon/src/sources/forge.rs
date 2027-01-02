@@ -30,8 +30,13 @@ pub struct HttpForge {
 
 impl HttpForge {
     pub fn new(base_url: &str) -> Self {
-        let agent: ureq::Agent =
-            ureq::Agent::config_builder().timeout_global(Some(CALL_TIMEOUT)).http_status_as_error(false).build().into();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(CALL_TIMEOUT))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .proxy(None)
+            .build()
+            .into();
         Self { agent, base: base_url.trim_end_matches('/').to_owned() }
     }
 

@@ -43,7 +43,14 @@ pub fn documents(text: &str) -> Result<Vec<PipelineDocument>, Refusal> {
         .enumerate()
         .map(|(index, item)| decode(item, &format!("documents[{index}]")))
         .collect::<Result<Vec<PipelineDocument>, Refusal>>()?;
-    let kept = reserialise(&typed, "documents")?;
+    let mut kept = reserialise(&typed, "documents")?;
+    for (doc, held) in typed.iter().zip(&mut kept) {
+        if let (PipelineDocument::Pulse(pulse), Value::Object(map)) = (doc, held)
+            && !pulse.tempo_vote_withdrawn
+        {
+            map.entry("tempo_vote_withdrawn".to_string()).or_insert(Value::Bool(false));
+        }
+    }
     let mut lost = Vec::new();
     for (index, (given, held)) in items.iter().zip(&kept).enumerate() {
         dropped(given, held, &format!("documents[{index}]"), &mut lost);

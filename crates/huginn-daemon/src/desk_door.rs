@@ -90,6 +90,7 @@ const ACCEPT_WAKE_INTERVAL: Duration = Duration::from_millis(50);
 struct DeskWork {
     message: CultNetMessage,
     reply_tx: mpsc::SyncSender<CultNetMessage>,
+    abandoned: Arc<AtomicBool>,
 }
 
 struct StreamQueue {
@@ -343,7 +344,12 @@ fn handle_desk_stream(
         }
     };
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    match ready_tx.try_send(DeskWork { message, reply_tx }) {
+    let abandoned = Arc::new(AtomicBool::new(false));
+    match ready_tx.try_send(DeskWork {
+        message,
+        reply_tx,
+        abandoned: Arc::clone(&abandoned),
+    }) {
         Ok(()) => {
             ready_count.fetch_add(1, Ordering::AcqRel);
         }
@@ -355,12 +361,14 @@ fn handle_desk_stream(
     }
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
+        abandoned.store(true, Ordering::Release);
         eprintln!("huginn: {}", Served::Dropped("desk connection deadline elapsed before dispatch".into()));
         return;
     }
     let reply = match reply_rx.recv_timeout(remaining) {
         Ok(reply) => reply,
         Err(mpsc::RecvTimeoutError::Timeout) => {
+            abandoned.store(true, Ordering::Release);
             eprintln!("huginn: {}", Served::Dropped("desk dispatch timed out".into()));
             return;
         }
@@ -406,6 +414,9 @@ impl DeskDoor {
                 Err(_) => break,
             };
             self.ready_count.fetch_sub(1, Ordering::AcqRel);
+            if work.abandoned.load(Ordering::Acquire) {
+                continue;
+            }
             taken += 1;
             let reply = answer_desk_message(daemon, &self.registry, work.message, now);
             let _ = work.reply_tx.try_send(reply);

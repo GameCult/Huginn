@@ -271,7 +271,13 @@ pub struct LiveReads {
 impl LiveReads {
     /// `forge` is the forge's API root; none fails every repo read.
     pub fn new(client: HuginnClient, forge: Option<HttpForge>) -> Self {
-        let web: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(WEB_TIMEOUT)).http_status_as_error(false).max_redirects(3).build().into();
+        let web: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(WEB_TIMEOUT))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .proxy(None)
+            .build()
+            .into();
         Self { client, forge, web }
     }
 
@@ -308,8 +314,9 @@ impl LiveReads {
     }
 
     fn web(&self, url: &str) -> Result<String, ReadFailure> {
-        if !url.starts_with("http://") {
-            // No TLS in this body: a secure page cannot be read from here yet.
+        if !url.starts_with("http://") || !is_public_http_url(url) {
+            // No TLS in this body, and host-side reads must never reach loopback,
+            // RFC1918/mesh, link-local, or cloud metadata endpoints.
             return Err(ReadFailure::Failed);
         }
         let mut response = self.web.get(url).call().map_err(|_| ReadFailure::Failed)?;
@@ -320,6 +327,89 @@ impl LiveReads {
             _ => Err(ReadFailure::Failed),
         }
     }
+}
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || a == 0
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 240)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+                || (seg0 & 0xffc0) == 0xfec0)
+        }
+    }
+}
+
+fn is_public_http_url(url: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let Some(rest) = url.strip_prefix("http://") else { return false };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') || authority.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return false;
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((h, tail)) = after_open.split_once(']') else { return false };
+        let port = if tail.is_empty() {
+            80u16
+        } else if let Some(p) = tail.strip_prefix(':') {
+            let Ok(p) = p.parse::<u16>() else { return false };
+            p
+        } else {
+            return false;
+        };
+        (h, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return false;
+        }
+        let Ok(port) = p.parse::<u16>() else { return false };
+        (h, port)
+    } else {
+        (authority, 80u16)
+    };
+    if host.is_empty() || port == 0 {
+        return false;
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa")
+    {
+        return false;
+    }
+    let Ok(addrs) = (host, port).to_socket_addrs() else { return false };
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if !is_public_ip(addr.ip()) {
+            return false;
+        }
+    }
+    saw_any
 }
 
 /// The line that ends a read whose result is titles and nothing of what they head (map 16.35, R19): she reads it with the
@@ -348,15 +438,52 @@ fn forge_json(forge: &dyn ForgeGet, path: &str) -> Result<Value, ReadFailure> {
     serde_json::from_str(&forge_text(forge, path)?).map_err(|_| ReadFailure::Failed)
 }
 
+fn is_valid_forge_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn encode_raw_path(path: &str) -> Option<String> {
+    if path.is_empty() || path.contains(['?', '#', '%', '\\']) || path.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let mut encoded = Vec::new();
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+        let escaped: String = segment
+            .bytes()
+            .map(|byte| {
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                    (byte as char).to_string()
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
+            .collect();
+        encoded.push(escaped);
+    }
+    Some(encoded.join("/"))
+}
+
 /// A repo read from the forge: a repo is its description and its recent pull requests, merged and closed only, so an open
 /// one is never listed by title (map 16.22.2); a pull request by number, a commit's message, or a file.
 pub(crate) fn repo_read(forge: &dyn ForgeGet, target: &str) -> Result<String, ReadFailure> {
     let rest = target.strip_prefix("GameCult/").ok_or(ReadFailure::NotFound)?;
     if let Some((name, words)) = rest.split_once("?q=") {
+        if !is_valid_forge_segment(name) {
+            return Err(ReadFailure::NotFound);
+        }
         return search(forge, name, words.trim());
     }
     let end = rest.find(['/', '#', '@']).unwrap_or(rest.len());
     let (name, suffix) = rest.split_at(end);
+    if !is_valid_forge_segment(name) {
+        return Err(ReadFailure::NotFound);
+    }
     let base = format!("/api/v1/repos/GameCult/{name}");
     match suffix.chars().next() {
         None => {
@@ -380,16 +507,27 @@ Recent pull requests, merged and closed:
 ")))
         }
         Some('#') => {
-            let pull = forge_json(forge, &format!("{base}/pulls/{}", &suffix[1..]))?;
+            let pull_num = &suffix[1..];
+            if pull_num.is_empty() || !pull_num.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ReadFailure::NotFound);
+            }
+            let pull = forge_json(forge, &format!("{base}/pulls/{pull_num}"))?;
             Ok(format!("#{} {} (opened by {}, {})
 
 {}", pull["number"], pull["title"].as_str().unwrap_or_default(), pull["user"]["login"].as_str().unwrap_or("?"), if pull["merged"].as_bool() == Some(true) { "merged" } else { pull["state"].as_str().unwrap_or("?") }, pull["body"].as_str().unwrap_or_default()))
         }
         Some('@') => {
-            let commit = forge_json(forge, &format!("{base}/git/commits/{}", &suffix[1..]))?;
+            let rev = &suffix[1..];
+            if !is_valid_forge_segment(rev) {
+                return Err(ReadFailure::NotFound);
+            }
+            let commit = forge_json(forge, &format!("{base}/git/commits/{rev}"))?;
             commit["commit"]["message"].as_str().map(str::to_owned).ok_or(ReadFailure::Failed)
         }
-        _ => forge_text(forge, &format!("{base}/raw/{}", &suffix[1..])),
+        _ => {
+            let raw = encode_raw_path(&suffix[1..]).ok_or(ReadFailure::NotFound)?;
+            forge_text(forge, &format!("{base}/raw/{raw}"))
+        }
     }
 }
 

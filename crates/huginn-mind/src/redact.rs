@@ -17,8 +17,13 @@
 /// ASCII-whitespace-delimited word. Not covered: a password holding `/ ? # ` a quote or ASCII whitespace (no parser reads it as userinfo),
 /// scp-style `user:secret@host:path`, tokens in query strings, claude's stderr, the kept transcripts. Syntax only; no reading of meaning.
 pub fn redact_url_userinfo(text: &str) -> String {
+    redact_url_userinfo_counted(text).0
+}
+
+fn redact_url_userinfo_counted(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
+    let mut count = 0usize;
     while let Some(at) = rest.find("//") {
         let (before, after) = rest.split_at(at);
         let body = &after[2..];
@@ -40,13 +45,15 @@ pub fn redact_url_userinfo(text: &str) -> String {
             Some(i) if i > 0 && (authority[..i].contains(':') || carries_bare_token(&scheme)) => {
                 out.push_str("<redacted>");
                 out.push_str(&authority[i..]);
+                count += 1;
             }
             _ => out.push_str(authority),
         }
         rest = &body[end..];
     }
     out.push_str(rest);
-    redact_schemeless(&out)
+    let (final_out, schemeless_count) = redact_schemeless_counted(&out);
+    (final_out, count + schemeless_count)
 }
 
 /// Schemes whose lone userinfo is a token, not a username: web and ftp schemes, `ws`/`wss`, and `x+http`/`x+https` wrappers; `scheme` is lowercase.
@@ -65,26 +72,31 @@ fn is_authority_end(c: char) -> bool {
 }
 
 /// `word:secret@host.tld/` at the start of a whitespace-delimited word that holds no `//` becomes `<redacted>@host.tld/`.
-fn redact_schemeless(text: &str) -> String {
+fn redact_schemeless_counted(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        out.push_str(&redact_word(word));
+    let mut count = 0usize;
+    let flush = |word: &mut String, out: &mut String, count: &mut usize| {
+        let (replaced, hit) = redact_word(word);
+        out.push_str(&replaced);
+        if hit {
+            *count += 1;
+        }
         word.clear();
     };
     for c in text.chars() {
         if is_break(c) {
-            flush(&mut word, &mut out);
+            flush(&mut word, &mut out, &mut count);
             out.push(c);
         } else {
             word.push(c);
         }
     }
-    flush(&mut word, &mut out);
-    out
+    flush(&mut word, &mut out, &mut count);
+    (out, count)
 }
 
-fn redact_word(word: &str) -> String {
+fn redact_word(word: &str) -> (String, bool) {
     let shaped = (|| {
         if word.contains("//") {
             return None;
@@ -98,8 +110,8 @@ fn redact_word(word: &str) -> String {
         (colon + 1 < at && user_ok && host_ok).then_some(at)
     })();
     match shaped {
-        Some(at) => format!("<redacted>{}", &word[at..]),
-        None => word.to_string(),
+        Some(at) => (format!("<redacted>{}", &word[at..]), true),
+        None => (word.to_string(), false),
     }
 }
 
@@ -168,9 +180,8 @@ pub fn scrub(text: &str) -> Scrubbed {
     for (kind, find) in passes {
         stripped = replace_matches(&stripped, kind, find, &mut hits);
     }
-    let urls = redact_url_userinfo(&stripped);
-    let (before, after) = (stripped.matches(REDACTED).count(), urls.matches(REDACTED).count());
-    hits.extend(std::iter::repeat_n(ScrubKind::UrlUserinfo, after.saturating_sub(before)));
+    let (urls, url_hits) = redact_url_userinfo_counted(&stripped);
+    hits.extend(std::iter::repeat_n(ScrubKind::UrlUserinfo, url_hits));
     if hits.is_empty() { Scrubbed { text: text.to_owned(), hits } } else { Scrubbed { text: urls, hits } }
 }
 

@@ -363,6 +363,7 @@ impl<S: MindStore> Mind<S> {
         now: DateTime<Utc>,
     ) -> Result<NotifyFaceOutcome, MindRefusal> {
         self.require_instance(instance)?;
+        let _ = self.image()?;
         refuse_provenance(&provenance)?;
         if provenance.imported_from.is_some() {
             return Err(invalid(
@@ -451,6 +452,7 @@ impl<S: MindStore> Mind<S> {
 
     /// Pending Self -> Face notices ordered oldest-first by `(created_at_ms, id)`, capped at `FACE_NOTICE_BATCH_MAX`.
     pub fn pending_face_notices(&self) -> Result<Vec<FaceNotice>, MindRefusal> {
+        let _ = self.image()?;
         let Some(keyed) = self.envelopes.get(HuginnFaceNoticeEntry::TYPE) else {
             return Ok(Vec::new());
         };
@@ -490,6 +492,7 @@ impl<S: MindStore> Mind<S> {
         now: DateTime<Utc>,
     ) -> Result<AckFaceNoticesOutcome, MindRefusal> {
         self.require_instance(instance)?;
+        let _ = self.image()?;
         refuse_provenance(&provenance)?;
         if provenance.imported_from.is_some() {
             return Err(invalid(

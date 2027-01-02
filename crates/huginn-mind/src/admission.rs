@@ -268,6 +268,7 @@ impl<S: MindStore> Mind<S> {
         now: DateTime<Utc>,
     ) -> Result<String, MindRefusal> {
         self.require_instance(instance)?;
+        let _ = self.image()?;
         refuse_provenance(&provenance)?;
         // The persona rides a mind that has its identity (A6's analogue).
         if self.is_empty() {
@@ -281,16 +282,26 @@ impl<S: MindStore> Mind<S> {
         if stored != expected_updated_at {
             return Err(MindRefusal::PersonaStale { stored });
         }
-        // P5
-        if let Some(stored) = &stored {
-            let instant = |stamp: &str| {
-                DateTime::parse_from_rfc3339(stamp).map_err(|_| MindRefusal::PersonaInvalid {
+        // P5: offered updatedAt must be strictly later than stored and bounded against
+        // far-future timestamps (which would permanently lock out subsequent updates).
+        let instant = |stamp: &str| {
+            DateTime::parse_from_rfc3339(stamp).map_err(|_| MindRefusal::PersonaInvalid {
+                path: "/updatedAt".into(),
+                message: "is not an RFC 3339 date-time".into(),
+            })
+        };
+        if let Some(offered_str) = state.get("updatedAt").and_then(Value::as_str) {
+            let offered = instant(offered_str)?;
+            let max_allowed = now + chrono::Duration::hours(24);
+            if offered.with_timezone(&Utc) > max_allowed {
+                return Err(MindRefusal::PersonaInvalid {
                     path: "/updatedAt".into(),
-                    message: "is not an RFC 3339 date-time".into(),
-                })
-            };
-            let offered = state.get("updatedAt").and_then(Value::as_str).map(instant).transpose()?;
-            if offered <= Some(instant(stored)?) {
+                    message: "must not be more than 24 hours in the future".into(),
+                });
+            }
+            if let Some(stored) = &stored
+                && offered <= instant(stored)?
+            {
                 return Err(MindRefusal::PersonaInvalid {
                     path: "/updatedAt".into(),
                     message: "must be later than the stored updatedAt".into(),
@@ -775,7 +786,14 @@ fn check(docs: &Docs<'_>, staged: &Staged, mind: &Slug, import: Option<&ImportSo
             }
         }
         D::Stewardship(stewardship) => {
-            let expected = docs.latest_stewardship(&stewardship.instance, &stewardship.repo, Some(stewardship)) + 1;
+            let expected = docs
+                .latest_stewardship(&stewardship.instance, &stewardship.repo, Some(stewardship))
+                .checked_add(1)
+                .ok_or_else(|| MindRefusal::StewardshipOutOfSequence {
+                    repo: stewardship.repo.0.clone(),
+                    expected: u32::MAX,
+                    actual: stewardship.sequence,
+                })?;
             if stewardship.sequence != expected {
                 return Err(MindRefusal::StewardshipOutOfSequence {
                     repo: stewardship.repo.0.clone(),
@@ -960,7 +978,14 @@ fn resolution_rule(docs: &Docs<'_>, resolution: &PipelineResolution, historic: b
     // The sequence is the writer's and is checked against the image, as a
     // revision is: the previous plus one, counting every record of this
     // subject other than this document itself.
-    let expected = docs.latest_resolution(&resolution.subject, Some(resolution)) + 1;
+    let expected = docs
+        .latest_resolution(&resolution.subject, Some(resolution))
+        .checked_add(1)
+        .ok_or_else(|| MindRefusal::ResolutionOutOfSequence {
+            subject: subject_id.into(),
+            expected: u32::MAX,
+            actual: resolution.sequence,
+        })?;
     if resolution.sequence != expected {
         return Err(MindRefusal::ResolutionOutOfSequence {
             subject: subject_id.into(),

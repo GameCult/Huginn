@@ -418,8 +418,8 @@ fn rivals(base: &PipelineDocument, other: &PipelineDocument) -> bool {
     }
     match (base, other) {
         (D::Stewardship(_), D::Stewardship(_)) => true,
-        (D::Target(base), D::Target(other)) => other.revision > base.revision,
-        (D::CutSpec(base), D::CutSpec(other)) => other.revision > base.revision,
+        (D::Target(base), D::Target(other)) => other.revision != base.revision,
+        (D::CutSpec(base), D::CutSpec(other)) => other.revision != base.revision,
         _ => false,
     }
 }

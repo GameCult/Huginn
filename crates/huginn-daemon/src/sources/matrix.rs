@@ -21,6 +21,7 @@ pub struct HttpMatrix {
     agent: ureq::Agent,
     base: String,
     token: String,
+    direct_rooms: Option<std::collections::HashSet<String>>,
 }
 
 impl std::fmt::Debug for HttpMatrix {
@@ -44,9 +45,52 @@ fn segment(raw: &str) -> String {
 
 impl HttpMatrix {
     pub fn new(base_url: &str, token: &str) -> Self {
-        let agent: ureq::Agent =
-            ureq::Agent::config_builder().timeout_global(Some(CALL_TIMEOUT)).http_status_as_error(false).build().into();
-        Self { agent, base: base_url.trim_end_matches('/').to_owned(), token: token.to_owned() }
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(CALL_TIMEOUT))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .proxy(None)
+            .build()
+            .into();
+        Self {
+            agent,
+            base: base_url.trim_end_matches('/').to_owned(),
+            token: token.to_owned(),
+            direct_rooms: None,
+        }
+    }
+
+    fn load_direct_rooms(&mut self) -> Result<&std::collections::HashSet<String>> {
+        if self.direct_rooms.is_none() {
+            let whoami = self.ok("/_matrix/client/v3/account/whoami")?;
+            let user_id = whoami["user_id"]
+                .as_str()
+                .context("synapse whoami answer has no user_id")?;
+            let (status, body) = self.get(&format!(
+                "/_matrix/client/v3/user/{}/account_data/m.direct",
+                segment(user_id)
+            ))?;
+            let mut rooms = std::collections::HashSet::new();
+            match status {
+                200 => {
+                    if let Some(map) = body.as_object() {
+                        for list in map.values() {
+                            if let Some(arr) = list.as_array() {
+                                for room in arr {
+                                    if let Some(id) = room.as_str() {
+                                        rooms.insert(id.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                404 => {}
+                other => bail!("synapse answered {other} for account_data/m.direct"),
+            }
+            self.direct_rooms = Some(rooms);
+        }
+        Ok(self.direct_rooms.as_ref().expect("direct_rooms initialized"))
     }
 
     /// One GET of `path` (already escaped): the status and the JSON body. No message made here carries the token.
@@ -112,18 +156,22 @@ impl RoomHistory for HttpMatrix {
     }
 
     fn facts(&mut self, room_id: &str) -> Result<RoomFacts> {
+        let is_account_direct = self.load_direct_rooms()?.contains(room_id);
         let body = self.ok(&format!("/_matrix/client/v3/rooms/{}/state", segment(room_id)))?;
         let state = body.as_array().context("the room state is not a list")?;
-        let mut facts = RoomFacts { room_id: room_id.to_owned(), alias: None, alt_aliases: Vec::new(), name: None, encrypted: false, direct: false, bridge: None };
+        let mut facts = RoomFacts { room_id: room_id.to_owned(), alias: None, alt_aliases: Vec::new(), name: None, encrypted: false, direct: is_account_direct, bridge: None };
         for event in state {
             let content = &event["content"];
+            let state_key = event["state_key"].as_str();
             match event["type"].as_str() {
-                Some("m.room.canonical_alias") => {
+                Some("m.room.canonical_alias") if state_key == Some("") => {
                     facts.alias = content["alias"].as_str().map(str::to_owned);
                     facts.alt_aliases = content["alt_aliases"].as_array().map(|list| list.iter().filter_map(|alias| alias.as_str().map(str::to_owned)).collect()).unwrap_or_default();
                 }
-                Some("m.room.name") => facts.name = content["name"].as_str().map(str::to_owned),
-                Some("m.room.encryption") => facts.encrypted = true,
+                Some("m.room.name") if state_key == Some("") => {
+                    facts.name = content["name"].as_str().map(str::to_owned);
+                }
+                Some("m.room.encryption") if state_key == Some("") => facts.encrypted = true,
                 Some("m.room.member") if content["is_direct"].as_bool() == Some(true) => facts.direct = true,
                 Some(kind) if BRIDGE_TYPES.contains(&kind) => {
                     facts.bridge.get_or_insert_with(|| kind.to_owned());

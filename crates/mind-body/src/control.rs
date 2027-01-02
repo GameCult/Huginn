@@ -431,13 +431,29 @@ pub(crate) fn set_mode_world_readable(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Before the first write: the control directory exists at 0755 and the
-/// lock file at 0644, set explicitly because creation takes the umask.
-/// A directory, lock or store that already exists must be root's and not
-/// group- or world-writable, else the write is refused (`UnsafeStore`): the
-/// operator fixes the install. Called after a setter's own refusals, so a
-/// refused write creates nothing.
-fn prepare_store(path: &Path) -> Result<()> {
+#[cfg(unix)]
+fn require_root_only_writable_ancestor(path: &Path, allow_sticky: bool) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).with_context(|| format!("failed to inspect {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("refusing to write through symlink {}", path.display());
+    }
+    let (mode, uid) = (meta.mode() & 0o7777, meta.uid());
+    let sticky_ok = allow_sticky && (mode & 0o1000) != 0;
+    if uid != 0 || ((mode & 0o022) != 0 && !sticky_ok) {
+        return Err(UnsafeStore { path: path.to_path_buf(), mode, uid }.into());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn require_root_only_writable_ancestor(_path: &Path, _allow_sticky: bool) -> Result<()> {
+    Ok(())
+}
+
+/// Validates existing control path, lock file, directory, and every existing
+/// ancestor BEFORE opening or pulling any backing store as root.
+fn validate_existing_store_paths(path: &Path) -> Result<()> {
     let directory = path.parent().context("control path has no directory")?;
     let mut lock_name = path.file_name().context("control path has no file name")?.to_os_string();
     lock_name.push(".lock");
@@ -460,12 +476,10 @@ fn prepare_store(path: &Path) -> Result<()> {
             Err(err) => return Err(err).with_context(|| format!("failed to inspect {}", existing.display())),
         }
     }
-    // Every directory this write creates is 0755, ancestors included: a
-    // restrictive process umask would otherwise leave /etc/gamecult/minds
-    // untraversable by the units that only read. Reject any existing symlink
-    // along the ancestor chain before creating anything.
-    let mut missing = Vec::new();
     for ancestor in directory.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
         match std::fs::symlink_metadata(ancestor) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -474,7 +488,44 @@ fn prepare_store(path: &Path) -> Result<()> {
                 if !meta.is_dir() {
                     bail!("refusing to write: {} is not a directory", ancestor.display());
                 }
-                break;
+                require_root_only_writable_ancestor(ancestor, ancestor != directory)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| format!("failed to inspect {}", ancestor.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Before the first write: the control directory exists at 0755 and the
+/// lock file at 0644, set explicitly because creation takes the umask.
+/// A directory, lock or store that already exists must be root's and not
+/// group- or world-writable, else the write is refused (`UnsafeStore`): the
+/// operator fixes the install. Called after a setter's own refusals, so a
+/// refused write creates nothing.
+fn prepare_store(path: &Path) -> Result<()> {
+    validate_existing_store_paths(path)?;
+    let directory = path.parent().context("control path has no directory")?;
+    let mut lock_name = path.file_name().context("control path has no file name")?.to_os_string();
+    lock_name.push(".lock");
+    let lock = path.with_file_name(lock_name);
+    // Every directory this write creates is 0755, ancestors included: a
+    // restrictive process umask would otherwise leave /etc/gamecult/minds
+    // untraversable by the units that only read.
+    let mut missing = Vec::new();
+    for ancestor in directory.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!("refusing to write through symlink {}", ancestor.display());
+                }
+                if !meta.is_dir() {
+                    bail!("refusing to write: {} is not a directory", ancestor.display());
+                }
+                require_root_only_writable_ancestor(ancestor, ancestor != directory)?;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 missing.push(ancestor);
@@ -517,6 +568,7 @@ fn prepare_store(path: &Path) -> Result<()> {
 impl ControlWriter {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
+        validate_existing_store_paths(&path)?;
         let mut cache = registered_cache()?;
         cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(&path))?;
         cache.pull_all_backing_stores()?;
@@ -611,6 +663,7 @@ pub struct SwarmWriter {
 impl SwarmWriter {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
+        validate_existing_store_paths(&path)?;
         let mut cache = swarm_cache()?;
         cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(&path))?;
         cache.pull_all_backing_stores()?;

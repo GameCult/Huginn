@@ -140,7 +140,7 @@ pub fn source_hits(found: &SourceHits) -> String {
                 hit.path,
                 hit.line_start,
                 hit.line_end,
-                &hit.commit[..hit.commit.len().min(7)],
+                hit.commit.chars().take(7).collect::<String>(),
                 hit.score,
                 hit.text
             )

@@ -578,7 +578,9 @@ pub fn bwrap_args(spec: &SandboxSpec) -> Vec<String> {
         "--model".into(),
         spec.model.clone(),
     ]);
-    if let Some(cid) = &spec.conversation_id {
+    if let Some(cid) = &spec.conversation_id
+        && is_valid_conversation_id(cid)
+    {
         args.push("--conversation".into());
         args.push(cid.clone());
     }
@@ -590,6 +592,17 @@ pub fn bwrap_args(spec: &SandboxSpec) -> Vec<String> {
         "--dangerously-skip-permissions".into(),
     ]);
     args
+}
+
+/// Validates a child-emitted `conversation_id` before storing it or passing it
+/// back on argv as `--conversation <id>` (blocks CLI flag injection and garbage).
+fn is_valid_conversation_id(cid: &str) -> bool {
+    !cid.is_empty()
+        && cid.len() <= 128
+        && !cid.starts_with('-')
+        && cid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// Prepares `<state_dir>/agy-home/.gemini/antigravity-cli` (`0700`) and
@@ -2208,7 +2221,7 @@ fn run_turn<C: Chat>(
                 match event {
                     StreamEvent::Init { conversation_id } => {
                         saw_init = true;
-                        if !conversation_id.is_empty() {
+                        if is_valid_conversation_id(&conversation_id) {
                             if enable_mid_turn {
                                 let mut guard = organs
                                     .engine
@@ -2261,7 +2274,7 @@ fn run_turn<C: Chat>(
                     } => {
                         if session.conversation_id.is_none()
                             && let Some(cid) = conversation_id
-                            && !cid.is_empty()
+                            && is_valid_conversation_id(&cid)
                         {
                             session.conversation_id = Some(cid);
                             save_session(session_path, session)?;
@@ -3856,9 +3869,17 @@ mod fs_perm {
             path.display()
         );
         let mut file = fs::File::from(fd);
+        const MAX_REGULAR_READ_BYTES: usize = 1024 * 1024;
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
+        file.take((MAX_REGULAR_READ_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
             .with_context(|| format!("failed to read {}", path.display()))?;
+        ensure!(
+            bytes.len() <= MAX_REGULAR_READ_BYTES,
+            "refusing to read {} exceeding {} byte limit",
+            path.display(),
+            MAX_REGULAR_READ_BYTES
+        );
         Ok(Some(bytes))
     }
 

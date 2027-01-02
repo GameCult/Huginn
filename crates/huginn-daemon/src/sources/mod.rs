@@ -310,12 +310,14 @@ pub struct Report {
 
 impl std::fmt::Display for Report {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let short_old: String = self.old.as_deref().map_or_else(|| "-".to_owned(), |old| old.chars().take(7).collect());
+        let short_new: String = self.new.chars().take(7).collect();
         write!(
             formatter,
             "{} {}..{} files={} chunks={} seconds={:.1}",
             self.name,
-            self.old.as_deref().map_or("-", |old| &old[..old.len().min(7)]),
-            &self.new[..self.new.len().min(7)],
+            short_old,
+            short_new,
             self.files,
             self.chunks,
             self.seconds
@@ -367,8 +369,16 @@ pub fn refresh<E: Embedder, S: SourceIndex, F: Forge>(
     on_repo: &mut dyn FnMut(&Report),
 ) -> Result<Refreshed> {
     let described = index.describe_sources(INDEX_CALL_TIMEOUT).context("describing the source collection")?;
-    embedder.built_under(if let DescribedSources::Labelled { meta, .. } = &described { Some(meta.model_identity()) } else { None }.as_ref());
-    let identity = embedder.model_identity(BULK_EMBED_TIMEOUT).context("reading the embedding model's identity")?;
+    let built_model = if let DescribedSources::Labelled { meta, .. } = &described { Some(meta.model_identity()) } else { None };
+    embedder.built_under(built_model.as_ref());
+    let identity = match embedder.model_identity(BULK_EMBED_TIMEOUT) {
+        Ok(id) => id,
+        Err(_) if built_model.is_some() => {
+            embedder.built_under(None);
+            embedder.model_identity(BULK_EMBED_TIMEOUT).context("reading the embedding model's identity")?
+        }
+        Err(err) => return Err(err).context("reading the embedding model's identity"),
+    };
     let wanted = SourcesMeta {
         managed_by: MANAGED_BY.into(),
         corpus: CORPUS.into(),

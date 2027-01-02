@@ -167,11 +167,11 @@ pub fn holds(ask: &Ask) -> Result<Vec<Hold>> {
     Ok(found)
 }
 
-/// Whether a ruling answers `question` with the option `retire`.
+/// Whether an in-force ruling answers `question` with the option `retire`.
 fn answered_retire(ask: &Ask, question: &PipelineRef) -> Result<bool> {
     let answers = Selection {
         cites: Some(citing(question, Some("answers"))),
-        ..of_kind(PipelineKind::Ruling)
+        ..in_force(of_kind(PipelineKind::Ruling))
     };
     Ok(headers(ask, &answers)?.iter().any(|ruling| matches!(&ruling.facts, PipelineFacts::Ruling { choice: Some(choice), .. } if choice.0 == RETIRE)))
 }

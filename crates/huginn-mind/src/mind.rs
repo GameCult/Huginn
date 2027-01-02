@@ -296,6 +296,7 @@ impl<S: MindStore> Mind<S> {
 
     /// One document, decoded through the leaf.
     pub fn get(&self, kind: PipelineKind, id: &str) -> Result<Option<PipelineDocument>, MindRefusal> {
+        let _ = self.image()?;
         self.envelope(kind, id)
             .map(|envelope| PipelineDocument::decode(envelope).map_err(MindRefusal::Document))
             .transpose()
