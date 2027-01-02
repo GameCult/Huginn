@@ -404,8 +404,20 @@ impl<S: MindStore> Mind<S> {
             ));
         }
 
+        let mut max_existing_ms: Option<u64> = None;
+        if let Some(keyed) = self.envelopes.get(HuginnFaceNoticeEntry::TYPE) {
+            for envelope in keyed.values() {
+                let existing = decode_notice(envelope)?;
+                max_existing_ms = Some(max_existing_ms.map_or(existing.created_at_ms, |m| m.max(existing.created_at_ms)));
+            }
+        }
+
         let created_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
-        let created_at_ms = u64::try_from(now.timestamp_millis()).unwrap_or(0);
+        let raw_ms = u64::try_from(now.timestamp_millis()).unwrap_or(0);
+        let created_at_ms = match max_existing_ms {
+            Some(prev) => raw_ms.max(prev.saturating_add(1)),
+            None => raw_ms,
+        };
         let notice = FaceNotice {
             id: id.clone(),
             target: target.clone(),
@@ -682,7 +694,8 @@ mod tests {
                 NotifyFaceOutcome::Refused(MindRefusal::SelectionInvalid { ref field, .. }) if field == "id"
             ));
 
-            // Second notice with earlier timestamp sorts ahead of fn-1.
+            // Second notice admitted with an earlier wall-clock timestamp is clamped
+            // monotonically after fn-1 so clock rollback cannot reorder delivery.
             let earlier = mind.notify_face(
                 &inst,
                 provenance(Faculty::SelfFaculty),
@@ -696,7 +709,8 @@ mod tests {
 
             let pending = mind.pending_face_notices().unwrap();
             let ids: Vec<&str> = pending.iter().map(|n| n.id.0.as_str()).collect();
-            assert_eq!(ids, ["fn-2", "fn-1"]);
+            assert_eq!(ids, ["fn-1", "fn-2"]);
+            assert!(pending[1].created_at_ms > pending[0].created_at_ms);
 
             // Ack fn-1 once; second ack reports already_acked with receipt_id None.
             let ack = mind.ack_face_notices(
@@ -1171,5 +1185,85 @@ mod tests {
             .unwrap();
         env.payload = vec![0xc1];
         assert!(matches!(mind.pending_face_notices(), Err(MindRefusal::Unavailable { .. })));
+    }
+
+    #[test]
+    fn notify_face_clamps_created_at_ms_monotonically_under_backward_clock() {
+        let store = MemoryStore::new();
+        let mut mind = seeded_over(&store);
+        let inst = slug(INSTANCE);
+        let t0 = now();
+
+        // Fill a full batch of FACE_NOTICE_BATCH_MAX notices with ascending wall clock.
+        for i in 0..FACE_NOTICE_BATCH_MAX {
+            let outcome = mind.notify_face(
+                &inst,
+                provenance(Faculty::SelfFaculty),
+                Label(format!("fn-{i:03}")),
+                None,
+                vec![],
+                Para(format!("Notice {i}")),
+                t0 + Duration::seconds(i as i64),
+            );
+            assert!(matches!(outcome, NotifyFaceOutcome::Queued { .. }), "{outcome:?}");
+        }
+
+        // Wall clock rolls back 1 hour before t0: the new notice must still clamp
+        // monotonically after every existing notice and must not jump ahead of the
+        // older batch or displace an older notice past the 64-item cap.
+        let rolled_back = mind.notify_face(
+            &inst,
+            provenance(Faculty::SelfFaculty),
+            Label("fn-late-rollback".into()),
+            None,
+            vec![],
+            Para("Queued after backward NTP step.".into()),
+            t0 - Duration::hours(1),
+        );
+        assert!(matches!(rolled_back, NotifyFaceOutcome::Queued { .. }), "{rolled_back:?}");
+
+        let batch1 = mind.pending_face_notices().unwrap();
+        assert_eq!(batch1.len(), FACE_NOTICE_BATCH_MAX);
+        assert_eq!(batch1[0].id.0, "fn-000");
+        assert_eq!(batch1[FACE_NOTICE_BATCH_MAX - 1].id.0, format!("fn-{:03}", FACE_NOTICE_BATCH_MAX - 1));
+        assert!(
+            batch1.iter().all(|n| n.id.0 != "fn-late-rollback"),
+            "rolled-back notice must not jump ahead of older notices"
+        );
+        let max_before_rollback = batch1[FACE_NOTICE_BATCH_MAX - 1].created_at_ms;
+
+        // Ack the first batch; fn-late-rollback now surfaces with strictly greater created_at_ms.
+        let ack_ids: Vec<Label> = batch1.iter().map(|n| n.id.clone()).collect();
+        let ack = mind.ack_face_notices(&inst, provenance(Faculty::Member), ack_ids, t0 + Duration::hours(1));
+        assert!(matches!(ack, AckFaceNoticesOutcome::Acked { acked, .. } if acked as usize == FACE_NOTICE_BATCH_MAX));
+
+        let batch2 = mind.pending_face_notices().unwrap();
+        assert_eq!(batch2.len(), 1);
+        assert_eq!(batch2[0].id.0, "fn-late-rollback");
+        assert_eq!(batch2[0].created_at_ms, max_before_rollback + 1);
+
+        // Even after acking fn-late-rollback, another notice with a backward clock clamps above it.
+        let ack2 = mind.ack_face_notices(
+            &inst,
+            provenance(Faculty::Member),
+            vec![Label("fn-late-rollback".into())],
+            t0 + Duration::hours(1),
+        );
+        assert!(matches!(ack2, AckFaceNoticesOutcome::Acked { acked: 1, .. }));
+
+        let after_ack = mind.notify_face(
+            &inst,
+            provenance(Faculty::SelfFaculty),
+            Label("fn-after-ack-rollback".into()),
+            None,
+            vec![],
+            Para("Still monotonic after ack.".into()),
+            t0 - Duration::hours(2),
+        );
+        assert!(matches!(after_ack, NotifyFaceOutcome::Queued { .. }));
+        let batch3 = mind.pending_face_notices().unwrap();
+        assert_eq!(batch3.len(), 1);
+        assert_eq!(batch3[0].id.0, "fn-after-ack-rollback");
+        assert_eq!(batch3[0].created_at_ms, max_before_rollback + 2);
     }
 }
