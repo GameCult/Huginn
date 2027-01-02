@@ -1188,6 +1188,7 @@ impl Drop for FreshConfig {
 /// into `keep` as `<name>`, each through a `.tmp` and a rename. Refuses symlinked
 /// `projects` or transcript files, caps each file at 64 MiB, and writes `0600`.
 fn move_out_transcripts(config: &Path, keep: &Path) -> std::io::Result<()> {
+    use std::io::Read as _;
     const MAX_TRANSCRIPT_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_TRANSCRIPT_FILES: usize = 256;
     let projects = config.join("projects");

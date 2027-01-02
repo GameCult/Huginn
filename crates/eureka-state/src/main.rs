@@ -297,7 +297,8 @@ impl EurekaState {
     async fn query(&self, Parameters(input): Parameters<QueryInput>) -> CallToolResult {
         let selection = match door::selection_value(&input.selection) {
             Ok(selection) => selection,
-            Err(refusal) => return Self::replied(Err(Trouble::Invalid(refusal.detail))),
+            Err(Refusal::Invalid(detail)) => return Self::replied(Err(Trouble::Invalid(detail))),
+            Err(Refusal::Internal(detail)) => return Self::replied(Err(Trouble::Internal(detail))),
         };
         self.answer(move |instance| HuginnMindRequest::Query {
             instance,
