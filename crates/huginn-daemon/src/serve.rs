@@ -1762,6 +1762,7 @@ mod tests {
             CultMeshRudpSocketOptions {
                 max_fragment_bytes: Some(MAX_FRAGMENT_BYTES),
                 max_payload_bytes: Some(512 * 1024),
+                max_pending_reliable_packets: Some(MAX_PENDING_RELIABLE_PACKETS),
                 ..CultMeshRudpSocketOptions::default()
             },
         )
@@ -1771,7 +1772,7 @@ mod tests {
         while !client.connected() {
             client.poll_resends().unwrap();
             let _ = client.receive_once().unwrap();
-            let _ = hub.poll_once();
+            let _ = hub.receive_event_once();
             assert!(Instant::now() < deadline, "client did not connect");
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -1780,27 +1781,26 @@ mod tests {
             service_id: "huginn".into(),
             operation: "whoami".into(),
             payload_schema: MIND_REQUEST_SCHEMA.into(),
-            payload_msgpack: vec![0u8; MAX_INBOUND_PAYLOAD_BYTES as usize + 1024],
-            trace_id: None,
+            payload_encoding: "messagepack-base64".into(),
+            payload: "A".repeat(MAX_INBOUND_PAYLOAD_BYTES as usize + 1024),
+            source_runtime_id: None,
+            target_runtime_id: None,
         };
-        client.send_schema_message(&oversized).unwrap();
-        let mut saw_error = false;
+        client.send_schema_message(&oversized).expect("probe client sends oversized payload for hub to reject");
         let wait = Instant::now() + Duration::from_millis(500);
         while Instant::now() < wait {
-            client.poll_resends().unwrap();
+            let _ = client.poll_resends();
             if let Ok(Some(msg)) = client.receive_schema_message_once() {
                 assert!(matches!(msg, CultNetMessage::Error { .. }), "oversized payload must not be accepted: {msg:?}");
-                saw_error = true;
                 break;
             }
-            if let Ok(Some(event)) = hub.poll_once() {
+            if let Ok(Some(event)) = hub.receive_event_once() {
                 assert!(
-                    !matches!(event, CultNetRudpServerEvent::SchemaMessage { .. }),
+                    !matches!(event, CultNetRudpServerEvent::Frame { .. }),
                     "hub delivered oversized payload past MAX_INBOUND_PAYLOAD_BYTES: {event:?}"
                 );
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        let _ = saw_error;
     }
 }
