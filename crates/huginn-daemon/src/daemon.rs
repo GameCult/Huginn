@@ -250,6 +250,9 @@ impl<S: MindStore, I: IndexSink<S>> Daemon<S, I> {
                     }));
                 }
                 let resolved_owner = owner.unwrap_or_else(|| instance.clone());
+                if door == Door::Persona {
+                    provenance.faculty = huginn_mind::Faculty::Member;
+                }
                 provenance.agent = Short("mind-persona".into());
                 let follow_up = PipelineDocument::FollowUp(PipelineFollowUp {
                     source: PipelineRef {
@@ -278,6 +281,9 @@ impl<S: MindStore, I: IndexSink<S>> Daemon<S, I> {
                 Err(refusal) => HuginnMindResponse::Refused(refusal),
             },
             HuginnMindRequest::AckFaceNotices { instance, mut provenance, ids } => {
+                if door == Door::Persona {
+                    provenance.faculty = huginn_mind::Faculty::Member;
+                }
                 provenance.agent = Short("mind-persona".into());
                 HuginnMindResponse::AckFaceNotices(self.mind.ack_face_notices(&instance, provenance, ids, now))
             }
@@ -317,7 +323,11 @@ impl<S: MindStore, I: IndexSink<S>> Daemon<S, I> {
                 Ok(view) => HuginnMindResponse::Persona(view),
                 Err(refusal) => HuginnMindResponse::Refused(refusal),
             },
-            HuginnMindRequest::PersonaPut { instance, provenance, state, expected_updated_at } => {
+            HuginnMindRequest::PersonaPut { instance, mut provenance, state, expected_updated_at } => {
+                if door == Door::Persona {
+                    provenance.faculty = huginn_mind::Faculty::Member;
+                    provenance.agent = Short("mind-persona".into());
+                }
                 HuginnMindResponse::PersonaPut(self.mind.put_persona(&instance, state, expected_updated_at, provenance, now))
             }
             HuginnMindRequest::Query { selection, semantic: None, .. } => match self.mind.query(&selection) {
@@ -1165,16 +1175,54 @@ pub(crate) mod tests {
             },
             "updatedAt": "2026-11-19T10:00:00Z"
         });
+        let mut persona_forged = provenance();
+        persona_forged.faculty = Faculty::Soul;
+        persona_forged.agent = Short("forged-persona".into());
         let put = HuginnMindRequest::PersonaPut {
             instance: slug(INSTANCE),
-            provenance: provenance(),
-            state,
+            provenance: persona_forged,
+            state: state.clone(),
             expected_updated_at: None,
         };
-        assert!(matches!(
-            daemon.handle_at(Door::Persona, put, now()).answered(),
-            HuginnMindResponse::PersonaPut(huginn_mind::PersonaPutOutcome::Committed { .. })
-        ));
+        let HuginnMindResponse::PersonaPut(huginn_mind::PersonaPutOutcome::Committed { receipt_id: persona_receipt_id }) =
+            daemon.handle_at(Door::Persona, put, now()).answered()
+        else {
+            panic!("PersonaPut must commit through Door::Persona");
+        };
+        let persona_env = daemon
+            .mind()
+            .envelopes()
+            .find(|env| env.r#type == huginn_mind::RECEIPT_SCHEMA_VERSION && env.key == persona_receipt_id)
+            .expect("persona commit receipt stored");
+        let persona_receipt: huginn_mind::HuginnCommitReceipt = rmp_serde::from_slice(&persona_env.payload).unwrap();
+        assert_eq!(persona_receipt.provenance.faculty, Faculty::Member);
+        assert_eq!(persona_receipt.provenance.agent.0, "mind-persona");
+
+        // Door::Full keeps the caller's faculty and agent untouched.
+        let mut full_state = state;
+        full_state["updatedAt"] = serde_json::json!("2026-11-19T10:00:01Z");
+        let mut full_prov = provenance();
+        full_prov.faculty = Faculty::SelfFaculty;
+        full_prov.agent = Short("self-writer".into());
+        let full_put = HuginnMindRequest::PersonaPut {
+            instance: slug(INSTANCE),
+            provenance: full_prov,
+            state: full_state,
+            expected_updated_at: Some("2026-11-19T10:00:00Z".into()),
+        };
+        let HuginnMindResponse::PersonaPut(huginn_mind::PersonaPutOutcome::Committed { receipt_id: full_receipt_id }) =
+            daemon.handle_at(Door::Full, full_put, now()).answered()
+        else {
+            panic!("PersonaPut must commit through Door::Full");
+        };
+        let full_env = daemon
+            .mind()
+            .envelopes()
+            .find(|env| env.r#type == huginn_mind::RECEIPT_SCHEMA_VERSION && env.key == full_receipt_id)
+            .expect("full-door persona commit receipt stored");
+        let full_receipt: huginn_mind::HuginnCommitReceipt = rmp_serde::from_slice(&full_env.payload).unwrap();
+        assert_eq!(full_receipt.provenance.faculty, Faculty::SelfFaculty);
+        assert_eq!(full_receipt.provenance.agent.0, "self-writer");
         assert!(matches!(
             daemon.handle_at(Door::Persona, HuginnMindRequest::PersonaGet { instance: slug(INSTANCE) }, now()).answered(),
             HuginnMindResponse::Persona(Some(_))
@@ -1233,6 +1281,7 @@ pub(crate) mod tests {
         assert_eq!(daemon.handle_at(Door::Persona, admit, now()).answered(), HuginnMindResponse::Refused(MindRefusal::NotThisDoor));
 
         let mut caller_prov = provenance();
+        caller_prov.faculty = Faculty::Operator;
         caller_prov.agent = Short("forged-agent".into());
         let escalate = HuginnMindRequest::EscalateGoal {
             instance: slug(INSTANCE),
@@ -1258,6 +1307,7 @@ pub(crate) mod tests {
         else {
             panic!("committed FollowUp must be viewable");
         };
+        assert_eq!(view.admission.provenance.faculty, Faculty::Member);
         assert_eq!(view.admission.provenance.agent.0, "mind-persona");
         assert!(view.admission.provenance.imported_from.is_none());
         let PipelineDocument::FollowUp(PipelineFollowUp { source, owner, locations, origin, .. }) = view.document else {
@@ -1705,6 +1755,7 @@ pub(crate) mod tests {
 
         // AckFaceNotices succeeds on Door::Persona and pins provenance.agent = "mind-persona".
         let mut forged = provenance();
+        forged.faculty = Faculty::SelfFaculty;
         forged.agent = Short("forged-agent".into());
         let acked = daemon
             .handle_at(
@@ -1733,6 +1784,7 @@ pub(crate) mod tests {
             .find(|env| env.r#type == huginn_mind::RECEIPT_SCHEMA_VERSION && env.key == receipt_id)
             .expect("ack commit receipt stored");
         let receipt: huginn_mind::HuginnCommitReceipt = rmp_serde::from_slice(&receipt_env.payload).unwrap();
+        assert_eq!(receipt.provenance.faculty, Faculty::Member);
         assert_eq!(receipt.provenance.agent.0, "mind-persona");
 
         // PendingFaceNotices is now empty.
