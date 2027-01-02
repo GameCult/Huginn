@@ -111,16 +111,23 @@ fn envelopes_of(raw: Vec<CultCacheEnvelope>) -> Envelopes {
     envelopes
 }
 
-/// Every commit receipt in the envelopes, in receipt-id order.
+/// Every commit receipt in the envelopes, in receipt-id order, validated.
 pub(crate) fn decode_receipts(envelopes: &Envelopes) -> Result<Vec<HuginnCommitReceipt>, MindRefusal> {
     envelopes
         .get(HuginnCommitReceipt::TYPE)
         .into_iter()
         .flat_map(|keyed| keyed.values())
         .map(|envelope| {
-            rmp_serde::from_slice::<HuginnCommitReceipt>(&envelope.payload).map_err(|error| MindRefusal::Unavailable {
+            let receipt = rmp_serde::from_slice::<HuginnCommitReceipt>(&envelope.payload).map_err(|error| MindRefusal::Unavailable {
                 detail: format!("receipt {} does not decode: {error}", envelope.key),
-            })
+            })?;
+            receipt.validate()?;
+            if receipt.receipt_id != envelope.key {
+                return Err(MindRefusal::Unavailable {
+                    detail: format!("receipt {} is stored under key {}", receipt.receipt_id, envelope.key),
+                });
+            }
+            Ok(receipt)
         })
         .collect()
 }

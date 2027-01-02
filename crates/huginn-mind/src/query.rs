@@ -589,6 +589,19 @@ impl<S: MindStore> Mind<S> {
             return Err(MindRefusal::Unavailable { detail: "the held image differs from a fresh fold".into() });
         }
         let reader = Reader::at(self, image.head)?;
+        let receipts = self.receipts()?;
+        let receipted = AdmissionIndex::build(&receipts)?;
+        let mut expected_sha: HashMap<(&str, &str), &str> = HashMap::new();
+        for receipt in &receipts {
+            for write in &receipt.writes {
+                if kind_of_type(&write.document_type).is_some() {
+                    expected_sha.insert(
+                        (write.document_type.as_str(), write.document_key.as_str()),
+                        write.payload_sha256.as_str(),
+                    );
+                }
+            }
+        }
         let mut count = 0;
         for envelope in self.envelopes() {
             let Some(kind) = kind_of_type(&envelope.r#type) else { continue };
@@ -602,13 +615,20 @@ impl<S: MindStore> Mind<S> {
             if (&again.key, &again.r#type, &again.payload) != (key, &envelope.r#type, &envelope.payload) {
                 return Err(integrity(&envelope.r#type, key, "does not re-encode to its stored bytes"));
             }
+            let actual_sha = crate::receipt::sha256_hex(&envelope.payload);
+            match expected_sha.get(&(envelope.r#type.as_str(), key.as_str())) {
+                Some(&expected) if expected == actual_sha => {}
+                Some(_) => {
+                    return Err(integrity(&envelope.r#type, key, "payload digest does not match its commit receipt"));
+                }
+                None => return Err(integrity(&envelope.r#type, key, "has no commit receipt")),
+            }
             let viewed = lookup(&reader, &PipelineRef { kind, id: Short(key.clone()) })?;
             if viewed.map(|view| view.document).as_ref() != Some(&stored) {
                 return Err(integrity(&envelope.r#type, key, "does not view back as stored"));
             }
             count += 1;
         }
-        let receipted = AdmissionIndex::build(&self.receipts()?)?;
         let mut missing: Vec<&(String, String)> = receipted
             .identities()
             .filter(|(type_id, key)| kind_of_type(type_id).is_some() && self.raw_envelope(type_id, key).is_none())
@@ -2793,6 +2813,20 @@ mod tests {
     fn read_back_refuses_a_stored_document_with_no_receipt() {
         let (rows, _) = faulted(|rows, _| rows.push(prepare(&question_n(900))));
         refused_with(rows, "has no commit receipt", "Q900");
+    }
+
+    #[test]
+    fn read_back_refuses_an_in_place_valid_msgpack_overwrite() {
+        let (rows, key) = faulted(|rows, at| {
+            let mut replaced = question_n(999);
+            if let D::Question(ref mut q) = replaced {
+                q.title = Title("Tampered valid question title".into());
+            }
+            let mut env = prepare(&replaced);
+            env.key = rows[at].key.clone();
+            rows[at] = env;
+        });
+        refused_with(rows, "payload digest does not match its commit receipt", &key);
     }
 
     /// The upgrade gate on a real store (ruling readback-gate-and-materialized-image):

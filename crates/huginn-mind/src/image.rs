@@ -121,10 +121,10 @@ impl Image {
                     && write.document_type != HuginnSelfSessionEntry::TYPE
             }) {
                 let Some(kind) = kind_of_type(&write.document_type) else { continue };
-                // A receipted document the store no longer holds gets no row; read_back names it.
-                if let Some(document) = decoded.remove(&(write.document_type.as_str(), write.document_key.as_str())) {
-                    documents.push((kind, write.document_key.clone(), document));
-                }
+                let Some(document) = decoded.remove(&(write.document_type.as_str(), write.document_key.as_str())) else {
+                    return Err(integrity(&write.document_type, &write.document_key, "is named by a receipt but not stored"));
+                };
+                documents.push((kind, write.document_key.clone(), document));
             }
             image.advance(&AdmissionFacts::of(receipt), documents)?;
         }

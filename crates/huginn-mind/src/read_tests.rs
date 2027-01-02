@@ -791,3 +791,35 @@ fn a_conflict_names_the_identities_that_changed() {
     let crate::admission::PipelineAdmissionOutcome::Conflict { identities } = outcome else { panic!("{outcome:?}") };
     assert_eq!(identities, vec![r(K::Ruling, &id("ruling", "R1"))], "the read document that changed");
 }
+
+#[test]
+fn tampered_receipt_and_missing_receipted_document_fail_closed() {
+    let cache = schema_cache().unwrap();
+
+    // 1. Receipt tampered so its digest no longer matches receipt_id.
+    let mut rows = healthy_rows();
+    let at = rows.iter().position(|row| row.r#type == HuginnCommitReceipt::TYPE).unwrap();
+    let mut tampered: HuginnCommitReceipt = rmp_serde::from_slice(&rows[at].payload).unwrap();
+    tampered.writes[0].payload_sha256 = "0".repeat(64);
+    rows[at] = cache.prepare_entry_named(&tampered.receipt_id, &tampered).unwrap().0;
+    let (mind, _) = faulted_mind(rows);
+    let err = mind.query_at(&of_kinds(&[K::Question]), 1).unwrap_err();
+    assert!(matches!(err, MindRefusal::Unavailable { ref detail } if detail.contains("digest mismatch")), "{err:?}");
+
+    // 2. Receipt stored under the wrong envelope key.
+    let mut rows = healthy_rows();
+    let at = rows.iter().position(|row| row.r#type == HuginnCommitReceipt::TYPE).unwrap();
+    rows[at].key = "mind-commit-wrong-key".into();
+    let (mind, _) = faulted_mind(rows);
+    let err = mind.query_at(&of_kinds(&[K::Question]), 1).unwrap_err();
+    assert!(matches!(err, MindRefusal::Unavailable { ref detail } if detail.contains("stored under key")), "{err:?}");
+
+    // 3. Receipted pipeline document vanished from envelopes: Image::build itself fails closed
+    //    rather than silently dropping it (e.g., a vanished Resolution reopening a resolved doc).
+    let mut rows = healthy_rows();
+    let target_key = id("question", "Q1");
+    rows.retain(|row| row.key != target_key);
+    let (mind, _) = faulted_mind(rows);
+    let err = mind.image().unwrap_err();
+    assert!(matches!(err, MindRefusal::Unavailable { ref detail } if detail.contains("named by a receipt but not stored") && detail.contains(&target_key)), "{err:?}");
+}
