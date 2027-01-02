@@ -2103,7 +2103,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut daemon = open_unindexed(root.path(), &slug(INSTANCE)).unwrap();
         let mut hub = bind("127.0.0.1:0".parse().unwrap(), &daemon.runtime_id()).unwrap();
-        let (mut client, _session) = settled_session(&mut hub);
+        // Use 3 settled clients each sending 30 frames (90 total, > MAX_FRAMES_PER_PASS = 64)
+        // so every frame stays inside each peer's 32-packet RUDP reliable window.
+        let mut clients: Vec<Client> = (0..3).map(|_| settled_session(&mut hub).0).collect();
         let registry = schema_registry().unwrap();
         let mut bodies = fresh_bodies();
         let mut waiting = BTreeMap::new();
@@ -2111,11 +2113,14 @@ mod tests {
         let mut health = DoorHealth::new();
         let options = ServeOptions::default();
 
-        // Queue more than MAX_FRAMES_PER_PASS requests before calling serve_frames once.
-        let total = MAX_FRAMES_PER_PASS + 20;
-        for i in 0..total {
-            let msg = encode_request(&format!("burst-{i}"), &HuginnMindRequest::Whoami, None).unwrap();
-            client.send_schema_message(&msg).unwrap();
+        let per_client = 30_u32;
+        let total = per_client * clients.len() as u32;
+        assert!(total > MAX_FRAMES_PER_PASS);
+        for (c_idx, client) in clients.iter_mut().enumerate() {
+            for i in 0..per_client {
+                let msg = encode_request(&format!("burst-{c_idx}-{i}"), &HuginnMindRequest::Whoami, None).unwrap();
+                client.send_schema_message(&msg).unwrap();
+            }
         }
         // Give loopback UDP a moment to deliver packets into the kernel receive buffer.
         std::thread::sleep(Duration::from_millis(20));
@@ -2152,8 +2157,10 @@ mod tests {
             if drained >= total {
                 break;
             }
-            let _ = client.poll_resends();
-            while client.receive_schema_message_once().unwrap().is_some() {}
+            for client in &mut clients {
+                let _ = client.poll_resends();
+                while client.receive_schema_message_once().unwrap().is_some() {}
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(drained >= total, "remaining queued frames are drained across subsequent passes: {drained}/{total}");
