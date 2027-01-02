@@ -1518,7 +1518,7 @@ mod socket {
 
     #[cfg(test)]
     use super::Config;
-    use super::{Answer, Engine, MAX_LINE_BYTES, PollInboxCommit, Request};
+    use super::{Answer, Engine, MAX_LINE_BYTES, Request};
     use crate::chat_client::Chat;
 
     const IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1714,7 +1714,7 @@ mod socket {
             let _ = engine.commit_poll_inbox(prep.commit);
             true
         } else {
-            let _: PollInboxCommit = prep.commit;
+            drop(prep.commit);
             false
         }
     }
@@ -5125,7 +5125,7 @@ mod tests {
             .unwrap();
         assert_eq!(p1.exit, 0);
         let j1 = serde_json::to_string(&p1).unwrap();
-        assert!(j1.len() + 1 <= MAX_LINE_BYTES as usize, "len={}", j1.len());
+        assert!(j1.len() < MAX_LINE_BYTES as usize, "len={}", j1.len());
         assert!(p1.stdout.contains("$big1"));
         assert!(!p1.stdout.contains("$big2"));
         assert!(!p1.stdout.contains("NOTICE-AFTER-BIG"));
@@ -5136,7 +5136,7 @@ mod tests {
             .unwrap();
         assert_eq!(p2.exit, 0);
         let j2 = serde_json::to_string(&p2).unwrap();
-        assert!(j2.len() + 1 <= MAX_LINE_BYTES as usize, "len={}", j2.len());
+        assert!(j2.len() < MAX_LINE_BYTES as usize, "len={}", j2.len());
         assert!(p2.stdout.contains("$big2"));
         assert!(p2.stdout.contains("NOTICE-AFTER-BIG"));
 
@@ -5154,7 +5154,7 @@ mod tests {
             .handle(Request::PollInbox { conversation_id: Some("cid-cap".into()) }, t0 + 600)
             .unwrap();
         let j3 = serde_json::to_string(&p3).unwrap();
-        assert!(j3.len() + 1 <= MAX_LINE_BYTES as usize, "len={}", j3.len());
+        assert!(j3.len() < MAX_LINE_BYTES as usize, "len={}", j3.len());
         assert!(p3.stdout.contains("[truncated by gate size limit]"));
 
         // Single oversized notice (> MAX_LINE_BYTES) also truncates cleanly while preserving END marker.
@@ -5172,7 +5172,7 @@ mod tests {
             .handle(Request::PollInbox { conversation_id: Some("cid-cap".into()) }, t0 + 700)
             .unwrap();
         let j4 = serde_json::to_string(&p4).unwrap();
-        assert!(j4.len() + 1 <= MAX_LINE_BYTES as usize, "len={}", j4.len());
+        assert!(j4.len() < MAX_LINE_BYTES as usize, "len={}", j4.len());
         assert!(p4.stdout.contains("[truncated by gate size limit]"));
         assert!(p4.stdout.contains("<<<SELF_TO_FACE_NOTICES_END>>>"));
     }
