@@ -249,10 +249,14 @@ pub struct Started {
 /// hub a send it can already see will fail.
 pub const MAX_FRAGMENT_BYTES: u32 = 1200;
 pub const MAX_PENDING_RELIABLE_PACKETS: u32 = 1024;
-/// Maximum inbound RUDP payload accepted per peer (256 KiB), well above the
-/// client's `MAX_REQUEST_BYTES` (65,465 bytes) while eliminating the 16 MiB
-/// default × `max_peers` (4 GiB) reassembly exposure.
-pub const MAX_INBOUND_PAYLOAD_BYTES: u32 = 256 * 1024;
+/// Maximum RUDP payload accepted per peer (both inbound and outbound, because
+/// `cultnet-rs` applies a single `max_payload_bytes` limit to both directions).
+/// Pinned to `MAX_RESPONSE_BYTES` (1,228,800 B, ~1.17 MiB) so direct daemon
+/// replies up to the deferral boundary still transmit while eliminating the
+/// 16 MiB default × `max_peers` (4 GiB -> ~300 MiB, 13.6× reduction).
+/// A lower inbound-only cap (e.g. 256 KiB) requires splitting inbound vs
+/// outbound limits in `cultnet-rs`.
+pub const MAX_INBOUND_PAYLOAD_BYTES: u32 = MAX_RESPONSE_BYTES as u32;
 /// 1,228,800 bytes.
 pub const MAX_RESPONSE_BYTES: u64 = MAX_FRAGMENT_BYTES as u64 * MAX_PENDING_RELIABLE_PACKETS as u64;
 
@@ -1392,7 +1396,11 @@ mod tests {
                 let mut hub = bind("127.0.0.1:0".parse().unwrap(), "huginn-yggdrasil").unwrap();
                 let (_client, session) = settled_session(&mut hub);
                 let error = hub.send_schema_message(&session, &over).unwrap_err();
-                assert!(format!("{error:#}").contains("queue is full"), "limit + 1 was accepted: {error:#}");
+                let detail = format!("{error:#}");
+                assert!(
+                    detail.contains("queue is full") || detail.contains("max_payload_bytes"),
+                    "limit + 1 was accepted: {detail}"
+                );
                 hub.send_schema_message(&session, &at).expect("exactly the limit is accepted on an empty window");
                 hub.send_schema_message(&session, &reply_with_payload("m-0", "view", runtime_id, "A".into()))
                     .expect_err("the accepted answer filled the window, so nothing follows it");
@@ -1751,8 +1759,9 @@ mod tests {
 
     #[test]
     fn bind_caps_inbound_payload_bytes() {
-        assert_eq!(MAX_INBOUND_PAYLOAD_BYTES, 256 * 1024);
+        assert_eq!(MAX_INBOUND_PAYLOAD_BYTES, MAX_RESPONSE_BYTES as u32);
         const { assert!(MAX_INBOUND_PAYLOAD_BYTES > 65_465) };
+        const { assert!(MAX_INBOUND_PAYLOAD_BYTES < 16 * 1024 * 1024) };
         let mut hub = bind("127.0.0.1:0".parse().unwrap(), "huginn-cap-test").unwrap();
         let addr = hub.local_addr().unwrap();
         let mut client = CultMesh::create_rudp_client_for_endpoint(
@@ -1761,8 +1770,8 @@ mod tests {
             &format!("rudp://{addr}"),
             CultMeshRudpSocketOptions {
                 max_fragment_bytes: Some(MAX_FRAGMENT_BYTES),
-                max_payload_bytes: Some(512 * 1024),
-                max_pending_reliable_packets: Some(MAX_PENDING_RELIABLE_PACKETS),
+                max_payload_bytes: Some(MAX_INBOUND_PAYLOAD_BYTES * 2),
+                max_pending_reliable_packets: Some(MAX_PENDING_RELIABLE_PACKETS * 2),
                 ..CultMeshRudpSocketOptions::default()
             },
         )
