@@ -33,8 +33,11 @@ pub const UNSETTLED_WINDOW_S: i64 = 1800;
 
 const UNSETTLED_WINDOW_MS: u64 = (UNSETTLED_WINDOW_S as u64) * 1000;
 const ROOM_LINES_CAP: usize = 32;
+const EVENT_AUTHORS_CAP: usize = 512;
 const MAX_MOD_REASON_BYTES: usize = 500;
 const CONTEXT_DEDUPE_SKEW_MS: u64 = 5_000;
+const MAX_LINE_BYTES: u64 = 1024 * 1024;
+const MAX_POLL_INBOX_LINE_BYTES: usize = (MAX_LINE_BYTES as usize) - 1;
 
 /// Host gate / engine configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,6 +139,14 @@ struct RoomState {
     pending_send: Option<PendingSend>,
     #[serde(default)]
     lines: Vec<RecordedLine>,
+    #[serde(default)]
+    event_authors: Vec<EventAuthor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct EventAuthor {
+    event_id: String,
+    sender: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +209,7 @@ pub struct Engine<C: Chat> {
     warned_replies: BTreeSet<String>,
     client_shown: BTreeSet<String>,
     gapped_notice_rooms: BTreeSet<String>,
+    host_owns_ack: bool,
     turn_inbox: Option<TurnInbox>,
 }
 
@@ -249,8 +261,13 @@ impl<C: Chat> Engine<C> {
             warned_replies: BTreeSet::new(),
             client_shown: BTreeSet::new(),
             gapped_notice_rooms: BTreeSet::new(),
+            host_owns_ack: false,
             turn_inbox: None,
         })
+    }
+
+    pub(crate) fn set_host_owns_ack(&mut self, host_owns_ack: bool) {
+        self.host_owns_ack = host_owns_ack;
     }
 
     pub(crate) fn config(&self) -> &Config {
@@ -604,7 +621,7 @@ impl<C: Chat> Engine<C> {
     }
 
     fn pending(&mut self, ack: bool) -> Result<Answer> {
-        if ack && self.turn_inbox.is_some() {
+        if ack && (self.host_owns_ack || self.turn_inbox.is_some()) {
             return Ok(Answer::refused("Refused host_owns_ack"));
         }
         let mut pending = match self.chat.pending(self.state.after_seq) {
@@ -976,7 +993,7 @@ impl<C: Chat> Engine<C> {
     }
 
     fn ack(&mut self, through: u64) -> Result<Answer> {
-        if self.turn_inbox.is_some() {
+        if self.host_owns_ack || self.turn_inbox.is_some() {
             return Ok(Answer::refused("Refused host_owns_ack"));
         }
         if let Err(err) = self.chat.ack(through) {
@@ -988,106 +1005,188 @@ impl<C: Chat> Engine<C> {
     }
 
     fn poll_inbox(&mut self, conversation_id: Option<String>) -> Result<Answer> {
+        let prep = self.prepare_poll_inbox(conversation_id);
+        match self.commit_poll_inbox(prep.commit) {
+            Ok(()) => Ok(prep.answer),
+            Err(err) => Ok(Answer::unavailable(format!("Unavailable: {err:#}"))),
+        }
+    }
+
+    fn prepare_poll_inbox(&self, conversation_id: Option<String>) -> PollInboxPrep {
         let Some(turn) = self.turn_inbox.as_ref() else {
-            return Ok(Answer::ok(""));
+            return PollInboxPrep { answer: Answer::ok(""), commit: PollInboxCommit::None };
         };
         if let Some(expected) = turn.conversation_id.as_deref() {
             match conversation_id.as_deref() {
                 Some(actual) if !actual.is_empty() && actual == expected => {}
-                _ => return Ok(Answer::ok("")),
+                _ => return PollInboxPrep { answer: Answer::ok(""), commit: PollInboxCommit::None },
             }
         }
         if turn.flush_injected {
-            return Ok(Answer::ok(""));
+            return PollInboxPrep { answer: Answer::ok(""), commit: PollInboxCommit::None };
         }
         if turn.flush_requested {
-            let turn = self.turn_inbox.as_mut().expect("turn_inbox checked");
-            turn.flush_requested = false;
-            turn.flush_injected = true;
-            return Ok(Answer::ok(crate::face_session::MID_TURN_FLUSH_PROMPT));
-        }
-
-        let to_inject: Vec<ChatDelivery> = turn
-            .staged_matrix
-            .iter()
-            .filter(|d| !self.client_shown.contains(&d.event_id))
-            .cloned()
-            .collect();
-        if to_inject.is_empty() && turn.staged_notices.is_none() {
-            let already_shown = {
-                let turn = self.turn_inbox.as_mut().expect("turn_inbox checked");
-                let drained = std::mem::take(&mut turn.staged_matrix);
-                turn.delivered_matrix.extend(drained.iter().cloned());
-                drained
+            return PollInboxPrep {
+                answer: Answer::ok(crate::face_session::MID_TURN_FLUSH_PROMPT),
+                commit: PollInboxCommit::Flush,
             };
-            if !already_shown.is_empty() {
-                let rooms = already_shown
-                    .iter()
-                    .flat_map(|d| [d.room_alias.clone(), d.room_id.clone()]);
-                self.prune_gapped_rooms(rooms);
-            }
-            return Ok(Answer::ok(""));
         }
 
-        let tail_lines: Vec<TailLine> = turn
-            .staged_notices
-            .as_ref()
-            .map(|n| n.matched_tail.clone())
-            .unwrap_or_default();
-        if !to_inject.is_empty() || !tail_lines.is_empty() {
-            let mut next_state = self.state.clone();
-            if !to_inject.is_empty() {
-                apply_deliveries(&mut next_state, &to_inject, true);
+        let mut already_shown_ids = BTreeSet::new();
+        let mut to_inject = Vec::new();
+        for d in &turn.staged_matrix {
+            if self.client_shown.contains(&d.event_id) {
+                already_shown_ids.insert(d.event_id.clone());
+            } else {
+                to_inject.push(d.clone());
+            }
+        }
+        if to_inject.is_empty() && turn.staged_notices.is_none() {
+            let commit = if already_shown_ids.is_empty() {
+                PollInboxCommit::None
+            } else {
+                PollInboxCommit::AlreadyShownOnly { already_shown_ids }
+            };
+            return PollInboxPrep { answer: Answer::ok(""), commit };
+        }
+
+        let (selected_matrix, include_notices, stdout) =
+            fit_poll_inbox_payload(&to_inject, turn.staged_notices.as_ref());
+        let drain_all_matrix = selected_matrix.len() == to_inject.len();
+        let mut selected_matrix_ids: BTreeSet<String> = selected_matrix
+            .iter()
+            .map(|d| d.event_id.clone())
+            .collect();
+        // If we are draining the whole matrix queue, also clear already_shown entries.
+        // If overflow remains, drain only already_shown entries that sit before the first overflow seq.
+        let overflow_min_seq = if drain_all_matrix {
+            None
+        } else {
+            to_inject.get(selected_matrix.len()).map(|d| d.seq)
+        };
+        for d in &turn.staged_matrix {
+            if already_shown_ids.contains(&d.event_id)
+                && overflow_min_seq.is_none_or(|floor| d.seq < floor)
+            {
+                selected_matrix_ids.insert(d.event_id.clone());
+            }
+        }
+
+        let tail_lines: Vec<TailLine> = if include_notices {
+            turn.staged_notices
+                .as_ref()
+                .map(|n| n.matched_tail.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let next_state = if !selected_matrix.is_empty() || !tail_lines.is_empty() {
+            let mut st = self.state.clone();
+            if !selected_matrix.is_empty() {
+                apply_deliveries(&mut st, &selected_matrix, true);
             }
             if !tail_lines.is_empty() {
                 let tail_refs: Vec<&TailLine> = tail_lines.iter().collect();
-                apply_tail_lines(&mut next_state, &tail_refs);
+                apply_tail_lines(&mut st, &tail_refs);
             }
-            if let Err(err) = write_state_atomic(&self.state_path, &next_state) {
-                return Ok(Answer::unavailable(format!("Unavailable: {err:#}")));
-            }
-            self.state = next_state;
-        }
+            Some(st)
+        } else {
+            None
+        };
 
-        let drained_matrix;
-        let mut gapped_rooms_to_add = BTreeSet::new();
-        let mut notice_batch_text = None;
-        {
-            let turn = self.turn_inbox.as_mut().expect("turn_inbox checked");
-            drained_matrix = std::mem::take(&mut turn.staged_matrix);
-            turn.delivered_matrix.extend(drained_matrix.iter().cloned());
-            if let Some(notices) = turn.staged_notices.take() {
-                gapped_rooms_to_add = notices.gapped_rooms;
-                turn.delivered_notice_ids.extend(notices.notice_ids);
-                if !notices.batch_text.is_empty() {
-                    notice_batch_text = Some(notices.batch_text);
+        PollInboxPrep {
+            answer: Answer::ok(stdout),
+            commit: PollInboxCommit::Deliver {
+                selected_matrix_ids,
+                include_notices,
+                tail_lines,
+                next_state,
+            },
+        }
+    }
+
+    fn commit_poll_inbox(&mut self, commit: PollInboxCommit) -> Result<()> {
+        match commit {
+            PollInboxCommit::None => Ok(()),
+            PollInboxCommit::Flush => {
+                if let Some(turn) = &mut self.turn_inbox {
+                    turn.flush_requested = false;
+                    turn.flush_injected = true;
                 }
+                Ok(())
+            }
+            PollInboxCommit::AlreadyShownOnly { already_shown_ids } => {
+                let rooms: Vec<String> = if let Some(turn) = &mut self.turn_inbox {
+                    let mut kept = Vec::new();
+                    let mut drained = Vec::new();
+                    for d in std::mem::take(&mut turn.staged_matrix) {
+                        if already_shown_ids.contains(&d.event_id) {
+                            drained.push(d);
+                        } else {
+                            kept.push(d);
+                        }
+                    }
+                    turn.staged_matrix = kept;
+                    let rooms = drained
+                        .iter()
+                        .flat_map(|d| [d.room_alias.clone(), d.room_id.clone()])
+                        .collect();
+                    turn.delivered_matrix.extend(drained);
+                    rooms
+                } else {
+                    Vec::new()
+                };
+                if !rooms.is_empty() {
+                    self.prune_gapped_rooms(rooms);
+                }
+                Ok(())
+            }
+            PollInboxCommit::Deliver {
+                selected_matrix_ids,
+                include_notices,
+                tail_lines,
+                next_state,
+            } => {
+                if let Some(st) = next_state {
+                    write_state_atomic(&self.state_path, &st)?;
+                    self.state = st;
+                }
+                let mut drained_matrix = Vec::new();
+                let mut gapped_rooms_to_add = BTreeSet::new();
+                if let Some(turn) = &mut self.turn_inbox {
+                    let mut remaining = Vec::new();
+                    for d in std::mem::take(&mut turn.staged_matrix) {
+                        if selected_matrix_ids.contains(&d.event_id) {
+                            drained_matrix.push(d);
+                        } else {
+                            remaining.push(d);
+                        }
+                    }
+                    turn.staged_matrix = remaining;
+                    turn.delivered_matrix.extend(drained_matrix.iter().cloned());
+                    if include_notices && let Some(notices) = turn.staged_notices.take() {
+                        gapped_rooms_to_add = notices.gapped_rooms;
+                        turn.delivered_notice_ids.extend(notices.notice_ids);
+                    }
+                }
+                let seen_rooms: Vec<String> = drained_matrix
+                    .iter()
+                    .flat_map(|d| [d.room_alias.clone(), d.room_id.clone()])
+                    .chain(tail_lines.iter().map(|t| t.room.clone()))
+                    .collect();
+                let pruned = self.prune_gapped_rooms(seen_rooms);
+                if !gapped_rooms_to_add.is_empty() {
+                    let canonical: BTreeSet<String> = gapped_rooms_to_add
+                        .into_iter()
+                        .map(|r| self.canonical_room(&r))
+                        .filter(|r| !pruned.contains(r))
+                        .collect();
+                    self.gapped_notice_rooms.extend(canonical);
+                }
+                Ok(())
             }
         }
-        let seen_rooms: Vec<String> = drained_matrix
-            .iter()
-            .flat_map(|d| [d.room_alias.clone(), d.room_id.clone()])
-            .chain(tail_lines.iter().map(|t| t.room.clone()))
-            .collect();
-        let pruned = self.prune_gapped_rooms(seen_rooms);
-        if !gapped_rooms_to_add.is_empty() {
-            let canonical: BTreeSet<String> = gapped_rooms_to_add
-                .into_iter()
-                .map(|r| self.canonical_room(&r))
-                .filter(|r| !pruned.contains(r))
-                .collect();
-            self.gapped_notice_rooms.extend(canonical);
-        }
-
-        let mut sections = Vec::new();
-        if !to_inject.is_empty() {
-            let refs: Vec<&ChatDelivery> = to_inject.iter().collect();
-            sections.push(crate::face_session::format_waking_batch(&refs));
-        }
-        if let Some(text) = notice_batch_text {
-            sections.push(text);
-        }
-        Ok(Answer::ok(sections.join("\n\n")))
     }
 
     fn mark_read(&mut self, room: String, event: String, at_unix_ms: u64) -> Result<Answer> {
@@ -1187,10 +1286,27 @@ impl<C: Chat> Engine<C> {
         if !self.is_allowed_mod_room(&room_key) {
             return Ok(Answer::refused("Refused RoomNotAllowed"));
         }
-        if self.state.rooms.get(&room_key).is_some_and(|r| {
-            r.lines.iter().any(|line| line.event_id == event && self.is_protected_user(&line.sender))
-        }) {
-            return Ok(Answer::refused("Refused ProtectedUser"));
+        let known_sender = self.state.rooms.get(&room_key).and_then(|r| {
+            r.lines
+                .iter()
+                .find(|line| line.event_id == event)
+                .map(|line| line.sender.as_str())
+                .or_else(|| {
+                    r.event_authors
+                        .iter()
+                        .rev()
+                        .find(|ea| ea.event_id == event)
+                        .map(|ea| ea.sender.as_str())
+                })
+        });
+        match known_sender {
+            Some(sender) if self.is_protected_user(sender) => {
+                return Ok(Answer::refused("Refused ProtectedUser"));
+            }
+            None => {
+                return Ok(Answer::refused("Refused EventAuthorUnknown"));
+            }
+            Some(_) => {}
         }
         if let Some(refused) = self.check_daily_mod_cap(now_ms) {
             return Ok(refused);
@@ -1402,10 +1518,9 @@ mod socket {
 
     #[cfg(test)]
     use super::Config;
-    use super::{Answer, Engine, Request};
+    use super::{Answer, Engine, MAX_LINE_BYTES, Request};
     use crate::chat_client::Chat;
 
-    const MAX_LINE_BYTES: u64 = 1024 * 1024;
     const IO_TIMEOUT: Duration = Duration::from_secs(30);
     const ACCEPT_POLL: Duration = Duration::from_millis(25);
     static BIND_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1487,18 +1602,45 @@ mod socket {
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
                     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                    let answer = match read_request(&stream, expected_uid) {
-                        Ok(request) => match engine.lock() {
-                            Ok(mut guard) => match guard.handle(request, now_ms()) {
-                                Ok(answer) => answer,
-                                Err(err) => Answer::unavailable(format!("Unavailable: {err:#}")),
-                            },
-                            Err(_) => Answer::unavailable("Unavailable: chat gate engine lock poisoned"),
+                    match read_request(&stream, expected_uid) {
+                        Ok(Request::PollInbox { conversation_id }) => match engine.lock() {
+                            Ok(mut guard) => {
+                                let prep = guard.prepare_poll_inbox(conversation_id);
+                                let encoded = serde_json::to_string(&prep.answer)?;
+                                if writeln!(stream, "{encoded}")
+                                    .and_then(|()| stream.flush())
+                                    .is_ok()
+                                {
+                                    if let Err(err) = guard.commit_poll_inbox(prep.commit) {
+                                        eprintln!("mind-chat gate: poll_inbox commit failed: {err:#}");
+                                    }
+                                } else {
+                                    drop(prep.commit);
+                                }
+                            }
+                            Err(_) => {
+                                let encoded = serde_json::to_string(&Answer::unavailable(
+                                    "Unavailable: chat gate engine lock poisoned",
+                                ))?;
+                                let _ = writeln!(stream, "{encoded}").and_then(|()| stream.flush());
+                            }
                         },
-                        Err(answer) => answer,
-                    };
-                    let encoded = serde_json::to_string(&answer)?;
-                    let _ = writeln!(stream, "{encoded}").and_then(|()| stream.flush());
+                        Ok(request) => {
+                            let answer = match engine.lock() {
+                                Ok(mut guard) => match guard.handle(request, now_ms()) {
+                                    Ok(answer) => answer,
+                                    Err(err) => Answer::unavailable(format!("Unavailable: {err:#}")),
+                                },
+                                Err(_) => Answer::unavailable("Unavailable: chat gate engine lock poisoned"),
+                            };
+                            let encoded = serde_json::to_string(&answer)?;
+                            let _ = writeln!(stream, "{encoded}").and_then(|()| stream.flush());
+                        }
+                        Err(answer) => {
+                            let encoded = serde_json::to_string(&answer)?;
+                            let _ = writeln!(stream, "{encoded}").and_then(|()| stream.flush());
+                        }
+                    }
                     served += 1;
                     if max_requests.is_some_and(|max| served >= max) {
                         break;
@@ -1544,11 +1686,36 @@ mod socket {
         now_ms: &dyn Fn() -> u64,
     ) -> Answer {
         match read_request(stream, expected_uid) {
+            Ok(Request::PollInbox { conversation_id }) => {
+                let prep = engine.prepare_poll_inbox(conversation_id);
+                let answer = prep.answer;
+                let _ = engine.commit_poll_inbox(prep.commit);
+                answer
+            }
             Ok(request) => match engine.handle(request, now_ms()) {
                 Ok(answer) => answer,
                 Err(err) => Answer::unavailable(format!("Unavailable: {err:#}")),
             },
             Err(answer) => answer,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_and_commit_poll_inbox<C: Chat>(
+        engine: &mut Engine<C>,
+        stream: &mut UnixStream,
+        conversation_id: Option<String>,
+    ) -> bool {
+        let prep = engine.prepare_poll_inbox(conversation_id);
+        let Ok(encoded) = serde_json::to_string(&prep.answer) else {
+            return false;
+        };
+        if writeln!(stream, "{encoded}").and_then(|()| stream.flush()).is_ok() {
+            let _ = engine.commit_poll_inbox(prep.commit);
+            true
+        } else {
+            drop(prep.commit);
+            false
         }
     }
 
@@ -1596,6 +1763,162 @@ mod socket {
     pub(super) fn call(_socket: &Path, _request: &Request) -> Result<Answer> {
         bail!("mind-chat Unix socket gate is only supported on Unix")
     }
+}
+
+enum PollInboxCommit {
+    None,
+    Flush,
+    AlreadyShownOnly {
+        already_shown_ids: BTreeSet<String>,
+    },
+    Deliver {
+        selected_matrix_ids: BTreeSet<String>,
+        include_notices: bool,
+        tail_lines: Vec<TailLine>,
+        next_state: Option<GateState>,
+    },
+}
+
+struct PollInboxPrep {
+    answer: Answer,
+    commit: PollInboxCommit,
+}
+
+fn encoded_answer_fits(stdout: &str) -> bool {
+    // +1 for the trailing '\n' written by writeln! on the gate socket.
+    serde_json::to_string(&Answer::ok(stdout))
+        .is_ok_and(|json| json.len().saturating_add(1) <= MAX_POLL_INBOX_LINE_BYTES)
+}
+
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn truncate_text_for_json_limit(text: &str, suffix: &str, build_stdout: impl Fn(&str) -> String) -> String {
+    let mut low = 0usize;
+    let mut high = text.len();
+    let mut best = String::new();
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        let prefix = truncate_utf8_prefix(text, mid);
+        let candidate_body = format!("{prefix}{suffix}");
+        let candidate_stdout = build_stdout(&candidate_body);
+        if encoded_answer_fits(&candidate_stdout) {
+            best = candidate_stdout;
+            if mid == text.len() {
+                break;
+            }
+            low = mid.saturating_add(1);
+        } else if mid == 0 {
+            break;
+        } else {
+            high = mid - 1;
+        }
+    }
+    best
+}
+
+fn fit_poll_inbox_payload(
+    to_inject: &[ChatDelivery],
+    staged_notices: Option<&StagedNotices>,
+) -> (Vec<ChatDelivery>, bool, String) {
+    let mut selected = Vec::new();
+    for delivery in to_inject {
+        let mut candidate = selected.clone();
+        candidate.push(delivery.clone());
+        let refs: Vec<&ChatDelivery> = candidate.iter().collect();
+        let formatted = crate::face_session::format_waking_batch(&refs);
+        if encoded_answer_fits(&formatted) {
+            selected = candidate;
+        } else {
+            break;
+        }
+    }
+
+    // If even the first matrix delivery exceeds the socket line cap, truncate its text
+    // (and metadata if needed) with an explicit marker so the queue cannot wedge or drop silently.
+    if selected.is_empty() && !to_inject.is_empty() {
+        let first = to_inject[0].clone();
+        let suffix = "\n[truncated by gate size limit]";
+        let formatted = truncate_text_for_json_limit(&first.text, suffix, |body| {
+            let mut single = first.clone();
+            single.text = body.to_string();
+            let refs = [&single];
+            crate::face_session::format_waking_batch(&refs)
+        });
+        if !formatted.is_empty() {
+            return (vec![first], false, formatted);
+        }
+        // Non-body metadata alone exceeded MAX_POLL_INBOX_LINE_BYTES: strip large optional fields
+        // and retry before falling back to a compact placeholder line.
+        let mut stripped = first.clone();
+        stripped.context.clear();
+        stripped.reply_to = crate::chat_client::ReplyLink::Absent;
+        stripped.image = None;
+        if stripped.sender_display.len() > 128 {
+            stripped.sender_display = truncate_utf8_prefix(&stripped.sender_display, 128).to_string();
+        }
+        let formatted = truncate_text_for_json_limit(&stripped.text, suffix, |body| {
+            let mut single = stripped.clone();
+            single.text = body.to_string();
+            let refs = [&single];
+            crate::face_session::format_waking_batch(&refs)
+        });
+        if !formatted.is_empty() {
+            return (vec![first], false, formatted);
+        }
+        let placeholder = format!(
+            "Incoming Matrix messages (oldest first):\n\n--- [delivery seq={} metadata truncated by gate size limit]\n",
+            first.seq
+        );
+        return (vec![first], false, placeholder);
+    }
+
+    let drain_all_matrix = selected.len() == to_inject.len();
+    let matrix_stdout = if selected.is_empty() {
+        None
+    } else {
+        let refs: Vec<&ChatDelivery> = selected.iter().collect();
+        Some(crate::face_session::format_waking_batch(&refs))
+    };
+
+    if drain_all_matrix && let Some(notices) = staged_notices {
+        let notice_text = notices.batch_text.as_str();
+        if notice_text.is_empty() {
+            return (selected, true, matrix_stdout.unwrap_or_default());
+        }
+        let combined = match &matrix_stdout {
+            Some(m) => format!("{m}\n\n{notice_text}"),
+            None => notice_text.to_string(),
+        };
+        if encoded_answer_fits(&combined) {
+            return (selected, true, combined);
+        }
+        if matrix_stdout.is_some() {
+            // Keep notices staged for the next poll without overflowing this response.
+            return (selected, false, matrix_stdout.unwrap_or_default());
+        }
+        // Single notice batch alone exceeds the socket line cap: truncate cleanly so it cannot wedge.
+        let end_marker = "\n<<<SELF_TO_FACE_NOTICES_END>>>\n";
+        let (body, suffix) = if let Some(stripped) = notice_text.strip_suffix(end_marker) {
+            (stripped, "\n[truncated by gate size limit]\n<<<SELF_TO_FACE_NOTICES_END>>>\n")
+        } else {
+            (notice_text, "\n[truncated by gate size limit]")
+        };
+        let truncated = truncate_text_for_json_limit(body, suffix, str::to_string);
+        let out = if truncated.is_empty() {
+            "<<<SELF_TO_FACE_NOTICES_BEGIN>>>\n[truncated by gate size limit]\n<<<SELF_TO_FACE_NOTICES_END>>>\n".to_string()
+        } else {
+            truncated
+        };
+        return (selected, true, out);
+    }
+
+    (selected, false, matrix_stdout.unwrap_or_default())
 }
 
 fn validate_mod_reason(reason: String) -> std::result::Result<String, Answer> {
@@ -1736,6 +2059,9 @@ fn record_line(room: &mut RoomState, line: RecordedLine, is_context: bool) {
                     && held.sender == line.sender)
         });
     }
+    if !is_context && !line.event_id.starts_with("ctx:") {
+        record_event_author(room, &line.event_id, &line.sender);
+    }
     if !room.lines.iter().any(|held| held.event_id == line.event_id) {
         room.lines.push(line);
         room.lines.sort_by_key(|held| held.at_unix_ms);
@@ -1743,6 +2069,21 @@ fn record_line(room: &mut RoomState, line: RecordedLine, is_context: bool) {
             let drop_count = room.lines.len() - ROOM_LINES_CAP;
             room.lines.drain(..drop_count);
         }
+    }
+}
+
+fn record_event_author(room: &mut RoomState, event_id: &str, sender: &str) {
+    if let Some(existing) = room.event_authors.iter_mut().find(|ea| ea.event_id == event_id) {
+        existing.sender = sender.to_string();
+        return;
+    }
+    room.event_authors.push(EventAuthor {
+        event_id: event_id.to_string(),
+        sender: sender.to_string(),
+    });
+    if room.event_authors.len() > EVENT_AUTHORS_CAP {
+        let drop_count = room.event_authors.len() - EVENT_AUTHORS_CAP;
+        room.event_authors.drain(..drop_count);
     }
 }
 
@@ -1855,17 +2196,28 @@ fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<()> {
         .write(true)
         .create_new(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .with_context(|| format!("failed to create {}", path.display()))?;
     file.write_all(bytes).with_context(|| format!("failed to write {}", path.display()))?;
     file.set_permissions(fs::Permissions::from_mode(0o600))
         .with_context(|| format!("failed to chmod 0600 {}", path.display()))?;
+    file.sync_all().with_context(|| format!("failed to fsync {}", path.display()))?;
     Ok(())
 }
 
 #[cfg(not(unix))]
 fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    fs::write(path, bytes).with_context(|| format!("failed to write {}", path.display()))
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .with_context(|| format!("failed to create {}", path.display()))?;
+    file.write_all(bytes).with_context(|| format!("failed to write {}", path.display()))?;
+    file.sync_all().with_context(|| format!("failed to fsync {}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3177,6 +3529,17 @@ mod tests {
         assert_eq!(k_fail.exit, 3);
         assert!(k_fail.stderr.contains("KickFailed"), "{}", k_fail.stderr);
 
+        // Unobserved event fails closed locally with EventAuthorUnknown (zero mouth calls).
+        let r_unknown = engine
+            .handle(
+                Request::Redact { room: "#public:gamecult.org".into(), event: "$missing".into(), reason: "spam".into() },
+                t0 + 900,
+            )
+            .unwrap();
+        assert_eq!(r_unknown.exit, 1);
+        assert_eq!(r_unknown.stdout, "Refused EventAuthorUnknown");
+
+        // Observed non-protected event still maps mouth refusal EventNotFound to exit 1.
         engine.chat.redact_replies.borrow_mut().push_back(Ok(ChatRedactReceipt {
             request_id: "x".into(),
             outcome: RedactOutcome::EventNotFound,
@@ -3186,8 +3549,8 @@ mod tests {
         }));
         let r_not_found = engine
             .handle(
-                Request::Redact { room: "#public:gamecult.org".into(), event: "$missing".into(), reason: "spam".into() },
-                t0 + 900,
+                Request::Redact { room: "#public:gamecult.org".into(), event: "$spam_ev".into(), reason: "spam".into() },
+                t0 + 905,
             )
             .unwrap();
         assert_eq!(r_not_found.exit, 1);
@@ -4634,6 +4997,286 @@ mod tests {
                 seen_event_id: Some("$human1".into()),
                 since_unix_ms: t0,
             })
+        );
+    }
+
+    #[test]
+    fn host_owns_ack_refuses_ack_and_pending_ack_even_between_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_200_000_000_u64;
+        let mut engine = Engine::open(cfg(dir.path(), Some(10)), MockChat::new(), t0).unwrap();
+
+        // Standalone default (host_owns_ack == false) still permits ack outside a turn.
+        let allowed = engine.handle(Request::Ack { through: 2 }, t0 + 100).unwrap();
+        assert_eq!(allowed.exit, 0);
+        assert_eq!(*engine.chat.acks.borrow(), vec![2]);
+
+        // Once daemon enables host_owns_ack, ack and pending --ack are ALWAYS refused
+        // even with turn_inbox == None.
+        engine.set_host_owns_ack(true);
+        let pend_ack = engine.handle(Request::Pending { ack: true }, t0 + 200).unwrap();
+        assert_eq!(pend_ack.exit, 1);
+        assert_eq!(pend_ack.stdout, "Refused host_owns_ack");
+
+        let direct_ack = engine.handle(Request::Ack { through: 5 }, t0 + 300).unwrap();
+        assert_eq!(direct_ack.exit, 1);
+        assert_eq!(direct_ack.stdout, "Refused host_owns_ack");
+        assert_eq!(*engine.chat.acks.borrow(), vec![2], "no mouth ack calls after host_owns_ack");
+    }
+
+    #[test]
+    fn redact_fails_closed_when_evicted_and_remembers_protected_authors_past_room_lines_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_210_000_000_u64;
+        let mod_cfg = Config {
+            instance: Slug("void".into()),
+            state_dir: dir.path().to_path_buf(),
+            minds: vec!["@eureka:gamecult.org".into(), "@void:gamecult.org".into()],
+            operators: vec!["@meta:gamecult.org".into()],
+            own_sender: "@void:gamecult.org".into(),
+            daily_cap: Some(10),
+            mod_rooms: vec!["#public:gamecult.org".into()],
+            mod_audit_room: Some("#operator:gamecult.org".into()),
+            protected_users: vec!["@trusted:gamecult.org".into()],
+            daily_mod_cap: Some(10),
+        };
+        let mut engine = Engine::open(mod_cfg, MockChat::new(), t0).unwrap();
+
+        // Record a protected message and a non-protected spam message, then push 40 more messages
+        // so both are evicted from room.lines (cap 32) but retained in event_authors (cap 512).
+        let mut batch = vec![
+            delivery(1, "#public:gamecult.org", "$prot_old", "@trusted:gamecult.org", t0 + 1, "protected"),
+            delivery(2, "#public:gamecult.org", "$spam_old", "@spammer:example.org", t0 + 2, "spam"),
+        ];
+        for i in 3..=42_u64 {
+            batch.push(delivery(
+                i,
+                "#public:gamecult.org",
+                &format!("$filler{i}"),
+                "@guest:example.org",
+                t0 + i,
+                "filler",
+            ));
+        }
+        engine.record_deliveries(&batch, false).unwrap();
+        assert!(
+            !engine.state.rooms["#public:gamecult.org"]
+                .lines
+                .iter()
+                .any(|l| l.event_id == "$prot_old"),
+            "test setup: $prot_old must be evicted from room.lines"
+        );
+
+        let prot_refused = engine
+            .handle(
+                Request::Redact {
+                    room: "#public:gamecult.org".into(),
+                    event: "$prot_old".into(),
+                    reason: "oops".into(),
+                },
+                t0 + 100,
+            )
+            .unwrap();
+        assert_eq!(prot_refused.exit, 1);
+        assert_eq!(prot_refused.stdout, "Refused ProtectedUser");
+        assert!(engine.chat.redacted.borrow().is_empty());
+
+        // Non-protected event still remembered in event_authors is allowed.
+        engine.chat.redact_replies.borrow_mut().push_back(Ok(ChatRedactReceipt {
+            request_id: "x".into(),
+            outcome: RedactOutcome::Redacted,
+            room_id: Some("!pub:gamecult.org".into()),
+            event_id: Some("$spam_old".into()),
+            audit_event_id: Some("$a1".into()),
+        }));
+        let spam_ok = engine
+            .handle(
+                Request::Redact {
+                    room: "#public:gamecult.org".into(),
+                    event: "$spam_old".into(),
+                    reason: "spam".into(),
+                },
+                t0 + 101,
+            )
+            .unwrap();
+        assert_eq!(spam_ok.exit, 0);
+
+        // Push EVENT_AUTHORS_CAP + 5 more messages so $prot_old is evicted from event_authors too -> fail closed!
+        let overflow: Vec<ChatDelivery> = (100..(100 + EVENT_AUTHORS_CAP as u64 + 5))
+            .map(|i| {
+                delivery(
+                    i,
+                    "#public:gamecult.org",
+                    &format!("$ov{i}"),
+                    "@guest:example.org",
+                    t0 + i,
+                    "x",
+                )
+            })
+            .collect();
+        engine.record_deliveries(&overflow, false).unwrap();
+        let evicted = engine
+            .handle(
+                Request::Redact {
+                    room: "#public:gamecult.org".into(),
+                    event: "$prot_old".into(),
+                    reason: "oops".into(),
+                },
+                t0 + 1000,
+            )
+            .unwrap();
+        assert_eq!(evicted.exit, 1);
+        assert_eq!(evicted.stdout, "Refused EventAuthorUnknown");
+        assert_eq!(engine.chat.redacted.borrow().len(), 1, "evicted event must not hit mouth");
+    }
+
+    #[test]
+    fn poll_inbox_caps_json_under_max_line_bytes_and_leaves_overflow_staged() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_220_000_000_u64;
+        let mut engine = Engine::open(cfg(dir.path(), Some(10)), MockChat::new(), t0).unwrap();
+
+        engine.begin_turn(Some("cid-cap".into()), BTreeSet::new(), 0, BTreeSet::new());
+        let big_body = "x".repeat(600_000);
+        engine.stage_mid_turn_matrix(vec![
+            delivery(1, "#swarm:gamecult.org", "$big1", "@meta:x", t0 + 100, &big_body),
+            delivery(2, "#swarm:gamecult.org", "$big2", "@meta:x", t0 + 200, &big_body),
+        ]);
+        engine.stage_mid_turn_notices(
+            vec![Label("n-big".into())],
+            vec![],
+            BTreeSet::new(),
+            "NOTICE-AFTER-BIG".into(),
+        );
+
+        // First poll delivers only $big1 under MAX_LINE_BYTES, leaving $big2 and notice staged.
+        let p1 = engine
+            .handle(Request::PollInbox { conversation_id: Some("cid-cap".into()) }, t0 + 300)
+            .unwrap();
+        assert_eq!(p1.exit, 0);
+        let j1 = serde_json::to_string(&p1).unwrap();
+        assert!(j1.len() < MAX_LINE_BYTES as usize, "len={}", j1.len());
+        assert!(p1.stdout.contains("$big1"));
+        assert!(!p1.stdout.contains("$big2"));
+        assert!(!p1.stdout.contains("NOTICE-AFTER-BIG"));
+
+        // Second poll delivers $big2 + NOTICE-AFTER-BIG cleanly under MAX_LINE_BYTES.
+        let p2 = engine
+            .handle(Request::PollInbox { conversation_id: Some("cid-cap".into()) }, t0 + 400)
+            .unwrap();
+        assert_eq!(p2.exit, 0);
+        let j2 = serde_json::to_string(&p2).unwrap();
+        assert!(j2.len() < MAX_LINE_BYTES as usize, "len={}", j2.len());
+        assert!(p2.stdout.contains("$big2"));
+        assert!(p2.stdout.contains("NOTICE-AFTER-BIG"));
+
+        // Single oversized delivery (> MAX_LINE_BYTES) truncates cleanly instead of wedging.
+        let huge_body = "z".repeat(1_200_000);
+        engine.stage_mid_turn_matrix(vec![delivery(
+            3,
+            "#swarm:gamecult.org",
+            "$huge3",
+            "@meta:x",
+            t0 + 500,
+            &huge_body,
+        )]);
+        let p3 = engine
+            .handle(Request::PollInbox { conversation_id: Some("cid-cap".into()) }, t0 + 600)
+            .unwrap();
+        let j3 = serde_json::to_string(&p3).unwrap();
+        assert!(j3.len() < MAX_LINE_BYTES as usize, "len={}", j3.len());
+        assert!(p3.stdout.contains("[truncated by gate size limit]"));
+
+        // Single oversized notice (> MAX_LINE_BYTES) also truncates cleanly while preserving END marker.
+        let huge_notice = format!(
+            "<<<SELF_TO_FACE_NOTICES_BEGIN>>>\n{}\n<<<SELF_TO_FACE_NOTICES_END>>>\n",
+            "n".repeat(1_200_000)
+        );
+        engine.stage_mid_turn_notices(
+            vec![Label("n-huge".into())],
+            vec![],
+            BTreeSet::new(),
+            huge_notice,
+        );
+        let p4 = engine
+            .handle(Request::PollInbox { conversation_id: Some("cid-cap".into()) }, t0 + 700)
+            .unwrap();
+        let j4 = serde_json::to_string(&p4).unwrap();
+        assert!(j4.len() < MAX_LINE_BYTES as usize, "len={}", j4.len());
+        assert!(p4.stdout.contains("[truncated by gate size limit]"));
+        assert!(p4.stdout.contains("<<<SELF_TO_FACE_NOTICES_END>>>"));
+
+        // Single delivery whose non-body metadata (context/reply_to/sender_display) alone exceeds
+        // MAX_LINE_BYTES must emit a non-empty truncated delivery/placeholder instead of "".
+        let mut meta_huge = delivery(4, "#swarm:gamecult.org", "$meta4", "@meta:x", t0 + 800, "small body");
+        meta_huge.sender_display = "D".repeat(200_000);
+        meta_huge.context = vec![ContextLine {
+            sender: "@ctx:x".into(),
+            text: "c".repeat(1_100_000),
+            at_unix_ms: t0 + 799,
+        }];
+        engine.stage_mid_turn_matrix(vec![meta_huge]);
+        let p5 = engine
+            .handle(Request::PollInbox { conversation_id: Some("cid-cap".into()) }, t0 + 900)
+            .unwrap();
+        let j5 = serde_json::to_string(&p5).unwrap();
+        assert!(j5.len() < MAX_LINE_BYTES as usize, "len={}", j5.len());
+        assert!(!p5.stdout.is_empty(), "oversized metadata delivery must not silently drop to empty");
+        assert!(p5.stdout.contains("small body") || p5.stdout.contains("truncated by gate size limit"), "{}", p5.stdout);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn poll_inbox_does_not_commit_or_drain_when_socket_write_fails() {
+        use std::os::unix::net::UnixStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_767_230_000_000_u64;
+        let mut engine = Engine::open(cfg(dir.path(), Some(10)), MockChat::new(), t0).unwrap();
+
+        engine.begin_turn(Some("cid-sock".into()), BTreeSet::new(), 0, BTreeSet::new());
+        engine.stage_mid_turn_matrix(vec![delivery(
+            1,
+            "#swarm:gamecult.org",
+            "$sock1",
+            "@meta:x",
+            t0 + 100,
+            "do not lose me",
+        )]);
+        engine.stage_mid_turn_notices(
+            vec![Label("n-sock".into())],
+            vec![],
+            BTreeSet::new(),
+            "NOTICE-KEEP".into(),
+        );
+
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        drop(reader);
+        assert!(
+            !socket::write_and_commit_poll_inbox(&mut engine, &mut writer, Some("cid-sock".into())),
+            "writing to a closed peer must fail"
+        );
+        assert_eq!(
+            engine.state.rooms.get("#swarm:gamecult.org").and_then(|r| r.seen_event_id.as_deref()),
+            None
+        );
+
+        // Next successful socket write still delivers both $sock1 and NOTICE-KEEP.
+        let (mut ok_reader, mut ok_writer) = UnixStream::pair().unwrap();
+        assert!(socket::write_and_commit_poll_inbox(
+            &mut engine,
+            &mut ok_writer,
+            Some("cid-sock".into())
+        ));
+        drop(ok_writer);
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut ok_reader, &mut buf).unwrap();
+        let ans: Answer = serde_json::from_str(&buf).unwrap();
+        assert!(ans.stdout.contains("do not lose me"));
+        assert!(ans.stdout.contains("NOTICE-KEEP"));
+        assert_eq!(
+            engine.state.rooms.get("#swarm:gamecult.org").and_then(|r| r.seen_event_id.as_deref()),
+            Some("$sock1")
         );
     }
 }

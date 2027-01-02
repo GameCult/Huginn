@@ -2054,3 +2054,25 @@ fn a_replayed_line_with_images_is_still_our_echo_and_a_tool_result_is_not() {
     let tool_result = json!({"type": "user", "isReplay": true, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "x"}]}}).to_string();
     assert_eq!(read_usage(&tool_result), Usage::Other);
 }
+
+#[test]
+fn read_bounded_line_caps_oversized_lines_and_keeps_framing_aligned() {
+    let mut input = BufReader::with_capacity(8, b"ok1\n0123456789abcdefghij\nok2\ntail".as_slice());
+    assert_eq!(read_bounded_line(&mut input, 10).unwrap(), Some((b"ok1".to_vec(), false)));
+    assert_eq!(read_bounded_line(&mut input, 10).unwrap(), Some((Vec::new(), true)));
+    assert_eq!(read_bounded_line(&mut input, 10).unwrap(), Some((b"ok2".to_vec(), false)));
+    assert_eq!(read_bounded_line(&mut input, 10).unwrap(), Some((b"tail".to_vec(), false)));
+    assert_eq!(read_bounded_line(&mut input, 10).unwrap(), None);
+
+    // Exact-limit line is NOT truncated; limit+1 IS truncated and drains cleanly.
+    let mut boundary = BufReader::with_capacity(4, b"12345\n123456\nend\n".as_slice());
+    assert_eq!(read_bounded_line(&mut boundary, 5).unwrap(), Some((b"12345".to_vec(), false)));
+    assert_eq!(read_bounded_line(&mut boundary, 5).unwrap(), Some((Vec::new(), true)));
+    assert_eq!(read_bounded_line(&mut boundary, 5).unwrap(), Some((b"end".to_vec(), false)));
+    assert_eq!(read_bounded_line(&mut boundary, 5).unwrap(), None);
+
+    // Trailing oversized line without newline returns truncated empty payload then EOF.
+    let mut eof_big = BufReader::with_capacity(4, b"0123456789".as_slice());
+    assert_eq!(read_bounded_line(&mut eof_big, 5).unwrap(), Some((Vec::new(), true)));
+    assert_eq!(read_bounded_line(&mut eof_big, 5).unwrap(), None);
+}

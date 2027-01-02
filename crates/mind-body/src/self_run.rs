@@ -68,7 +68,7 @@ use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::time::Duration as StdDuration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -1302,6 +1302,56 @@ fn scrub_is_off(unit: &[(OsString, OsString)]) -> bool {
 /// token. `claude` reads it to the end once at startup, so what its own children
 /// inherit is an emptied pipe whose write end exists nowhere. The child's
 /// environment is cleared and rebuilt from `unit`'s allow-listed variables.
+/// Maximum bytes retained per stdout line before draining the rest of the line to the next newline.
+pub(crate) const MAX_STDOUT_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum queued stdout events buffered between the reader thread and driver.
+pub(crate) const STDOUT_QUEUE_CAP: usize = 512;
+
+/// Reads one `\n`-terminated line up to `max_bytes`, draining any overflow through
+/// the next `\n` or EOF so framing stays aligned without unbounded memory growth.
+/// Returns `Ok(None)` on EOF before any bytes are read; returns `Ok(Some((bytes, truncated)))`
+/// otherwise. When `truncated` is `true`, `bytes` is cleared to avoid retaining oversized payloads.
+pub(crate) fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Result<Option<(Vec<u8>, bool)>> {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if out.is_empty() && !truncated {
+                return Ok(None);
+            }
+            if truncated {
+                out.clear();
+            }
+            return Ok(Some((out, truncated)));
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if !truncated {
+                let remaining = max_bytes.saturating_sub(out.len());
+                if pos > remaining {
+                    truncated = true;
+                    out.clear();
+                } else {
+                    out.extend_from_slice(&buf[..pos]);
+                }
+            }
+            reader.consume(pos + 1);
+            return Ok(Some((out, truncated)));
+        }
+        let len = buf.len();
+        if !truncated {
+            let remaining = max_bytes.saturating_sub(out.len());
+            if len > remaining {
+                truncated = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(buf);
+            }
+        }
+        reader.consume(len);
+    }
+}
+
 fn spawn_program(program: &Path, args: &[String], token: &TokenFd, (unit, session): (&[(OsString, OsString)], Option<&str>), config: FreshConfig) -> Result<Box<dyn Child>> {
     let inheritable = token.inheritable().context("the credential descriptor could not be placed")?;
     let mut command = Command::new(program);
@@ -1321,12 +1371,13 @@ fn spawn_program(program: &Path, args: &[String], token: &TokenFd, (unit, sessio
     let group = process.id();
     let stdin = process.stdin.take();
     let stdout = process.stdout.take().ok_or_else(|| anyhow!("claude has no stdout"))?;
-    let (sender, facts) = channel();
+    let (sender, facts) = sync_channel(STDOUT_QUEUE_CAP);
     let lines = sender.clone();
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).split(b'\n') {
-            let Ok(bytes) = line else { break };
-            if lines.send(Read::Line(String::from_utf8_lossy(&bytes).into_owned())).is_err() {
+        let mut reader = BufReader::new(stdout);
+        while let Ok(Some((bytes, truncated))) = read_bounded_line(&mut reader, MAX_STDOUT_LINE_BYTES) {
+            let line = if truncated { String::new() } else { String::from_utf8_lossy(&bytes).into_owned() };
+            if lines.send(Read::Line(line)).is_err() {
                 return;
             }
         }

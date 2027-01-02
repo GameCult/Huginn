@@ -320,8 +320,63 @@ pub(crate) fn set_mode_world_readable(path: &Path) -> Result<()> {
 
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).with_context(|| format!("failed to set the mode of {}", path.display()))
+    use rustix::fs::{CWD, FileType, Mode, OFlags, fchmod, fstat, openat};
+    let meta = std::fs::symlink_metadata(path).with_context(|| format!("failed to inspect {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("refusing to set mode on symlink {}", path.display());
+    }
+    let expect_dir = meta.is_dir();
+    let flags = if expect_dir {
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::DIRECTORY
+    } else {
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK
+    };
+    let fd = openat(CWD, path, flags, Mode::empty())
+        .with_context(|| format!("failed to open {} without following symlinks", path.display()))?;
+    let st = fstat(&fd).with_context(|| format!("failed to fstat {}", path.display()))?;
+    let ftype = FileType::from_raw_mode(st.st_mode);
+    if expect_dir && ftype != FileType::Directory {
+        bail!("refusing to set mode on non-directory {}", path.display());
+    }
+    if !expect_dir && ftype != FileType::RegularFile {
+        bail!("refusing to set mode on non-regular file {}", path.display());
+    }
+    fchmod(&fd, Mode::from_raw_mode(mode)).with_context(|| format!("failed to set the mode of {}", path.display()))
+}
+
+#[cfg(unix)]
+static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+struct UmaskGuard {
+    previous: rustix::fs::Mode,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(unix)]
+impl UmaskGuard {
+    fn new(mask: u32) -> Self {
+        let lock = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(mask));
+        Self { previous, _lock: lock }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        let _ = rustix::process::umask(self.previous);
+    }
+}
+
+#[cfg(not(unix))]
+struct UmaskGuard;
+
+#[cfg(not(unix))]
+impl UmaskGuard {
+    fn new(_mask: u32) -> Self {
+        Self
+    }
 }
 
 /// A control path the writer will not write through: it is not root's, or
@@ -350,7 +405,10 @@ impl std::error::Error for UnsafeStore {}
 #[cfg(unix)]
 fn require_root_only_writable(path: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path).with_context(|| format!("failed to inspect {}", path.display()))?;
+    let meta = std::fs::symlink_metadata(path).with_context(|| format!("failed to inspect {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("refusing to write through symlink {}", path.display());
+    }
     let (mode, uid) = (meta.mode() & 0o7777, meta.uid());
     if uid != 0 || mode & 0o022 != 0 {
         return Err(UnsafeStore { path: path.to_path_buf(), mode, uid }.into());
@@ -385,28 +443,73 @@ fn prepare_store(path: &Path) -> Result<()> {
     lock_name.push(".lock");
     let lock = path.with_file_name(lock_name);
     for existing in [directory, lock.as_path(), path] {
-        if existing.exists() {
-            require_root_only_writable(existing)?;
+        match std::fs::symlink_metadata(existing) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!("refusing to write through symlink {}", existing.display());
+                }
+                if existing == directory && !meta.is_dir() {
+                    bail!("refusing to write: {} is not a directory", existing.display());
+                }
+                if existing != directory && !meta.is_file() {
+                    bail!("refusing to write: {} is not a regular file", existing.display());
+                }
+                require_root_only_writable(existing)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| format!("failed to inspect {}", existing.display())),
         }
     }
     // Every directory this write creates is 0755, ancestors included: a
     // restrictive process umask would otherwise leave /etc/gamecult/minds
-    // untraversable by the units that only read.
-    let missing: Vec<&Path> = directory.ancestors().take_while(|ancestor| !ancestor.exists()).collect();
+    // untraversable by the units that only read. Reject any existing symlink
+    // along the ancestor chain before creating anything.
+    let mut missing = Vec::new();
+    for ancestor in directory.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!("refusing to write through symlink {}", ancestor.display());
+                }
+                if !meta.is_dir() {
+                    bail!("refusing to write: {} is not a directory", ancestor.display());
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(ancestor);
+            }
+            Err(err) => return Err(err).with_context(|| format!("failed to inspect {}", ancestor.display())),
+        }
+    }
     if !missing.is_empty() {
+        let _umask = UmaskGuard::new(0o022);
         std::fs::create_dir_all(directory).with_context(|| format!("failed to create {}", directory.display()))?;
         for created in missing {
             set_mode(created, DIR_MODE)?;
         }
     }
-    if !lock.exists() {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock)
-            .with_context(|| format!("failed to open {}", lock.display()))?;
-        set_mode(&lock, FILE_MODE)?;
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(FILE_MODE).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let lock_file = opts.open(&lock).with_context(|| format!("failed to open {}", lock.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fmeta = lock_file.metadata().with_context(|| format!("failed to fstat {}", lock.display()))?;
+            if !fmeta.is_file() {
+                bail!("refusing to write: lock {} is not a regular file", lock.display());
+            }
+            lock_file
+                .set_permissions(std::fs::Permissions::from_mode(FILE_MODE))
+                .with_context(|| format!("failed to set the mode of {}", lock.display()))?;
+        }
+        let _ = lock_file;
     }
     Ok(())
 }
@@ -438,7 +541,9 @@ impl ControlWriter {
     pub fn set_brake(&mut self, released: bool, set_at: DateTime<Utc>, set_by: &str) -> Result<()> {
         let brake = Brake { released, set_at, set_by: set_by.to_string() };
         self.prepare()?;
+        let _umask = UmaskGuard::new(0o022);
         self.cache.put(BRAKE_KEY, &brake)?;
+        drop(_umask);
         self.settle()
     }
 }
@@ -523,7 +628,9 @@ impl SwarmWriter {
     pub fn set_brake(&mut self, released: bool, set_at: DateTime<Utc>, set_by: &str) -> Result<()> {
         let brake = Brake { released, set_at, set_by: set_by.to_string() };
         prepare_store(&self.path)?;
+        let _umask = UmaskGuard::new(0o022);
         self.cache.put(BRAKE_KEY, &brake)?;
+        drop(_umask);
         self.settle()
     }
 }
