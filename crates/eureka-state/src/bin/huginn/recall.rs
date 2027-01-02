@@ -100,8 +100,13 @@ enum Answer {
 }
 
 /// The hook JSON the appended brief makes, `None` when there is nothing to say.
+fn decode_hook(input: &[u8]) -> Option<Value> {
+    let input = input.strip_prefix(b"\xef\xbb\xbf").unwrap_or(input);
+    serde_json::from_slice(input).ok()
+}
+
 fn rewrite(settings: &Settings, flags: &Flags, deadline: Instant, input: &[u8]) -> Option<String> {
-    let hook: Value = serde_json::from_slice(input).ok()?;
+    let hook = decode_hook(input)?;
     if !matches!(hook.get("tool_name")?.as_str()?, "Agent" | "Task") {
         return None;
     }
@@ -371,5 +376,13 @@ mod tests {
         assert_eq!(render_block("H", &lines, 5), None);
         assert_eq!(render_block("H", &[], 100), None);
         assert_eq!(render_block("日", &lines, 6), Some(("日\n- 11".to_string(), 1)));
+    }
+
+    #[test]
+    fn decode_hook_strips_leading_utf8_bom() {
+        let bom_json = b"\xef\xbb\xbf{\"tool_name\":\"Agent\",\"tool_input\":{\"prompt\":\"hi\"}}";
+        assert_eq!(decode_hook(bom_json).unwrap()["tool_name"], "Agent");
+        let plain = b"{\"tool_name\":\"Task\"}";
+        assert_eq!(decode_hook(plain).unwrap()["tool_name"], "Task");
     }
 }

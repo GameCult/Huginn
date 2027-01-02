@@ -23,8 +23,14 @@ pub fn file_or_stdin(arg: &str) -> Result<String, Trouble> {
     if arg == "-" { stdin() } else { file(arg) }
 }
 
+fn strip_bom(text: String) -> String {
+    text.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(text)
+}
+
 fn file(path: &str) -> Result<String, Trouble> {
-    std::fs::read_to_string(path).map_err(|error| Trouble::invalid(format!("cannot read {path}: {}", error.kind())))
+    std::fs::read_to_string(path)
+        .map(strip_bom)
+        .map_err(|error| Trouble::invalid(format!("cannot read {path}: {}", error.kind())))
 }
 
 fn stdin() -> Result<String, Trouble> {
@@ -32,7 +38,7 @@ fn stdin() -> Result<String, Trouble> {
     std::io::stdin()
         .read_to_string(&mut text)
         .map_err(|error| Trouble::invalid(format!("cannot read stdin: {}", error.kind())))?;
-    Ok(text)
+    Ok(strip_bom(text))
 }
 
 /// The kind a pipeline id names in its middle segment (`<root>:<kind>:<local>`).
@@ -58,5 +64,16 @@ mod tests {
         assert!(kind_of("eureka-substrate:nonsense:x").is_err());
         assert!(kind_of("two:segments").is_err());
         assert!(kind_of("campaign").is_err());
+    }
+
+    #[test]
+    fn strip_bom_removes_leading_utf8_bom_only() {
+        assert_eq!(strip_bom("\u{feff}{\"ok\":true}".into()), "{\"ok\":true}");
+        assert_eq!(strip_bom("{\"a\":\"\u{feff}\"}".into()), "{\"a\":\"\u{feff}\"}");
+        let path = std::env::temp_dir().join(format!("huginn-bom-test-{}.json", std::process::id()));
+        std::fs::write(&path, "\u{feff}{\"bom\":true}").unwrap();
+        let read = file(path.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read, "{\"bom\":true}");
     }
 }

@@ -43,10 +43,16 @@ impl Settings {
         self.client.as_ref().map_err(|detail| Trouble::Misconfigured(detail.clone()))
     }
 
-    /// The session an admission is attributed to: the flag as given; else `HUGINN_SESSION` when it
-    /// is set and not empty; else a refusal. Never guessed and never any other variable.
+    /// The session an admission is attributed to: the flag when non-empty and within `SESSION_MAX`;
+    /// else `HUGINN_SESSION` when it is set and not empty; else a refusal. Never guessed and never any other variable.
     pub fn session(&self, flag: Option<String>) -> Result<String, Trouble> {
         if let Some(flag) = flag {
+            if flag.is_empty() {
+                return Err(Trouble::invalid("--session cannot be empty"));
+            }
+            if flag.len() > SESSION_MAX {
+                return Err(Trouble::invalid(format!("--session is longer than {SESSION_MAX} bytes")));
+            }
             return Ok(flag);
         }
         match variable(SESSION_VARIABLE) {
@@ -119,4 +125,18 @@ fn client(instance: Result<Option<String>, String>, endpoint: Result<Option<Stri
 /// The socket address of a `rudp://<ip>:<port>` endpoint.
 fn address(endpoint: &str) -> Option<SocketAddr> {
     endpoint.strip_prefix("rudp://").and_then(|address| address.parse::<SocketAddr>().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_flag_is_validated_client_side() {
+        let settings = Settings { instance: None, endpoint: None, client: Err("unused".into()) };
+        assert!(settings.session(Some(String::new())).is_err(), "empty --session refused");
+        assert!(settings.session(Some("x".repeat(SESSION_MAX + 1))).is_err(), "oversized --session refused");
+        assert_eq!(settings.session(Some("x".repeat(SESSION_MAX))).unwrap().len(), SESSION_MAX);
+        assert_eq!(settings.session(Some("self-1".into())).unwrap(), "self-1");
+    }
 }

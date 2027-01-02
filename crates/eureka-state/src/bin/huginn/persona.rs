@@ -95,7 +95,7 @@ pub enum MemoryCommand {
         #[arg(required = true)]
         ids: Vec<String>,
     },
-    /// Remove retired/resolved entries from thoughtMemory.{shortTerm,incubation} and optionally cap shortTerm.
+    /// Remove retired/resolved entries from thoughtMemory.{shortTerm,memories,incubation} and optionally cap shortTerm (shielding private/room:! entries).
     Prune {
         #[arg(long, value_parser = crate::faculty)]
         faculty: Faculty,
@@ -979,6 +979,47 @@ fn entry_timestamp(entry: &Value) -> Option<DateTime<Utc>> {
     None
 }
 
+fn prune_memories(state: &mut Value, keep_short_term: Option<usize>) -> Result<(usize, usize, usize), Trouble> {
+    let st_removed = {
+        let short_term = array_mut(state, &["thoughtMemory", "shortTerm"])?;
+        let before = short_term.len();
+        short_term.retain(|entry| !is_prunable_status(entry));
+        if let Some(keep) = keep_short_term
+            && short_term.len() > keep
+        {
+            let excess = short_term.len() - keep;
+            // Shield private / room:! entries from automatic cap eviction.
+            let mut order: Vec<(Option<DateTime<Utc>>, usize)> = (0..short_term.len())
+                .filter(|&idx| !is_private_entry(&short_term[idx]))
+                .map(|idx| (entry_timestamp(&short_term[idx]), idx))
+                .collect();
+            order.sort();
+            let drop_indices: BTreeSet<usize> =
+                order.into_iter().take(excess).map(|(_, idx)| idx).collect();
+            let mut idx = 0usize;
+            short_term.retain(|_| {
+                let keep_entry = !drop_indices.contains(&idx);
+                idx += 1;
+                keep_entry
+            });
+        }
+        before - short_term.len()
+    };
+    let mem_removed = {
+        let memories = array_mut(state, &["thoughtMemory", "memories"])?;
+        let before = memories.len();
+        memories.retain(|entry| !is_prunable_status(entry));
+        before - memories.len()
+    };
+    let inc_removed = {
+        let incubation = array_mut(state, &["thoughtMemory", "incubation"])?;
+        let before = incubation.len();
+        incubation.retain(|entry| !is_prunable_status(entry));
+        before - incubation.len()
+    };
+    Ok((st_removed, mem_removed, inc_removed))
+}
+
 fn memory_prune(
     settings: &Settings,
     faculty: Faculty,
@@ -987,41 +1028,13 @@ fn memory_prune(
     keep_short_term: Option<usize>,
 ) -> Result<u8, Trouble> {
     try_mutate_persona(settings, faculty, agent, session, |_instance, state, _stamp_dt, _stamp| {
-        let st_removed = {
-            let short_term = array_mut(state, &["thoughtMemory", "shortTerm"])?;
-            let before = short_term.len();
-            short_term.retain(|entry| !is_prunable_status(entry));
-            if let Some(keep) = keep_short_term
-                && short_term.len() > keep
-            {
-                let excess = short_term.len() - keep;
-                let mut order: Vec<(Option<DateTime<Utc>>, usize)> = (0..short_term.len())
-                    .map(|idx| (entry_timestamp(&short_term[idx]), idx))
-                    .collect();
-                order.sort();
-                let drop_indices: BTreeSet<usize> =
-                    order.into_iter().take(excess).map(|(_, idx)| idx).collect();
-                let mut idx = 0usize;
-                short_term.retain(|_| {
-                    let keep_entry = !drop_indices.contains(&idx);
-                    idx += 1;
-                    keep_entry
-                });
-            }
-            before - short_term.len()
-        };
-        let inc_removed = {
-            let incubation = array_mut(state, &["thoughtMemory", "incubation"])?;
-            let before = incubation.len();
-            incubation.retain(|entry| !is_prunable_status(entry));
-            before - incubation.len()
-        };
-        let total = st_removed + inc_removed;
+        let (st_removed, mem_removed, inc_removed) = prune_memories(state, keep_short_term)?;
+        let total = st_removed + mem_removed + inc_removed;
         if total == 0 {
             Ok(PersonaMutation::NoOp("Pruned 0".to_owned()))
         } else {
             Ok(PersonaMutation::Commit(Some(format!(
-                "Pruned {total} (shortTerm={st_removed}, incubation={inc_removed})"
+                "Pruned {total} (shortTerm={st_removed}, memories={mem_removed}, incubation={inc_removed})"
             ))))
         }
     })
@@ -1494,10 +1507,8 @@ fn intention_drop(
     })
 }
 
-fn is_prunable_intention(action: &Value) -> bool {
-    is_intention(action)
-        && (is_prunable_status(action)
-            || action.get("readiness").and_then(Value::as_str).map(str::trim) == Some("expired"))
+fn is_prunable_intention(action: &Value, now: DateTime<Utc>) -> bool {
+    is_intention(action) && (is_prunable_status(action) || is_expired_action(action, now))
 }
 
 fn intention_prune(
@@ -1507,9 +1518,10 @@ fn intention_prune(
     session: Option<String>,
 ) -> Result<u8, Trouble> {
     try_mutate_persona(settings, faculty, agent, session, |_instance, state, _stamp_dt, _stamp| {
+        let now = Utc::now();
         let actions = array_mut(state, &["candidateActions", "actions"])?;
         let before = actions.len();
-        actions.retain(|action| !is_prunable_intention(action));
+        actions.retain(|action| !is_prunable_intention(action, now));
         let pruned = before - actions.len();
         if pruned == 0 {
             Ok(PersonaMutation::NoOp("Pruned 0".to_owned()))
@@ -2268,9 +2280,12 @@ mod tests {
 
     #[test]
     fn is_prunable_intention_matches_retired_resolved_or_expired_intentions_only() {
+        let now = DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z").unwrap().with_timezone(&Utc);
         let retired = json!({ "id": "i1", "status": "retired", "actionType": "custom", "customActionType": "intention", "readiness": "ready" });
         let resolved = json!({ "id": "i2", "status": "resolved", "actionType": "custom", "customActionType": "intention", "readiness": "waiting" });
         let expired = json!({ "id": "i3", "status": "active", "actionType": "custom", "customActionType": "intention", "readiness": "expired" });
+        let ts_expired = json!({ "id": "i8", "status": "active", "actionType": "custom", "customActionType": "intention", "readiness": "ready", "expiresAt": "2026-12-01T12:00:00Z" });
+        let ts_future = json!({ "id": "i9", "status": "active", "actionType": "custom", "customActionType": "intention", "readiness": "ready", "expiresAt": "2026-12-01T12:00:01Z" });
         let active_ready = json!({ "id": "i4", "status": "active", "actionType": "custom", "customActionType": "intention", "readiness": "ready" });
         let active_waiting = json!({ "id": "i5", "status": "active", "actionType": "custom", "customActionType": "intention", "readiness": "waiting" });
         let active_draft = json!({ "id": "i6", "status": "draft", "actionType": "custom", "customActionType": "intention", "readiness": "draft" });
@@ -2278,14 +2293,64 @@ mod tests {
         let non_intention_retired = json!({ "id": "a1", "status": "retired", "actionType": "speak", "readiness": "expired" });
         let non_intention_custom = json!({ "id": "a2", "status": "retired", "actionType": "custom", "customActionType": "other", "readiness": "expired" });
 
-        assert!(is_prunable_intention(&retired));
-        assert!(is_prunable_intention(&resolved));
-        assert!(is_prunable_intention(&expired));
-        assert!(!is_prunable_intention(&active_ready));
-        assert!(!is_prunable_intention(&active_waiting));
-        assert!(!is_prunable_intention(&active_draft));
-        assert!(!is_prunable_intention(&active_blocked));
-        assert!(!is_prunable_intention(&non_intention_retired));
-        assert!(!is_prunable_intention(&non_intention_custom));
+        assert!(is_prunable_intention(&retired, now));
+        assert!(is_prunable_intention(&resolved, now));
+        assert!(is_prunable_intention(&expired, now));
+        assert!(is_prunable_intention(&ts_expired, now));
+        assert!(!is_prunable_intention(&ts_future, now));
+        assert!(!is_prunable_intention(&active_ready, now));
+        assert!(!is_prunable_intention(&active_waiting, now));
+        assert!(!is_prunable_intention(&active_draft, now));
+        assert!(!is_prunable_intention(&active_blocked, now));
+        assert!(!is_prunable_intention(&non_intention_retired, now));
+        assert!(!is_prunable_intention(&non_intention_custom, now));
+    }
+
+    #[test]
+    fn memory_prune_clears_retired_memories_and_shields_private_from_cap() {
+        let mut state = json!({
+            "thoughtMemory": {
+                "shortTerm": [
+                    { "id": "priv-tag", "status": "active", "tags": ["private"], "updatedAt": "2026-10-01T00:00:00Z" },
+                    { "id": "priv-room", "status": "active", "tags": ["room:!dm:gamecult.org"], "updatedAt": "2026-10-02T00:00:00Z" },
+                    { "id": "pub-old", "status": "active", "tags": ["public"], "updatedAt": "2026-10-03T00:00:00Z" },
+                    { "id": "pub-mid", "status": "active", "tags": ["public"], "updatedAt": "2026-10-04T00:00:00Z" },
+                    { "id": "pub-new", "status": "active", "tags": ["public"], "updatedAt": "2026-10-05T00:00:00Z" },
+                    { "id": "st-retired", "status": "retired", "tags": ["public"], "updatedAt": "2026-10-06T00:00:00Z" }
+                ],
+                "memories": [
+                    { "id": "mem-keep", "status": "crystallized" },
+                    { "id": "mem-retired", "status": "retired" },
+                    { "id": "mem-resolved", "status": "resolved" }
+                ],
+                "incubation": [
+                    { "id": "inc-keep", "status": "active" },
+                    { "id": "inc-retired", "status": "retired" }
+                ]
+            }
+        });
+        let (st, mem, inc) = prune_memories(&mut state, Some(3)).unwrap();
+        assert_eq!((st, mem, inc), (3, 2, 1));
+        let kept_st: Vec<&str> = state["thoughtMemory"]["shortTerm"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(kept_st, vec!["priv-tag", "priv-room", "pub-new"]);
+        let kept_mem: Vec<&str> = state["thoughtMemory"]["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(kept_mem, vec!["mem-keep"]);
+        let kept_inc: Vec<&str> = state["thoughtMemory"]["incubation"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(kept_inc, vec!["inc-keep"]);
     }
 }
