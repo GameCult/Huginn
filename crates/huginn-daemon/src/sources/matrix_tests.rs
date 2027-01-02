@@ -54,6 +54,12 @@ pub(super) fn synapse(rooms: &Rooms) -> (String, Asked) {
         if rest == "joined_rooms" {
             return Some(Reply::from(json!({ "joined_rooms": rooms.keys().collect::<Vec<_>>() }).to_string()));
         }
+        if rest == "account/whoami" {
+            return Some(Reply::from(json!({ "user_id": "@reader:s" }).to_string()));
+        }
+        if rest == "user/@reader:s/account_data/m.direct" {
+            return Some(Reply::from(json!({}).to_string()));
+        }
         let rest = rest.strip_prefix("rooms/")?;
         let (id, rest) = rest.split_once('/')?;
         let Some(room) = rooms.get(id) else { return Some(Reply::status(404, r#"{"errcode":"M_NOT_FOUND"}"#)) };

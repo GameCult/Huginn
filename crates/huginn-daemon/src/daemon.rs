@@ -1194,8 +1194,8 @@ pub(crate) mod tests {
         let state = serde_json::json!({
             "schemaVersion": "gamecult.persona_state.v0",
             "provenance": {
-                "sourceSystem": "huginn", "sourceDocumentId": INSTANCE, "sourceUpdatedAt": "2026-11-19T10:00:00Z",
-                "exportedAt": "2026-11-19T10:00:00Z", "authority": "canonical"
+                "sourceSystem": "huginn", "sourceDocumentId": INSTANCE, "sourceUpdatedAt": "2026-09-16T12:00:00Z",
+                "exportedAt": "2026-09-16T12:00:00Z", "authority": "canonical"
             },
             "personaId": INSTANCE,
             "publicName": "Test Persona",
@@ -1211,7 +1211,7 @@ pub(crate) mod tests {
                 "needs": [], "socialBonds": [], "statusReads": [], "moodDimensions": [],
                 "socialBiases": [], "doctrineStances": []
             },
-            "updatedAt": "2026-11-19T10:00:00Z"
+            "updatedAt": "2026-09-16T12:00:00Z"
         });
         let mut persona_forged = provenance();
         persona_forged.faculty = Faculty::Soul;

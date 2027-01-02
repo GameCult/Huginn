@@ -609,10 +609,6 @@ pub fn refresh_chat<E: Embedder, S: SourceIndex, H: RoomHistory>(
     let mut joined = history.joined_rooms().context("listing the reader's joined rooms")?;
     let mut seen = HashSet::new();
     joined.retain(|room| seen.insert(room.clone()));
-    if joined.is_empty() {
-        journal(Entry::Trouble("the chat reader lists no joined rooms; withholding retirement to preserve existing corpus".to_owned()));
-        return Ok(out);
-    }
     let mut keep: BTreeSet<String> = joined.iter().cloned().collect();
     let mut admitted: Vec<RoomFacts> = Vec::new();
     for room_id in &joined {
