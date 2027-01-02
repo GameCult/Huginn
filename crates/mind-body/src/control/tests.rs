@@ -217,3 +217,61 @@ fn a_swarm_writer_refuses_to_open_over_a_store_holding_a_record_it_does_not_read
     assert!(refusal.contains("does not read"), "{refusal}");
     assert_eq!(std::fs::read(&path).unwrap(), before, "the refused open leaves the store bytes alone");
 }
+
+#[cfg(unix)]
+#[test]
+fn prepare_store_and_set_mode_reject_dangling_and_live_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let inst_dir = dir.path().join("eureka");
+    std::fs::create_dir_all(&inst_dir).unwrap();
+    let target = dir.path().join("victim");
+
+    // Dangling symlink at control.cc.lock must be refused without creating victim.
+    let path = inst_dir.join("control.cc");
+    let lock = inst_dir.join("control.cc.lock");
+    std::os::unix::fs::symlink(&target, &lock).unwrap();
+    let err = prepare_store(&path).unwrap_err().to_string();
+    assert!(err.contains("symlink"), "{err}");
+    assert!(!target.exists(), "dangling lock symlink must not be followed");
+    std::fs::remove_file(&lock).unwrap();
+
+    // Dangling symlink at control.cc must be refused without creating victim.
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let err = prepare_store(&path).unwrap_err().to_string();
+    assert!(err.contains("symlink"), "{err}");
+    assert!(!target.exists(), "dangling store symlink must not be followed");
+    let mode_err = set_mode_world_readable(&path).unwrap_err().to_string();
+    assert!(mode_err.contains("symlink"), "{mode_err}");
+    std::fs::remove_file(&path).unwrap();
+
+    // Live symlink as an ancestor directory must be refused without writing through it.
+    let real_parent = dir.path().join("real");
+    std::fs::create_dir_all(&real_parent).unwrap();
+    let link_parent = dir.path().join("linked");
+    std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+    let err = prepare_store(&link_parent.join("nested").join("control.cc")).unwrap_err().to_string();
+    assert!(err.contains("symlink"), "{err}");
+    assert!(!real_parent.join("nested").exists(), "symlink ancestor must not be traversed");
+}
+
+#[cfg(unix)]
+#[test]
+fn set_brake_uses_0o022_umask_and_restores_previous_umask() {
+    use rustix::fs::Mode;
+    use std::os::unix::fs::PermissionsExt;
+
+    let prev = rustix::process::umask(Mode::from_raw_mode(0o077));
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_path(dir.path());
+        ControlWriter::open(&path).unwrap().set_brake(true, at(0), "op").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(rustix::process::umask(Mode::from_raw_mode(0o077)), Mode::from_raw_mode(0o077));
+
+        let swarm = swarm_path(dir.path());
+        SwarmWriter::open(&swarm).unwrap().set_brake(true, at(0), "op").unwrap();
+        assert_eq!(std::fs::metadata(&swarm).unwrap().permissions().mode() & 0o777, 0o644);
+    }
+    let _ = rustix::process::umask(prev);
+}
