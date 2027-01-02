@@ -1503,13 +1503,34 @@ impl Child for ClaudeProcess {
         if self.reaped.load(std::sync::atomic::Ordering::Acquire) {
             return false;
         }
-        // The `kill` program, not a libc call: the library names no FFI.
-        let signal = match how {
-            Stop::Interrupt => "INT",
-            Stop::Terminate => "TERM",
-            Stop::Kill => "KILL",
-        };
-        Command::new("kill").args(["-s", signal, "--", &format!("-{}", self.group)]).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
+        #[cfg(unix)]
+        {
+            let signal = match how {
+                Stop::Interrupt => rustix::process::Signal::INT,
+                Stop::Terminate => rustix::process::Signal::TERM,
+                Stop::Kill => rustix::process::Signal::KILL,
+            };
+            let Ok(pid_raw) = i32::try_from(self.group) else {
+                return false;
+            };
+            let Some(pgid) = rustix::process::Pid::from_raw(pid_raw) else {
+                return false;
+            };
+            rustix::process::kill_process_group(pgid, signal).is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            let signal = match how {
+                Stop::Interrupt => "INT",
+                Stop::Terminate => "TERM",
+                Stop::Kill => "KILL",
+            };
+            Command::new("kill")
+                .args(["-s", signal, "--", &format!("-{}", self.group)])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        }
     }
 }
 

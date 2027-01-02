@@ -43,6 +43,21 @@ fn segment(raw: &str) -> String {
     out
 }
 
+/// Validates a Matrix user id (`@local:server`) before inserting it into an
+/// account_data URL path segment so `..` or path delimiters cannot traverse.
+fn is_valid_mxid(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix('@') else {
+        return false;
+    };
+    let Some((local, server)) = rest.split_once(':') else {
+        return false;
+    };
+    !local.is_empty()
+        && !server.is_empty()
+        && id.len() <= 255
+        && !id.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#'))
+}
+
 impl HttpMatrix {
     pub fn new(base_url: &str, token: &str) -> Self {
         let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -65,8 +80,8 @@ impl HttpMatrix {
             let whoami = self.ok("/_matrix/client/v3/account/whoami")?;
             let user_id = whoami["user_id"]
                 .as_str()
-                .filter(|id| !id.is_empty())
-                .context("synapse whoami answer has no non-empty user_id")?;
+                .filter(|id| is_valid_mxid(id))
+                .context("synapse whoami answer has no valid MXID user_id")?;
             let (status, body) = self.get(&format!(
                 "/_matrix/client/v3/user/{}/account_data/m.direct",
                 segment(user_id)
@@ -89,7 +104,8 @@ impl HttpMatrix {
                         }
                     }
                 }
-                404 => {}
+                404 if body["errcode"].as_str() == Some("M_NOT_FOUND") => {}
+                404 => bail!("synapse answered 404 without M_NOT_FOUND for account_data/m.direct"),
                 other => bail!("synapse answered {other} for account_data/m.direct"),
             }
             self.direct_rooms = Some(rooms);
@@ -213,5 +229,24 @@ impl RoomHistory for HttpMatrix {
         let events = chunk.iter().map(event_of).collect::<Result<Vec<_>>>()?;
         let more = body["end"].as_str().is_some() && !events.is_empty();
         Ok(Some(EventPage { events, more }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_mxid;
+
+    #[test]
+    fn mxid_validation_rejects_path_traversal_and_accepts_valid_ids() {
+        assert!(is_valid_mxid("@r:s"));
+        assert!(is_valid_mxid("@eureka:gamecult.org"));
+        assert!(is_valid_mxid("@bot:example.org:8448"));
+        assert!(!is_valid_mxid(""));
+        assert!(!is_valid_mxid(".."));
+        assert!(!is_valid_mxid("."));
+        assert!(!is_valid_mxid("@:s"));
+        assert!(!is_valid_mxid("@r:"));
+        assert!(!is_valid_mxid("@r/../../x:s"));
+        assert!(!is_valid_mxid("@r:s/foo"));
     }
 }

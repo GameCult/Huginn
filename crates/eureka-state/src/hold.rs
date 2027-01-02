@@ -179,7 +179,7 @@ fn ruling_chose_retire(ask: &Ask, by: &PipelineRef) -> Result<bool> {
     }
     let lookup = Selection {
         keys: Some(vec![by.id.0.clone()]),
-        ..of_kind(PipelineKind::Ruling)
+        ..in_force(of_kind(PipelineKind::Ruling))
     };
     Ok(headers(ask, &lookup)?.iter().any(|ruling| {
         matches!(&ruling.facts, PipelineFacts::Ruling { choice: Some(choice), .. } if choice.0 == RETIRE)
