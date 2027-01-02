@@ -137,6 +137,7 @@ mind_body::chat_gate: impl Answer
 mind_body::chat_gate: impl Drop for GateListener
 mind_body::chat_gate: impl Engine < C >: fn handle (& mut self , request : Request , now_ms : u64) -> Result < Answer >
 mind_body::chat_gate: impl Engine < C >: fn open (config : Config , chat : C , now_ms : u64) -> Result < Self >
+mind_body::chat_gate: impl< C : Chat > Drop for ReservationGuard < '_ , C >
 mind_body::chat_gate: impl< C : Chat > Engine < C >
 mind_body::chat_gate: struct Answer # [derive (Clone , Debug , PartialEq , Eq , Serialize , Deserialize)] pub-fields[exit: u8, stdout: String, stderr: String]
 mind_body::chat_gate: struct Config # [derive (Clone , Debug , PartialEq , Eq)] pub-fields[instance: Slug, state_dir: PathBuf, minds: Vec < String >, operators: Vec < String >, own_sender: String, daily_cap: Option < u32 >, mod_rooms: Vec < String >, mod_audit_room: Option < String >, protected_users: Vec < String >, daily_mod_cap: Option < u32 >]

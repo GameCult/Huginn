@@ -1642,10 +1642,15 @@ impl<C: Chat> Engine<C> {
 
     fn increment_daily_says(&mut self, now_ms: u64) {
         let today = utc_day(now_ms);
-        if self.state.daily_says.utc_day == today {
-            self.state.daily_says.count += 1;
-        } else {
-            self.state.daily_says = DailySays { utc_day: today, count: 1 };
+        match today.as_str().cmp(self.state.daily_says.utc_day.as_str()) {
+            std::cmp::Ordering::Equal => {
+                self.state.daily_says.count = self.state.daily_says.count.saturating_add(1);
+            }
+            std::cmp::Ordering::Greater => {
+                self.state.daily_says = DailySays { utc_day: today, count: 1 };
+            }
+            // Out-of-order commit from an earlier UTC day across midnight must never rewind today's count.
+            std::cmp::Ordering::Less => {}
         }
     }
 
@@ -1664,10 +1669,15 @@ impl<C: Chat> Engine<C> {
 
     fn increment_daily_mod_actions(&mut self, now_ms: u64) {
         let today = utc_day(now_ms);
-        if self.state.daily_mod_actions.utc_day == today {
-            self.state.daily_mod_actions.count += 1;
-        } else {
-            self.state.daily_mod_actions = DailySays { utc_day: today, count: 1 };
+        match today.as_str().cmp(self.state.daily_mod_actions.utc_day.as_str()) {
+            std::cmp::Ordering::Equal => {
+                self.state.daily_mod_actions.count =
+                    self.state.daily_mod_actions.count.saturating_add(1);
+            }
+            std::cmp::Ordering::Greater => {
+                self.state.daily_mod_actions = DailySays { utc_day: today, count: 1 };
+            }
+            std::cmp::Ordering::Less => {}
         }
     }
 
