@@ -7556,6 +7556,24 @@ fn w1a_validate_socket_dir_and_agy_home_symlink_safety() {
         "must never fchmod victim dir through trailing-slash symlink leaf"
     );
 
+    // Non-existent segment + '..' before symlink must be refused without creating dirs inside victim.
+    let ghost_escape = dir.path().join("ghost").join("..").join("link-c").join("pwned").join("deep");
+    assert!(
+        stage_persona_forge_credentials(
+            Mode::Persona,
+            &ghost_escape,
+            &Slug("nibu".into()),
+            Some(&tok_src),
+            None,
+        )
+        .is_err()
+    );
+    assert!(!victim_c.join("pwned").exists(), "must never create dirs inside victim via ghost/..");
+    assert!(
+        prepare_home_and_oauth(&dir.path().join("ghost").join("..").join("link-c"), None).is_err()
+    );
+    assert!(!victim_c.join("agy-home").exists(), "must never create agy-home inside victim via ghost/..");
+
     // Symlinked oauth destination must be rejected.
     let oauth_src = dir.path().join("oauth-src");
     fs::write(&oauth_src, b"tok").unwrap();

@@ -3846,22 +3846,32 @@ mod fs_perm {
     use std::fs::{self, DirBuilder, OpenOptions, Permissions};
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-    use std::path::{Path, PathBuf};
+    use std::path::{Component, Path, PathBuf};
 
-    use anyhow::{Context, Result, ensure};
+    use anyhow::{Context, Result, bail, ensure};
     use rustix::fs::{CWD, FileType, Mode, OFlags, fchmod, fstat, openat};
 
     /// Strip trailing slashes and redundant `.` components so Linux `lstat`/`openat(..., O_NOFOLLOW)`
-    /// cannot follow a trailing-slash symlink leaf (e.g. `link_c/`).
-    fn normalize_path(path: &Path) -> PathBuf {
-        path.components().collect()
+    /// cannot follow a trailing-slash symlink leaf (e.g. `link_c/`), and reject empty paths or
+    /// `..` traversal components (preventing `<nonexistent>/../<symlink>` bypasses).
+    fn normalize_path(path: &Path) -> Result<PathBuf> {
+        let mut out = PathBuf::new();
+        for comp in path.components() {
+            if matches!(comp, Component::ParentDir) {
+                bail!("refusing '..' component in path {}", path.display());
+            }
+            out.push(comp.as_os_str());
+        }
+        ensure!(!out.as_os_str().is_empty(), "refusing empty path");
+        Ok(out)
     }
 
     pub(super) fn read_regular_no_symlink(path: &Path) -> Result<Option<Vec<u8>>> {
         use std::io::Read;
 
-        let norm = normalize_path(path);
+        let norm = normalize_path(path)?;
         let path = norm.as_path();
+        reject_symlink_ancestors(path)?;
         let fd = match openat(
             CWD,
             path,
@@ -3898,7 +3908,7 @@ mod fs_perm {
     }
 
     pub(super) fn ensure_dir_no_symlink(path: &Path) -> Result<()> {
-        let norm = normalize_path(path);
+        let norm = normalize_path(path)?;
         let path = norm.as_path();
         reject_symlink_ancestors(path)?;
         let meta = fs::symlink_metadata(path)
@@ -3917,7 +3927,7 @@ mod fs_perm {
     }
 
     pub(super) fn existing_dir_no_symlink(path: &Path) -> Result<bool> {
-        let norm = normalize_path(path);
+        let norm = normalize_path(path)?;
         let path = norm.as_path();
         reject_symlink_ancestors(path)?;
         match fs::symlink_metadata(path) {
@@ -3940,7 +3950,7 @@ mod fs_perm {
     }
 
     pub(super) fn ensure_absent_or_regular(path: &Path) -> Result<()> {
-        let norm = normalize_path(path);
+        let norm = normalize_path(path)?;
         let path = norm.as_path();
         reject_symlink_ancestors(path)?;
         match fs::symlink_metadata(path) {
@@ -3958,7 +3968,7 @@ mod fs_perm {
     }
 
     fn reject_symlink_ancestors(path: &Path) -> Result<()> {
-        let norm = normalize_path(path);
+        let norm = normalize_path(path)?;
         for ancestor in norm.ancestors().skip(1) {
             if ancestor.as_os_str().is_empty() || ancestor == Path::new("/") {
                 continue;
@@ -3988,40 +3998,67 @@ mod fs_perm {
     }
 
     pub(super) fn create_dir_mode(path: &Path, mode: u32) -> Result<()> {
-        let norm = normalize_path(path);
+        let norm = normalize_path(path)?;
         let path = norm.as_path();
         // Check EVERY ancestor up to '/' unconditionally (whether `path` already
         // exists or not, never stopping at the first existing directory).
         reject_symlink_ancestors(path)?;
-        match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                ensure!(
-                    !meta.file_type().is_symlink(),
-                    "refusing to use symlink at directory path {}",
-                    path.display()
-                );
-                ensure!(
-                    meta.is_dir(),
-                    "refusing to use non-directory collision at {}",
-                    path.display()
-                );
+        // Create missing directory segments step-by-step (never DirBuilder::recursive(true),
+        // which uses stat/is_dir on EEXIST and could follow symlinks).
+        let mut to_create = Vec::new();
+        let mut cur = path;
+        loop {
+            match fs::symlink_metadata(cur) {
+                Ok(meta) => {
+                    ensure!(
+                        !meta.file_type().is_symlink(),
+                        "refusing to use symlink at directory path {}",
+                        cur.display()
+                    );
+                    ensure!(
+                        meta.is_dir(),
+                        "refusing to use non-directory collision at {}",
+                        cur.display()
+                    );
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    to_create.push(cur.to_path_buf());
+                    match cur.parent() {
+                        Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
+                        _ => break,
+                    }
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| format!("failed to stat {}", cur.display()));
+                }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let mut builder = DirBuilder::new();
-                builder.recursive(true).mode(mode);
-                builder
-                    .create(path)
-                    .with_context(|| format!("failed to create directory {}", path.display()))?;
-            }
-            Err(err) => {
-                return Err(err).with_context(|| format!("failed to stat {}", path.display()));
+        }
+        for dir in to_create.into_iter().rev() {
+            let mut builder = DirBuilder::new();
+            builder.mode(mode);
+            match builder.create(&dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&dir)
+                        .with_context(|| format!("failed to stat {}", dir.display()))?;
+                    ensure!(
+                        !meta.file_type().is_symlink() && meta.is_dir(),
+                        "refusing non-directory or symlink collision at {}",
+                        dir.display()
+                    );
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("failed to create directory {}", dir.display()));
+                }
             }
         }
         ensure_mode(path, mode)
     }
 
     pub(super) fn ensure_mode(path: &Path, mode: u32) -> Result<()> {
-        let norm = normalize_path(path);
+        let norm = normalize_path(path)?;
         let path = norm.as_path();
         reject_symlink_ancestors(path)?;
         let meta = fs::symlink_metadata(path)
@@ -4071,7 +4108,7 @@ mod fs_perm {
     }
 
     fn write_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
-        let norm = normalize_path(path);
+        let norm = normalize_path(path)?;
         let path = norm.as_path();
         reject_symlink_ancestors(path)?;
         match fs::symlink_metadata(path) {
